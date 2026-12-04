@@ -3827,6 +3827,29 @@ a page's title is "Ownership line (#15017)" below. What the iPhone and iPad do o
   whose extension id starts with "-" (Dashboards' watch cards, `g_…`, which the hub lists only to the web's Overview) is
   never asked for or drawn there.
 
+## A card pinned to the top of a conversation (#23000)
+
+The progress summary ("While you were away", `docs/assistant/owner-utterances.md` "Progress") is a live card the hub
+pins to the top of the main chat (`AssistantView.pin`, `docs/assistant/assistant-views.md`). The owner chose this
+layout: a summary that lands at the bottom of a chat as a full card takes a whole screen and scrolls away with the
+conversation, while what it summarizes stays relevant until the next one.
+
+- **Where**: one bar under the conversation's top bar, in the slot row the conversation topics bar uses (web), under the
+  top bar and a space's categories (iPhone, the categories' pattern: the conversation leaves the bar's height free under
+  its fog). At most one, the newest pinned card; a newer one replaces it.
+- **Folded** (the default): one line, a tap target: a list icon, the card's title (semibold), the rest of its plain-text
+  fallback in caption type, secondary color, cut at the line's end, and a chevron. The words are the hub's (the card's
+  own fallback), never worked out by the client.
+- **Open**: the summary gives way to the card itself, drawn by the shared card renderer with its pages and actions, at
+  most `pinnedCardShare` of the page (iPhone `Theme.Size.pinnedCardShare`, web `max-h-[60vh]`) and scrolling inside past
+  that; the bar's chevron folds it. Open or folded is the page's own state: a new card starts folded.
+- **The transcript** leaves a pinned card out wherever the bar draws it; anywhere else (an embedded chat, a client
+  without the bar) the card stays where it was shown, which is also how an older hub's cards look.
+- **Tokens and components**: the topics bar's surface and line (web `bg-surface`, `border-line`); iPhone `.bar` material,
+  `Theme.Font.secondary` and `caption`, `Theme.Space.page`, `Theme.Icon.list`, `expand` / `collapse`, a `tapTargetHeight`
+  row, `Theme.Motion.standard`. Accessibility: one button named for the card with the summary as its value (iPhone) or
+  in its label (web), `aria-expanded` / the hint saying whether it opens or folds.
+
 ## Presenting a weekly review (#19125)
 
 The weekly review (`docs/assistant/weekly-review.md`) is the first content Persona presents a page at a time. Its

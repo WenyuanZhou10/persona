@@ -3184,6 +3184,31 @@ type AssistantView struct {
 	View         View      `json:"view"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+	// Where the card is pinned in its conversation besides where it was shown; absent for none. A conversation has at
+	// most one pinned card.
+	Pin AssistantViewPin `json:"pin,omitempty"`
+}
+
+// AssistantViewPin: where a live card is pinned in its conversation (#23000): top, a bar under the conversation's
+// header that opens to the card, in place of the card in the transcript. A client that does not draw the bar, or does
+// not know the value, draws the card where it was shown.
+// A value this side does not know keeps its raw string and is not Valid.
+type AssistantViewPin string
+
+const (
+	AssistantViewPinTop AssistantViewPin = "top"
+)
+
+// AssistantViewPins are the values of AssistantViewPin, in order.
+var AssistantViewPins = []AssistantViewPin{AssistantViewPinTop}
+
+// Valid reports whether v is one of AssistantViewPins.
+func (v AssistantViewPin) Valid() bool {
+	switch v {
+	case AssistantViewPinTop:
+		return true
+	}
+	return false
 }
 
 type ViewAction struct {

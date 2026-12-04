@@ -74,6 +74,11 @@ def main():
                 latest = dict(original, version=2, view=updated, updated_at=base.ago())
                 publish(latest)
                 return self.send_json({"ok": True, "version": 2})
+            if route == "/mock/views/pin":
+                # the card pinned to the top of the conversation (#23000), as the progress summary is
+                latest = dict(original, version=2, pin="top", updated_at=base.ago())
+                publish(latest)
+                return self.send_json({"ok": True, "version": 2})
             if route == "/mock/views/stale":
                 publish(original)
                 return self.send_json({"ok": True, "version": 1})

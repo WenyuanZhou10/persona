@@ -64,7 +64,8 @@ func (p *Progress) hasCard(r *run) bool {
 	return n != nil && n.ID == cardID(r.id)
 }
 
-// showCard puts r's card into the main chat, the newest thing there, and redraws the one before as replaced.
+// showCard puts r's card into the main chat, the newest thing there and pinned to its top (the host's ShowCard), and
+// redraws the one before as replaced.
 func (p *Progress) showCard(ctx context.Context, r *run) {
 	machine, conversation := p.host.MainConversation(ctx)
 	if conversation == "" {
@@ -73,18 +74,15 @@ func (p *Progress) showCard(ctx context.Context, r *run) {
 	}
 	p.drawing.Lock()
 	defer p.drawing.Unlock()
-	note := p.loadState(ctx)
-	if prev := note.Card; prev != nil && prev.ID != cardID(r.id) {
-		if err := p.host.DrawCard(ctx, prev.Conversation, prev.ID, replaced(r.lang)); err != nil {
-			p.host.Logf("assistant: owner words progress: retire the card %s: %v", prev.ID, err)
-		}
-	}
+	prev := p.loadState(ctx).Card
 	n := &cardNote{Machine: machine, Conversation: conversation, ID: cardID(r.id)}
 	v, offered, status := p.view(ctx, r, n)
 	if err := checkCard(v); err != nil {
 		p.host.Logf("assistant: owner words progress: run %s: its card does not hold: %v", r.id, err)
 		return
 	}
+	// The new card first: it takes the pin from the one before in the same write (#23000), so the old card's last
+	// drawing, below, reaches the apps without it.
 	if err := p.host.ShowCard(ctx, machine, conversation, n.ID, v); err != nil {
 		p.host.Logf("assistant: owner words progress: run %s: show its card: %v", r.id, err)
 		return
@@ -92,6 +90,11 @@ func (p *Progress) showCard(ctx context.Context, r *run) {
 	n.Draws, n.Offered, n.Status = 1, offered, status
 	p.logCard(n, v)
 	p.updateState(ctx, func(s *state) { s.Card = n })
+	if prev != nil && prev.ID != n.ID {
+		if err := p.host.DrawCard(ctx, prev.Conversation, prev.ID, replaced(r.lang)); err != nil {
+			p.host.Logf("assistant: owner words progress: retire the card %s: %v", prev.ID, err)
+		}
+	}
 }
 
 // drawCard redraws r's card from what is stored now.

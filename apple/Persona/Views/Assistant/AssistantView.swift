@@ -82,6 +82,7 @@ struct AssistantView: View {
     @State private var openedSpace: DomainSpacePage?
     /// What a space conversation's category chips take under the top bar (#13500): the conversation leaves it free.
     @State private var categoriesHeight: CGFloat = 0
+    @State private var pinnedHeight: CGFloat = 0
     @State private var showRecordings = false
     /// The sidebar (Chat History, or a drag to the right anywhere on the page): docs/apple/ios.md「Persona top bar and sidebar」.
     @State private var drawer = AssistantDrawer()
@@ -409,7 +410,11 @@ struct AssistantView: View {
         }
         // A space conversation's categories under the bar (#13500); the conversation leaves their height free.
         .overlay(alignment: .top) { spaceCategories }
-        .environment(\.assistantTopExtra, currentSpace == nil ? 0 : categoriesHeight)
+        // The conversation's pinned card under the bar (#23000), and under the categories when there are any; the
+        // conversation leaves its height free and leaves the card out of the transcript.
+        .overlay(alignment: .top) { pinnedCard }
+        .environment(\.assistantTopExtra, (currentSpace == nil ? 0 : categoriesHeight) + pinnedHeight)
+        .environment(\.pinnedCardBarShown, true)
         #if os(iOS)
         // A message pressed in the conversation, over the bar too: the whole page dims (#3188).
         .overlay { MessageLiftHostLayer(host: liftHost) }
@@ -1010,6 +1015,17 @@ struct AssistantView: View {
     }
 
     /// The chips of the open space conversation's categories, under the top bar, measured for the room they take.
+    /// The conversation's pinned card, under the bar (and the categories): nothing while it has none (#23000).
+    @ViewBuilder private var pinnedCard: some View {
+        if let key = current, pending == nil {
+            GeometryReader { g in
+                PinnedCardBar(conversation: key, page: g.size.height)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pinnedHeight = $0 }
+            }
+            .padding(.top, AssistantTopBar.room(railEdge) + (currentSpace == nil ? 0 : categoriesHeight))
+        }
+    }
+
     @ViewBuilder private var spaceCategories: some View {
         if let key = current, pending == nil, currentSpace != nil {
             SpaceConversationCategories(sessionID: key.sessionID)

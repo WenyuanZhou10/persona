@@ -4806,7 +4806,51 @@ data class ExtensionAssistantView(
     val view: ExtensionView = ExtensionView(),
     @SerialName("created_at") val createdAt: String = "",
     @SerialName("updated_at") val updatedAt: String = "",
+    /**
+     * Where the card is pinned in its conversation besides where it was shown; absent for none. A conversation has at
+     * most one pinned card.
+     */
+    val pin: ExtensionAssistantViewPin? = null,
 )
+
+/**
+ * Where a live card is pinned in its conversation (#23000): top, a bar under the conversation's header that opens to
+ * the card, in place of the card in the transcript. A client that does not draw the bar, or does not know the value,
+ * draws the card where it was shown. A value this app does not know decodes to Unknown with the raw value, and
+ * encodes back as it came.
+ */
+@Serializable(with = ExtensionAssistantViewPinSerializer::class)
+sealed interface ExtensionAssistantViewPin {
+    val raw: String
+
+    data object Top : ExtensionAssistantViewPin { override val raw: String = "top" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionAssistantViewPin
+
+    companion object {
+        val ALL: List<ExtensionAssistantViewPin> = listOf(ExtensionAssistantViewPin.Top)
+
+        fun of(raw: String): ExtensionAssistantViewPin = when (raw) {
+            "top" -> ExtensionAssistantViewPin.Top
+            else -> ExtensionAssistantViewPin.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionAssistantViewPinSerializer : KSerializer<ExtensionAssistantViewPin> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionAssistantViewPin", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionAssistantViewPin {
+        val raw = decoder.decodeString()
+        val value = ExtensionAssistantViewPin.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionAssistantViewPin) {
+        encoder.encodeString(value.raw)
+    }
+}
 
 @Serializable
 data class ExtensionViewAction(

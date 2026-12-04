@@ -492,6 +492,20 @@ changes in it, and polling needs no new route, capability or event.
 | Older client, new manager | Without `stream` the route answers `{text}` exactly as before. |
 | Any hub | Unchanged: the route was already forwarded to the manager, and each poll is an ordinary request. |
 
+### A live card pinned to the top of its conversation (#23000)
+
+`pin` is a new optional field of the live-card envelope (`AssistantView`, `schema/extension/view.schema.json`), a closed
+set with one value, `top`. It comes wherever the envelope does: the feed's `views` snapshot, a `view` feed item's
+`body.view` and the `assistant_view` event. The manager sets it only on the progress conversation's card, and a newer
+pinned card takes it from the one before in the same write (the old card's next version carries no pin).
+
+| Pair | What happens |
+| --- | --- |
+| New client, new manager | The client draws the pinned card in a bar under the conversation's top bar and leaves it out of the transcript. |
+| New client, older manager | No card carries `pin`; every card stays where it was shown. |
+| Older client, new manager | The older client ignores the field and draws the card in the transcript, where it was shown, as before. |
+| Any client that does not draw the bar | The card stays in the transcript: that is the fallback, not an error. A `pin` value a client does not know is no pin. |
+
 ### A reply's language (#21695)
 
 `text_lang` is a new optional field of assistant text items. The node reads it off the reply on every path that hands

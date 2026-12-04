@@ -1020,6 +1020,10 @@
         "updated_at": {
           "type": "string",
           "format": "date-time"
+        },
+        "pin": {
+          "$ref": "#/$defs/AssistantViewPin",
+          "description": "Where the card is pinned in its conversation besides where it was shown; absent for none. A conversation has at most one pinned card."
         }
       },
       "required": [
@@ -1030,6 +1034,12 @@
         "created_at",
         "updated_at"
       ]
+    },
+    "AssistantViewPin": {
+      "description": "Where a live card is pinned in its conversation (#23000): top, a bar under the conversation's header that opens to the card, in place of the card in the transcript. A client that does not draw the bar, or does not know the value, draws the card where it was shown.",
+      "type": "string",
+      "enum": ["top"],
+      "x-enum": "closed"
     },
     "ViewAction": {
       "type": "object",
