@@ -3,8 +3,13 @@ import XCTest
 /// A live card pinned to the top of its conversation (#23000): the local mock serves the shared progress card, then
 /// pins it; the real app moves it from the transcript into the bar under the top bar, folded, and opens it in place.
 /// TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:<port> xcodebuild test … -only-testing:PersonaUITests/AssistantPinnedCardTests
+/// For dark, `xcrun simctl ui <udid> appearance dark` first and `TEST_RUNNER_PERSONA_LOOK=dark`.
 final class AssistantPinnedCardTests: XCTestCase {
     @MainActor private var app: XCUIApplication!
+    /// The simulator's look (`TEST_RUNNER_PERSONA_LOOK`, set with `simctl ui <udid> appearance` before the run): the app
+    /// follows it (`-ui.scheme system`), so it keeps its icon and the system's "You have changed the icon" alert never
+    /// comes up over the screenshots.
+    private let look = ProcessInfo.processInfo.environment["PERSONA_LOOK"] ?? "light"
 
     override func setUpWithError() throws { continueAfterFailure = false }
 
@@ -40,16 +45,13 @@ final class AssistantPinnedCardTests: XCTestCase {
     }
 
     @MainActor func testAPinnedCardIsAFoldedBarAtTheTopThatOpensInPlace() async throws {
-        for scheme in ["light", "dark"] { try await run(scheme) }
-    }
-
-    @MainActor private func run(_ scheme: String) async throws {
+        let scheme = look
         let hub = try mock()
         try await post("mock/views/reset", at: hub)
         app = XCUIApplication()
         let paired = "persona://pair?url=" + hub.absoluteString.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         app.launchArguments = ["-pairURL", paired, "-openAssistant", "server/b2e4d6f8-0000-4000-8000-000000000001", "-app.tab", "assistant",
-                               "-ui.scheme", scheme]
+                               "-ui.scheme", "system"]
         app.launchPinned()
         defer { app.terminate() }
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")

@@ -3,6 +3,7 @@ import XCTest
 @testable import Persona
 
 /// Which card the pinned bar draws, and what it says folded (#23000).
+@MainActor
 final class PinnedCardBarTests: XCTestCase {
     private func card(_ id: String, _ at: String, pin: ExtensionAssistantViewPin? = nil) -> ExtensionAssistantView {
         ExtensionAssistantView(id: id, conversation: "main", version: 1,

@@ -1014,7 +1014,6 @@ struct AssistantView: View {
         present(.space(slug))
     }
 
-    /// The chips of the open space conversation's categories, under the top bar, measured for the room they take.
     /// The conversation's pinned card, under the bar (and the categories): nothing while it has none (#23000).
     @ViewBuilder private var pinnedCard: some View {
         if let key = current, pending == nil {
@@ -1026,6 +1025,7 @@ struct AssistantView: View {
         }
     }
 
+    /// The chips of the open space conversation's categories, under the top bar, measured for the room they take.
     @ViewBuilder private var spaceCategories: some View {
         if let key = current, pending == nil, currentSpace != nil {
             SpaceConversationCategories(sessionID: key.sessionID)
