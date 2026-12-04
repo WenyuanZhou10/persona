@@ -8,11 +8,11 @@
 // back, or whose timing changed, is armed again from the current instant with no catch-up; a reinstall with a new
 // installed_at resets the history; an uninstall or a rename deletes the rows.
 //
-// This slice adds only the loop skeleton and the reconcile transitions. It never claims a row and never calls
-// `schedule.run`: claiming under the database lease and dispatching runs are the next slice (schedules_run.go). The
-// loop wakes immediately on a registry change (schedulesChanged) and otherwise reconciles every scheduleTick (30 s);
-// its sleep is the earliest due time capped to that tick. A mesh member reconciles the same way and only skips
-// claims later (design 7.8).
+// This file owns the loop skeleton and the reconcile transitions. Claiming due rows under the database lease,
+// dispatching `schedule.run` and finishing the fenced run are in schedules_run.go; the pure occurrence planning
+// and outcome classification are in schedule_plan.go. The loop wakes immediately on a registry change
+// (schedulesChanged) and otherwise reconciles every scheduleTick (30 s); its sleep is the earliest due time capped
+// to that tick. A mesh member reconciles the same way and skips claims in runDue (design 7.8).
 package extmgr
 
 import (
@@ -43,8 +43,8 @@ type scheduleStore interface {
 
 var _ scheduleStore = (*db.DB)(nil)
 
-// scheduler reconciles declared extension jobs with their stored rows. It owns no process and dispatches nothing in
-// this slice; the runner added by T9 uses jobs and the same store.
+// scheduler reconciles declared extension jobs with their stored rows and runs due occurrences (schedules_run.go)
+// through the extension programs. It owns no process itself: the Manager's extensions map owns the host.Proc values.
 type scheduler struct {
 	h *Manager
 	// store is the scheduleStore the loop and the registry-change deletes use. It is published through
@@ -68,6 +68,14 @@ type scheduler struct {
 
 	mu   sync.Mutex
 	jobs map[db.ExtensionScheduleKey]scheduleJob
+	// inflight is the runner's per-key and global concurrency budget (design 7.4): at most
+	// scheduleMostRunning dispatches across all extensions and at most one run per job key. Slots are
+	// reserved in runDue before the claim and released by dispatch after the fenced finish.
+	inflight map[db.ExtensionScheduleKey]struct{}
+
+	// call is the schedule.run transport (schedules_run.go). Nil in production and in the loop path, where
+	// dispatch defaults to callProgram; tests inject a fake to classify outcomes without a real program.
+	call scheduleCallFunc
 }
 
 // scheduleJob is one runnable declared job as of the last reconcile, kept for the runner.
@@ -82,10 +90,11 @@ type scheduleJob struct {
 // through storeFor (the Manager's store is the database in production; tests inject an in-memory store with setStore).
 func newScheduler(h *Manager) *scheduler {
 	return &scheduler{
-		h:    h,
-		wake: make(chan struct{}, 1),
-		now:  time.Now,
-		jobs: map[db.ExtensionScheduleKey]scheduleJob{},
+		h:        h,
+		wake:     make(chan struct{}, 1),
+		now:      time.Now,
+		jobs:     map[db.ExtensionScheduleKey]scheduleJob{},
+		inflight: map[db.ExtensionScheduleKey]struct{}{},
 	}
 }
 
@@ -141,6 +150,10 @@ func (h *Manager) scheduleLoop(ctx context.Context) {
 	}
 	for {
 		s.reconcile(ctx)
+		// Run the due claims under the fenced lease (schedules_run.go). runDue only starts dispatch
+		// goroutines and returns; the loop's wait below is recomputed from the post-claim rows so a freshly
+		// leased occurrence wakes the next tick at its lease boundary.
+		s.runDue(ctx)
 		wait := scheduleTick
 		if rows, err := ss.ExtensionSchedules(ctx, ""); err != nil {
 			h.logf("extension schedules: list rows for the next wait: %v", err)

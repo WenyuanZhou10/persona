@@ -1,0 +1,845 @@
+package extmgr
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/sdk/go/ext"
+	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/host"
+	pserve "github.com/nwverse/persona/server/internal/extension/serve"
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
+)
+
+// serveScheduleRunForTest is the PERSONA_TEST_PLUGIN=schedule fixture for the T9 runner tests (#13402). It serves
+// the schedule namespace's run method exactly as a real extension program would: every params JSON object is appended
+// as one line to SCHEDULE_RUN_LOG. Behavior is keyed by the contribution id so the runner's outcome and retry paths
+// are exercised through the real process protocol without product test knobs:
+//
+//   - "fail": returns a coded RPC error with code "quota" and a message carrying a private marker the stored record
+//     must never contain;
+//   - "exit": appends the call and exits the process mid-run, so the host sees a dropped transport (interrupted);
+//   - "slow": appends and sleeps SCHEDULE_RUN_SLOW_MS milliseconds (default 45 s, past the host's 30 s call timeout);
+//   - every other id: answers the empty ScheduleRunResult.
+//
+// When SCHEDULE_RUN_START_LOG is set, the process writes one start marker as soon as it serves, letting the on_call
+// wake test prove the run started a program that install left stopped.
+func serveScheduleRunForTest() {
+	logPath := os.Getenv("SCHEDULE_RUN_LOG")
+	startLog := os.Getenv("SCHEDULE_RUN_START_LOG")
+	slowMS := 45000
+	if v := os.Getenv("SCHEDULE_RUN_SLOW_MS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			slowMS = n
+		}
+	}
+	var writeMu sync.Mutex
+	appendLine := func(path string, line []byte) {
+		if path == "" {
+			return
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return
+		}
+		_, _ = f.Write(append(append([]byte{}, line...), '\n'))
+		_ = f.Close()
+	}
+	if startLog != "" {
+		appendLine(startLog, []byte(`{"event":"schedule-fixture-start"}`))
+	}
+	_ = pserve.Serve(context.Background(), os.Stdin, os.Stdout, pserve.Program{
+		ID:      os.Getenv("SCHEDULE_FIXTURE_ID"),
+		Version: "1.0.0",
+		Namespaces: map[string]pserve.Handler{"schedule": func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+			if method != "run" {
+				return nil, pserve.UnknownMethod(method)
+			}
+			appendLine(logPath, params)
+			switch pserve.Contribution(params) {
+			case "fail":
+				return nil, &ext.Error{Code: "quota", Message: "quota exhausted: PRIVATE-FIXTURE-DETAIL"}
+			case "exit":
+				// The params line is closed before the exit, so the test's log sees the attempt.
+				os.Exit(1)
+			case "slow":
+				timer := time.NewTimer(time.Duration(slowMS) * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+				}
+				return map[string]any{}, nil
+			default:
+				return map[string]any{}, nil
+			}
+			// The "exit" case terminates the process; this unreachable return keeps the handler's result shape.
+			return nil, nil
+		}},
+	})
+}
+
+// scheduleRunFixtureOpts configures the PERSONA_TEST_PLUGIN=schedule package written by scheduleRunPackageDir.
+type scheduleRunFixtureOpts struct {
+	// Log is SCHEDULE_RUN_LOG: the file every schedule.run params line is appended to.
+	Log string
+	// StartLog is SCHEDULE_RUN_START_LOG: an optional process-start marker file.
+	StartLog string
+	// SlowMS is SCHEDULE_RUN_SLOW_MS (the "slow" contribution's sleep).
+	SlowMS string
+	// Activation is the manifest activation_events; defaults to on_startup and on_call.
+	Activation []string
+}
+
+// scheduleRunPackageDir writes an installable package whose RPC program is the test binary under
+// PERSONA_TEST_PLUGIN=schedule. schedulesJSON is the raw contributes.schedules array. It returns the package dir.
+func scheduleRunPackageDir(t *testing.T, id, schedulesJSON string, opts scheduleRunFixtureOpts) string {
+	t.Helper()
+	dir := t.TempDir()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	activation := opts.Activation
+	if len(activation) == 0 {
+		activation = []string{"on_startup", "on_call"}
+	}
+	env := map[string]string{"SCHEDULE_FIXTURE_ID": id}
+	if opts.Log != "" {
+		env["SCHEDULE_RUN_LOG"] = opts.Log
+	}
+	if opts.StartLog != "" {
+		env["SCHEDULE_RUN_START_LOG"] = opts.StartLog
+	}
+	if opts.SlowMS != "" {
+		env["SCHEDULE_RUN_SLOW_MS"] = opts.SlowMS
+	}
+	envJSON, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activationJSON, err := json.Marshal(activation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf(`{"manifest_version":1,"id":%q,"name":"Schedule run %s","version":"1.0.0",
+		"engines":{"extension_protocol":1},"activation_events":%s,
+		"runtime":{"command":{%q:"schedule"},"env":%s},
+		"contributes":{"schedules":%s}}`,
+		id, id, activationJSON, runtime.GOOS+"-"+runtime.GOARCH, envJSON, schedulesJSON)
+	if err := os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := fmt.Sprintf("#!/bin/sh\nPERSONA_TEST_PLUGIN=schedule exec %q \"$@\"\n", self)
+	if err := os.WriteFile(filepath.Join(dir, "schedule"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// readScheduleRunLog decodes the fixture's params log into one ScheduleRunParams per non-marker line. A missing
+// file means no call was made.
+func readScheduleRunLog(t *testing.T, path string) []wire.ScheduleRunParams {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("read schedule run log %s: %v", path, err)
+	}
+	var out []wire.ScheduleRunParams
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var p wire.ScheduleRunParams
+		if err := json.Unmarshal([]byte(line), &p); err != nil {
+			t.Fatalf("decode fixture log line %q: %v", line, err)
+		}
+		if p.Run == "" {
+			// A fixture marker line (for example the start marker) is not a call.
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// scheduleDecodeRecords decodes a row's newest-first runs history.
+func scheduleDecodeRecords(t *testing.T, runs json.RawMessage) []extwire.ExtensionScheduleRun {
+	t.Helper()
+	var records []extwire.ExtensionScheduleRun
+	if err := json.Unmarshal(runs, &records); err != nil {
+		t.Fatalf("decode run records %s: %v", string(runs), err)
+	}
+	return records
+}
+
+// scheduleInflight reports the scheduler's current dispatch slot count.
+func (s *scheduler) scheduleInflight() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.inflight)
+}
+
+// waitScheduleRowRecords waits until the key's row holds at least n records, has no live lease and no dispatch slot
+// is still finishing, then returns the fresh row copy.
+func waitScheduleRowRecords(t *testing.T, s *scheduler, mem *memScheduleStore, key db.ExtensionScheduleKey, n int) db.ExtensionScheduleRow {
+	t.Helper()
+	var row db.ExtensionScheduleRow
+	waitLong(t, fmt.Sprintf("schedule %s/%s run records (want %d)", key.Extension, key.Contribution, n), func() bool {
+		row = memScheduleRow(t, mem, key)
+		return memScheduleRecordCount(t, row) >= n && row.LeaseToken == "" && s.scheduleInflight() == 0
+	})
+	return memScheduleRow(t, mem, key)
+}
+
+// forceMemScheduleNextDue rewrites a mem row's next_due directly so a test can place an occurrence at an arbitrary
+// instant without waiting for the rule's cadence.
+func forceMemScheduleNextDue(mem *memScheduleStore, key db.ExtensionScheduleKey, at time.Time) {
+	mem.mu.Lock()
+	defer mem.mu.Unlock()
+	row, ok := mem.rows[key]
+	if !ok {
+		panic(fmt.Sprintf("force next_due: no row %+v", key))
+	}
+	row.NextDue = at
+}
+
+// seedSchedulerJob puts one job into a scheduler's map without a reconcile (used by the injected-call runner tests).
+func seedSchedulerJob(s *scheduler, key db.ExtensionScheduleKey, trig scheduleTrigger, item wire.ScheduleItem) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.jobs[key] = scheduleJob{trigger: trig, installedAt: time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC), ext: key.Extension, item: item}
+}
+
+// scheduleMemRecordTotal counts every stored run record across the mem store (safe to call from a driver goroutine).
+func scheduleMemRecordTotal(mem *memScheduleStore) int {
+	rows, err := mem.ExtensionSchedules(context.Background(), "")
+	if err != nil {
+		return 0
+	}
+	total := 0
+	for _, row := range rows {
+		var records []json.RawMessage
+		if json.Unmarshal(row.Runs, &records) == nil {
+			total += len(records)
+		}
+	}
+	return total
+}
+
+// A due interval job is dispatched exactly once with the full ScheduleRunParams, and its stored ok record carries
+// the measured start delay and run time as separate numbers (design principle 7). The timing clock is the real wall
+// clock here so the two numbers are actual measurements of the claim and the RPC, not the frozen test clock. The
+// job uses the fixture's "slow" contribution with a short sleep so the run-time number is a real positive measurement
+// (the same branch that, with its default 45 s sleep, would exceed the host call timeout).
+func TestScheduleRunDueOkRecordsLatency(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	mem := newMemScheduleStore(time.Now)
+	s := newScheduler(h)
+	s.setStore(mem)
+	s.now = time.Now
+	h.schedules = s
+
+	logPath := filepath.Join(t.TempDir(), "run-log")
+	const id = "sched-run-ok"
+	dir := scheduleRunPackageDir(t, id, `[{"id":"slow","title":"Slow job","every_minutes":5}]`,
+		scheduleRunFixtureOpts{Log: logPath, SlowMS: "25"})
+	installForTest(t, h, dir)
+
+	hp := h.extensions.get(id)
+	if hp == nil || hp.proc == nil {
+		t.Fatal("schedule run fixture program was not started")
+	}
+	readyCtx, readyCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer readyCancel()
+	if err := hp.proc.Wait(readyCtx); err != nil {
+		state, why := hp.proc.Status()
+		t.Fatalf("schedule run fixture did not become ready: %v; state=%s why=%q", err, state, why)
+	}
+
+	ctx := context.Background()
+	s.reconcile(ctx)
+	key := scheduleKey(id, "slow")
+	// The arm set next_due to now + 5 minutes; force the occurrence due now.
+	forceMemScheduleNextDue(mem, key, time.Now().Add(-time.Millisecond))
+
+	s.runDue(ctx)
+	row := waitScheduleRowRecords(t, s, mem, key, 1)
+	rawRecords := mustRawRecords(t, row.Runs)
+	records := scheduleDecodeRecords(t, row.Runs)
+	if len(records) != 1 {
+		t.Fatalf("history has %d records: %s", len(records), row.Runs)
+	}
+	rec := records[0]
+	if rec.Status != extwire.ExtensionScheduleRunStatusOk || rec.Attempt != 1 {
+		t.Fatalf("record = %+v, want ok attempt 1", rec)
+	}
+	if rec.StartDelayMs == nil || rec.DurationMs == nil {
+		t.Fatalf("ok record must carry start_delay_ms and duration_ms: %+v", rec)
+	}
+	if *rec.DurationMs < 20 {
+		t.Fatalf("duration_ms = %d, want at least the 25 ms fixture sleep", *rec.DurationMs)
+	}
+	t.Logf("measured schedule run %s: start delay %d ms, run time %d ms", rec.Run, *rec.StartDelayMs, *rec.DurationMs)
+	scheduleAssertNoStatusText(t, rawRecords[0])
+
+	params := readScheduleRunLog(t, logPath)
+	if len(params) != 1 {
+		t.Fatalf("fixture received %d schedule.run calls, want 1: %v", len(params), params)
+	}
+	p := params[0]
+	if p.Contribution != "slow" || p.Run != string(rec.Run) || p.Attempt != 1 ||
+		p.Language != "en" || p.TimeZone != "UTC" {
+		t.Fatalf("dispatch params = %+v; record run = %q", p, rec.Run)
+	}
+	if p.Due.IsZero() {
+		t.Fatal("params.due must be set")
+	}
+}
+
+// An on_call-only program is left stopped by install and is started by the schedule.run call itself: the fixture's
+// start marker appears only after the run, and the call reaches its handler with attempt 1.
+func TestScheduleRunWakesOnCallProgram(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+
+	logPath := filepath.Join(t.TempDir(), "run-log")
+	startPath := filepath.Join(t.TempDir(), "start-log")
+	const id = "sched-run-oncall"
+	dir := scheduleRunPackageDir(t, id, `[{"id":"water","title":"Water","every_minutes":5}]`, scheduleRunFixtureOpts{
+		Log:        logPath,
+		StartLog:   startPath,
+		Activation: []string{"on_call"},
+	})
+	installForTest(t, h, dir)
+
+	hp := h.extensions.get(id)
+	if hp == nil || hp.proc == nil {
+		t.Fatal("on_call fixture proc was not created")
+	}
+	if state, _ := hp.proc.Status(); state != host.StateStopped {
+		t.Fatalf("an on_call-only program must stay stopped until a call; state=%q", state)
+	}
+	if _, err := os.Stat(startPath); !os.IsNotExist(err) {
+		t.Fatalf("on_call fixture started before the run: stat err=%v", err)
+	}
+
+	ctx := context.Background()
+	s.reconcile(ctx)
+	key := scheduleKey(id, "water")
+	clk.advance(5 * time.Minute)
+	s.runDue(ctx)
+	row := waitScheduleRowRecords(t, s, mem, key, 1)
+	if recs := scheduleDecodeRecords(t, row.Runs); recs[0].Status != extwire.ExtensionScheduleRunStatusOk {
+		t.Fatalf("on_call run record = %+v", recs[0])
+	}
+	waitLong(t, "the on_call fixture process start marker", func() bool {
+		_, err := os.Stat(startPath)
+		return err == nil
+	})
+	params := readScheduleRunLog(t, logPath)
+	if len(params) != 1 || params[0].Contribution != "water" || params[0].Attempt != 1 {
+		t.Fatalf("on_call fixture calls = %+v", params)
+	}
+	if !hp.proc.Ready() {
+		t.Fatal("the on_call program must be ready after the run woke it")
+	}
+}
+
+// A cron occurrence more than 30 minutes late is recorded skipped/missed by the claim and never calls the program;
+// the pointer moves to the next cron match after now.
+func TestScheduleRunCronLateSkippedMissed(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, _ := newTestScheduleScheduler(t, h) // the mem store keeps the frozen 2026-12-05 10:00 UTC clock
+
+	logPath := filepath.Join(t.TempDir(), "run-log")
+	const id = "sched-run-cron-late"
+	dir := scheduleRunPackageDir(t, id, `[{"id":"digest","title":"Morning check","cron":"0 7 * * *"}]`,
+		scheduleRunFixtureOpts{Log: logPath})
+	installForTest(t, h, dir)
+
+	ctx := context.Background()
+	s.reconcile(ctx)
+	key := scheduleKey(id, "digest")
+	// The frozen clock is 2026-12-05 10:00 UTC; the armed pointer is the next 07:00 (tomorrow). Move the candidate
+	// to today 07:00, three hours late: beyond scheduleCatchUp.
+	late := time.Date(2026, 12, 5, 7, 0, 0, 0, time.UTC)
+	forceMemScheduleNextDue(mem, key, late)
+
+	s.runDue(ctx)
+	waitLong(t, "the missed cron skip record", func() bool {
+		row := memScheduleRow(t, mem, key)
+		return memScheduleRecordCount(t, row) == 1 && s.scheduleInflight() == 0
+	})
+	row := memScheduleRow(t, mem, key)
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 1 {
+		t.Fatalf("records = %s", row.Runs)
+	}
+	rec := recs[0]
+	if rec.Status != extwire.ExtensionScheduleRunStatusSkipped || rec.SkipReason != extwire.ExtensionScheduleSkipReasonMissed || rec.Attempt != 1 {
+		t.Fatalf("late cron record = %+v", rec)
+	}
+	if !rec.Started.IsZero() || rec.DurationMs != nil || rec.StartDelayMs != nil {
+		t.Fatalf("a missed occurrence must carry no timing: %+v", rec)
+	}
+	if params := readScheduleRunLog(t, logPath); len(params) != 0 {
+		t.Fatalf("a missed cron job must not be called: %+v", params)
+	}
+	wantNext := time.Date(2026, 12, 6, 7, 0, 0, 0, time.UTC)
+	if !row.NextDue.Equal(wantNext) {
+		t.Fatalf("next_due = %v, want next cron match %v", row.NextDue, wantNext)
+	}
+}
+
+// Disabling the extension pauses its row and removes the job from the scheduler map, so runDue makes no call.
+func TestScheduleRunDisabledMakesNoCall(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+
+	logPath := filepath.Join(t.TempDir(), "run-log")
+	const id = "sched-run-disabled"
+	dir := scheduleRunPackageDir(t, id, `[{"id":"water","title":"Water","every_minutes":5}]`,
+		scheduleRunFixtureOpts{Log: logPath})
+	installForTest(t, h, dir)
+	ctx := context.Background()
+	key := scheduleKey(id, "water")
+
+	s.reconcile(ctx)
+	clk.advance(5 * time.Minute)
+	if err := h.extensions.reg.SetEnabled(ctx, id, false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	s.reconcile(ctx)
+	paused := memScheduleRow(t, mem, key)
+	if paused.PausedAt.IsZero() || !paused.NextDue.IsZero() {
+		t.Fatalf("disabled job row not paused: %+v", paused)
+	}
+	s.runDue(ctx)
+	if params := readScheduleRunLog(t, logPath); len(params) != 0 {
+		t.Fatalf("a disabled extension's job was called: %+v", params)
+	}
+}
+
+// A program-reported RPC error with a code is stored as failed with only the sanitized code; the error message text
+// (which may contain private data) never reaches the record.
+func TestScheduleRunFailedKeepsCodeOnly(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+
+	logPath := filepath.Join(t.TempDir(), "run-log")
+	const id = "sched-run-fail"
+	dir := scheduleRunPackageDir(t, id, `[{"id":"fail","title":"Fail job","every_minutes":5}]`,
+		scheduleRunFixtureOpts{Log: logPath})
+	installForTest(t, h, dir)
+	ctx := context.Background()
+	key := scheduleKey(id, "fail")
+	s.reconcile(ctx)
+	clk.advance(5 * time.Minute)
+
+	s.runDue(ctx)
+	row := waitScheduleRowRecords(t, s, mem, key, 1)
+	rawRecords := mustRawRecords(t, row.Runs)
+	rec := scheduleDecodeRecord(t, rawRecords[0])
+	if rec.Status != extwire.ExtensionScheduleRunStatusFailed || rec.ErrorCode != "quota" || rec.Attempt != 1 {
+		t.Fatalf("failed record = %+v", rec)
+	}
+	for _, raw := range rawRecords {
+		if bytes.Contains(raw, []byte("PRIVATE-FIXTURE-DETAIL")) || bytes.Contains(raw, []byte("quota exhausted")) {
+			t.Fatalf("stored record must keep the code only, got %s", string(raw))
+		}
+	}
+	scheduleAssertNoStatusText(t, rawRecords[0])
+	params := readScheduleRunLog(t, logPath)
+	if len(params) != 1 || params[0].Contribution != "fail" {
+		t.Fatalf("fail fixture calls = %+v", params)
+	}
+}
+
+// A non-durable job whose program exits mid-run is recorded interrupted and the occurrence is closed: the same run
+// id is never dispatched again (the next cadence occurrence would mint a new id).
+func TestScheduleRunNonDurableExitRecordsInterruptedOnce(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+
+	logPath := filepath.Join(t.TempDir(), "run-log")
+	const id = "sched-run-exit"
+	dir := scheduleRunPackageDir(t, id, `[{"id":"exit","title":"Exit job","every_minutes":5}]`,
+		scheduleRunFixtureOpts{Log: logPath})
+	installForTest(t, h, dir)
+	ctx := context.Background()
+	key := scheduleKey(id, "exit")
+	s.reconcile(ctx)
+	clk.advance(5 * time.Minute)
+
+	s.runDue(ctx)
+	row := waitScheduleRowRecords(t, s, mem, key, 1)
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted || recs[0].Attempt != 1 {
+		t.Fatalf("exit record = %+v", recs[0])
+	}
+	if row.RunID != "" || row.Attempt != 0 || row.LeaseToken != "" {
+		t.Fatalf("a non-durable interrupted occurrence must close the row: %+v", row)
+	}
+	params := readScheduleRunLog(t, logPath)
+	if len(params) != 1 {
+		t.Fatalf("exit fixture log calls = %d, want 1", len(params))
+	}
+	if params[0].Run != string(recs[0].Run) {
+		t.Fatalf("logged run %q != record run %q", params[0].Run, recs[0].Run)
+	}
+	// The closed pointer is the next cadence slot (still ahead of the frozen clock), so another pass claims nothing.
+	s.runDue(ctx)
+	if got := readScheduleRunLog(t, logPath); len(got) != 1 {
+		t.Fatalf("the interrupted occurrence was called again: %d calls", len(got))
+	}
+	if got := memScheduleRecordCount(t, memScheduleRow(t, mem, key)); got != 1 {
+		t.Fatalf("history grew to %d records without a new occurrence", got)
+	}
+}
+
+// A durable job interrupted by a dropped call is retried with the SAME run id and attempt 2 after the 30 s retry
+// delay, then attempt 3; the third attempt closes the occurrence and there is never a fourth dispatch of it.
+func TestScheduleRunDurableRetriesSameRunThreeAttempts(t *testing.T) {
+	h := newTestManager(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	key := scheduleKey("dur", "job")
+	trig := scheduleTrigger{every: 5, durable: true}
+	seedSchedulerJob(s, key, trig, wire.ScheduleItem{ID: "job", EveryMinutes: 5, Durable: true})
+	base := clk.now()
+	if err := mem.ArmExtensionSchedule(context.Background(), db.ExtensionScheduleRow{
+		ExtensionScheduleKey: key, InstalledAt: base, Trigger: trig.canonical(), NextDue: base,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var callMu sync.Mutex
+	var calls []wire.ScheduleRunParams
+	// Every attempt fails with a dropped transport, which scheduleOutcome classifies interrupted; planFinish then
+	// schedules the durable retry. The fake records the exact params so the same run id and increasing attempts are
+	// asserted through both the call log and the stored records.
+	s.call = func(_ context.Context, _ scheduleJob, p wire.ScheduleRunParams) (error, bool) {
+		callMu.Lock()
+		calls = append(calls, p)
+		callMu.Unlock()
+		return rpc.ErrDropped, false
+	}
+	ctx := context.Background()
+
+	s.runDue(ctx)
+	row := waitScheduleRowRecords(t, s, mem, key, 1)
+	callMu.Lock()
+	if len(calls) != 1 {
+		callMu.Unlock()
+		t.Fatalf("attempt 1 calls = %d", len(calls))
+	}
+	runID := calls[0].Run
+	if calls[0].Attempt != 1 || calls[0].Contribution != "job" || calls[0].Language != "en" || calls[0].TimeZone != "UTC" {
+		got := calls[0]
+		callMu.Unlock()
+		t.Fatalf("attempt 1 params = %+v", got)
+	}
+	callMu.Unlock()
+	if want := base.Add(scheduleRetryAfter); !row.NextDue.Equal(want) {
+		t.Fatalf("attempt 1 retry next_due = %v, want %v", row.NextDue, want)
+	}
+	if recs := scheduleDecodeRecords(t, row.Runs); recs[0].Run != extwire.ExtensionScheduleRunID(runID) ||
+		recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted || recs[0].Attempt != 1 {
+		t.Fatalf("attempt 1 record = %+v", recs[0])
+	}
+
+	// After the retry delay the same occurrence is claimed again with attempt 2 and the same run id.
+	clk.advance(scheduleRetryAfter + time.Second)
+	cycleNow := clk.now()
+	s.runDue(ctx)
+	row = waitScheduleRowRecords(t, s, mem, key, 2)
+	callMu.Lock()
+	if len(calls) != 2 || calls[1].Run != runID || calls[1].Attempt != 2 {
+		got := append([]wire.ScheduleRunParams(nil), calls...)
+		callMu.Unlock()
+		t.Fatalf("attempt 2 calls = %+v (run %q)", got, runID)
+	}
+	callMu.Unlock()
+	if want := cycleNow.Add(scheduleRetryAfter); !row.NextDue.Equal(want) {
+		t.Fatalf("attempt 2 retry next_due = %v, want %v", row.NextDue, want)
+	}
+
+	// The third attempt is the last: its finish closes the occurrence.
+	clk.advance(scheduleRetryAfter + time.Second)
+	s.runDue(ctx)
+	row = waitScheduleRowRecords(t, s, mem, key, 3)
+	callMu.Lock()
+	if len(calls) != 3 || calls[2].Run != runID || calls[2].Attempt != 3 {
+		got := append([]wire.ScheduleRunParams(nil), calls...)
+		callMu.Unlock()
+		t.Fatalf("attempt 3 calls = %+v (run %q)", got, runID)
+	}
+	callMu.Unlock()
+	if row.RunID != "" || row.Attempt != 0 || row.LeaseToken != "" {
+		t.Fatalf("after attempt 3 the occurrence must close: %+v", row)
+	}
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 3 {
+		t.Fatalf("history = %d records", len(recs))
+	}
+	for i, wantAttempt := range []int{3, 2, 1} { // newest first
+		if recs[i].Run != extwire.ExtensionScheduleRunID(runID) || recs[i].Attempt != wantAttempt ||
+			recs[i].Status != extwire.ExtensionScheduleRunStatusInterrupted {
+			t.Fatalf("record[%d] = %+v, want run %s attempt %d interrupted", i, recs[i], runID, wantAttempt)
+		}
+	}
+
+	// The closed pointer (the cadence successor of the original due) is still ahead of the frozen clock, so repeated
+	// passes claim nothing and no fourth attempt of this run exists.
+	for range 3 {
+		s.runDue(ctx)
+	}
+	callMu.Lock()
+	gotCalls := len(calls)
+	callMu.Unlock()
+	if gotCalls != 3 {
+		t.Fatalf("the durable occurrence was dispatched %d times, want exactly 3", gotCalls)
+	}
+}
+
+// Cancelling the run's context while the call is in flight classifies the attempt interrupted and finishes it on a
+// detached two-second context, leaving the row with no lease and the occurrence closed (non-durable here).
+func TestScheduleRunCancelReleasesLeaseInterrupted(t *testing.T) {
+	h := newTestManager(t)
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	key := scheduleKey("cancel", "job")
+	seedSchedulerJob(s, key, scheduleTrigger{every: 5}, wire.ScheduleItem{ID: "job", EveryMinutes: 5})
+	base := clk.now()
+	if err := mem.ArmExtensionSchedule(context.Background(), db.ExtensionScheduleRow{
+		ExtensionScheduleKey: key, InstalledAt: base, Trigger: "every:5", NextDue: base,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{}, 1)
+	s.call = func(ctx context.Context, _ scheduleJob, _ wire.ScheduleRunParams) (error, bool) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err(), false
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s.runDue(ctx)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the injected schedule.run call never started")
+	}
+	cancel()
+
+	row := waitScheduleRowRecords(t, s, mem, key, 1)
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted || recs[0].Attempt != 1 {
+		t.Fatalf("canceled run record = %+v", recs[0])
+	}
+	if row.LeaseToken != "" || row.RunID != "" {
+		t.Fatalf("a canceled run must finish with no lease and a closed occurrence: %+v", row)
+	}
+}
+
+// A mesh member's scheduler claims nothing and makes no call even when rows are due (design 7.8).
+func TestScheduleRunMeshMemberMakesNoCall(t *testing.T) {
+	h := newTestManager(t)
+	h.isMemberNow.Store(true)
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	key := scheduleKey("member", "job")
+	seedSchedulerJob(s, key, scheduleTrigger{every: 5}, wire.ScheduleItem{ID: "job", EveryMinutes: 5})
+	base := clk.now()
+	if err := mem.ArmExtensionSchedule(context.Background(), db.ExtensionScheduleRow{
+		ExtensionScheduleKey: key, InstalledAt: base, Trigger: "every:5", NextDue: base,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+		calls.Add(1)
+		return nil, false
+	}
+
+	s.runDue(context.Background())
+	if calls.Load() != 0 {
+		t.Fatalf("a mesh member dispatched %d schedule.run calls", calls.Load())
+	}
+	rows, err := mem.ExtensionSchedules(context.Background(), "")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows = %+v err=%v", rows, err)
+	}
+	if rows[0].RunID != "" || rows[0].LeaseToken != "" || string(rows[0].Runs) != "[]" {
+		t.Fatalf("a member must not claim or write the row: %+v", rows[0])
+	}
+}
+
+// TestScheduleTwoSchedulersSharedStoreOncePerRun is the in-memory fence race: two schedulers (two simulated
+// managers) share one memScheduleStore and both drive 20 forced occurrences through the real schedule fixture. The
+// lease claim serializes the two claimants, so the fixture log contains each run id exactly once.
+func TestScheduleTwoSchedulersSharedStoreOncePerRun(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	logPath := filepath.Join(t.TempDir(), "race-run-log")
+	for _, dir := range scheduleRacePackageDirs(t, logPath) {
+		installForTest(t, h, dir)
+	}
+
+	clk := &scheduleTestClock{t: time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)}
+	mem := newMemScheduleStore(clk.now)
+	s1 := newScheduler(h)
+	s1.setStore(mem)
+	s1.now = clk.now
+	h.schedules = s1
+	s2 := newScheduler(h)
+	s2.setStore(mem)
+	s2.now = clk.now
+
+	ctx := context.Background()
+	s1.reconcile(ctx)
+	s2.reconcile(ctx)
+	if got := len(s1.jobs); got != scheduleRaceJobCount {
+		t.Fatalf("s1 jobs = %d, want %d", got, scheduleRaceJobCount)
+	}
+	if got := len(s2.jobs); got != scheduleRaceJobCount {
+		t.Fatalf("s2 jobs = %d, want %d", got, scheduleRaceJobCount)
+	}
+	clk.advance(5 * time.Minute) // every armed next_due (T0+5m) is now due
+
+	driverDone := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			s1.runDue(ctx)
+			s2.runDue(ctx)
+			if scheduleMemRecordTotal(mem) == scheduleRaceJobCount && s1.scheduleInflight() == 0 && s2.scheduleInflight() == 0 {
+				close(driverDone)
+				return
+			}
+			if time.Now().After(deadline) {
+				close(driverDone)
+				return
+			}
+			select {
+			case <-ticker.C:
+			}
+		}
+	}()
+	waitScheduleTestDone(t, driverDone, "two schedulers driving 20 shared-store occurrences")
+
+	rows, err := mem.ExtensionSchedules(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != scheduleRaceJobCount {
+		t.Fatalf("store rows = %d, want %d", len(rows), scheduleRaceJobCount)
+	}
+	recordRuns := make(map[string]int, scheduleRaceJobCount)
+	for _, row := range rows {
+		recs := scheduleDecodeRecords(t, row.Runs)
+		if len(recs) != 1 || recs[0].Status != extwire.ExtensionScheduleRunStatusOk || recs[0].Attempt != 1 {
+			t.Fatalf("row %s/%s history = %s", row.Extension, row.Contribution, row.Runs)
+		}
+		recordRuns[string(recs[0].Run)]++
+	}
+	if len(recordRuns) != scheduleRaceJobCount {
+		t.Fatalf("distinct record run ids = %d, want %d", len(recordRuns), scheduleRaceJobCount)
+	}
+
+	params := readScheduleRunLog(t, logPath)
+	if len(params) != scheduleRaceJobCount {
+		t.Fatalf("fixture log calls = %d, want %d", len(params), scheduleRaceJobCount)
+	}
+	logRuns := make(map[string]int, scheduleRaceJobCount)
+	for _, p := range params {
+		logRuns[p.Run]++
+		if p.Attempt != 1 || p.Language != "en" || p.TimeZone != "UTC" || p.Contribution == "" {
+			t.Fatalf("race dispatch params wrong: %+v", p)
+		}
+	}
+	if len(logRuns) != scheduleRaceJobCount {
+		t.Fatalf("distinct fixture-log run ids = %d, want %d", len(logRuns), scheduleRaceJobCount)
+	}
+	for run, count := range logRuns {
+		if count != 1 {
+			t.Fatalf("run id %s appeared %d times in the fixture log", run, count)
+		}
+		if recordRuns[run] != 1 {
+			t.Fatalf("fixture run %s has %d stored records", run, recordRuns[run])
+		}
+	}
+}
+
+const scheduleRaceJobCount = 20
+
+// scheduleRacePackageDirs writes three schedule-fixture packages carrying 8, 8 and 4 jobs (the manifest cap is 8
+// per extension), all appending to the same shared fixture log.
+func scheduleRacePackageDirs(t *testing.T, logPath string) []string {
+	t.Helper()
+	groups := []struct {
+		id string
+		n  int
+	}{
+		{id: "sched-race-a", n: 8},
+		{id: "sched-race-b", n: 8},
+		{id: "sched-race-c", n: 4},
+	}
+	var dirs []string
+	idx := 0
+	for _, group := range groups {
+		items := make([]string, 0, group.n)
+		for j := 0; j < group.n; j++ {
+			cid := fmt.Sprintf("job%02d", idx)
+			items = append(items, fmt.Sprintf(`{"id":%q,"title":"Job %d","every_minutes":5}`, cid, idx))
+			idx++
+		}
+		dir := scheduleRunPackageDir(t, group.id, "["+strings.Join(items, ",")+"]", scheduleRunFixtureOpts{Log: logPath})
+		dirs = append(dirs, dir)
+	}
+	return dirs
+}
+
+func mustRawRecords(t *testing.T, runs json.RawMessage) []json.RawMessage {
+	t.Helper()
+	var records []json.RawMessage
+	if err := json.Unmarshal(runs, &records); err != nil {
+		t.Fatalf("decode raw records %s: %v", string(runs), err)
+	}
+	return records
+}

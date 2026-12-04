@@ -1156,7 +1156,7 @@ The first due time is the current instant plus `every_minutes` for an interval, 
 
 The loop starts only after the manager has loaded its extensions (it waits on the manager's `started` gate), wakes immediately on a registry change through a one-slot coalescing kick, and otherwise reconciles on the 30-second beat; its sleep is the earliest `next_due` of a non-paused row (or `lease_until` of a leased row) minus now, capped to 30 seconds and floored at one second. A manager whose store has no `extension_schedules` table logs once and idles. A mesh member reconciles the same way and keeps its rows; it only skips claiming runs, as the assistant's scheduled tasks do on members.
 
-This slice lands the declaration, consent and disclosure (above) and the arm/pause/delete loop described here; it never claims a row and never calls `schedule.run`. Claiming occurrences under the database lease, dispatching the run to the extension's program, recording outcomes and the owner-facing Automatic runs details are the later #13402 slices; until the runner lands, no declared job is dispatched.
+After each reconcile the same loop runs the due claims: it takes the fenced database lease, calls `schedule.run` on the job's program, classifies the outcome and finishes the run with the lease token. That running path — claims, the outcome table, durable retries, shutdown and crash behavior, mesh members and the concurrency limits — is described in the subsections below. The owner-facing Automatic runs details in the extension page (the typed `schedules[]` view with rule words, state and last run) are a later slice; until that view ships, the run records are the host's bookkeeping in `extension_schedules`.
 
 **Writing the program.** The SDK dispatches `schedule.run` by the job's contribution id. Register one runner per declared job in `ext.Program.Schedules` (Go) or `program.schedules` (TypeScript):
 
@@ -1196,7 +1196,48 @@ Every call carries `ScheduleRunParams`, all required: `contribution` (the job id
 
 Do bounded work within the host's call timeout (30 seconds, or 2 minutes for connector extensions). Treat `run` as the occurrence's identity: a durable job's retry dispatches the same `run` with a higher `attempt`, so make the effect idempotent on it. A successful run returns `ScheduleRunResult`, an empty object reserved for later additive fields. A failed run returns a JSON-RPC error with a stable code (Go `*ext.Error{Code: …}`, TypeScript `ExtError`); the host keeps only the code and never stores the message, which may contain private text. The SDK answers `no_contribution` for a call to an id the program did not register and `unknown_method` for any other `schedule.*` method. A host that does not support the `schedules` point has no scheduler and never calls `schedule.run`, so the same program works on older hosts.
 
-The SDK side of the contract is implemented in both SDKs and the Deno adapter is regenerated from the TypeScript SDK. The manager-side scheduler that arms rows, claims occurrences with a database lease and makes the `schedule.run` calls, together with the owner-facing Automatic runs details, lands in the remaining #13402 slices; until that host runner is deployed, a declared job is not invoked.
+The SDK side of the contract is implemented in both SDKs and the Deno adapter is regenerated from the TypeScript SDK. The manager-side scheduler arms rows, claims occurrences with a database lease and makes the `schedule.run` calls described next; the owner-facing Automatic runs details remain a later #13402 slice.
+
+#### Running
+
+Each scheduler tick (right after a reconcile, and every 30 seconds otherwise) lists the `extension_schedules` rows and selects every non-paused row that is due: its `next_due` is set and not in the future (a fresh occurrence or a finish-scheduled retry), or it carries a lease whose `lease_until` has passed (a crashed attempt). Only keys the latest reconcile still holds as runnable jobs are claimed; a disabled, switched-off, needs-setup, dormant or dropped job is paused and absent from that map.
+
+A claim is one database transaction (`ClaimExtensionSchedule`): it reads `SELECT now()` on the **database clock**, locks the row with `SELECT … FOR UPDATE`, refuses while the row is paused or its lease is still live, and asks the pure planner (`planClaim`) to decide the occurrence against that clock. For a dispatch the scheduler mints 16 random bytes as a hex lease token and writes `lease_token` and `lease_until = now() + 3 minutes`; the claim also writes the open occurrence (`run_id`, `run_due`, `attempt`, the next cadence pointer) and prepends any closed records — a crashed attempt's `interrupted` record or a more-than-30-minute-late cron's `skipped`/`missed` record — to the newest-first history capped at 20. `StartExtensionScheduleRun` stamps `started_at`; the scheduler then calls `schedule.run` on the extension's own program through the host process. The call wakes an `on_call` program and waits for it exactly like any other RPC call, and it passes only `{contribution, run, due, attempt, language, time_zone}` — the job id, the stable occurrence id, the due instant, the attempt number (1–3), the owner's language (`en`, `zh-Hans` or `ja`) and the owner's IANA time zone. The program acts with the token and scopes it already has; the schedule call grants no new authority.
+
+The outcome is classified by `scheduleOutcome` and stored as one `ExtensionScheduleRun` record (without localized `status_text`, which the owner view fills in the request language):
+
+| Call result | Stored `status` | Extra field |
+| --- | --- | --- |
+| No error | `ok` | — |
+| `host.ErrNotRunning` (the program is absent and the call cannot start it) | `skipped` | `skip_reason: unavailable` |
+| RPC code `timeout`, `rpc.ErrDropped`, the caller context canceled, or the extension's manifest/process replaced while the call ran | `interrupted` | — |
+| Any other JSON-RPC error carrying a code | `failed` | `error_code`: the code sanitized to `^[a-z0-9_.-]{1,64}$`, else `error` |
+| Any other error | `interrupted` | — |
+
+Error message text is never stored: it may contain private extension text. Each run writes exactly one verdict log line with ids, state and the two latency numbers, for example `extension water-reminders: schedule water run 20261204T070000Z-3fa9c1 ok attempt 1 (start delay 1 ms, ran 25 ms)`; when the fenced finish did not own the lease token the line is suffixed `(lease lost)`. The two latencies are measured apart and stored as `start_delay_ms` (`started − due`, covering the tick wait, the claim and waking the program) and `duration_ms` (`finished − started`, the execution), per design principle 7.
+
+#### Durable jobs
+
+A job declared with `"durable": true` retries an occurrence whose attempt ended `interrupted` or `skipped` with `skip_reason: unavailable` — the attempt's outcome is unknown or the program could not be reached — while attempts remain and the job is still runnable. The fenced finish keeps the occurrence open, clears the lease and sets `next_due = finished + 30 seconds`; the next claim dispatches the **same `run` id** with `attempt` incremented (2, then 3; the third attempt is the last). At most 3 attempts are made. An explicit program-reported RPC error with a code is a decided `failed` outcome and is never retried; `ok`, a cron `skipped`/`missed`, the exhausted attempt budget, or a job that has since become non-runnable closes the occurrence. A non-durable job is recorded once and that occurrence is never dispatched again; the next cadence slot starts a fresh occurrence with a new run id. Because the run id is stable across a durable occurrence's attempts, the program can make its effect idempotent on it.
+
+#### Restarts, hub switches and crashes
+
+Finishing is fenced by the lease token: `FinishExtensionScheduleRun` updates the row only `WHERE lease_token = $token AND lease_token <> ''`, so a late finish from a replaced manager — a blue-green hub switch or a second process on the same database — changes nothing and its verdict line records `(lease lost)`. The row lock and the token serialize claims, so two managers never run one occurrence at the same time.
+
+- **Planned stop** (SIGTERM or a blue-green release): the run's context ends and the in-flight `schedule.run` call fails as canceled, so the attempt is classified `interrupted`. The finish is then written on a fresh `context.WithTimeout(context.Background(), 2*time.Second)` rather than the canceled run context, releasing the lease within the write budget; a durable occurrence can be retried at once (after its 30-second retry delay) instead of waiting out the lease. Each slot's manager is stopped before the next one activates.
+- **Crash** (SIGKILL, host failure, process death without a finish): the lease expires after at most the 3-minute `lease_until`. The next claim sees the expired lease, prepends an `interrupted` record for the dead attempt (keeping its stamped `started_at` but never fabricating a `finished` or `duration_ms` from the outage length), and — for a durable job with attempts left — immediately re-dispatches the same run id at `attempt + 1`.
+- External managers (`assistant.external`) and any two processes sharing one database are covered by the same transaction, lease and fence.
+
+#### Group members
+
+While this hub is a member of a mesh group (`Manager.isMember`), the scheduler still reconciles its rows and keeps their history, but `runDue` returns before listing or claiming anything — the same "services disabled on members" rule the assistant's scheduled tasks follow. The group's center runs the jobs. After the hub leaves the group, the kept rows are claimed again and the normal due, missed-cron and crash rules apply.
+
+#### Limits
+
+- At most **4** schedule runs are in flight across all of one manager's extensions at once (`scheduleMostRunning`), and at most **one** run per job key; the per-key slot is reserved before the claim and released only after the fenced finish.
+- Each job is one synchronous `schedule.run` call bounded by the host's existing call timeout — 30 seconds by default, 2 minutes for connector extensions. Runs longer than the timeout are classified `interrupted` (and retried for durable jobs); asynchronous completion or lease renewal is not part of this contract.
+- The lease is 3 minutes on the database clock (covering program start-up within the ready wait plus the bounded call); durable retries wait 30 seconds and run at most 3 attempts.
+- A manifest declares at most 8 jobs; each row retains the newest 20 run records (the JSON history is capped in the claim and finish transactions).
 
 ### Inbox scopes
 
