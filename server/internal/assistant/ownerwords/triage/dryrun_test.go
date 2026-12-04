@@ -196,3 +196,27 @@ func TestPromptGolden(t *testing.T) {
 		})
 	}
 }
+
+// One batch after another, the run stops at three failed model calls in a row and leaves the rest unsorted, and it
+// prints each batch's time and result, so an unhealthy provider is not called batch after batch.
+func TestDryRunStopsAfterThreeFailedCallsInARow(t *testing.T) {
+	model, client := newModel(t, func(prompts.OwnerWordsTriageInput) string { return rows() })
+	model.mu.Lock()
+	model.failing = true
+	model.mu.Unlock()
+	var lines []db.OwnerUtteranceRow
+	for i := range 100 {
+		lines = append(lines, db.OwnerUtteranceRow{ID: int64(i + 1), At: day.Add(time.Duration(i) * time.Minute),
+			Channel: db.UtteranceChannelTerminal, MachineID: "mac-1", SessionID: "agent-1", ItemID: "i", Text: "Do a thing.",
+			Source: db.UtteranceSourceOwnerTyped, Evidence: []byte(`{}`)})
+	}
+	var out bytes.Buffer
+	if err := triage.DryRun(t.Context(), dryStore(), client, i18n.En, lines, &out, false, 1); err != nil {
+		t.Fatal(err)
+	}
+	report := out.String()
+	if n := len(model.calls()); n < 3 || n > 3*4 || !strings.Contains(report, "stopped after 3 failed model calls in a row") ||
+		!strings.Contains(report, "batch 3: 20 lines,") || strings.Contains(report, "batch 4:") || !strings.Contains(report, "failed model calls: 3") {
+		t.Fatalf("%d calls, report:\n%s", n, report)
+	}
+}

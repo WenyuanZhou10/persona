@@ -63,7 +63,8 @@ const dryTextMax = 300
 // DryRun sorts lines with model, writing nothing to st, and prints to out the counts per outcome, the model calls it
 // made and what they spent, and, with rows, one JSON object per line saying what it became (for a hand check: it
 // holds the owner's words, masked and cut short). A failed model call leaves its batch's lines unsorted, counted as
-// left, and the run goes on.
+// left; one after another, the run stops at dryStopAfter failed calls in a row (an unhealthy provider is not retried
+// into the ground), leaving the rest unsorted. Each batch's time and result is printed.
 //
 // concurrency is how many batches it sorts at once (at least 1). With 1, the batches go one after another, each seeing
 // the tasks the batches before it would open and where their lines went, as rounds do. With more, the run is that many
@@ -98,25 +99,34 @@ func DryRun(ctx context.Context, st DryStore, model *ai.Client, lang i18n.Lang, 
 	}
 	// Each batch's outcome, in order: one ground for all of them one after another, one each when several run at once.
 	type done struct {
-		report modapi.OwnerUtteranceTriageReport
-		rows   []dryRow
-		notes  string
-		spent  spending
-		err    error
+		ran     bool
+		elapsed time.Duration
+		report  modapi.OwnerUtteranceTriageReport
+		rows    []dryRow
+		notes   string
+		spent   spending
+		err     error
 	}
 	results := make([]done, len(batches))
 	sortOne := func(i int, g *dryGround) {
 		part := batches[i]
 		g.now, g.rows, g.logw = part[len(part)-1].At, nil, &bytes.Buffer{}
 		j := judge{model: model, lang: lang, spent: &spending{}}
+		start := time.Now()
 		got, err := sortBatch(ctx, g, j, part)
-		results[i] = done{report: got, rows: g.rows, notes: g.logw.(*bytes.Buffer).String(), spent: *j.spent, err: err}
+		results[i] = done{ran: true, elapsed: time.Since(start), report: got, rows: g.rows, notes: g.logw.(*bytes.Buffer).String(), spent: *j.spent, err: err}
 	}
 	if concurrency <= 1 {
-		g := ground()
+		g, inARow := ground(), 0
 		for i := range batches {
 			if sortOne(i, g); ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if results[i].err == nil {
+				inARow = 0
+			} else if inARow++; inARow >= dryStopAfter {
+				fmt.Fprintf(out, "stopped after %d failed model calls in a row: the rest is left unsorted\n", inARow)
+				break
 			}
 		}
 	} else {
@@ -137,7 +147,14 @@ func DryRun(ctx context.Context, st DryStore, model *ai.Client, lang i18n.Lang, 
 	var report modapi.OwnerUtteranceTriageReport
 	var spent spending
 	var all []dryRow
+	failures := 0
 	for i, r := range results {
+		if !r.ran {
+			report.Left += len(batches[i])
+			continue
+		}
+		fmt.Fprintf(out, "batch %d: %d lines, %.1f s, %s\n", i+1, len(batches[i]), r.elapsed.Seconds(), map[bool]string{true: "failed", false: "ok"}[r.err != nil])
+		failures += boolInt(r.err != nil)
 		fmt.Fprint(out, r.notes)
 		add(&report, r.report)
 		if r.err != nil {
@@ -159,6 +176,7 @@ func DryRun(ctx context.Context, st DryStore, model *ai.Client, lang i18n.Lang, 
 	if err := w.Flush(); err != nil {
 		return err
 	}
+	fmt.Fprintf(out, "failed model calls: %d\n", failures)
 	fmt.Fprintf(out, "model calls: %d, input tokens %d (cache read %d), output tokens %d\n", spent.calls,
 		spent.usage.InputTokens, spent.usage.CacheReadInputTokens, spent.usage.OutputTokens)
 	if !rows {
@@ -288,4 +306,14 @@ func (g *dryGround) sorted(_ context.Context, s db.OwnerUtteranceSorting) error 
 
 func (g *dryGround) logf(format string, args ...any) {
 	fmt.Fprintf(g.logw, "note: "+format+"\n", args...)
+}
+
+// dryStopAfter is how many failed model calls in a row stop a dry run that sorts one batch after another.
+const dryStopAfter = 3
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
