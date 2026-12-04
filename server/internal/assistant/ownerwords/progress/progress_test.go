@@ -93,11 +93,13 @@ func (w *world) run(away time.Duration) {
 func (w *world) waitFor(what string, ok func() bool) {
 	w.t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
+	tk := time.NewTicker(5 * time.Millisecond)
+	defer tk.Stop()
 	for !ok() {
 		if time.Now().After(deadline) {
 			w.t.Fatalf("timed out waiting: %s", what)
 		}
-		time.Sleep(5 * time.Millisecond)
+		<-tk.C
 	}
 }
 

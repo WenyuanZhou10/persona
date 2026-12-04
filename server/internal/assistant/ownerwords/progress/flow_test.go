@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/progress"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -98,19 +99,19 @@ func TestTheOwnerComingBackStartsARun(t *testing.T) {
 	now := time.Now().UTC()
 	w.p.Presence(now.Add(-5*time.Hour), modapi.OwnerPresenceSpoke) // first seen: no return to tell
 	w.p.Presence(now.Add(-4*time.Hour), modapi.OwnerPresenceSpoke) // an hour later: not away long enough
-	time.Sleep(50 * time.Millisecond)
+	progress.Settle(w.p)
 	if got := w.host.Conversations(); len(got) != 0 {
 		t.Fatalf("a run started without a return: %+v", got)
 	}
 	w.p.Presence(now.Add(-4*time.Hour+time.Minute), modapi.OwnerPresenceOnline)
 	w.p.Presence(now.Add(-time.Hour), modapi.OwnerPresenceSpoke) // online all along: present
-	time.Sleep(50 * time.Millisecond)
+	progress.Settle(w.p)
 	if got := w.host.Conversations(); len(got) != 0 {
 		t.Fatalf("a run started while an app was online: %+v", got)
 	}
 	w.p.Presence(now.Add(-50*time.Minute), modapi.OwnerPresenceOffline)
 	w.p.Presence(now, modapi.OwnerPresenceOnline) // back after 50 minutes: not away
-	time.Sleep(50 * time.Millisecond)
+	progress.Settle(w.p)
 	if got := w.host.Conversations(); len(got) != 0 {
 		t.Fatalf("a run started after 50 minutes: %+v", got)
 	}
@@ -128,7 +129,7 @@ func TestTheOwnerComingBackStartsARun(t *testing.T) {
 	quiet.run(2 * time.Hour)
 	quiet.p.Presence(now, modapi.OwnerPresenceOffline)
 	quiet.p.Presence(now.Add(3*time.Hour), modapi.OwnerPresenceOnline)
-	time.Sleep(100 * time.Millisecond)
+	progress.Settle(quiet.p)
 	if len(quiet.host.Conversations()) != 0 || len(quiet.host.Cards()) != 0 {
 		t.Errorf("a return with nothing to tell showed something: %v %v", quiet.host.Conversations(), quiet.host.Cards())
 	}
@@ -138,7 +139,7 @@ func TestTheOwnerComingBackStartsARun(t *testing.T) {
 	off.run(0)
 	off.p.Presence(now, modapi.OwnerPresenceOffline)
 	off.p.Presence(now.Add(30*time.Hour), modapi.OwnerPresenceOnline)
-	time.Sleep(100 * time.Millisecond)
+	progress.Settle(off.p)
 	if len(off.host.Conversations()) != 0 {
 		t.Error("the return trigger ran with the setting at 0")
 	}

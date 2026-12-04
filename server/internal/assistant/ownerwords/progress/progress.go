@@ -114,10 +114,12 @@ type Progress struct {
 	drawing   sync.Mutex // one drawing of the card at a time
 }
 
-// kick asks the loop for a run: one the owner asked for, or their return after away.
+// kick asks the loop for a run: one the owner asked for, or their return after away. A kick with a barrier asks for no
+// run: the loop closes it once every kick before it is handled.
 type kick struct {
-	asked bool
-	away  time.Duration
+	asked   bool
+	away    time.Duration
+	barrier chan struct{}
 }
 
 // presence is what the progress knows of the owner's presence: whether an app is online, and when they were last
@@ -163,6 +165,10 @@ func (p *Progress) Run(ctx context.Context, away func(stored json.RawMessage) ti
 			p.end(context.WithoutCancel(ctx), "stopped")
 			return nil
 		case k := <-p.kicks:
+			if k.barrier != nil {
+				close(k.barrier)
+				continue
+			}
 			p.begin(ctx, k)
 		case <-tk.C:
 			p.lapse(ctx)
