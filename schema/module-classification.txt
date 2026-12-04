@@ -123,6 +123,10 @@ go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
 go server/internal/assistant/ownerwords core
 go server/internal/assistant/ownerwords/ownerwordstest core
+go server/internal/assistant/ownerwords/progress core
+go server/internal/assistant/ownerwords/progress/progresstest core
+go server/internal/assistant/ownerwords/progress/report core
+go server/internal/assistant/ownerwords/progress/report/reportadapt core
 go server/internal/assistant/ownerwords/source core
 go server/internal/assistant/ownerwords/triage core
 go server/internal/assistant/ownerwords/triage/sorting core
@@ -135,6 +139,7 @@ go server/internal/assistant/readonlycmd core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/saved core
+go server/internal/assistant/settingcard core
 go server/internal/assistant/spaceorder core
 go server/internal/assistant/spaceorder/spaceorderadapt core
 go server/internal/assistant/supervisionrole core
