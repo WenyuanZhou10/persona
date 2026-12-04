@@ -36,6 +36,7 @@ registerHooks({
         '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch',
         '../core/SidebarNavigation', '../core/LabsSettings', '../core/TodoSubtasks',
         '../core/IntegrationsV2', '../core/MultiComputerLaunch', '../core/ClaudeTakeover',
+        '../core/MeshPairing', '../core/AssistantWatches', '../core/SupervisionFleet',
         '../platform/NativeFormSync'
       ].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);

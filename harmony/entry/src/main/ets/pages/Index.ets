@@ -62,6 +62,10 @@ import type { ExtensionOpenTarget } from '../core/ExtensionLinks';
 import { ComputerScreenPage } from '../components/ComputerScreenPage';
 import { ComputerScreenPipOverlay } from '../components/ComputerScreenPipOverlay';
 import { computerScreenPip } from '../models/ComputerScreenPip';
+import { ActiveRecordingsStore, activeRecordingsStore } from '../models/ActiveRecordingsStore';
+import { KnowledgeRecording } from '../models/KnowledgeRecording';
+import type { ActiveHubRecording } from '../core/SupervisionFleet';
+import { formatElapsedRecordingClock, recordingDeviceLabelKey, resolveInChatScreenMode } from '../core/SupervisionFleet';
 import { DemoRepository } from '../models/DemoRepository';
 import { isPairingAddress } from '../core/WireCompatibility';
 import { decodeContinuationState } from '../core/ContinuationState';
@@ -106,6 +110,7 @@ import { ResourcePage } from '../components/ResourcePage';
 import { SignedInDevicesPage } from '../components/SignedInDevicesPage';
 import { SettingsPage } from '../components/SettingsPage';
 import { LabsSettingsPage } from '../components/LabsSettingsPage';
+import { AssistantWatchesPage } from '../components/AssistantWatchesPage';
 import { SshSettingsPage } from '../components/SshSettingsPage';
 import { DeviceLook, deviceLook } from '../models/DeviceLook';
 import { nativeLookTheme } from '../design/LookTheme';
@@ -170,6 +175,9 @@ import { AssistantNotificationsStore, assistantNotificationsStore } from '../mod
 import { OwnerApprovalSheet } from '../components/OwnerApprovalSheet';
 import { StorageUsageSheet } from '../components/StorageUsageSheet';
 import { nativeLiveView } from '../platform/NativeLiveView';
+import { NativeDesktopStatusBar, nativeDesktopStatusBar } from '../platform/NativeDesktopStatusBar';
+import { NativeFloatWindow, nativeFloatWindow } from '../platform/NativeFloatWindow';
+import { canShowPopOutControls } from '../core/MultiWindowState';
 import { FloatingToastOverlay } from '../components/FloatingToastOverlay';
 import { ClipboardOfferBanner } from '../components/ClipboardOfferBanner';
 import { clipboardOfferWatcher, NativeClipboardOfferWatcher } from '../platform/NativeClipboardOffer';
@@ -293,6 +301,10 @@ struct Index {
   private pendingDropSnippet: string = '';
   private pendingDropNotice: string = '';
   @Local tokenUsageOpen: boolean = false;
+  @Local private activeRecordings: ActiveRecordingsStore = activeRecordingsStore;
+  @Local private inChatScreenRow: ResourceRow | undefined = undefined;
+  @Local private inChatScreenSession: ResourceRow | undefined = undefined;
+  @Local private inChatScreenOpen: boolean = false;
   @Local private workbenchInterruptKey: string = '';
   private foldInspectorCollapsedRail: boolean = false;
   private lastFoldPosture: string = '';
@@ -455,6 +467,8 @@ struct Index {
   private launcherRevision: number = 0;
   @Local agentWorkspace: AgentWorkspace = new AgentWorkspace(undefined,'repo');
   @Local environment: NativeEnvironment = nativeEnvironment;
+  @Local floatWindow: NativeFloatWindow = nativeFloatWindow;
+  @Local desktopStatusBar: NativeDesktopStatusBar = nativeDesktopStatusBar;
   @Local spacesShown: boolean = false;
   @Local assistantMenuScope: string = '';
   private assistantMenuEpoch: number = 0;
@@ -1177,6 +1191,19 @@ struct Index {
                 }
               })
             }
+            if (this.selectedComputer() && (this.detailModel.selected.kind === 'session' || this.detailModel.selected.kind === 'conversation')) {
+              PhoneIconButton({
+                symbol: $r('sys.symbol.display'),
+                label: tr(this.inChatScreenOpen ? 'in_chat_screen_close' : 'in_chat_screen_open'),
+                tint: this.inChatScreenOpen ? Colors.link : Colors.ink,
+                identity: 'chat.title.screen',
+                controlDiameter: this.sessionActionSize(),
+                action: () => {
+                  const comp = this.selectedComputer();
+                  if (comp) this.openInChatScreen(comp);
+                }
+              })
+            }
             this.compactSessionMore()
           }.alignItems(VerticalAlign.Center).flexShrink(0)
         } else if (this.phoneTop === 'resources' && this.phoneParam === 'todo') {
@@ -1520,7 +1547,59 @@ struct Index {
     Motion.run(this.getUIContext(), Motion.layout(this.environment.reduceMotion), () => {
       this.workstationLayout = toggleCodeDetached(this.workstationLayout, this.canDetachCodeNow());
     });
+    this.desktopStatusBar.setCodeDetached(this.workstationLayout.codeDetached || this.floatWindow.codeSubWindowOpen);
     this.persistWorkstationLayout();
+  }
+  private canPopOutWindowNow(): boolean {
+    return !this.environment.isCompactSlab &&
+      canShowPopOutControls(this.wide(), this.floatWindow.isPCOrTablet(), this.effectiveWindowWidthVp()) &&
+      this.floatWindow.hasWindowStage();
+  }
+  private canFloatPulseNow(): boolean {
+    return !this.environment.isCompactSlab &&
+      canShowPopOutControls(this.wide(), this.floatWindow.isPCOrTablet(), this.effectiveWindowWidthVp()) &&
+      this.floatWindow.floatViewSupported;
+  }
+  private async togglePopOutWindow(kind: 'code' | 'terminal' | 'screen', explicitRow?: ResourceRow): Promise<void> {
+    const row = kind === 'screen'
+      ? (explicitRow || this.inChatScreenRow || this.selectedComputer())
+      : (explicitRow || (this.detailModel.selected?.kind === 'session' && this.detailModel.selected?.machine ? this.detailModel.selected : undefined));
+    if (!row) return;
+    const owner = this.model.directoryOwnerFor(row) || this.detailModel;
+    await this.floatWindow.toggleSubWindow({
+      kind: kind,
+      owner: owner,
+      row: row,
+      primaryScope: this.model.scope(),
+      primaryHubId: this.model.profile?.id || '',
+      windowWidthVp: this.effectiveWindowWidthVp()
+    });
+    if (kind === 'code') {
+      this.desktopStatusBar.setCodeDetached(this.floatWindow.codeSubWindowOpen || this.workstationLayout.codeDetached);
+    }
+  }
+  private async toggleFloatPulseWindow(): Promise<void> {
+    const opened = await this.floatWindow.toggleFloatPulse({
+      hubId: this.model.profile?.id || (this.model.demo ? 'demo' : ''),
+      scope: this.model.scope(),
+      connected: this.model.connected || this.model.demo,
+      needsYou: this.floatWindow.pulseNeedsYou,
+      working: this.floatWindow.pulseWorking,
+      unread: this.floatWindow.pulseUnread,
+      topPendingTitle: this.floatWindow.pulseTopTitle,
+      topPendingManager: this.floatWindow.pulseTopManager,
+      topPendingMachine: this.floatWindow.pulseTopMachine,
+      topPendingSession: this.floatWindow.pulseTopSession
+    });
+    if (!opened && this.floatWindow.lastErrorCode) {
+      if (this.floatWindow.lastErrorCode === 'float_unsupported') {
+        toastCenter.info(tr('workstation_float_unsupported'));
+      } else if (this.floatWindow.lastErrorCode === 'float_permission_denied') {
+        toastCenter.error(tr('workstation_float_permission_denied'));
+      } else {
+        toastCenter.error(tr('workstation_float_failed'));
+      }
+    }
   }
   private toggleShortcutHud(): void {
     if (!this.model.profile.id) return;
@@ -2865,6 +2944,7 @@ struct Index {
     this.bindDeviceOwner(this.model);
     this.applications.bind(this.model); this.applications.refresh();
     this.notificationsStore.configure(this.model);
+    this.activeRecordings.configure(this.model);
     const host = this.getUIContext().getHostContext();
     this.clipboardOffer.initialize(host).catch(() => {});
     this.docScanHandler = (request: DocumentScanRequest): Promise<string[]> => {
@@ -2885,26 +2965,62 @@ struct Index {
     };
     documentScanBridge.registerInteractiveScanner(this.docScanHandler, () => this.cancelActiveDocScan());
   }
-  aboutToDisappear(): void { this.cancelActiveDocScan(); documentScanBridge.clearInteractiveScanner(this.docScanHandler); this.docScanHandler = undefined; this.finishComputerFullscreen(); this.clearPairTransport(); phonePasswordLogin.cancel(); if (this.assistantStatusTimer !== -1) clearInterval(this.assistantStatusTimer); this.agentWorkspace.hide(); this.applications.dispose(); this.notificationsStore.dispose(); this.dismissChatActions(); }
+  aboutToDisappear(): void { this.cancelActiveDocScan(); documentScanBridge.clearInteractiveScanner(this.docScanHandler); this.docScanHandler = undefined; this.finishComputerFullscreen(); this.clearPairTransport(); phonePasswordLogin.cancel(); if (this.assistantStatusTimer !== -1) clearInterval(this.assistantStatusTimer); this.agentWorkspace.hide(); this.applications.dispose(); this.notificationsStore.dispose(); this.activeRecordings.dispose(); this.dismissChatActions(); }
   @Monitor('model.profile', 'model.connected', 'model.features') applicationOwnerChanged(): void {
     this.applications.bind(this.model); this.applications.connectionChanged();
     this.notificationsStore.configure(this.model);
+    this.activeRecordings.configure(this.model);
   }
   @Monitor('model.todos', 'model.machines') notificationsDestinationChanged(): void {
     this.notificationsStore.refreshDestinations(this.model);
   }
-  @Monitor('model.profile') scopeChanged(): void { if (this.activeScope !== this.model.scope()) { this.tokenUsageOpen = false; this.quickPaletteOpen = false; this.shortcutHudOpen = false; this.hoverDecisions.clear(); this.pendingDropTargetKey = ''; this.pendingDropSnippet = ''; this.pendingDropNotice = ''; this.notificationsSheetShown = false; this.weeklyReviewSheetShown = false; this.weeklyReviewAutoWalk = false; if (this.urgentCalls.hasActiveCall()) this.urgentCalls.hangUp().catch(() => {}); this.pushInterceptsSheetShown = false; this.standingAuthSheetShown = false; this.fullSearchSheetShown = false; this.autoChatsSheetShown = false; this.chatForward.end(); this.chatForward.clearNew(); this.pendingSearchHit = ''; this.pendingSearchTarget = ''; this.chatSearchShown = false; this.drawerSearching = false; this.phoneSettingsMachine = undefined; this.phoneSettingsQuery = ''; this.phoneSettingsTrail = []; this.phoneSettingsShown = false; this.phoneSettingsDepth = -1; this.pendingInboxHandoff = ''; this.projectCatalog.clear(); this.agentWorktree = undefined; this.pickedAgentTree = ''; this.agentWorkspace.hide(); this.spacesShown = false; this.dismissChatActions(); this.showSheet = false; this.agentFormRevision++; this.creatingAgent = false; this.agentTodo = undefined; this.readerShown = false; this.readerAddress = ''; this.readerTitle = ''; this.detailModel.hideConversation(); this.detailModel = this.model; this.chatReady = false; this.detailRoute = ''; this.routeRevision++; this.bindDeviceOwner(this.model); } this.syncConversationRows(); this.restoreScope(); this.notificationsStore.configure(this.model); deviceFeatures.context(); }
+  @Monitor('model.profile') scopeChanged(): void { if (this.activeScope !== this.model.scope()) { this.closeInChatScreen(); this.floatWindow.reconcileScope(this.model.scope(), this.model.profile.id, this.model.connected || this.model.demo).catch(() => {}); this.tokenUsageOpen = false; this.quickPaletteOpen = false; this.shortcutHudOpen = false; this.hoverDecisions.clear(); this.pendingDropTargetKey = ''; this.pendingDropSnippet = ''; this.pendingDropNotice = ''; this.notificationsSheetShown = false; this.weeklyReviewSheetShown = false; this.weeklyReviewAutoWalk = false; if (this.urgentCalls.hasActiveCall()) this.urgentCalls.hangUp().catch(() => {}); this.pushInterceptsSheetShown = false; this.standingAuthSheetShown = false; this.fullSearchSheetShown = false; this.autoChatsSheetShown = false; this.chatForward.end(); this.chatForward.clearNew(); this.pendingSearchHit = ''; this.pendingSearchTarget = ''; this.chatSearchShown = false; this.drawerSearching = false; this.phoneSettingsMachine = undefined; this.phoneSettingsQuery = ''; this.phoneSettingsTrail = []; this.phoneSettingsShown = false; this.phoneSettingsDepth = -1; this.pendingInboxHandoff = ''; this.projectCatalog.clear(); this.agentWorktree = undefined; this.pickedAgentTree = ''; this.agentWorkspace.hide(); this.spacesShown = false; this.dismissChatActions(); this.showSheet = false; this.agentFormRevision++; this.creatingAgent = false; this.agentTodo = undefined; this.readerShown = false; this.readerAddress = ''; this.readerTitle = ''; this.detailModel.hideConversation(); this.detailModel = this.model; this.chatReady = false; this.detailRoute = ''; this.routeRevision++; this.bindDeviceOwner(this.model); } this.syncConversationRows(); this.restoreScope(); this.notificationsStore.configure(this.model); this.activeRecordings.configure(this.model); deviceFeatures.context(); }
+  @Monitor('desktopStatusBar.quickCommandSignal') desktopQuickCommandTriggered(): void {
+    if (!this.model.profile.id || !this.model.ready) return;
+    if (this.quickPaletteOpen) {
+      this.quickPaletteOpen = false;
+      return;
+    }
+    this.openQuickPalette();
+  }
+  @Monitor('desktopStatusBar.detachCodeSignal') desktopDetachCodeTriggered(): void {
+    if (!this.model.profile.id || !this.model.ready) return;
+    if (this.canPopOutWindowNow() && this.detailModel.selected?.kind === 'session' && this.detailModel.selected?.machine) {
+      void this.togglePopOutWindow('code');
+      return;
+    }
+    if (this.canDetachCodeNow()) {
+      this.handleCodeDetachToggle();
+    }
+  }
+  @Monitor('floatWindow.codeSubWindowOpen') floatCodeWindowChanged(): void {
+    this.desktopStatusBar.setCodeDetached(this.floatWindow.codeSubWindowOpen || this.workstationLayout.codeDetached);
+  }
   @Monitor('model.conversations', 'model.mainId', 'model.mainMachineId', 'model.sidebarConfig', 'model.connected', 'spacesShown', 'breakpoint', 'collapsed', 'sidebarTaskHistory.revision') conversationsChanged(): void { this.syncConversationRows(); }
   @Monitor('model.appearance') appearanceChanged(): void {
     this.getUIContext().getHostContext()?.getApplicationContext().setColorMode(this.model.appearance === 1 ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT : this.model.appearance === 2 ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     if (this.model.appearance === 1) this.environment.dark = false;
     else if (this.model.appearance === 2) this.environment.dark = true;
   }
-  @Monitor('detailModel.connected') chatMenuConnectionChanged(): void { if (!this.detailModel.connected && (this.chatTitleMenuVisible || this.chatBodyMenuVisible)) this.dismissChatActions(); }
+  @Monitor('detailModel.connected') chatMenuConnectionChanged(): void {
+    if (!this.detailModel.connected && (this.chatTitleMenuVisible || this.chatBodyMenuVisible)) this.dismissChatActions();
+    if (!this.detailModel.connected && !this.detailModel.demo) {
+      this.floatWindow.reconcileScope(this.detailModel.scope(), this.detailModel.profile.id, false).catch(() => {});
+    }
+  }
+  @Monitor('detailModel', 'detailModel.selected', 'detailModel.connected', 'shownName') inChatScreenContextChanged(): void {
+    if (!this.inChatScreenOpen) return;
+    const onChatRoute = this.shownName === 'session' || this.shownName === 'conversation';
+    const sessionMismatch = !!this.inChatScreenSession && this.detailModel.selected.key() !== this.inChatScreenSession.key();
+    const machineMismatch = !!this.inChatScreenRow && this.detailModel.selected.machine !== this.inChatScreenRow.id;
+    if (!onChatRoute || !this.detailModel.connected || !this.detailModel.isChat() || sessionMismatch || machineMismatch) {
+      this.closeInChatScreen();
+    }
+  }
   @Monitor('model.directorySessions', 'model.directoryMachines') projectDirectoryChanged(): void {
     if (this.model.section === 4 || this.model.section === 1 && this.agentWorkspace.groupingMode === 'repo') this.projectCatalog.syncRows(this.model);
   }
-  @Monitor('model.connected') connectionChanged(): void { if (this.model.section === 4 || this.model.section === 1 && this.agentWorkspace.groupingMode === 'repo') this.projectCatalog.refresh(this.model); deviceFeatures.context(); this.notificationsStore.configure(this.model); if (this.model.connected) this.urgentCalls.refreshLiveCalls(this.model).catch(() => {}); if (this.model.connected && this.shownName && this.activeChild === this.childKey(this.shownName, this.shownParam)) this.restoreTarget(this.shownName, this.shownParam); }
+  @Monitor('model.connected') connectionChanged(): void { if (!this.model.connected && !this.model.demo) { this.floatWindow.reconcileScope(this.model.scope(), this.model.profile.id, false).catch(() => {}); } if (this.model.section === 4 || this.model.section === 1 && this.agentWorkspace.groupingMode === 'repo') this.projectCatalog.refresh(this.model); deviceFeatures.context(); this.notificationsStore.configure(this.model); this.activeRecordings.configure(this.model); if (this.model.connected) this.urgentCalls.refreshLiveCalls(this.model).catch(() => {}); if (this.model.connected && this.shownName && this.activeChild === this.childKey(this.shownName, this.shownParam)) this.restoreTarget(this.shownName, this.shownParam); }
   @Monitor('model.forgottenEpoch') forgetNavigation(): void {
     for (const key of this.paths.keys()) if (isHubStateKey('view:' + key, this.model.forgottenProfile)) this.paths.delete(key);
     this.rowVisibility.clear(); this.visibilityEpoch++;
@@ -3340,6 +3456,58 @@ struct Index {
   private selectedComputer(): ResourceRow | undefined {
     return this.detailModel.selectedScreenMachine();
   }
+  private openInChatScreen(row: ResourceRow, fromSession?: ResourceRow): void {
+    if (row.kind !== 'machine' || !row.id) return;
+    const mode = resolveInChatScreenMode(this.wide());
+    if (mode === 'split' && this.inChatScreenOpen && this.inChatScreenRow?.key() === row.key()) {
+      this.closeInChatScreen();
+      return;
+    }
+    const origin = fromSession || (this.detailModel.isChat() ? this.detailModel.selected : undefined);
+    this.inChatScreenRow = row;
+    this.inChatScreenSession = origin;
+    this.inChatScreenOpen = true;
+  }
+  private closeInChatScreen(): void {
+    this.inChatScreenOpen = false;
+    this.inChatScreenRow = undefined;
+    this.inChatScreenSession = undefined;
+  }
+  private showInChatSplitScreen(): boolean {
+    return this.wide() &&
+      resolveInChatScreenMode(this.wide()) === 'split' &&
+      (this.shownName === 'session' || this.shownName === 'conversation') &&
+      this.inChatScreenOpen &&
+      !!this.inChatScreenRow &&
+      this.detailModel.connected &&
+      !this.fullscreenComputer;
+  }
+  private otherActiveRecordings(): ActiveHubRecording[] {
+    return this.activeRecordings.otherThan(KnowledgeRecording.activeCaptureId());
+  }
+  private confirmStopWorkspaceRecording(item: ActiveHubRecording): void {
+    const owner = this.model;
+    const scope = owner.scope(), generation = owner.connectionGeneration();
+    this.getUIContext().showAlertDialog({
+      title: tr('supervision_meeting_stop_title'),
+      message: tr('supervision_meeting_stop_body'),
+      primaryButton: { value: tr('supervision_meeting_keep_recording'), action: () => {} },
+      secondaryButton: {
+        value: tr('supervision_meeting_stop'),
+        fontColor: Colors.danger,
+        action: () => {
+          if (!owner.owns(generation, scope)) return;
+          Haptics.attention();
+          void this.activeRecordings.stopRecording(owner, item.id).then((state) => {
+            if (!owner.owns(generation, scope)) return;
+            if (!state && this.activeRecordings.lastError) {
+              toastCenter.error(tr(this.activeRecordings.lastError));
+            }
+          });
+        }
+      }
+    });
+  }
   private async handoffResource(row: ResourceRow): Promise<void> {
     const generation = this.model.connectionGeneration(), scope = this.model.scope(), source = this.activeChild;
     try {
@@ -3399,6 +3567,7 @@ struct Index {
     if (page === 'appearance') return 'phone_settings_display';
     if (page === 'phone_meeting_options') return 'meetings';
     if (page === 'labs') return 'labs_title';
+    if (page === 'assistant_watches') return 'assistant_watches_title';
     if (page === 'integrations') return 'integrations_v2_title';
     if (page === 'assistant_notifications') return 'notif_center_title';
     if (page === 'weekly_review') return 'weekly_review_title';
@@ -3758,7 +3927,27 @@ struct Index {
           .accessibilityText(tr('tags')).enabled(this.targetReady(name,param)).onClick(() => {
             if (this.activeChild===this.childKey(name,param) && this.targetReady(name,param)) this.recordingEditRevision++;
           }).id('destination.action.0')
-      } else ForEach(this.destinationMenuItems(name, param), (item: NavigationMenuItem, index: number) => {
+      } else {
+        if ((name === 'session' || name === 'conversation' || name === 'tools') && this.selectedComputer()) {
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.display'))
+              .fontSize(Tokens.symbolFont)
+              .fontColor([this.inChatScreenOpen ? Colors.link : Colors.ink])
+          }.width(Tokens.chrome).height(Tokens.chrome).padding(0)
+            .backgroundColor(this.inChatScreenOpen ? Colors.selection : (Colors.styleID === 'glass' ? Colors.elevatedGlass : Colors.surface))
+            .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.inChatScreenOpen ? Colors.link : (Colors.styleEdge || Colors.hairlineGlass), radius: Tokens.chrome / 2 })
+            .shadow(PhoneStyle.floatingElevation(this.environment.dark))
+            .responseRegion(ButtonStyles.touchRegion(Tokens.chrome))
+            .accessibilityText(tr(this.inChatScreenOpen ? 'in_chat_screen_close' : 'in_chat_screen_open'))
+            .bindTips(tr(this.inChatScreenOpen ? 'in_chat_screen_close' : 'in_chat_screen_open'))
+            .onClick(() => {
+              const comp = this.selectedComputer();
+              if (comp) this.openInChatScreen(comp);
+            })
+            .id('chat.title.screen')
+        }
+        ForEach(this.destinationMenuItems(name, param), (item: NavigationMenuItem, index: number) => {
         Button({ type: ButtonType.Circle }) {
           if (item.symbolIcon) SymbolGlyph().attributeModifier(item.symbolIcon).fontSize(Tokens.symbolFont)
           else if (name === 'session' || name === 'conversation' || name === 'tools') {
@@ -3779,6 +3968,7 @@ struct Index {
           .bindMenu((name === 'session' || name === 'conversation' || name === 'tools') && this.chatTitleMenuVisible && this.activeChild === this.childKey(name, param),
             this.chatActionsMenu, this.chatMenuOptions(this.chatMenuRevision))
       })
+      }
       if (this.rail() && this.foldLayout.supportsInspector && (name === 'session' || name === 'conversation' || name === 'tools')) {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.info_circle')).fontSize(Tokens.symbolFont).fontColor([this.showFoldInspector() ? Colors.link : Colors.ink])
@@ -4846,6 +5036,8 @@ struct Index {
         XiaoYiSettingsPage({model:this.model,elevated:true}).layoutWeight(1)
       } else if (this.phoneSettingsPage==='labs') {
         LabsSettingsPage({model:this.model,active:this.phoneSettingsShown}).layoutWeight(1)
+      } else if (this.phoneSettingsPage==='assistant_watches') {
+        AssistantWatchesPage({model:this.model,active:this.phoneSettingsShown,elevated:true}).layoutWeight(1)
       } else if (this.phoneSettingsPage === 'integrations') {
         IntegrationsV2Page({
           model: this.model,
@@ -6505,7 +6697,9 @@ struct Index {
       } else if (name === 'session' || name === 'conversation') {
         if (this.targetReady(name, param)) Conversation({ onRelated:(row:ResourceRow,anchor?:RelatedReadingPosition) => this.openRelated(name,param,row,anchor), takeReturnAnchor:() => this.takeRelatedAnchor(name,param), onOpenComputer:(row:ResourceRow) => {
           if (this.activeChild === this.childKey(name,param) && this.targetReady(name,param) && this.selectedComputer()?.key() === row.key()) this.openComputer(row);
-        }, readingHeader:this.agentReadingHeader,headerOwner:this.activeChild===this.childKey(name,param) ? this.readingHeaderOwner : '', onOpenTriage: () => { if (this.activeChild === this.childKey(name, param)) this.openSettings('triage', true); }, liftHost:this.messageLift, forwardState:this.chatForward, onForwardOrigin:(row:ResourceRow,item:string):void => this.openPickedChat(row,item), searchPresented:this.chatSearchShown, searchHitId:this.searchHitFor(param), decisionTool:this.decisionToolFor(param), model: this.detailModel, onPlace: (kind: string) => { if (this.activeChild === this.childKey(name, param)) this.openSpace(kind); }, admission: (): boolean => this.activeChild === this.childKey(name, param) && this.targetReady(name, param), onOpenFile: (path: string) => this.openTools(path), onOpenTerminal: () => { if (this.activeChild === this.childKey(name, param)) this.openTools('', 2); }, active: this.activeChild === this.childKey(name, param), onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row), onLink: (address: string) => this.openReader(address), showContextMenu: this.mainDestination(name, param) || this.hideChatTitle(name, param), onOpenCard: (itemId: string, kind: string) => { if (this.activeChild === this.childKey(name, param) && this.targetReady(name, param)) this.openAssistantCard(itemId, kind); }, onLongDraftHeader: (floating: boolean) => {
+        }, onOpenInChatScreen:(row:ResourceRow) => {
+          if (this.activeChild === this.childKey(name,param) && this.targetReady(name,param) && this.selectedComputer()?.key() === row.key()) this.openInChatScreen(row);
+        }, readingHeader:this.agentReadingHeader,headerOwner:this.activeChild===this.childKey(name,param) ? this.readingHeaderOwner : '', onOpenTriage: () => { if (this.activeChild === this.childKey(name, param)) this.openSettings('triage', true); }, onOpenVoiceSettings: (settingsPage: string, row: ResourceRow) => { if (this.activeChild === this.childKey(name, param)) this.openSettingsDetail(settingsPage, row); }, liftHost:this.messageLift, forwardState:this.chatForward, onForwardOrigin:(row:ResourceRow,item:string):void => this.openPickedChat(row,item), searchPresented:this.chatSearchShown, searchHitId:this.searchHitFor(param), decisionTool:this.decisionToolFor(param), model: this.detailModel, onPlace: (kind: string) => { if (this.activeChild === this.childKey(name, param)) this.openSpace(kind); }, admission: (): boolean => this.activeChild === this.childKey(name, param) && this.targetReady(name, param), onOpenFile: (path: string) => this.openTools(path), onOpenTerminal: () => { if (this.activeChild === this.childKey(name, param)) this.openTools('', 2); }, active: this.activeChild === this.childKey(name, param), onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row), onLink: (address: string) => this.openReader(address), showContextMenu: this.mainDestination(name, param) || this.hideChatTitle(name, param), onOpenCard: (itemId: string, kind: string) => { if (this.activeChild === this.childKey(name, param) && this.targetReady(name, param)) this.openAssistantCard(itemId, kind); }, onLongDraftHeader: (floating: boolean) => {
           const child = this.childKey(name, param);
           if (floating && this.activeChild === child && this.targetReady(name, param)) this.longDraftIdentity = child;
           else if (!floating && this.longDraftIdentity === child) this.longDraftIdentity = '';
@@ -6606,7 +6800,7 @@ struct Index {
         if (this.targetReady(name, param)) AssistantDetailPage({ onOpenTriage: () => { if (this.activeChild === this.childKey(name, param)) this.openSettings('triage', true); }, model: this.detailModel, active: this.activeChild === this.childKey(name, param), itemId: Wire.text(this.routeRow(param).data(), 'assistant_item_id'), kind: Wire.text(this.routeRow(param).data(), 'assistant_item_kind'), onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row), onLink: (address: string) => this.openReader(address) })
         else this.targetLoading(name, param)
       } else if (name === 'settings' && (this.settingsKind(param) === 'phone' || this.settingsKind(param) === 'voice')) {
-        if (!NavigationContext.from(name, param as string).scoped || this.targetReady(name, param)) DevicePage({ model: this.settingsModel(param), page: this.settingsKind(param), active: this.activeChild === this.childKey(name, param), onLeave: (owner: ClientModel) => this.restoreDeviceOwner(owner), onLink: (address: string) => this.openReader(address) })
+        if (!NavigationContext.from(name, param as string).scoped || this.targetReady(name, param)) DevicePage({ model: this.settingsModel(param), page: this.settingsKind(param), active: this.activeChild === this.childKey(name, param), onLeave: (owner: ClientModel) => this.restoreDeviceOwner(owner), onLink: (address: string) => this.openReader(address), onOpenVoiceSettings: (settingsPage: string, row: ResourceRow) => { if (this.activeChild === this.childKey(name, param)) this.openSettingsDetail(settingsPage, row); } })
         else this.targetLoading(name, param)
       } else if (name === 'settings' && this.settingsKind(param) === 'phone_knowledge_selection') {
         PhoneKnowledgeSelection({model:this.settingsModel(param)})
@@ -6963,6 +7157,185 @@ struct Index {
     .id('fold.hover.deck')
   }
 
+  @Builder inChatScreenPanelContent(isModal: boolean) {
+    if (this.inChatScreenRow) {
+      Column({ space: 0 }) {
+        Row({ space: Tokens.spaceS }) {
+          SymbolGlyph($r('sys.symbol.display'))
+            .fontSize('16vp')
+            .fontColor([Colors.link])
+            .accessibilityLevel('no')
+          Text(this.inChatScreenRow.title || this.inChatScreenRow.id)
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(600)
+            .fontColor(Colors.ink)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          if (!isModal && this.canPopOutWindowNow() && this.inChatScreenRow) {
+            Button(tr('workstation_pop_out_window'), { type: ButtonType.Capsule })
+              .constraintSize({ minHeight: 30 })
+              .padding({ left: 10, right: 10 })
+              .responseRegion(ButtonStyles.barTouchRegion(30))
+              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontColor(Colors.link)
+              .backgroundColor(Colors.needsWash)
+              .accessibilityText(tr('workstation_pop_out_screen_title'))
+              .onClick(() => {
+                const target = this.inChatScreenRow;
+                this.closeInChatScreen();
+                if (target) {
+                  const owner = this.model.directoryOwnerFor(target) || this.detailModel;
+                  void this.floatWindow.openSubWindow({
+                    kind: 'screen',
+                    owner: owner,
+                    row: target,
+                    primaryScope: this.model.scope(),
+                    primaryHubId: this.model.profile?.id || '',
+                    windowWidthVp: this.effectiveWindowWidthVp()
+                  });
+                }
+              })
+              .id('in_chat_screen.popout')
+          }
+          if (this.inChatScreenSession) {
+            Button(tr('in_chat_screen_back_to_chat'), { type: ButtonType.Capsule })
+              .constraintSize({ minHeight: 30 })
+              .padding({ left: 10, right: 10 })
+              .responseRegion(ButtonStyles.barTouchRegion(30))
+              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontColor(Colors.link)
+              .backgroundColor(Colors.control)
+              .onClick(() => {
+                const origin = this.inChatScreenSession;
+                this.closeInChatScreen();
+                if (origin) this.openLinkedResource(origin);
+              })
+              .id('in_chat_screen.back_to_chat')
+          }
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.xmark')).fontSize('14vp').fontColor([Colors.secondary])
+          }
+          .width(Tokens.controlCompact)
+          .height(Tokens.controlCompact)
+          .padding(0)
+          .responseRegion(ButtonStyles.touchRegion(Tokens.controlCompact))
+          .backgroundColor(Colors.control)
+          .accessibilityText(tr('in_chat_screen_close'))
+          .onClick(() => {
+            Haptics.tap();
+            this.closeInChatScreen();
+          })
+          .id('in_chat_screen.close')
+        }
+        .width('100%')
+        .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceS, bottom: Tokens.spaceS })
+        .backgroundColor(Colors.surface)
+        Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+        Column() {
+          ComputerScreenPage({
+            model: this.detailModel,
+            row: this.inChatScreenRow!,
+            active: this.inChatScreenOpen && (this.shownName === 'session' || this.shownName === 'conversation'),
+            fromSession: this.inChatScreenSession,
+            onMinimizePip: () => this.closeInChatScreen(),
+            onHandBack: (session: ResourceRow) => {
+              void this.handBackComputerSession(session);
+              this.closeInChatScreen();
+            },
+            onClose: () => this.closeInChatScreen()
+          })
+        }.width('100%').layoutWeight(1)
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor(Colors.canvas)
+      .id(isModal ? 'in_chat_screen.sheet' : 'in_chat_screen.split')
+    }
+  }
+
+  @Builder activeRecordingWorkspaceBanner() {
+    if (this.model.profile.id && this.otherActiveRecordings().length > 0 && this.phoneTop !== 'recordings') {
+      Column({ space: 6 }) {
+        ForEach(this.otherActiveRecordings().slice(0, 1), (rec: ActiveHubRecording) => {
+          Row({ space: 8 }) {
+            Circle().width(8).height(8).fill(Colors.danger).flexShrink(0)
+            Column({ space: 1 }) {
+              Text(tr('supervision_meeting_now_on').replace('{device}', tr(recordingDeviceLabelKey(rec.device))))
+                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontWeight(600)
+                .fontColor(Colors.ink)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text([rec.name || tr('knowledge_kind_meetings'), formatElapsedRecordingClock(rec.startedAtMs)].filter((v: string) => !!v).join(' · '))
+                .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(Colors.secondary)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            Button(tr('open'), { type: ButtonType.Capsule })
+              .constraintSize({ minHeight: 30 })
+              .padding({ left: 10, right: 10 })
+              .responseRegion(ButtonStyles.barTouchRegion(30))
+              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontColor(Colors.link)
+              .backgroundColor(Colors.control)
+              .onClick(() => {
+                Haptics.tap();
+                this.openSpace('recordings');
+              })
+              .id('shell.active_recording.open')
+            if (this.activeRecordings.isStopping(rec.id)) {
+              Text(tr('supervision_meeting_stopping'))
+                .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontColor(Colors.secondary)
+                .id('shell.active_recording.stopping')
+            } else {
+              Button(tr('supervision_meeting_stop'), { type: ButtonType.Capsule })
+                .constraintSize({ minHeight: 30 })
+                .padding({ left: 10, right: 10 })
+                .responseRegion(ButtonStyles.barTouchRegion(30))
+                .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontColor(Colors.danger)
+                .backgroundColor(Colors.dangerWash)
+                .onClick(() => {
+                  Haptics.attention();
+                  this.confirmStopWorkspaceRecording(rec);
+                })
+                .id('shell.active_recording.stop')
+            }
+          }
+          .width('100%')
+          .padding({ left: 12, right: 10, top: 8, bottom: 8 })
+          .backgroundColor(Colors.surface)
+          .borderRadius(PhoneStyle.cardRadius)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+          .shadow(PhoneStyle.cardElevation(this.environment.dark))
+          .id('shell.active_recording.banner')
+        }, (rec: ActiveHubRecording) => rec.id + ':' + rec.name + ':' + (this.activeRecordings.isStopping(rec.id) ? '1' : '0'))
+      }
+      .width('100%')
+      .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+    }
+  }
+
   build() {
     Stack() {
     if (this.drawerFraction > 0 && this.fullHeightPhone() && !this.environment.keyboardHeightPx) {
@@ -7015,6 +7388,7 @@ struct Index {
             .accessibilityText(tr(this.focusedPane === 'master' ? 'workstation_pane_master' : 'workstation_pane_chat'))
             .id('workstation.pane.focus_ring')
           }
+          this.activeRecordingWorkspaceBanner()
           if (!this.wide() && !this.floatingProjectHeader && !this.floatingDraftHeader && (this.phoneTop || this.model.section!==1 || !this.agentSearching) && this.phoneTop !== 'project_tree' && (this.phoneTop || !this.projectPlace() || !this.projectSearching)) this.phoneHeader()
           Navigation(this.stack) { this.primaryContent() }.title({ builder: this.peerTitle, height: this.headerHeight() }, { systemMaterial: this.titleMaterial }).titleMode(NavigationTitleMode.Mini)
             .hideBackButton(true).hideTitleBar(this.rail() || !this.wide()).menus([])
@@ -7043,6 +7417,18 @@ struct Index {
       }
     }.layoutWeight(1).height('100%').backgroundColor(Colors.canvas)
       .accessibilityLevel(this.chatSearchShown || this.spacesShown && !this.wide() ? 'no-hide-descendants' : 'auto')
+    if (this.showInChatSplitScreen()) {
+      Row() {
+        Divider().vertical(true).strokeWidth(Tokens.divider).color(Colors.divider).height('100%')
+        Column() {
+          this.inChatScreenPanelContent(false)
+        }.layoutWeight(1).height('100%')
+      }
+      .width('42%')
+      .constraintSize({ minWidth: 320, maxWidth: 520 })
+      .height('100%')
+      .backgroundColor(Colors.canvas)
+    }
     if (this.showFoldInspector()) {
       FoldInspectorPanel({
         model: this.model,
@@ -7056,6 +7442,12 @@ struct Index {
         isMaximized: isInspectorMaximizedForPosture(this.workstationLayout, this.foldLayout.posture),
         canDetachCode: this.canDetachCodeNow(),
         codeDetached: this.workstationLayout.codeDetached,
+        canPopOutWindow: this.canPopOutWindowNow(),
+        canFloatPulse: this.canFloatPulseNow(),
+        floatPulseActive: this.floatWindow.floatPulseActive,
+        codeWindowPoppedOut: this.floatWindow.codeSubWindowOpen,
+        screenWindowPoppedOut: this.floatWindow.screenSubWindowOpen,
+        screenWindowMachineId: this.floatWindow.screenSubWindowMachineId,
         showShortcutHints: this.wide(),
         paneFocused: this.paneFocusRingVisible && this.focusedPane === 'workbench',
         isTriFold: this.isTriFoldPosture(),
@@ -7079,6 +7471,9 @@ struct Index {
         onResizeWidth: (width: number, commit: boolean) => this.handleInspectorResize(width, commit),
         onToggleMaximize: () => this.handleInspectorMaximizeToggle(),
         onToggleCodeDetach: () => this.handleCodeDetachToggle(),
+        onPopOutCodeWindow: () => { void this.togglePopOutWindow('code'); },
+        onPopOutScreenWindow: (machine?: ResourceRow) => { void this.togglePopOutWindow('screen', machine); },
+        onToggleFloatPulse: () => { void this.toggleFloatPulseWindow(); },
         onOpenShortcutsHud: () => this.toggleShortcutHud(),
         onFocusPane: () => { this.focusedPane = 'workbench'; }
       })
@@ -7331,6 +7726,14 @@ struct Index {
       detentSelection:this.chatForward.expanded ? SheetSize.LARGE : forwardRestingDetent,
       preferType:SheetType.BOTTOM,dragBar:true,showClose:false,
       onDisappear:():void => { if (this.chatForward.isChoosing(this.detailModel)) this.chatForward.cancelPicker(); }})
+    Column().width(0).height(0).bindSheet(this.inChatScreenOpen && !this.wide() && !!this.inChatScreenRow && (this.shownName === 'session' || this.shownName === 'conversation'), this.inChatScreenPanelContent(true), {
+      height: SheetSize.LARGE,
+      preferType: SheetType.BOTTOM,
+      showClose: false,
+      dragBar: false,
+      onWillDismiss: (dismiss: DismissSheetAction) => { this.closeInChatScreen(); dismiss.dismiss(); },
+      onDisappear: () => { this.closeInChatScreen(); }
+    })
     Column().width(0).height(0).bindSheet($$this.docScanSheetOpen, this.docScannerSheet(), {
       height: SheetSize.LARGE,
       preferType: SheetType.BOTTOM,

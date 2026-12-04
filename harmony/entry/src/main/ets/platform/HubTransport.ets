@@ -1,7 +1,9 @@
 import type { HubAccess } from '../core/HubAccess';
 import { CLIENT_PROTOCOL, MIN_HUB_PROTOCOL } from '../core/HubCompat';
+import { MAX_VIA_CANDIDATES, canonicalUrlKey, normalizeViaHttpsUrl } from '../core/MeshPairing';
 import { SocketReceiveBuffer } from '../core/SocketReceiveBuffer';
 import { defaultHealthIntakeRoute, legacyClientHeader, legacyOperationHeader } from '../core/WireCompatibility';
+import { extensionStreamManagerOverride } from '../core/VoiceManagerRouting';
 import { clientLocale } from '../core/ClientLocale';
 import { bundleManager } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
@@ -47,9 +49,26 @@ export class EndpointConfig {
   readonly pin: string;
   readonly managerId: string;
   readonly alternateUrls: string[];
+  readonly viaUrls: string[];
+  readonly activeUrl: string;
+  readonly activeIsVia: boolean;
+  readonly hubName: string;
   readonly proxy: TransportProxy | undefined;
   readonly access: HubAccess | undefined;
-  constructor(baseUrl: string, hubId: string, token: string, pin: string, managerId: string = '', alternateUrls: string[] = [], proxy?: TransportProxy, access?: HubAccess) {
+  constructor(
+    baseUrl: string,
+    hubId: string,
+    token: string,
+    pin: string,
+    managerId: string = '',
+    alternateUrls: string[] = [],
+    proxy?: TransportProxy,
+    access?: HubAccess,
+    viaUrls: string[] = [],
+    activeUrl: string = '',
+    activeIsVia: boolean = false,
+    hubName: string = ''
+  ) {
     this.baseUrl = normalizeBaseUrl(baseUrl);
     this.hubId = hubId;
     this.token = token;
@@ -58,6 +77,22 @@ export class EndpointConfig {
     this.proxy = proxy; this.access = access;
     if (alternateUrls.length > 8) throw new Error('invalid_endpoint');
     this.alternateUrls = Array.from(new Set<string>(alternateUrls.map((value: string) => { const normalized = normalizeBaseUrl(value); if (!normalized.startsWith('https://')) throw new Error('invalid_endpoint'); return normalized; }))).filter((value: string) => value !== this.baseUrl);
+    if (viaUrls.length > MAX_VIA_CANDIDATES) throw new Error('invalid_endpoint');
+    const seenVia = new Set<string>([canonicalUrlKey(this.baseUrl)]);
+    for (const alt of this.alternateUrls) seenVia.add(canonicalUrlKey(alt));
+    const normalizedVias: string[] = [];
+    for (const rawVia of viaUrls) {
+      let normalized: string;
+      try { normalized = normalizeViaHttpsUrl(rawVia); } catch (_) { throw new Error('invalid_endpoint'); }
+      const key = canonicalUrlKey(normalized);
+      if (seenVia.has(key)) continue;
+      seenVia.add(key);
+      normalizedVias.push(normalized);
+    }
+    this.viaUrls = normalizedVias;
+    this.activeUrl = activeUrl ? normalizeBaseUrl(activeUrl) : this.baseUrl;
+    this.activeIsVia = activeIsVia;
+    this.hubName = (hubName || '').trim();
   }
 }
 
@@ -349,7 +384,8 @@ export class HubTransport {
   stream(path: string, network?:StreamNetworkRule): HubTransport {
     this.assertLive(this.generation); this.children = this.children.filter((child: HubTransport) => !child.closed);
     if (this.children.length >= 4) throw new Error('stream_limit');
-    const config = new EndpointConfig(this.endpoint.origin + this.endpoint.basePath, this.hubId, this.token, this.pin, this.managerId, [], this.proxy, this.access);
+    const streamManager = extensionStreamManagerOverride(path, this.managerId);
+    const config = new EndpointConfig(this.endpoint.origin + this.endpoint.basePath, this.hubId, this.token, this.pin, streamManager, [], this.proxy, this.access);
     if (network && (!network.current() || this.proxy && network.directOnly)) throw new Error('audio_network_unverified');
     const child = new HubTransport(config, path); child.streamNetwork=network; this.children.push(child); return child;
   }
@@ -436,11 +472,15 @@ export class HubTransport {
     const generation = this.generation; this.assertLive(generation);
     const verb = method.toUpperCase();
     if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(verb)) throw new Error('invalid_method');
-    const target = this.endpoint.origin + routePath(this.endpoint, path), headers = this.authHeaders(!defaultHealthIntakeRoute(path,verb));
+    const suppressManager = !!extraHeaders &&
+      Object.keys(extraHeaders).some((k: string) => k.toLowerCase() === 'x-persona-manager' && extraHeaders[k] === '');
+    const target = this.endpoint.origin + routePath(this.endpoint, path),
+      headers = this.authHeaders(!defaultHealthIntakeRoute(path, verb) && !suppressManager);
     if (extraHeaders) {
       for (const headerName of Object.keys(extraHeaders)) {
         const headerVal = extraHeaders[headerName];
         if (!/^[A-Za-z0-9-]+$/.test(headerName) || typeof headerVal !== 'string' || /[\r\n\u0000]/.test(headerVal)) continue;
+        if (headerName.toLowerCase() === 'x-persona-manager' && headerVal === '') continue;
         headers[headerName] = headerVal;
       }
     }
