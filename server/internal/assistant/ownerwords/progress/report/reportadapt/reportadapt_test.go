@@ -94,3 +94,27 @@ func TestCheckRefusesABrokenListing(t *testing.T) {
 		}
 	}
 }
+
+// Every kind and every state comes back as the word it went in as.
+func TestEveryKindAndStateKeepsItsWord(t *testing.T) {
+	kinds := []modapi.OwnerWordsResponseKind{"waiting_on_you", "working", "answered", "no_answer", "settled"}
+	states := []modapi.OwnerWordsTaskState{"working", "waiting_on_you", "done_for_review", "stuck"}
+	for i, kind := range kinds {
+		w := modapi.OwnerWordsProgressWrite{Responses: []modapi.OwnerWordsResponse{{Utterance: "7", Summary: "s", Kind: kind}}}
+		if i < len(states) {
+			w.Progress = &modapi.OwnerWordsTaskProgress{Summary: "p", State: states[i], On: "x"}
+		}
+		got, err := reportadapt.Check([]modapi.OwnerUtteranceID{"7"}, w)
+		if err != nil || got.Responses[0].Kind != kind || i < len(states) && got.Progress.State != states[i] {
+			t.Errorf("%s: %+v %v", kind, got, err)
+		}
+	}
+}
+
+// A decision that offers one answer twice does not hold.
+func TestADecisionOffersEachAnswerOnce(t *testing.T) {
+	_, err := reportadapt.Check(nil, modapi.OwnerWordsProgressWrite{Decisions: []modapi.OwnerWordsDecision{{Question: "Q?", Options: []string{"a", "b", "a"}}}})
+	if err == nil || !strings.Contains(err.Error(), "decisions[0]: options report.decision.option_twice") {
+		t.Fatalf("an option twice: %v", err)
+	}
+}

@@ -21,3 +21,10 @@ func Quiet(p *Progress, d time.Duration) {
 	r.mu.Unlock()
 	p.lapse(context.Background())
 }
+
+// Settle returns once the loop has handled every run asked for before it (a test's way to know nothing is pending).
+func Settle(p *Progress) {
+	b := make(chan struct{})
+	p.kicks <- kick{barrier: b}
+	<-b
+}

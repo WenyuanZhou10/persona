@@ -59,7 +59,7 @@ func TestARunNeedsTheLease(t *testing.T) {
 	if _, err := w.p.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond)
+	progress.Settle(w.p)
 	if len(w.host.Conversations())+len(w.host.Cards()) != 0 {
 		t.Fatal("a run went on without the lease")
 	}
