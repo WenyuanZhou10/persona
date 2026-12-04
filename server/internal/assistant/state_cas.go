@@ -406,14 +406,28 @@ func (s *Service) commitRelayLocked(ctx context.Context, candidate relayState) (
 		b.st = candidate
 		return candidate, nil
 	}
+	separateLater := s.relayLaterStore() != nil
+	savedLater, savedLaterSends := candidate.Later, candidate.LaterSends
+	if separateLater {
+		candidate.Later, candidate.LaterSends = nil, nil
+	}
+	restore := func(committed relayState) relayState {
+		if separateLater && (savedLater != nil || savedLaterSends != nil) {
+			committed.Later = savedLater
+			committed.LaterSends = savedLaterSends
+		}
+		return committed
+	}
 	cas, ok := st.(settingRevisionCAS)
 	if !ok {
 		if err := st.PutSetting(ctx, relayKey, candidate); err != nil {
 			s.observeStoreWriteErr(err)
 			return relayState{}, err
 		}
-		b.st = candidate
-		return candidate, nil
+		b.persisted = cloneRelayState(candidate)
+		out := restore(candidate)
+		b.st = out
+		return out, nil
 	}
 	base := b.persisted
 	target := cloneRelayState(candidate)
@@ -426,9 +440,10 @@ func (s *Service) commitRelayLocked(ctx context.Context, candidate relayState) (
 		}
 		if saved {
 			b.rev = newRev
-			b.st = cur
 			b.persisted = cloneRelayState(cur)
-			return cur, nil
+			out := restore(cur)
+			b.st = out
+			return out, nil
 		}
 		var fresh relayState
 		freshRev, _, err := cas.SettingWithRevision(ctx, relayKey, &fresh)
