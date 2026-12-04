@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -79,10 +80,22 @@ func (p *Progress) Write(ctx context.Context, call modapi.ToolCall, w modapi.Own
 			}
 		})
 	}
-	r.mu.Lock()
 	if len(checked.Decisions) > 0 {
-		r.decisions[l.task.ID] = checked.Decisions
+		r.mu.Lock()
+		machine, conversation := r.machine, r.conversation
+		r.mu.Unlock()
+		p.updateState(ctx, func(s *state) {
+			if s.Card == nil || s.Card.ID != cardID(r.id) {
+				return
+			}
+			s.Card.Decisions = slices.DeleteFunc(s.Card.Decisions, func(d decisionNote) bool { return d.Task == l.task.ID })
+			for _, d := range checked.Decisions {
+				s.Card.Decisions = append(s.Card.Decisions, decisionNote{Task: l.task.ID, Question: d.Question, Options: d.Options,
+					Machine: machine, Conversation: conversation})
+			}
+		})
 	}
+	r.mu.Lock()
 	r.written[l.task.ID] = true
 	left := []string{}
 	for _, x := range r.tasks {

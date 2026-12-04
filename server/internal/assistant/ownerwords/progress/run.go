@@ -17,7 +17,7 @@ import (
 )
 
 // run is the run under way in this process: its lease, its conversation, what it listed, how much of its read budget it
-// spent, the read tokens it handed out, and the decisions and writes it made. mu guards what tool calls change.
+// spent, the read tokens it handed out, and the tasks it wrote. mu guards what tool calls change.
 type run struct {
 	id      string
 	asked   bool
@@ -35,7 +35,6 @@ type run struct {
 	waiting      []*listed
 	used         int
 	tokens       map[string]readMark
-	decisions    map[string][]modapi.OwnerWordsDecision
 	written      map[string]bool
 	failed       bool
 	ended        bool
@@ -109,7 +108,7 @@ func (p *Progress) begin(ctx context.Context, k kick) {
 	}
 	now := time.Now().UTC()
 	r := &run{id: newRunID(), asked: k.asked, awayFor: k.away, started: now, lang: p.host.Lang(ctx), lease: lease,
-		renewed: now, last: now, tokens: map[string]readMark{}, decisions: map[string][]modapi.OwnerWordsDecision{},
+		renewed: now, last: now, tokens: map[string]readMark{},
 		written: map[string]bool{}, ready: make(chan struct{})}
 	defer close(r.ready)
 	p.mu.Lock()
