@@ -44,14 +44,14 @@ type OwnerWordsProgressTaskName struct {
 // it and the owner has not seen it yet; its progress as the last run wrote it; the owner's lines on it it may answer,
 // oldest first; and its Agents' sessions, Moved when one has turns this run has not read.
 type OwnerWordsProgressTask struct {
-	ID       string                       `json:"id"`
-	Title    string                       `json:"title"`
-	Notes    string                       `json:"notes,omitempty"`
-	Project  string                       `json:"project,omitempty"`
-	New      bool                         `json:"new,omitempty"`
-	Progress *OwnerWordsProgressState     `json:"progress,omitempty"`
-	Lines    []OwnerWordsProgressLine     `json:"lines"`
-	Sessions []OwnerWordsProgressSession  `json:"sessions"`
+	ID       string                      `json:"id"`
+	Title    string                      `json:"title"`
+	Notes    string                      `json:"notes,omitempty"`
+	Project  string                      `json:"project,omitempty"`
+	New      bool                        `json:"new,omitempty"`
+	Progress *OwnerWordsProgressState    `json:"progress,omitempty"`
+	Lines    []OwnerWordsProgressLine    `json:"lines"`
+	Sessions []OwnerWordsProgressSession `json:"sessions"`
 }
 
 // OwnerWordsProgressState is a task's progress as a run wrote it: its summary, state, what it is stuck on or waits for,
