@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -763,6 +764,7 @@ func (s *Service) insertTodo(ctx context.Context, row db.TodoRow, bindings ...*r
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return Todo{}, err
 	}
+	row = lifecycle.CreationDefaults(ctx, s.store(), row, row.LifecycleProtected)
 	var out Todo
 	var err error
 	if row.PartOf != "" || len(row.After) > 0 {

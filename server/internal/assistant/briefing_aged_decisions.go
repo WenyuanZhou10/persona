@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -31,6 +32,7 @@ func (s *Service) agedDecisionBrief(ctx context.Context, now time.Time) string {
 		title := clip(oneLine(t.Title), 100)
 		rows = append(rows, fmt.Sprintf("• %s — %s", title, clip(oneLine(a.Reason), 160)))
 	}
+	rows = append(rows, lifecycle.AgedBriefLines(ctx, s.store())...)
 	if len(rows) == 0 {
 		return ""
 	}
