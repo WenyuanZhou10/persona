@@ -11,11 +11,11 @@ import (
 // The longest texts report takes, in characters: the stored limits (utterance_responses.summary, task_workspace_tasks'
 // progress_summary and progress_on), and a question and an option that fit a card's row.
 const (
-	summaryMax     = 600
-	taskSummaryMax = 1000
-	blockerMax     = 300
-	questionMax    = 300
-	optionMax      = 80
+	summaryMax         = 600
+	progressSummaryMax = 1000
+	blockerMax         = 300
+	questionMax        = 300
+	optionMax          = 80
 )
 
 // LineID is one of the owner's lines, by its id in the queue. The zero LineID is no line; ParseLineID never makes one,
@@ -48,20 +48,20 @@ func ParseSummary(raw string) (out outcome.Of[Summary, Fail]) {
 // Wire is the summary as the wire carries it. Adapters only.
 func (x Summary) Wire() string { return x.summary }
 
-// TaskSummary is how far a task got, as a rolling summary. The zero TaskSummary is no summary; ParseTaskSummary never
-// makes one, and every function handed it raises a defect.
-type TaskSummary struct{ taskSummary string }
+// ProgressSummary is how far a task got, as a rolling summary. The zero ProgressSummary is no summary;
+// ParseProgressSummary never makes one, and every function handed it raises a defect.
+type ProgressSummary struct{ progressSummary string }
 
-// ParseTaskSummary is the summary raw says; blank text, or more than taskSummaryMax characters, is invalid.
-func ParseTaskSummary(raw string) (out outcome.Of[TaskSummary, Fail]) {
-	if parts := textRule(nil, raw, taskSummaryMax, "report.task_summary", "task summary"); len(parts) > 0 {
+// ParseProgressSummary is the summary raw says; blank text, or more than progressSummaryMax characters, is invalid.
+func ParseProgressSummary(raw string) (out outcome.Of[ProgressSummary, Fail]) {
+	if parts := textRule(nil, raw, progressSummaryMax, "report.task_summary", "task summary"); len(parts) > 0 {
 		return out.Err(invalidParts(parts))
 	}
-	return out.Ok(TaskSummary{taskSummary: raw})
+	return out.Ok(ProgressSummary{progressSummary: raw})
 }
 
 // Wire is the summary as the wire carries it. Adapters only.
-func (x TaskSummary) Wire() string { return x.taskSummary }
+func (x ProgressSummary) Wire() string { return x.progressSummary }
 
 // Blocker is what a task is stuck on or waits for. The zero Blocker is none: ParseBlocker returns it for empty text.
 type Blocker struct{ blocker string }

@@ -41,7 +41,7 @@ func Check(listed []modapi.OwnerUtteranceID, w modapi.OwnerWordsProgressWrite) (
 	}
 	progress := opt.None[report.Progress]()
 	if p := w.Progress; p != nil {
-		summary := keep(&c, "progress.summary", report.ParseTaskSummary(p.Summary))
+		summary := keep(&c, "progress.summary", report.ParseProgressSummary(p.Summary))
 		state, ok := stateOf(p.State)
 		if !ok {
 			c.add("progress.state", "not one of working, waiting_on_you, done_for_review, stuck")
@@ -158,7 +158,7 @@ func (r *result) VisitResponse(line report.LineID, summary report.Summary, kind 
 		Summary: summary.Wire(), Kind: k.kind})
 }
 
-func (r *result) VisitProgress(summary report.TaskSummary, state report.State, blocker report.Blocker) {
+func (r *result) VisitProgress(summary report.ProgressSummary, state report.State, blocker report.Blocker) {
 	var s stateName
 	state.Accept(&s)
 	r.w.Progress = &modapi.OwnerWordsTaskProgress{Summary: summary.Wire(), State: s.state, On: blocker.Wire()}
