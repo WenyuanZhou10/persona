@@ -207,8 +207,46 @@ func (r *reading) canonicalAttention(p *placement) {
 	switch {
 	case state.ExecutionState == "start_failed":
 		at := r.completionTime()
+		if f.Superseded {
+			p.Phase = assistantwire.TodoPhaseDone
+			p.Section = assistantwire.TodoListSectionDone
+			p.boardSection = "done"
+			p.Reason = assistantwire.TodoReasonSuperseded
+			p.Line = line(assistantwire.TodoLineKeySuperseded, "todo_id", f.SupersededBy, "todo_title", f.SupersededByTitle)
+			p.Since = utc(at)
+			p.Seen = r.seenSince(at)
+			p.Asks = nil
+			return
+		}
+		if !r.now.Before(at.Add(failedStartFor)) {
+			var expired placement
+			if sp, ok := r.someday(); ok {
+				expired = sp
+				expired.boardSection = "someday"
+				if !expired.back.IsZero() {
+					expired.NextChangeAt = utc(expired.back)
+				}
+			} else {
+				expired = r.rest()
+				expired.boardSection = "todo"
+			}
+			expired.Steps = p.Steps
+			*p = expired
+			return
+		}
+		if r.supervised() {
+			p.Phase = assistantwire.TodoPhaseWorking
+			p.Section = assistantwire.TodoListSectionWorking
+			p.boardSection = "working"
+			p.Reason = assistantwire.TodoReasonPersonaWorking
+			p.Line, p.Since = line(assistantwire.TodoLineKeyFailedStart, "error", f.StartError), utc(at)
+			p.NextChangeAt = utc(at.Add(failedStartFor))
+			p.Asks = nil
+			return
+		}
 		p.Reason = assistantwire.TodoReasonFailedStart
 		p.Line, p.Since = line(assistantwire.TodoLineKeyFailedStart, "error", f.StartError), utc(at)
+		p.NextChangeAt = utc(at.Add(failedStartFor))
 		if f.Origin != "" {
 			p.Asks = []assistantwire.OwnerAsk{withRisk(assistantwire.OwnerAsk{ID: "todo:retry@" + listed(at),
 				Kind: assistantwire.OwnerAskKindRetry, Home: assistantwire.OwnerAskHomeTodo}, assistantwire.OwnerAskRiskSafe)}
