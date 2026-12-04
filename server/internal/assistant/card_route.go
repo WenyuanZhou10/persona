@@ -365,6 +365,10 @@ func (s *Service) routeOnChain(ix proto.Interaction) bool {
 		"to": ladder[0], "kind": ix.Kind, "id": ix.ID, "chain": strings.Join(ladder, " > "),
 	})
 	s.logf("card %s on its custody chain: %s", ix.ID, custodyadapt.Log(chain))
+	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed {
+		s.noteCardBurstCoalesced(ix, v, "chain_route")
+		return true
+	}
 	s.relayChainCard(ctx, ix, ladder[0], machines[0], now)
 	return true
 }
