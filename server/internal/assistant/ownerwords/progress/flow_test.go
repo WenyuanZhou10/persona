@@ -273,6 +273,9 @@ func TestAWholeRun(t *testing.T) {
 	if status := w.card().Sections[0].Items[0].Text; !strings.HasPrefix(status, "Updated ") {
 		t.Errorf("the finished card's status: %q", status)
 	}
+	if decide := w.card().Sections[1]; decide.Key != "decide" || !strings.Contains(decide.Items[0].Title, "Merge the login fix now?") {
+		t.Errorf("the run's decision left the card when the run ended: %+v", decide)
+	}
 	if _, err := w.p.Write(ctx, call(s), good); !errors.Is(err, modapi.ErrOwnerWordsProgressNotRun) {
 		t.Errorf("a write after the run: %v", err)
 	}

@@ -40,7 +40,7 @@ type lastRun struct {
 // name and the values it takes), so a submit is checked against what the card offers now, and the rows the owner settled
 // with it
 // (field name → what became of it, in the owner's language); its title and status line, which a redraw after its run
-// keeps.
+// keeps; and the decisions its run put to the owner.
 type cardNote struct {
 	Machine      string             `json:"machine"`
 	Conversation string             `json:"conversation"`
@@ -50,6 +50,17 @@ type cardNote struct {
 	Settled      map[string]settled `json:"settled,omitempty"`
 	Title        string             `json:"title,omitempty"`
 	Status       string             `json:"status,omitempty"`
+	Decisions    []decisionNote     `json:"decisions,omitempty"`
+}
+
+// decisionNote is a decision the card's run put to the owner: the task, the question and its options, and the run's
+// conversation, which holds its question card.
+type decisionNote struct {
+	Task         string   `json:"task"`
+	Question     string   `json:"question"`
+	Options      []string `json:"options"`
+	Machine      string   `json:"machine"`
+	Conversation string   `json:"conversation"`
 }
 
 // offer is one field of the card's form: the row it stands for (its title and what it opens) and the values it takes.

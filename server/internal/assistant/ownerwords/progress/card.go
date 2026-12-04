@@ -191,8 +191,9 @@ func (p *Progress) confirmations(ctx context.Context, st Store) (confirmations, 
 	return c, err
 }
 
-// facts reads what r's card is drawn from (r nil: a run that is over, with no decisions).
-func (p *Progress) facts(ctx context.Context, r *run) cardFacts {
+// facts reads what card n is drawn from: the database, and the decisions its run put to the owner (kept on the card's
+// note, so they stay after the run).
+func (p *Progress) facts(ctx context.Context, n *cardNote) cardFacts {
 	f := cardFacts{decisions: map[string][]decisionRow{}}
 	st := p.store()
 	if st == nil {
@@ -216,15 +217,9 @@ func (p *Progress) facts(ctx context.Context, r *run) cardFacts {
 	if f.confirm, err = p.confirmations(ctx, st); err != nil {
 		p.host.Logf("assistant: owner words progress: card: confirmations: %v", err)
 	}
-	if r != nil {
-		r.mu.Lock()
-		for task, ds := range r.decisions {
-			for _, d := range ds {
-				f.decisions[task] = append(f.decisions[task], decisionRow{question: d.Question,
-					options: strings.Join(d.Options, " / "), machine: r.machine, conversation: r.conversation})
-			}
-		}
-		r.mu.Unlock()
+	for _, d := range n.Decisions {
+		f.decisions[d.Task] = append(f.decisions[d.Task], decisionRow{question: d.Question, options: strings.Join(d.Options, " / "),
+			machine: d.Machine, conversation: d.Conversation})
 	}
 	return f
 }
@@ -233,7 +228,7 @@ func (p *Progress) facts(ctx context.Context, r *run) cardFacts {
 // on it; and what its form offers and its status line.
 func (p *Progress) view(ctx context.Context, r *run, n *cardNote) (wire.View, map[string]offer, string) {
 	l := p.host.Lang(ctx)
-	f := p.facts(ctx, r)
+	f := p.facts(ctx, n)
 	b := builder{l: l, loc: p.host.Location(ctx), settled: n.Settled, offered: map[string]offer{}, pages: map[string]wire.View{}}
 	status := n.Status
 	if r != nil {
