@@ -2,11 +2,15 @@ package triage_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -219,4 +223,44 @@ func TestDryRunStopsAfterThreeFailedCallsInARow(t *testing.T) {
 		!strings.Contains(report, "batch 3: 20 lines,") || strings.Contains(report, "batch 4:") || !strings.Contains(report, "failed model calls: 3") {
 		t.Fatalf("%d calls, report:\n%s", n, report)
 	}
+}
+
+func TestDryRunCutOffStillReportsTheBatchesThatFinished(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var calls atomic.Int32
+	_, client := newModel(t, func(prompts.OwnerWordsTriageInput) string {
+		if calls.Add(1) == 2 {
+			cancel() // the hub's timeout, in the second batch's call
+		}
+		return rows()
+	})
+	var lines []db.OwnerUtteranceRow
+	for i := range 60 {
+		lines = append(lines, db.OwnerUtteranceRow{ID: int64(i + 1), At: day.Add(time.Duration(i) * time.Minute),
+			Channel: db.UtteranceChannelTerminal, MachineID: "mac-1", SessionID: "agent-1", ItemID: "i", Text: "Do a thing.",
+			Source: db.UtteranceSourceOwnerTyped, Evidence: []byte(`{}`)})
+	}
+	var out bytes.Buffer
+	err := triage.DryRun(ctx, dryStore(), client, i18n.En, lines, &out, true, 1)
+	report := out.String()
+	got := 0
+	for _, l := range strings.Split(report, "\n") {
+		got += boolInt(strings.HasPrefix(l, "{"))
+	}
+	if !errors.Is(err, context.Canceled) || !strings.Contains(report, "batch 1: 20 lines,") || strings.Contains(report, "batch 2:") ||
+		!strings.Contains(report, "cut off (context canceled)") || !strings.Contains(report, "triage of 60 lines") ||
+		!strings.Contains(report, "failed model calls: 0") || got != 20 {
+		t.Fatalf("err %v, %d rows, report:\n%s", err, got, report)
+	}
+	if left := regexp.MustCompile(`(?m)^\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+40$`); !left.MatchString(report) {
+		t.Fatalf("the 40 lines of the cut batches are not counted as left:\n%s", report)
+	}
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

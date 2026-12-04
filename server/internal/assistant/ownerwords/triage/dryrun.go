@@ -64,7 +64,8 @@ const dryTextMax = 300
 // made and what they spent, and, with rows, one JSON object per line saying what it became (for a hand check: it
 // holds the owner's words, masked and cut short). A failed model call leaves its batch's lines unsorted, counted as
 // left; one after another, the run stops at dryStopAfter failed calls in a row (an unhealthy provider is not retried
-// into the ground), leaving the rest unsorted. Each batch's time and result is printed.
+// into the ground), leaving the rest unsorted. Each batch's time and result is printed as it finishes; a run cut off
+// (ctx done) still prints the counts, calls and rows of the batches that finished, then returns ctx's error.
 //
 // concurrency is how many batches it sorts at once (at least 1). With 1, the batches go one after another, each seeing
 // the tasks the batches before it would open and where their lines went, as rounds do. With more, the run is that many
@@ -108,19 +109,46 @@ func DryRun(ctx context.Context, st DryStore, model *ai.Client, lang i18n.Lang, 
 		err     error
 	}
 	results := make([]done, len(batches))
+	// settle prints a batch's line the moment it is done and adds it to the totals, so a run cut off by a timeout
+	// still shows each call it finished, its time and whether it failed. Rows are collected in order at the end.
+	var (
+		mu       sync.Mutex
+		report   modapi.OwnerUtteranceTriageReport
+		spent    spending
+		failures int
+	)
+	settle := func(i int) {
+		mu.Lock()
+		defer mu.Unlock()
+		r := results[i]
+		fmt.Fprintf(out, "batch %d: %d lines, %.1f s, %s\n", i+1, len(batches[i]), r.elapsed.Seconds(), map[bool]string{true: "failed", false: "ok"}[r.err != nil])
+		failures += boolInt(r.err != nil)
+		fmt.Fprint(out, r.notes)
+		add(&report, r.report)
+		if r.err != nil {
+			report.Left += len(batches[i])
+			fmt.Fprintf(out, "batch %d: the model call failed, its %d lines left unsorted: %v\n", i+1, len(batches[i]), r.err)
+		}
+		spent.calls += r.spent.calls
+		spent.usage = spent.usage.Add(r.spent.usage)
+	}
 	sortOne := func(i int, g *dryGround) {
 		part := batches[i]
 		g.now, g.rows, g.logw = part[len(part)-1].At, nil, &bytes.Buffer{}
 		j := judge{model: model, lang: lang, spent: &spending{}}
 		start := time.Now()
 		got, err := sortBatch(ctx, g, j, part)
+		if ctx.Err() != nil {
+			return // cut off: the batch in hand is left unsorted, not counted as a failed call
+		}
 		results[i] = done{ran: true, elapsed: time.Since(start), report: got, rows: g.rows, notes: g.logw.(*bytes.Buffer).String(), spent: *j.spent, err: err}
+		settle(i)
 	}
 	if concurrency <= 1 {
 		g, inARow := ground(), 0
 		for i := range batches {
 			if sortOne(i, g); ctx.Err() != nil {
-				return ctx.Err()
+				break
 			}
 			if results[i].err == nil {
 				inARow = 0
@@ -136,33 +164,23 @@ func DryRun(ctx context.Context, st DryStore, model *ai.Client, lang i18n.Lang, 
 			wg.Go(func() {
 				slots <- struct{}{}
 				defer func() { <-slots }()
-				sortOne(i, ground())
+				if ctx.Err() == nil {
+					sortOne(i, ground())
+				}
 			})
 		}
 		wg.Wait()
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 	}
-	var report modapi.OwnerUtteranceTriageReport
-	var spent spending
+	cut := ctx.Err()
+	if cut != nil {
+		fmt.Fprintf(out, "cut off (%v): what is below covers the batches that finished; the rest is left unsorted\n", cut)
+	}
 	var all []dryRow
-	failures := 0
 	for i, r := range results {
 		if !r.ran {
 			report.Left += len(batches[i])
 			continue
 		}
-		fmt.Fprintf(out, "batch %d: %d lines, %.1f s, %s\n", i+1, len(batches[i]), r.elapsed.Seconds(), map[bool]string{true: "failed", false: "ok"}[r.err != nil])
-		failures += boolInt(r.err != nil)
-		fmt.Fprint(out, r.notes)
-		add(&report, r.report)
-		if r.err != nil {
-			report.Left += len(batches[i])
-			fmt.Fprintf(out, "batch %d: the model call failed, its %d lines left unsorted: %v\n", i+1, len(batches[i]), r.err)
-		}
-		spent.calls += r.spent.calls
-		spent.usage = spent.usage.Add(r.spent.usage)
 		all = append(all, r.rows...)
 	}
 	mode := "one batch after another"
@@ -180,7 +198,7 @@ func DryRun(ctx context.Context, st DryStore, model *ai.Client, lang i18n.Lang, 
 	fmt.Fprintf(out, "model calls: %d, input tokens %d (cache read %d), output tokens %d\n", spent.calls,
 		spent.usage.InputTokens, spent.usage.CacheReadInputTokens, spent.usage.OutputTokens)
 	if !rows {
-		return nil
+		return cut
 	}
 	fmt.Fprintf(out, "\nrows: one per line, oldest first (words masked, cut to %d characters)\n", dryTextMax)
 	enc := json.NewEncoder(out)
@@ -190,7 +208,7 @@ func DryRun(ctx context.Context, st DryStore, model *ai.Client, lang i18n.Lang, 
 			return err
 		}
 	}
-	return nil
+	return cut
 }
 
 // dryGround is a dry run's ground: the database read-only, and what the run would have written kept in memory.
