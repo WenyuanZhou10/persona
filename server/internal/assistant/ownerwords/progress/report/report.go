@@ -66,14 +66,14 @@ func NewResponse(line LineID, summary Summary, kind Kind) Response {
 // Progress is a task's rolling summary, its state, and what it is stuck on or waits for (the zero Blocker for nothing).
 // The zero Progress is none; NewProgress never makes one.
 type Progress struct {
-	summary TaskSummary
+	summary ProgressSummary
 	state   State
 	blocker Blocker
 }
 
 // NewProgress is a task's progress; a task stuck on nothing named is invalid, and a zero summary or state is a defect.
-func NewProgress(summary TaskSummary, state State, blocker Blocker) (out outcome.Of[Progress, Fail]) {
-	var noSummary TaskSummary
+func NewProgress(summary ProgressSummary, state State, blocker Blocker) (out outcome.Of[Progress, Fail]) {
+	var noSummary ProgressSummary
 	var noState State
 	if summary == noSummary || state == noState {
 		defect.Raise("report.NewProgress", "a zero part")
@@ -169,7 +169,7 @@ type Report struct {
 // ReportVisitor is told each response, the progress when there is one, and each decision, in that order.
 type ReportVisitor interface {
 	VisitResponse(line LineID, summary Summary, kind Kind)
-	VisitProgress(summary TaskSummary, state State, blocker Blocker)
+	VisitProgress(summary ProgressSummary, state State, blocker Blocker)
 	VisitDecision(question Question, options Options)
 }
 
