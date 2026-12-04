@@ -264,3 +264,28 @@ func boolInt(b bool) int {
 	}
 	return 0
 }
+
+// A line whose answer did not hold keeps, in its row only, why and what the model wrote for it, for a hand check.
+func TestDryRunRowsKeepTheAnswerThatDidNotHold(t *testing.T) {
+	_, client := newModel(t, func(prompts.OwnerWordsTriageInput) string {
+		return rows(`{"id":"m1","outcome":"attach","task":"todo_login","reason":"The login fix.","confidence":"high"}`,
+			`{"id":"m2","outcome":"later","reason":"Not now."}`,
+			`{"id":"m3","outcome":"unsure","reason":"Too short to tell."}`)
+	})
+	var out bytes.Buffer
+	if err := triage.DryRun(t.Context(), dryStore(), client, i18n.En, windowLines(), &out, true, 1); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][2]string{}
+	for _, l := range strings.Split(out.String(), "\n") {
+		var r struct{ Line, Doubt, Answer string }
+		if json.Unmarshal([]byte(l), &r) == nil && r.Line != "" {
+			got[r.Line] = [2]string{r.Doubt, r.Answer}
+		}
+	}
+	if got["m1"][0] != "invalid" || !strings.Contains(got["m1"][1], `"confidence":"high"`) ||
+		got["m2"][0] != "invalid" || !strings.Contains(got["m2"][1], `"outcome":"later"`) ||
+		got["m3"] != [2]string{} || got["m4"] != [2]string{"missing", ""} {
+		t.Fatalf("rows: %q\n%s", got, out.String())
+	}
+}

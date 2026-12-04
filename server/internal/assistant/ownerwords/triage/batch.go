@@ -100,6 +100,14 @@ func sortBatch(ctx context.Context, g ground, j judge, lines []db.OwnerUtterance
 	if err != nil {
 		return report, err
 	}
+	if k, ok := g.(answerKeeper); ok {
+		raw := rawRows(answer)
+		for _, rec := range sorted {
+			if l, ok := b.lines[rec.Line]; ok && rec.Doubt != "" && rec.Doubt != "model" {
+				k.keepAnswer(l.ID, rec.Doubt, raw.of(rec.Line))
+			}
+		}
+	}
 	b.write(ctx, g, j, sorted, textfmt.Cut(cmp.Or(model, j.model.Config().Model, "unknown"), modelMax), &report)
 	return report, nil
 }
@@ -374,6 +382,49 @@ func rowsOf(answer string, lines []prompts.OwnerWordsTriageLine) []sortingadapt.
 	}
 	return out
 }
+
+// answerKeeper is a ground that keeps, for a hand check, what the model answered for a line whose answer did not
+// hold: a dry run's, which prints it only in its rows (the owner's words are there too); a round keeps nothing.
+type answerKeeper interface {
+	keepAnswer(id int64, doubt, raw string)
+}
+
+// answerRows is a model's answer read loosely, for a hand check: each row as it was written, by the line it names.
+type answerRows struct {
+	whole string
+	rows  map[string][]string
+}
+
+// rawRows is answer's rows as written; an answer that is not {"lines":[…]} keeps the whole of it instead.
+func rawRows(answer string) answerRows {
+	var top struct {
+		Lines []json.RawMessage `json:"lines"`
+	}
+	if json.Unmarshal([]byte(answer), &top) != nil {
+		return answerRows{whole: answer}
+	}
+	out := answerRows{rows: map[string][]string{}}
+	for _, raw := range top.Lines {
+		var named struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &named)
+		id := strings.TrimSpace(named.ID)
+		out.rows[id] = append(out.rows[id], string(raw))
+	}
+	return out
+}
+
+// of is what the answer wrote for line: its rows, or the whole answer when it held no rows, or "" for none.
+func (a answerRows) of(line string) string {
+	if a.rows == nil {
+		return textfmt.Cut(a.whole, answerKeptMax)
+	}
+	return strings.Join(a.rows[line], "\n")
+}
+
+// answerKeptMax is how much of an answer that is not {"lines":[…]} a hand check keeps, in characters.
+const answerKeptMax = 4000
 
 // strict decodes s into v, refusing a field v does not have and anything after the object.
 func strict(s string, v any) error {

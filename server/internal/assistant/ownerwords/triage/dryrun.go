@@ -55,6 +55,8 @@ type dryRow struct {
 	Project string `json:"project,omitempty"`
 	Lane    bool   `json:"lane,omitempty"`
 	Reason  string `json:"reason"`
+	Doubt   string `json:"doubt,omitempty"`  // why the triage was not sure, when the model's answer did not hold
+	Answer  string `json:"answer,omitempty"` // what the model wrote for the line then, as written ("" for no row)
 }
 
 // dryTextMax is how much of a line's words a dry run's row shows, in characters.
@@ -222,6 +224,7 @@ type dryGround struct {
 	lines  map[int64]db.OwnerUtteranceRow
 	now    time.Time // the latest line of the batch in hand
 	rows   []dryRow
+	kept   map[int64][2]string // by line: the doubt and the model's answer, for a line whose answer did not hold
 	logw   io.Writer
 }
 
@@ -310,6 +313,9 @@ func (g *dryGround) sorted(_ context.Context, s db.OwnerUtteranceSorting) error 
 	if s.Link != nil {
 		row.Title = g.titles[s.Link.TaskID]
 	}
+	if k, ok := g.kept[r.ID]; ok {
+		row.Doubt, row.Answer = k[0], k[1]
+	}
 	if s.Opened != nil {
 		row.Lane = s.Opened.LaneSession != ""
 		for _, t := range g.tasks {
@@ -320,6 +326,13 @@ func (g *dryGround) sorted(_ context.Context, s db.OwnerUtteranceSorting) error 
 	}
 	g.rows = append(g.rows, row)
 	return nil
+}
+
+func (g *dryGround) keepAnswer(id int64, doubt, raw string) {
+	if g.kept == nil {
+		g.kept = map[int64][2]string{}
+	}
+	g.kept[id] = [2]string{doubt, raw}
 }
 
 func (g *dryGround) logf(format string, args ...any) {
