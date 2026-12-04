@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1047,31 +1048,18 @@ func (s *Service) assignPendingPlacementWith(
 		asked = strings.TrimSpace(*candidate.CallerPermission)
 	}
 	own := candidate.launchPick()
-	fit, fitParams, fitOK, err := s.resolveFitPlanTask(ctx, &candidate)
+	resolved, _, fit, _, err := s.resolvePlanTask(ctx, &candidate, launchadapt.DraftFromTaskPlan, nil)
 	if err != nil {
 		if timeout := placementAssignRPCError(ctx, m.ID, budget, err); timeout != nil {
 			return nil, timeout
 		}
 		return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "launcher_unavailable", err: err}
 	}
-	resolvedLauncher := candidate.Launcher
-	if lp, _ := fitParams["launcher"].(string); lp != "" {
-		resolvedLauncher = lp
-	}
+	resolvedLauncher := cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
 	takesModes := true
+	fitOK := true
 	if fitOK {
-		if err := checkStartSpeed(fitParams, fit, ""); err != nil {
-			return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "launcher_unavailable", err: err}
-		}
-		if candidate.Readonly {
-			if err := s.readonlyLauncherRefusal(ctx, m, fitParams, fit); err != nil {
-				if timeout := placementAssignRPCError(ctx, m.ID, budget, err); timeout != nil {
-					return nil, timeout
-				}
-				return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "launcher_unavailable", err: err}
-			}
-		}
-		configuredMode, _ := fitParams["permission_mode"].(string)
+		configuredMode := resolved.LegacyMode
 		if !candidate.preservePermission {
 			if candidate.CallerPermission != nil {
 				candidate.Permission = *candidate.CallerPermission

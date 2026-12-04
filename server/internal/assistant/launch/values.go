@@ -405,13 +405,18 @@ func SpeedStandard() Speed { return Speed{speed: 1} }
 // SpeedFast is fast execution speed.
 func SpeedFast() Speed { return Speed{speed: 2} }
 
-// ParseSpeed parses "standard" or "fast".
+// SpeedUltrafast is ultrafast execution speed (supported on runtimes such as Codex).
+func SpeedUltrafast() Speed { return Speed{speed: 3} }
+
+// ParseSpeed parses "standard", "fast", or "ultrafast".
 func ParseSpeed(raw string) (out outcome.Of[Speed, Fail]) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "standard":
 		return out.Ok(SpeedStandard())
 	case "fast":
 		return out.Ok(SpeedFast())
+	case "ultrafast":
+		return out.Ok(SpeedUltrafast())
 	default:
 		return out.Err(invalidOne("launch.speed.invalid", "speed"))
 	}
@@ -421,6 +426,7 @@ func ParseSpeed(raw string) (out outcome.Of[Speed, Fail]) {
 type SpeedVisitor interface {
 	VisitSpeedStandard()
 	VisitSpeedFast()
+	VisitSpeedUltrafast()
 }
 
 // Accept tells v which speed tier s holds; the zero Speed is a defect.
@@ -430,6 +436,8 @@ func (s Speed) Accept(v SpeedVisitor) {
 		v.VisitSpeedStandard()
 	case 2:
 		v.VisitSpeedFast()
+	case 3:
+		v.VisitSpeedUltrafast()
 	default:
 		defect.Raise("launch.Speed.Accept", "the zero Speed")
 	}
@@ -876,16 +884,52 @@ func (s Source) Accept(v SourceVisitor) {
 // The zero Host is unset.
 type Host struct{ host uint8 }
 
-// HostEngine runs the agent inside a terminal engine (herdr, Orca, Tern, Paseo).
+// HostEngine runs the agent inside the computer's default terminal engine.
 func HostEngine() Host { return Host{host: 1} }
 
 // HostCompanion runs the agent through a native companion runtime (such as Antigravity ACP).
 func HostCompanion() Host { return Host{host: 2} }
 
+// HostHerdr runs the agent inside the herdr terminal engine.
+func HostHerdr() Host { return Host{host: 3} }
+
+// HostOrca runs the agent inside the Orca engine.
+func HostOrca() Host { return Host{host: 4} }
+
+// HostTern runs the agent inside the Tern engine.
+func HostTern() Host { return Host{host: 5} }
+
+// HostPaseo runs the agent inside the Paseo engine.
+func HostPaseo() Host { return Host{host: 6} }
+
+// ParseHost parses a host name ("agy"/"companion", "engine", "herdr", "orca", "tern", "paseo").
+func ParseHost(raw string) (out outcome.Of[Host, Fail]) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "engine":
+		return out.Ok(HostEngine())
+	case "agy", "companion":
+		return out.Ok(HostCompanion())
+	case "herdr":
+		return out.Ok(HostHerdr())
+	case "orca":
+		return out.Ok(HostOrca())
+	case "tern":
+		return out.Ok(HostTern())
+	case "paseo":
+		return out.Ok(HostPaseo())
+	default:
+		return out.Err(invalidOne("launch.host.invalid", "host"))
+	}
+}
+
 // HostVisitor is told which host kind h selects.
 type HostVisitor interface {
 	VisitHostEngine()
 	VisitHostCompanion()
+	VisitHostHerdr()
+	VisitHostOrca()
+	VisitHostTern()
+	VisitHostPaseo()
 }
 
 // Accept tells v which host kind h selects; the zero Host is a defect.
@@ -895,6 +939,14 @@ func (h Host) Accept(v HostVisitor) {
 		v.VisitHostEngine()
 	case 2:
 		v.VisitHostCompanion()
+	case 3:
+		v.VisitHostHerdr()
+	case 4:
+		v.VisitHostOrca()
+	case 5:
+		v.VisitHostTern()
+	case 6:
+		v.VisitHostPaseo()
 	default:
 		defect.Raise("launch.Host.Accept", "the zero Host")
 	}
@@ -909,14 +961,30 @@ func ManagedNo() Managed { return Managed{managed: 1} }
 // ManagedYes means the runtime runs on hub-managed channels speaking its protocols.
 func ManagedYes() Managed { return Managed{managed: 2} }
 
-// FastSpeed says whether a runtime accepts fast speed. The zero FastSpeed is unset.
+// FastSpeed says which faster speed tiers a runtime accepts. The zero FastSpeed is unset.
 type FastSpeed struct{ fastSpeed uint8 }
 
-// FastSpeedUnsupported means fast speed is not supported by this runtime.
+// FastSpeedUnsupported means only standard speed is supported by this runtime.
 func FastSpeedUnsupported() FastSpeed { return FastSpeed{fastSpeed: 1} }
 
-// FastSpeedSupported means fast speed is supported by this runtime.
+// FastSpeedSupported means standard and fast speeds are supported by this runtime.
 func FastSpeedSupported() FastSpeed { return FastSpeed{fastSpeed: 2} }
+
+// FastSpeedUltrafast means standard, fast, and ultrafast speeds are supported by this runtime.
+func FastSpeedUltrafast() FastSpeed { return FastSpeed{fastSpeed: 3} }
+
+func (f FastSpeed) supportsSpeed(s Speed) bool {
+	switch s {
+	case SpeedStandard():
+		return true
+	case SpeedFast():
+		return f == FastSpeedSupported() || f == FastSpeedUltrafast()
+	case SpeedUltrafast():
+		return f == FastSpeedUltrafast()
+	default:
+		return false
+	}
+}
 
 // Readonly describes how a runtime enforces readonly capability. The zero Readonly is unset.
 type Readonly struct{ readonly uint8 }

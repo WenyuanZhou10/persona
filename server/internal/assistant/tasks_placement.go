@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -152,39 +153,21 @@ func checkAliasAgent(aliases proto.ModelAliases, agent startAgent) error {
 }
 
 func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, own startPick, params map[string]any) (startAgent, error) {
-	if t.Pool != "" {
-		params["require_launcher"] = true // the pool's launcher, named or chosen by it, is never swapped for another
-	}
-	note, agent, err := s.fitNewLauncher(ctx, m, own, params)
+	resolved, _, agent, _, err := s.resolvePlanTask(ctx, t, launchadapt.DraftFromTaskPlan, nil)
 	if err != nil {
-		return agent, err
+		return startAgent{}, err
 	}
+	s.applyResolvedToParams(ctx, resolved, params)
 	if err := checkAliasAgent(t.ModelAliases, agent); err != nil {
 		return agent, err
 	}
-	if t.Readonly {
-		// The Antigravity companion runs read-only agy tasks with bypassPermissions and the first-message
-		// constraint, matching Claude Code; terminal agy without the companion stays refused (start_host.go, #13464).
-		s.companionStartHost(ctx, m, agent, params)
-		if err := s.readonlyLauncherRefusal(ctx, m, params, agent); err != nil {
-			return startAgent{}, err
-		}
+	if notice := formatLaunchNotices(resolved, s.lang(ctx)); notice != "" {
+		t.noteWhy(notice)
 	}
-	if _, bare := bareModelFamily(t.Model); bare {
-		// A bare family name ("gemini") is now the launcher's model of that family, or left out for its default
-		// (fitStartModel), on the task too whether or not the launcher was swapped: the card and a retry name that.
-		t.Model, _ = params["model"].(string)
-	}
-	if note == "" {
-		return agent, nil
-	}
-	t.Launcher, _ = params["launcher"].(string)
-	t.Model, _ = params["model"].(string)
-	t.Effort, _ = params["effort"].(string)
-	t.Speed, _ = params["speed"].(string)
-	t.Tier = ""
-	t.startNamed.launcher, t.startNamed.noModel = true, t.Model == ""
-	t.noteWhy(note)
+	t.Launcher = cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
+	t.Model = resolved.EffectiveModel()
+	t.Effort = resolved.Effort
+	t.Speed = resolved.Speed
 	return agent, nil
 }
 
@@ -404,6 +387,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if !firstTry {
 		if t.startFilled.any() || !t.startNamed.launcher {
 			t.Launcher, t.Tier = caller.launcher, caller.tier
+			t.Runtime, t.Channel = "", ""
 		}
 		if t.startFilled.any() || !t.startNamed.noModel {
 			t.Model = caller.model
@@ -413,14 +397,12 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		t.Speed = caller.speed
 		t.Permission, t.Ultracode, t.AgyMode = caller.permission, copyBool(caller.ultracode), copyString(caller.agyMode)
+		t.Resolved = nil
 	}
 	t.startFilled, t.startNamed = startFill{}, startNamed{}
 	// A self-planning constraint applies only while a policy rule asks for it on this try.
 	t.planFirst = false
 	params := map[string]any{"model_source": planModelSource(*t), "launcher": t.Launcher, "model": t.Model, "effort": t.Effort, "speed": t.Speed, "tier": t.Tier}
-	if caller.model != "" {
-		params["explicit_model"] = caller.model
-	}
 	if len(t.ModelAliases) != 0 {
 		params["model_aliases"] = t.ModelAliases
 	}
@@ -434,45 +416,48 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if withDefaults {
 		presetNote = s.applyStartPreset(ctx, t, caller, defaults, params)
 	}
-	tierCtx, tierSlot := withTierStart(ctx, t.Machine)
-	tierSlot.taskDispatch = true
-	// Another Agent of the same task (a retry, a continuation, a queued or restarted start read back) keeps the
-	// candidate its previous Agent ran on, unless this start names a launcher, a model or another tier of its own
-	// (candidate_keep.go, #14701): the tier's pick keeps it, or re-picks it on a clear problem.
-	if keep := s.taskKeep(ctx, t); keep != nil {
+	if tier, _ := params["tier"].(string); strings.TrimSpace(tier) != "" {
+		t.Tier = strings.TrimSpace(tier)
+	}
+	var keep *tierKeep
+	if k := s.taskKeep(ctx, t); k != nil {
 		prof, _, _ := s.activeModelProfile(ctx)
-		if keepsTier(prof, params, keep.Prev) {
-			if tier, _ := params["tier"].(string); strings.TrimSpace(tier) == "" {
-				params["tier"] = keep.Prev.Tier
+		if keepsTier(prof, params, k.Prev) {
+			if strings.TrimSpace(t.Tier) == "" {
+				t.Tier = k.Prev.Tier
 			}
-			tierSlot.keep = keep
+			keep = k
 		}
 	}
-	own, err := s.resolveStart(tierCtx, params, t.LauncherDefaultModel)
+	own := pickOf(params)
+	origMachine := t.Machine
+	resolved, tierPickRes, fit, resolvedParams, err := s.resolvePlanTask(ctx, t, launchadapt.DraftFromTaskPlan, keep)
 	if err != nil {
 		return "", "", err
 	}
+	for k, v := range resolvedParams {
+		params[k] = v
+	}
 	// The candidate the tier gave this start (pickTierCandidate): on the plan card as the task's dispatch, and one
 	// model_routing row once the Agent started.
-	t.Dispatch, t.tierChoice = nil, tierSlot.pick
-	if tierSlot.pick != nil {
+	t.Dispatch, t.tierChoice = nil, tierPickRes
+	if tierPickRes != nil {
 		if t.startFilled.preset {
-			// A start-defaults policy chose this tier for this start only: the next Agent rolls again, it keeps nothing.
-			if tierSlot.pick.Args == nil {
-				tierSlot.pick.Args = map[string]any{}
+			if tierPickRes.Args == nil {
+				tierPickRes.Args = map[string]any{}
 			}
-			tierSlot.pick.Args[dispatchPresetArg] = true
+			tierPickRes.Args[dispatchPresetArg] = true
 		}
-		t.Dispatch = tierSlot.pick.dispatch()
-		if k := tierSlot.keep; k != nil && k.Prev.Launcher == t.Dispatch.Launcher && k.Prev.Model == t.Dispatch.Model {
-			t.Dispatch.Failed = k.Prev.Failed // the same candidate again: its failed starts in a row go on counting
+		t.Dispatch = tierPickRes.dispatch()
+		if keep != nil && keep.Prev.Launcher == t.Dispatch.Launcher && keep.Prev.Model == t.Dispatch.Model {
+			t.Dispatch.Failed = keep.Prev.Failed
 		}
 		defer func() {
 			if err != nil && failedStart(err) {
 				t.Dispatch.Failed++
 			}
 			if err == nil && sid != "" {
-				row := modelRoutingOf(*tierSlot.pick, mid)
+				row := modelRoutingOf(*tierPickRes, mid)
 				row.TodoID, row.PlanID, row.TaskIndex, row.SessionID = t.TodoID, t.planID, t.planIndex, sid
 				s.recordModelRouting(ctx, row)
 			}
@@ -481,10 +466,15 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.defaulted || t.Launcher == "" {
 		own.launcher, t.defaulted = "", true // filled in from a default, by this try or an earlier one
 	}
-	t.Launcher, _ = params["launcher"].(string)
-	t.Model, _ = params["model"].(string)
-	t.Effort, _ = params["effort"].(string)
-	t.Speed, _ = params["speed"].(string)
+	t.Launcher = cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
+	t.Model, t.Effort, t.Speed = resolved.EffectiveModel(), resolved.Effort, resolved.Speed
+	if notice := formatLaunchNotices(resolved, s.lang(ctx)); notice != "" {
+		t.noteWhy(notice)
+		if !t.startFilled.preset {
+			t.startNamed.launcher = true
+			t.startNamed.noModel = resolved.EffectiveModel() == ""
+		}
+	}
 	m, err := s.placePlanStart(ctx, t, own, params, retry)
 	defer func() {
 		// A failure before the caller takes ownership of the claim releases it here; the success path keeps it on the
@@ -506,31 +496,43 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			return "", "", db.ErrTodoCompleted
 		}
 	}
-	if tierSlot.pick != nil {
-		if m.ID != tierSlot.machine {
-			if t.Dispatch.QuotaNote == tierSlot.pick.quotaNote {
+	if tierPickRes != nil {
+		if m.ID != origMachine {
+			if t.Dispatch.QuotaNote == tierPickRes.quotaNote {
 				t.Dispatch.QuotaNote = "" // the estimate belongs to the original computer
 			}
-		} else if tierSlot.pick.quotaBlocked {
-			return "", "", errors.New(tierSlot.pick.quotaNote)
+		} else if tierPickRes.quotaBlocked {
+			return "", "", errors.New(tierPickRes.quotaNote)
 		}
 	}
 	if t.Parent != "" && params["host"] == nil && s.taskWorktreeKind(ctx, t) == proto.EngineOrca {
 		params["host"] = proto.EngineOrca
 	}
-	// On the computer it landed on (a flexible task may have moved): a default it lacks gives way to one it has, a
-	// launcher the plan named that it lacks is refused before any tab opens (#2640). Before the health check below,
-	// which is then about the launcher that will run.
-	fit, err := s.fitTaskLauncher(ctx, t, m, own, params)
-	if err != nil {
-		return "", "", err
+	// If placement rerouted to a different computer, re-resolve on m.ID and verify explicit choices did not drift.
+	if m.ID != string(resolved.Machine) {
+		fit, err = s.fitTaskLauncher(ctx, t, m, own, params)
+		if err != nil {
+			return "", "", err
+		}
+		if t.Resolved != nil {
+			resolved = *t.Resolved
+		}
 	}
 	if err := checkHostLauncher(params, fit); err != nil {
 		return "", "", err
 	}
 	// An agy task that names no host starts on the computer's Antigravity companion where that runs its launcher
 	// (start_host.go, #13447); a retry in a pane an earlier try opened, or a prepared backend workspace, stays as it was.
-	companion := t.inPane == "" && !t.backendWorkspace() && s.companionStartHost(ctx, m, fit, params)
+	companion := false
+	if t.inPane != "" || t.backendWorkspace() {
+		if t.Host == "" && resolved.Host == "companion" {
+			delete(params, "host")
+		}
+	} else if t.Host == "" && resolved.Host == "companion" {
+		params["host"], companion = proto.HostAgy, true
+	} else {
+		companion = s.companionStartHost(ctx, m, fit, params)
+	}
 	if t.CallerPermission != nil && !t.preservePermission {
 		keepSettled := false
 		if retry && settledPermission != "" && *t.CallerPermission == "" && t.RetryFromAgent != "" {
@@ -544,11 +546,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
 		}
 	}
-	t.Model, _ = params["model"].(string)
-	if err := checkStartSpeed(params, fit, ""); err != nil {
-		return "", "", err
-	}
-	configuredMode, _ := params["permission_mode"].(string)
+	t.Model = resolved.EffectiveModel()
+	configuredMode := resolved.EffectiveLegacyMode()
 	delete(params, "permission_mode")
 	if !t.preservePermission {
 		switch {
@@ -588,7 +587,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		// record a fix made stale would otherwise refuse this machine until someone rechecked by hand.
 		launcher := s.startLauncher(ctx, t.Launcher)
 		r, bad := s.launcherUnusableNow(ctx, m.ID, launcher)
-		if bad && r.Kind == errKindUsageLimit && tierSlot.pick != nil {
+		if bad && r.Kind == errKindUsageLimit && tierPickRes != nil {
 			available, _, _ := s.availabilityOn(m.ID).check(ctx, launcher)
 			bad = !available
 		}
@@ -882,7 +881,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		expectID = newStartSessionID()
 		params["session_id"] = expectID
 	}
-	clearStandardSpeed(params)
 	s.setPlanThen(ctx, m.ID, params)
 	deferredImages, _ := params["images"].([]proto.Image)
 	deferredText := deferredTaskPrompt(prompt, params)
@@ -975,6 +973,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			continue
 		}
 		break
+	}
+	if err == nil && res.Session.SessionID != "" {
+		s.recordCustodyResolvedLaunch(ctx, m.ID, res.Session.SessionID, resolved, launchCustodyMeta{
+			ParentKind: db.CustodyParentConversation, ParentSession: t.Supervisor, Origin: "task_plan", TodoID: t.TodoID,
+		})
 	}
 	if err != nil {
 		var stateErr *gatewayQueueStateError
