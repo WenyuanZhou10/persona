@@ -8,7 +8,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // cardChange is a setting card's Summary without the lines settingcard.Text adds under the change, in any of
