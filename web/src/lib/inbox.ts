@@ -6,7 +6,7 @@
 // The pure parts (filters, sections, labels, the "Hand to AI" message) are plain functions so the tests can run them
 // without a DOM.
 
-import { itemHeaders, otherManager, sameManager, stampedHeaders } from "./manager-choice";
+import { defaultManager, itemHeaders, otherManager, sameManager, stampedHeaders } from "./manager-choice";
 import { scoped, useScope } from "./current-assistant";
 import { t } from "../i18n";
 import { useEffect, useRef, useSyncExternalStore } from "react";
@@ -628,6 +628,8 @@ interface InboxState {
   storedSources: InboxStoredSources | null;
   loaded: boolean;
   loading: boolean;
+  /** The full list is due and the displayed rows may still be from attention. */
+  fullPending: boolean;
   error: string;
   /** Items whose reply is being sent (the row shows a spinner, a second tap does nothing). */
   sending: string[];
@@ -635,7 +637,7 @@ interface InboxState {
   uncertainReplies: Record<string, InboxSuggestionAttempt>;
   /** Status moves being written, by "<item>|<row>|<field>". */
   moving: string[];
-  /** Done items older than the list's few days, from the hub's history (GET /api/v1/inbox/done, #2200), newest first. */
+  /** Older Done items and items read by id outside the list. */
   history: InboxItem[];
   /** The managers ("" for the only one) with more history to give, or not asked yet. */
   historyMore: string[];
@@ -654,7 +656,7 @@ interface InboxState {
   routing: string[];
 }
 
-const EMPTY: InboxState = { items: [], triage: null, storedSources: null, loaded: false, loading: false, error: "", sending: [], uncertainReplies: {}, moving: [], history: [], historyMore: [""], historyLoading: false, historyError: {}, doneDays: {}, groupLoading: [], groupComplete: [], routing: [] };
+const EMPTY: InboxState = { items: [], triage: null, storedSources: null, loaded: false, loading: false, fullPending: false, error: "", sending: [], uncertainReplies: {}, moving: [], history: [], historyMore: [""], historyLoading: false, historyError: {}, doneDays: {}, groupLoading: [], groupComplete: [], routing: [] };
 let state: InboxState = EMPTY;
 const listeners = new Set<() => void>();
 /** A Map that tells its watchers when it changes. The unsent replies live outside InboxState: a keystroke in the draft
@@ -849,6 +851,7 @@ function undoMarks(was: Map<string, DoneMark>, withReason = false) {
 let started = false;
 let inFlight: Promise<void> | null = null;
 let again = false;
+let fullInbox = false;
 
 /** The hub's last list as it came (before the marks were laid over it) and what names it: its cursor, so a reload asks
  * only for what changed since (docs/protocol/protocol.md "Inbox delta"), and its validator, sent as If-None-Match: a
@@ -866,6 +869,17 @@ function start() {
   onHubEvent("inbox", () => void reloadInbox());
   onHubEvent("hello", (msg) => !isResumed(msg) && void reloadInbox()); // resumed: the missed inbox pushes are replayed
   void reloadInbox();
+}
+
+/** Keep the full list once a surface needs folded rows. */
+export function needFullInbox() {
+  if (fullInbox) return;
+  fullInbox = true;
+  lastList = null;
+  deltasOff = 0;
+  set({ fullPending: true });
+  if (started) void reloadInbox();
+  else start();
 }
 
 /** `next` with every item that reads the same as the one of that id we have kept as our object, and our array when
@@ -894,6 +908,7 @@ export function reloadInbox(): Promise<void> {
       do {
         again = false;
         const seq = beginList();
+        const full = fullInbox;
         try {
           let status = 0;
           let etag = "";
@@ -902,13 +917,14 @@ export function reloadInbox(): Promise<void> {
           // "0" until a list is held: one no list has, so the hub answers the whole list and its cursor
           const since = Date.now() < deltasOff ? "" : held?.cursor || "0";
           // If-None-Match too: a hub that knows no `since` still answers a list it has with a 304
-          const r = await api<{ items?: InboxItem[]; triage?: InboxTriage; stored_sources?: InboxStoredSources | null; cursor?: string; delta?: boolean; removed?: { id: string; manager?: string }[] }>(`/inbox?sources=all${since && `&since=${enc(since)}`}`, {
+          const r = await api<{ items?: InboxItem[]; triage?: InboxTriage; stored_sources?: InboxStoredSources | null; cursor?: string; delta?: boolean; removed?: { id: string; manager?: string }[] }>(`/inbox?sources=all${full ? "" : "&folded=omit"}${since && `&since=${enc(since)}`}`, {
             headers: { "If-None-Match": held?.etag || NO_LIST_TAG },
             onResponse: (headers, code) => {
               status = code;
               etag = headers?.get("ETag") ?? "";
             },
           });
+          if (full !== fullInbox) continue;
           // 304: the list is still the one kept, and the marks are laid over it again as over any list of this seq
           let list = held;
           if (status !== 304) {
@@ -918,8 +934,10 @@ export function reloadInbox(): Promise<void> {
             list = { etag, cursor, items: r.delta && held ? applyInboxDelta(held.items, r.items ?? [], r.removed ?? []) : r.items ?? [], triage: r.triage ?? null, storedSources: r.stored_sources ?? null };
             lastList = etag || cursor ? list : null;
           }
-          if (list) set({ items: keepSameItems(state.items, withPending(list.items, seq)), triage: list.triage, storedSources: list.storedSources, loaded: true, error: "",
+          if (list) set({ items: keepSameItems(state.items, withPending(list.items, seq)), triage: list.triage, storedSources: list.storedSources, loaded: true, fullPending: false, error: "",
             uncertainReplies: replyHintsAfterRead(status === 304 ? [] : r.items ?? [], observed) });
+        } catch (e) {
+          if (full === fullInbox) throw e;
         } finally {
           endList(seq);
         }
@@ -959,7 +977,7 @@ export async function refreshInbox(): Promise<void> {
   const observed = state.uncertainReplies;
   try {
     const r = await api<{ items?: InboxItem[]; triage?: InboxTriage; stored_sources?: InboxStoredSources | null }>("/inbox/refresh?sources=all", { method: "POST" });
-    set({ items: keepSameItems(state.items, withPending(r.items ?? [], seq)), triage: r.triage ?? null, storedSources: r.stored_sources ?? null, loaded: true, error: "",
+    set({ items: keepSameItems(state.items, withPending(r.items ?? [], seq)), triage: r.triage ?? null, storedSources: r.stored_sources ?? null, loaded: true, fullPending: false, error: "",
       uncertainReplies: replyHintsAfterRead(r.items ?? [], observed) });
   } catch (e) {
     toast(t("lib-inbox.refresh_failed", { error: errorText(e) }), "error");
@@ -1000,6 +1018,18 @@ type DoneCursor = { before: string; before_id: string };
 /** Each manager's next page ("" for the only one): undefined not asked yet, null at its end or on a hub without it. */
 const historyNext = new Map<string, DoneCursor | null>();
 
+function inboxLookupKey(id: string, manager?: string): string {
+  return `${manager || defaultManager()}\u0000${id}`;
+}
+
+function appendDoneHistory(got: InboxItem[]): InboxItem[] {
+  const key = (it: InboxItem) => inboxLookupKey(it.id, it.manager);
+  const seen = new Set(state.history.filter(isDone).map(key));
+  const fresh = got.filter((it) => !seen.has(key(it)));
+  const replaced = new Set(fresh.map(key));
+  return [...state.history.filter((it) => !replaced.has(key(it))), ...fresh];
+}
+
 /**
  * One more page of done items from each manager that has more (the list holds only the last few days), appended to
  * `history` newest first, each stamped with its manager. A hub without the history (404 / 405) has nothing more: Done
@@ -1037,9 +1067,8 @@ export async function loadOlderDone(managers: (string | undefined)[]): Promise<v
     if (p.status === "rejected" && !quiet) errors[m] = errorText(p.reason);
     else delete errors[m];
   });
-  const seen = new Set(state.history.map(itemKey));
   set({
-    history: [...state.history, ...got.filter((it) => !seen.has(itemKey(it)))],
+    history: appendDoneHistory(got),
     historyMore: managers.map((m) => m ?? "").filter((m) => historyNext.get(m) !== null),
     historyLoading: false,
     historyError: errors,
@@ -1097,10 +1126,9 @@ export async function loadDoneGroup(manager: string | undefined, key: string, ra
     const complete = !r.next || !last || Date.parse(last) < range.start;
     if (complete) groupNext.delete(id);
     else groupNext.set(id, r.next!);
-    const seen = new Set(state.history.map(itemKey));
     const { [m]: _, ...errors } = state.historyError;
     set({
-      history: [...state.history, ...got.filter((it) => !seen.has(itemKey(it)))],
+      history: appendDoneHistory(got),
       groupLoading: state.groupLoading.filter((x) => x !== id),
       groupComplete: complete ? [...state.groupComplete, id] : state.groupComplete,
       historyError: errors,
@@ -1137,26 +1165,24 @@ export function doneWithHistory(done: InboxItem[], history: InboxItem[], f: Inbo
   return older.length ? [...done, ...older].sort(byDoneAt) : done;
 }
 
-/** The routes asked for an item neither the list nor the loaded history had (loadRoutedItem): each once. */
-const routesAsked = new Set<string>();
+/** Share reads for the same reference, including one already in flight. */
+const routesAsked = new Map<string, Promise<void>>();
 
-/**
- * An item a route names that neither the list nor the loaded history has, such as a link to one done past what the
- * list carries (only the newest done items, #5549): the hub's copy joins `history`, where the route finds it. Asked
- * once per item; an open one comes with the list, and one the hub doesn't have stays gone. `routing` holds it meanwhile.
- */
-export function loadRoutedItem(id: string, manager: string | undefined): void {
-  const key = `${manager ?? ""}\u0000${id}`;
-  if (routesAsked.has(key)) return;
-  routesAsked.add(key);
+/** Keep a named item outside the list's cursor, including folded rows and older Done items. */
+export function loadRoutedItem(id: string, manager: string | undefined): Promise<void> {
+  const key = inboxLookupKey(id, manager);
+  const asked = routesAsked.get(key);
+  if (asked) return asked;
   set({ routing: [...state.routing, key] });
-  void api<InboxItem>(itemPath(id), { headers: itemHeaders(manager) })
+  const read = api<InboxItem>(itemPath(id), { headers: stampedHeaders(manager), skipManagerSelection: true })
     .then((r) => {
-      const it = r?.id === id && isDone(r) ? (manager && !r.manager ? { ...r, manager } : r) : undefined;
+      const it = r?.id === id ? (manager && !r.manager ? { ...r, manager } : r) : undefined;
       if (it && !state.history.some((x) => sameItem(x, it)) && !listed(it)) set({ history: [...state.history, it] });
     })
     .catch(() => undefined)
     .finally(() => set({ routing: state.routing.filter((x) => x !== key) }));
+  routesAsked.set(key, read);
+  return read;
 }
 
 /** Move back on an item only the history has (done before the list's days): the hub takes it back into its list. */
@@ -1606,6 +1632,7 @@ export function resetInboxForTests() {
   groupNext.clear();
   routesAsked.clear();
   started = false;
+  fullInbox = false;
   inFlight = null;
   again = false;
   lastList = null;
