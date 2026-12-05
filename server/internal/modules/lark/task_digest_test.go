@@ -318,11 +318,31 @@ func assertTaskDigestCardTitle(t *testing.T, cardJSON string, wantCount int) {
 	}
 }
 
+// assertCardHeaderContent checks a card's header title text (the F1 first card keeps the task label
+// as its header instead of the "汇总 · 1" digest title).
+func assertCardHeaderContent(t *testing.T, cardJSON, want string) {
+	t.Helper()
+	var parsed struct {
+		Header struct {
+			Title struct {
+				Content string `json:"content"`
+			} `json:"title"`
+		} `json:"header"`
+	}
+	if err := json.Unmarshal([]byte(cardJSON), &parsed); err != nil {
+		t.Fatalf("unmarshal card JSON: %v\n%s", err, cardJSON)
+	}
+	if parsed.Header.Title.Content != want {
+		t.Fatalf("card header title = %q, want %q\n%s", parsed.Header.Title.Content, want, cardJSON)
+	}
+}
+
 func TestTaskDigestMirrorCoalescesRoutineTurns(t *testing.T) {
 	now := time.Unix(90_000, 0)
 	s, f := digestTestService(t, &now)
 	layer := s.layer
-	to := taskMirrorRef("mac", "task1", "定时任务「周会备稿」")
+	label := "定时任务「周会备稿」"
+	to := taskMirrorRef("mac", "task1", label)
 
 	layer.TaskDigestMirror(context.Background(), to, taskTurn("日历检查", "今天没有新会议", "turn-1"))
 	posts := f.appParams(AppFeishu, FeishuPost)
@@ -330,10 +350,15 @@ func TestTaskDigestMirrorCoalescesRoutineTurns(t *testing.T) {
 		t.Fatalf("first task turn posted %d cards, want 1", len(posts))
 	}
 	firstCard, _ := posts[0]["card"].(string)
-	assertTaskDigestCardTitle(t, firstCard, 1)
-	for _, want := range []string{"日历检查", "今天没有新会议", "定时任务「周会备稿」", "https://hub.example/persona/task1"} {
+	// F1: the first arrival is the full Mirror-style single card — task label header, whole answer,
+	// open button — not a clipped "汇总 · 1" summary.
+	assertCardHeaderContent(t, firstCard, label)
+	if strings.Contains(firstCard, i18n.T("", "assistant-feishu_cards.task_digest_title")) {
+		t.Fatalf("first card must not be the digest summary:\n%s", firstCard)
+	}
+	for _, want := range []string{"今天没有新会议", label, "https://hub.example/persona/task1"} {
 		if !strings.Contains(firstCard, want) {
-			t.Fatalf("first task digest card missing %q:\n%s", want, firstCard)
+			t.Fatalf("first task card missing %q:\n%s", want, firstCard)
 		}
 	}
 	if got := len(f.appParams(AppFeishu, FeishuUpdateCard)); got != 0 {
@@ -491,5 +516,183 @@ func TestTaskDigestMirrorSkipsWhenPushesOff(t *testing.T) {
 	s.layer.TaskDigestMirror(context.Background(), taskMirrorRef("mac", "s1", "task"), taskTurn("q", "a", "t"))
 	if posts != 0 {
 		t.Fatalf("TaskDigestMirror with pushes off posted %d cards, want 0", posts)
+	}
+}
+
+// F1 regression: the window's first arrival (the common case for per-hour/daily session tasks,
+// which always land in total==1) must render the full Mirror-style card with the whole Markdown
+// answer, not a clipped "汇总 · 1" row. The summary card only appears from the second arrival.
+func TestTaskDigestMirrorFirstCardRendersFullAnswer(t *testing.T) {
+	now := time.Unix(94_100, 0)
+	s, f := digestTestService(t, &now)
+	layer := s.layer
+	label := "每日日历备稿"
+	// A distinctive paragraph longer than the old 240-rune summary clip, plus Markdown structure.
+	longMarker := strings.Repeat("详", 260)
+	answer := "## 详细结论\n\n" + longMarker + "\n\n- 要点甲\n- 要点乙"
+	to := taskMirrorRef("mac", "daily-task", label)
+
+	layer.TaskDigestMirror(context.Background(), to, taskTurn("每日检查", answer, "turn-full-1"))
+	posts := f.appParams(AppFeishu, FeishuPost)
+	if len(posts) != 1 {
+		t.Fatalf("first turn posted %d cards, want 1", len(posts))
+	}
+	firstCard, _ := posts[0]["card"].(string)
+	assertCardHeaderContent(t, firstCard, label)
+	if strings.Contains(firstCard, i18n.T("", "assistant-feishu_cards.task_digest_title")) {
+		t.Fatalf("first card must use the task-label header, not the digest title:\n%s", firstCard)
+	}
+	if !strings.Contains(firstCard, longMarker) {
+		t.Fatalf("first card clipped the long answer (missing 260-rune marker):\n%s", firstCard)
+	}
+	for _, want := range []string{"详细结论", "要点甲", "https://hub.example/persona/daily-task"} {
+		if !strings.Contains(firstCard, want) {
+			t.Fatalf("first full card missing %q:\n%s", want, firstCard)
+		}
+	}
+
+	// The second arrival switches the tracked card in place to the count-2 summary.
+	now = now.Add(time.Minute)
+	layer.TaskDigestMirror(context.Background(), to, taskTurn("第二次检查", "第二条结果", "turn-full-2"))
+	updates := f.appParams(AppFeishu, FeishuUpdateCard)
+	if len(updates) != 1 {
+		t.Fatalf("second turn updates = %d, want 1", len(updates))
+	}
+	summaryCard, _ := updates[0]["card"].(string)
+	assertTaskDigestCardTitle(t, summaryCard, 2)
+}
+
+// F2 regression: when a notifications companion is registered and freshly polling (workbench on),
+// TaskDigestMirror must delegate to Layer.Mirror so postMirror diverts the task card to the companion
+// (noticesTaken) instead of posting it into the owner DM through the digest poster.
+func TestTaskDigestMirrorCompanionTakesNotices(t *testing.T) {
+	now := time.Unix(94_200, 0)
+	f := newFakeHub()
+	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
+		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_a", PairedAt: time.Unix(100, 0),
+			PublicURL: "https://hub.example",
+			Features:  FeishuFeatures{Main: true, Cards: true, Pushes: true, Workbench: true}}, nil
+	})
+	posts := 0
+	f.answerApp(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {
+		posts++
+		return map[string]any{"message_id": "om_comp"}, nil
+	})
+	s := newTestService(t, f)
+	s.chans.now = func() time.Time { return now }
+	layer := s.layer
+	ctx := context.Background()
+
+	layer.chat().book(ctx, func(b chatBook) {
+		b.SetCompanions([]CompanionBot{{Kind: CompanionNotify, Name: "Notices", AppID: "cli_noticebot1"}})
+	})
+	layer.turns.comp.mu.Lock()
+	layer.turns.comp.polled = time.Now() // fresh poll (< companionFresh)
+	layer.turns.comp.mu.Unlock()
+
+	to := taskMirrorRef("mac", "companion-task", "伴侣分流任务")
+	layer.TaskDigestMirror(ctx, to, taskTurn("伴侣检查", "伴侣答案正文 MARKER", "turn-comp-1"))
+
+	if posts != 0 {
+		t.Fatalf("companion user: digest path posted %d main-DM cards, want 0", posts)
+	}
+	if got := len(f.appParams(AppFeishu, FeishuPost)); got != 0 {
+		t.Fatalf("companion user: FeishuPost app calls = %d, want 0 (%v)", got, f.appParams(AppFeishu, FeishuPost))
+	}
+	if got := layer.tasks.windowCount(); got != 0 {
+		t.Fatalf("companion delegation created %d digest windows, want 0", got)
+	}
+	layer.turns.comp.mu.Lock()
+	notices := append([]notice(nil), layer.turns.comp.list...)
+	layer.turns.comp.mu.Unlock()
+	if len(notices) != 1 {
+		t.Fatalf("companion notices = %d, want 1", len(notices))
+	}
+	if notices[0].Kind != assistantwire.NoticeTask() {
+		t.Fatalf("notice kind = %q, want %q", notices[0].Kind, assistantwire.NoticeTask())
+	}
+	if !strings.Contains(string(notices[0].Card), "伴侣答案正文 MARKER") {
+		t.Fatalf("companion notice card missing the task answer:\n%s", notices[0].Card)
+	}
+}
+
+// F3① Layer-level: replaying the same turn (same Turn id) within a window counts once and does not
+// edit the card; a genuinely new turn joins and edits the first card into the summary.
+func TestTaskDigestMirrorDedupsSameTurnReplay(t *testing.T) {
+	now := time.Unix(94_300, 0)
+	s, f := digestTestService(t, &now)
+	layer := s.layer
+	to := taskMirrorRef("mac", "dedup-task", "去重任务")
+	turn := taskTurn("同一轮", "稳定答案", "turn-stable-1")
+
+	layer.TaskDigestMirror(context.Background(), to, turn)
+	layer.TaskDigestMirror(context.Background(), to, turn) // redrive/replay of the same occurrence
+	if got := len(f.appParams(AppFeishu, FeishuPost)); got != 1 {
+		t.Fatalf("same-turn replay posted %d cards, want 1", got)
+	}
+	if got := len(f.appParams(AppFeishu, FeishuUpdateCard)); got != 0 {
+		t.Fatalf("same-turn replay updated %d cards, want 0", got)
+	}
+
+	now = now.Add(time.Minute)
+	layer.TaskDigestMirror(context.Background(), to, taskTurn("下一轮", "第二个答案", "turn-stable-2"))
+	if got := len(f.appParams(AppFeishu, FeishuPost)); got != 1 {
+		t.Fatalf("new turn posted %d cards total, want still 1", got)
+	}
+	updates := f.appParams(AppFeishu, FeishuUpdateCard)
+	if len(updates) != 1 || updates[0]["message_id"] != "om_done_1" {
+		t.Fatalf("new turn updates = %v, want one edit to om_done_1", updates)
+	}
+	if total := layer.tasks.windowTotal(taskDigestKey(to.SessionRef)); total != 2 {
+		t.Fatalf("window total = %d, want 2 (replay not counted)", total)
+	}
+}
+
+// F3① unit: the generic coalescer's optional dedupKey suppresses a repeated occurrence id.
+func TestKeyedCoalescerDedupsStableOccurrence(t *testing.T) {
+	c, d, _ := newTestCoalescer(t)
+	c.dedupKey = func(s string) string { return s }
+	ctx := context.Background()
+	k := "mac\x00s1"
+
+	c.Add(ctx, k, "turn-1")
+	c.Add(ctx, k, "turn-1") // replay
+	c.Add(ctx, k, "turn-2")
+
+	if total := c.windowTotal(k); total != 2 {
+		t.Fatalf("total = %d, want 2", total)
+	}
+	if posts := d.postsSnapshot(); len(posts) != 1 || posts[0] != "p1" {
+		t.Fatalf("posts = %v, want only the first card p1", posts)
+	}
+	if ups := d.updatesSnapshot(); len(ups) != 1 || ups[0] != "p1" {
+		t.Fatalf("updates = %v, want one edit to p1 for turn-2", ups)
+	}
+}
+
+// F3② unit: once the window map reaches digestMaxWindows keys, creating a new key reaps expired,
+// idle (non-dirty) windows so historical sessions do not accumulate forever.
+func TestKeyedCoalescerReapsExpiredIdleWindows(t *testing.T) {
+	c, d, _ := newTestCoalescer(t)
+	ctx := context.Background()
+
+	for i := 0; i < digestMaxWindows; i++ {
+		c.Add(ctx, "k"+strconv.Itoa(i), "e"+strconv.Itoa(i))
+	}
+	if got := c.windowCount(); got != digestMaxWindows {
+		t.Fatalf("windows before advance = %d, want %d", got, digestMaxWindows)
+	}
+	// All 64 windows are older than the window duration and idle (the first post succeeded and
+	// cleared dirty); the fake clock advances without firing the armed timers.
+	d.advance(digestWindow + time.Second)
+
+	c.windowFor("k-new") // triggers the bound reap before inserting
+	c.mu.Lock()
+	got := len(c.windows)
+	_, oldKept := c.windows["k0"]
+	_, newPresent := c.windows["k-new"]
+	c.mu.Unlock()
+	if got != 1 || oldKept || !newPresent {
+		t.Fatalf("after reap count=%d oldKept=%v newPresent=%v, want only k-new", got, oldKept, newPresent)
 	}
 }
