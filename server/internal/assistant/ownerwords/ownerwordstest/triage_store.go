@@ -287,6 +287,26 @@ func (s *Store) AcquireManagerBackgroundLease(_ context.Context, name, holder st
 	return &db.ManagerBackgroundLease{Name: name, Holder: holder, Token: holder, ExpiresAt: time.Now().Add(ttl)}, nil
 }
 
+// RenewManagerBackgroundLease counts a renewal (Renewals) and answers what OnRenew says (nil: renewed).
+func (s *Store) RenewManagerBackgroundLease(_ context.Context, l *db.ManagerBackgroundLease, ttl time.Duration) error {
+	s.mu.Lock()
+	s.renewals++
+	on := s.OnRenew
+	s.mu.Unlock()
+	if on != nil {
+		return on()
+	}
+	l.ExpiresAt = time.Now().Add(ttl)
+	return nil
+}
+
+// Renewals is how many times a lease was renewed.
+func (s *Store) Renewals() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.renewals
+}
+
 // ReleaseManagerBackgroundLease lets the lease go.
 func (s *Store) ReleaseManagerBackgroundLease(_ context.Context, l *db.ManagerBackgroundLease) error {
 	s.mu.Lock()

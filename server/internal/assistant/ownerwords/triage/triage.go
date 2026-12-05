@@ -38,6 +38,9 @@ const (
 	// leaseName and leaseTTL are the round's background lease (manager_background_leases).
 	leaseName = "owner-words-triage"
 	leaseTTL  = 10 * time.Minute
+	// renewEvery is how often a round renews its lease while it runs, well inside leaseTTL: a round of three slow
+	// batches can outlive one lease.
+	renewEvery = leaseTTL / 3
 	// storeTimeout bounds each database step of a round, callTimeout each model call.
 	storeTimeout = 30 * time.Second
 	callTimeout  = 3 * time.Minute
@@ -70,6 +73,7 @@ type Store interface {
 	PruneTaskWords(ctx context.Context) error
 	GetTodo(ctx context.Context, id string) (*db.TodoRow, error)
 	AcquireManagerBackgroundLease(ctx context.Context, name, holder string, ttl time.Duration) (*db.ManagerBackgroundLease, error)
+	RenewManagerBackgroundLease(ctx context.Context, l *db.ManagerBackgroundLease, ttl time.Duration) error
 	ReleaseManagerBackgroundLease(ctx context.Context, l *db.ManagerBackgroundLease) error
 }
 
@@ -78,20 +82,25 @@ var _ Store = (*db.DB)(nil)
 // errNoStore: this manager has no database, so no queue to sort.
 var errNoStore = errors.New("no database on this hub")
 
+// errLeaseLost ends a round whose lease another holder took over: the lines it had not written stay pending for that
+// holder, so no two rounds sort the same lines.
+var errLeaseLost = errors.New("the triage lease was lost mid-round")
+
 // Triage is the triage of one manager's queue. It runs while its loop runs (Run), and holds no state besides: the
 // lines, tasks and links are in the database.
 type Triage struct {
 	host    Host
 	holder  string // this triage's name for the background lease
 	running atomic.Bool
-	round   sync.Mutex // one round at a time in this process; the lease keeps others out
+	round   sync.Mutex    // one round at a time in this process; the lease keeps others out
+	renew   time.Duration // how often a round renews its lease (renewEvery; shorter in tests)
 }
 
 // New is the triage of host's queue.
 func New(host Host) *Triage {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
-	return &Triage{host: host, holder: "owner-words-triage-" + hex.EncodeToString(b)}
+	return &Triage{host: host, holder: "owner-words-triage-" + hex.EncodeToString(b), renew: renewEvery}
 }
 
 // Run sorts the pending lines until ctx ends: at once when 20 are pending, else every 5 minutes while any is. While it
@@ -153,8 +162,7 @@ func (t *Triage) store() Store {
 
 // sort is one round: up to roundBatches batches of the newest pending lines of the backlog, each one model call. It
 // holds the background lease; another holder's round, or the Task Kernel experiment off, does nothing.
-func (t *Triage) sort(ctx context.Context) (modapi.OwnerUtteranceTriageReport, error) {
-	var report modapi.OwnerUtteranceTriageReport
+func (t *Triage) sort(ctx context.Context) (report modapi.OwnerUtteranceTriageReport, err error) {
 	st := t.store()
 	if st == nil {
 		return report, errNoStore
@@ -175,6 +183,15 @@ func (t *Triage) sort(ctx context.Context) (modapi.OwnerUtteranceTriageReport, e
 		defer cancel()
 		if err := st.ReleaseManagerBackgroundLease(rctx, lease); err != nil {
 			t.host.Logf("assistant: owner words triage: release: %v", err)
+		}
+	}()
+	ctx, stop := context.WithCancelCause(ctx)
+	kept := make(chan struct{})
+	go t.keep(ctx, st, lease, stop, kept)
+	defer func() { stop(nil); <-kept }() // no renewal after the release above
+	defer func() {
+		if errors.Is(context.Cause(ctx), errLeaseLost) {
+			err = errLeaseLost
 		}
 	}()
 	if _, err := withTimeout(ctx, func(ctx context.Context) (struct{}, error) { return struct{}{}, st.PruneTaskWords(ctx) }); err != nil {
@@ -202,6 +219,33 @@ func (t *Triage) sort(ctx context.Context) (modapi.OwnerUtteranceTriageReport, e
 	}
 	report.Left = t.left(ctx, st, since)
 	return report, nil
+}
+
+// keep renews a round's lease every t.renew until ctx ends, and ends the round (stop with errLeaseLost) once another
+// holder has it; a failed renewal that is not a loss is logged and tried again at the next tick. It closes kept when
+// it returns.
+func (t *Triage) keep(ctx context.Context, st Store, lease *db.ManagerBackgroundLease, stop context.CancelCauseFunc, kept chan<- struct{}) {
+	defer close(kept)
+	tk := time.NewTicker(t.renew)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+		}
+		_, err := withTimeout(ctx, func(ctx context.Context) (struct{}, error) {
+			return struct{}{}, st.RenewManagerBackgroundLease(ctx, lease, leaseTTL)
+		})
+		switch {
+		case errors.Is(err, db.ErrConversationLeaseLost):
+			t.host.Logf("assistant: owner words triage: %v", errLeaseLost)
+			stop(errLeaseLost)
+			return
+		case err != nil && ctx.Err() == nil:
+			t.host.Logf("assistant: owner words triage: renew the lease: %v", err)
+		}
+	}
 }
 
 // left is how many lines of the backlog are still pending.

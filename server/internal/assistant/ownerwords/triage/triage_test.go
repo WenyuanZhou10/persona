@@ -430,3 +430,53 @@ func TestTheModelReadsTheBatchAsData(t *testing.T) {
 		t.Errorf("corrections = %+v", in.Corrections)
 	}
 }
+
+// A round renews its lease while it runs, so a round of slow batches never outlives it and lets another holder in.
+func TestARoundRenewsItsLeaseWhileItRuns(t *testing.T) {
+	renewed := make(chan struct{}, 1)
+	w := newWorld(t, func(in prompts.OwnerWordsTriageInput) string {
+		select { // the model is slow: the lease is renewed before it answers
+		case <-renewed:
+		case <-time.After(10 * time.Second):
+			t.Error("the lease was not renewed during the round")
+		}
+		return rows(`{"id":"` + in.Lines[0].ID + `","outcome":"not_task","reason":"Thanks only."}`)
+	})
+	w.st.OnRenew = func() error {
+		select {
+		case renewed <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+	triage.RenewEvery(w.t, time.Millisecond)
+	w.run(t)
+	id := w.put(time.Minute, "chat-1", "Thanks!", chat)
+	if _, err := w.t.Now(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if r := w.row(id); r.Triage != "not_task" || w.st.Renewals() == 0 {
+		t.Fatalf("line %q after %d renewals, want not_task after at least one", r.Triage, w.st.Renewals())
+	}
+}
+
+// A round whose lease another holder took over stops at once: the lines it had not written stay pending for that
+// holder, and no task is created twice.
+func TestARoundEndsWhenItsLeaseIsLost(t *testing.T) {
+	answered := make(chan struct{})
+	w := newWorld(t, func(in prompts.OwnerWordsTriageInput) string {
+		<-answered // the model has not answered when the lease is lost
+		return rows(`{"id":"` + in.Lines[0].ID + `","outcome":"new","title":"Never opened","reason":"New work."}`)
+	})
+	t.Cleanup(func() { close(answered) })
+	w.st.OnRenew = func() error { return db.ErrConversationLeaseLost }
+	triage.RenewEvery(w.t, time.Millisecond)
+	w.run(t)
+	id := w.put(time.Minute, "chat-1", "Please write the release notes.", chat)
+	if _, err := w.t.Now(t.Context()); !errors.Is(err, triage.ErrLeaseLost) {
+		t.Fatalf("Now = %v, want the lease lost", err)
+	}
+	if r := w.row(id); r.TriageState != db.UtteranceStatePending || len(w.host.Created()) != 0 {
+		t.Fatalf("line %s, %d tasks created, want it pending and none", r.TriageState, len(w.host.Created()))
+	}
+}

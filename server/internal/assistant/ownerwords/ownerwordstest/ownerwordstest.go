@@ -35,8 +35,11 @@ type Store struct {
 	Turns     map[string][2][]db.SearchItemRow
 	Busy      bool
 	FailSorts int // the next FailSorts triage writes fail
-	tw        *taskWords
-	counts    int
+	// OnRenew answers a renewal of the background lease (nil: renewed); a test makes it say the lease was lost.
+	OnRenew  func() error
+	tw       *taskWords
+	counts   int
+	renewals int
 }
 
 var (
