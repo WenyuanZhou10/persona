@@ -37,11 +37,17 @@ func IsCode(code string) bool {
 	return false
 }
 
-// Code returns the first deterministic code among the session-resolved and text-classified codes, or "" when
-// neither is deterministic. The root resolves both with its existing turn-error classifiers.
+// Code returns the deterministic code for a failed run, or "" when the failure is transient or unknown. The
+// session-resolved code is the node's structured TurnErrorCode after the root's precedence rules (for example a
+// 503 preserved as upstream_unavailable even when its words also match model_route, #13372): when it is non-empty
+// it is authoritative, so a transient session code must not be overridden by a text classification of the same
+// error. The text code is consulted only when the session resolved no code at all.
 func Code(sessionCode, textCode string) string {
-	if IsCode(sessionCode) {
-		return sessionCode
+	if sessionCode != "" {
+		if IsCode(sessionCode) {
+			return sessionCode
+		}
+		return ""
 	}
 	if IsCode(textCode) {
 		return textCode

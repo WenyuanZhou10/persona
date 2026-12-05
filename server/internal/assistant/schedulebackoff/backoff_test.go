@@ -65,6 +65,21 @@ func TestCodePrecedence(t *testing.T) {
 	if got := schedulebackoff.Code(proto.TurnErrorRateLimited, proto.TurnErrorRateLimited); got != "" {
 		t.Fatalf("transient codes must not arm: %q", got)
 	}
+	// Regression (ma-review P2): a node-resolved transient upstream_unavailable on a 503 whose text also
+	// classifies as model_route (#13372) must stay transient so runRecovery and the fixed replay still run.
+	if got := schedulebackoff.Code(proto.TurnErrorUpstreamUnavailable, proto.TurnErrorModelRoute); got != "" {
+		t.Fatalf("transient session code must not be overridden by text model_route: %q", got)
+	}
+	if got := schedulebackoff.Code(proto.TurnErrorUpstreamUnavailable, ""); got != "" {
+		t.Fatalf("upstream_unavailable alone must not arm backoff: %q", got)
+	}
+	if got := schedulebackoff.Code(proto.TurnErrorRuntimeStepDesync, proto.TurnErrorModelRoute); got != "" {
+		t.Fatalf("non-deterministic session code must be authoritative: %q", got)
+	}
+	// A deterministic session code wins even if the text classifier says something else.
+	if got := schedulebackoff.Code(proto.TurnErrorNotLoggedIn, proto.TurnErrorUpstreamUnavailable); got != proto.TurnErrorNotLoggedIn {
+		t.Fatalf("deterministic session code should win: %q", got)
+	}
 }
 
 func TestAdvanceAndReset(t *testing.T) {
