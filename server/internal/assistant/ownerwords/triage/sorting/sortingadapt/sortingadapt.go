@@ -52,7 +52,7 @@ type Record struct {
 // projects and the lanes (by the ids the batch gave them). The zero Batch offers nothing, and Sort refuses it.
 type Batch struct {
 	lines    []sorting.LineID
-	tasks    []sorting.TaskID
+	tasks    []sorting.TaskRef
 	projects []sorting.Project
 	lanes    []sorting.Lane
 	err      error
@@ -67,7 +67,7 @@ func (b *Batch) Line(id string) {
 
 // Task adds an open task the batch offered, by its id.
 func (b *Batch) Task(id string) {
-	task, f := outcome.Unpack(sorting.ParseTaskID(id))
+	task, f := outcome.Unpack(sorting.ParseTaskRef(id))
 	b.keep(f)
 	b.tasks = append(b.tasks, task)
 }
@@ -126,7 +126,7 @@ func answerOf(line sorting.LineID, r Record) sorting.Answer {
 			}
 			return sorting.AnswerJoin(line, o, reason)
 		}
-		task, tf := outcome.Unpack(sorting.ParseTaskID(strings.TrimSpace(r.Task)))
+		task, tf := outcome.Unpack(sorting.ParseTaskRef(strings.TrimSpace(r.Task)))
 		if tf != nil {
 			return sorting.AnswerInvalid(line)
 		}
@@ -153,7 +153,7 @@ func answerOf(line sorting.LineID, r Record) sorting.Answer {
 // results collects what Sorted tells it.
 type results struct{ list []Record }
 
-func (r *results) VisitAttach(line sorting.LineID, task sorting.TaskID, reason sorting.Reason) {
+func (r *results) VisitAttach(line sorting.LineID, task sorting.TaskRef, reason sorting.Reason) {
 	r.list = append(r.list, Record{Line: line.Wire(), Verdict: modapi.OwnerUtteranceVerdictTask, Task: task.Wire(),
 		Reason: reason.Wire()})
 }

@@ -17,7 +17,7 @@ type Answer interface {
 
 type answerAttach struct {
 	at     LineID
-	task   TaskID
+	task   TaskRef
 	reason Reason
 }
 
@@ -46,10 +46,10 @@ type answerUnsure struct {
 type answerInvalid struct{ at LineID }
 
 // AnswerAttach: the model says line belongs to task, for reason. A zero part is a defect.
-func AnswerAttach(line LineID, task TaskID, reason Reason) Answer {
-	var noTask TaskID
+func AnswerAttach(line LineID, task TaskRef, reason Reason) Answer {
+	var noTask TaskRef
 	if task == noTask {
-		defect.Raise("sorting.AnswerAttach", "the zero TaskID")
+		defect.Raise("sorting.AnswerAttach", "the zero TaskRef")
 	}
 	return answerAttach{at: lineOf("sorting.AnswerAttach", line), task: task, reason: reasonOf("sorting.AnswerAttach", reason)}
 }
@@ -187,7 +187,7 @@ func (doubtKind) doubt()  {}
 // SortingVisitor is told what one line became: attached to an open task, a new task, joined to the new task another
 // line opens (which Sorted tells first), not a task, or not sure and why.
 type SortingVisitor interface {
-	VisitAttach(line LineID, task TaskID, reason Reason)
+	VisitAttach(line LineID, task TaskRef, reason Reason)
 	VisitOpen(line LineID, opening Opening, reason Reason)
 	VisitJoin(line, opener LineID, reason Reason)
 	VisitNotTask(line LineID, reason Reason)

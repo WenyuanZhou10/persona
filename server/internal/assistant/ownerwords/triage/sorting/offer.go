@@ -13,7 +13,7 @@ import (
 // raises a defect on it.
 type Offer struct {
 	lines    []LineID
-	tasks    []TaskID
+	tasks    []TaskRef
 	projects []Project
 	lanes    []Lane
 }
@@ -21,9 +21,9 @@ type Offer struct {
 // NewOffer is the batch of lines with the tasks, projects and lanes it offered. No line, a line twice, and a zero
 // line, task, project or lane among them are invalid (no project and no lane need no offer: an answer may always
 // name none).
-func NewOffer(lines []LineID, tasks []TaskID, projects []Project, lanes []Lane) (out outcome.Of[Offer, Fail]) {
+func NewOffer(lines []LineID, tasks []TaskRef, projects []Project, lanes []Lane) (out outcome.Of[Offer, Fail]) {
 	var noLine LineID
-	var noTask TaskID
+	var noTask TaskRef
 	var noProject Project
 	var noLane Lane
 	var parts []fail.Invalid

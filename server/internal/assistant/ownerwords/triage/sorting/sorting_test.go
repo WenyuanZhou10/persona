@@ -13,10 +13,10 @@ func someLineID(t *testing.T) sorting.LineID {
 	return domaintest.Ok(t, sorting.ParseLineID("line 1"))
 }
 
-// someTaskID is a valid task id.
-func someTaskID(t *testing.T) sorting.TaskID {
+// someTaskRef is a valid task id.
+func someTaskRef(t *testing.T) sorting.TaskRef {
 	t.Helper()
-	return domaintest.Ok(t, sorting.ParseTaskID("task 1"))
+	return domaintest.Ok(t, sorting.ParseTaskRef("task 1"))
 }
 
 // someTitle is a valid title.
@@ -45,15 +45,15 @@ func TestParseLineIDRefusesInvalidInput(t *testing.T) {
 	}
 }
 
-func TestParseTaskIDNeverMakesTheZeroTaskID(t *testing.T) {
-	var zero sorting.TaskID
-	if someTaskID(t) == zero {
-		t.Error("ParseTaskID made the zero TaskID")
+func TestParseTaskRefNeverMakesTheZeroTaskRef(t *testing.T) {
+	var zero sorting.TaskRef
+	if someTaskRef(t) == zero {
+		t.Error("ParseTaskRef made the zero TaskRef")
 	}
 }
 
-func TestParseTaskIDRefusesInvalidInput(t *testing.T) {
-	got := domaintest.Fails(t, sorting.ParseTaskID(" "))
+func TestParseTaskRefRefusesInvalidInput(t *testing.T) {
+	got := domaintest.Fails(t, sorting.ParseTaskRef(" "))
 	if want := "invalid sorting.task.empty task"; got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}

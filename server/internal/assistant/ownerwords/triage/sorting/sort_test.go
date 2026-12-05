@@ -14,9 +14,9 @@ func line(t *testing.T, id string) sorting.LineID {
 	return domaintest.Ok(t, sorting.ParseLineID(id))
 }
 
-func task(t *testing.T, id string) sorting.TaskID {
+func task(t *testing.T, id string) sorting.TaskRef {
 	t.Helper()
-	return domaintest.Ok(t, sorting.ParseTaskID(id))
+	return domaintest.Ok(t, sorting.ParseTaskRef(id))
 }
 
 func reason(t *testing.T, why string) sorting.Reason {
@@ -35,7 +35,7 @@ func offer(t *testing.T) sorting.Offer {
 	t.Helper()
 	return domaintest.Ok(t, sorting.NewOffer(
 		[]sorting.LineID{line(t, "m1"), line(t, "m2"), line(t, "m3")},
-		[]sorting.TaskID{task(t, "t1"), task(t, "t2")},
+		[]sorting.TaskRef{task(t, "t1"), task(t, "t2")},
 		[]sorting.Project{sorting.ParseProject("p1")},
 		[]sorting.Lane{sorting.ParseLane("s1")}))
 }
@@ -47,14 +47,14 @@ type told struct{ lines []entry }
 type entry struct {
 	kind    string
 	line    sorting.LineID
-	task    sorting.TaskID
+	task    sorting.TaskRef
 	opener  sorting.LineID
 	opening sorting.Opening
 	reason  sorting.Reason
 	doubt   string
 }
 
-func (w *told) VisitAttach(l sorting.LineID, x sorting.TaskID, r sorting.Reason) {
+func (w *told) VisitAttach(l sorting.LineID, x sorting.TaskRef, r sorting.Reason) {
 	w.lines = append(w.lines, entry{kind: "attach", line: l, task: x, reason: r})
 }
 
@@ -151,19 +151,19 @@ func TestSortDecidesEachLineFromItsOneRow(t *testing.T) {
 }
 
 func TestNewOfferRefusesWhatIsNoBatch(t *testing.T) {
-	var noTask sorting.TaskID
+	var noTask sorting.TaskRef
 	var noLine sorting.LineID
 	for _, tc := range []struct {
 		name  string
 		lines []sorting.LineID
-		tasks []sorting.TaskID
+		tasks []sorting.TaskRef
 		lanes []sorting.Lane
 		want  string
 	}{
 		{"no line", nil, nil, nil, "invalid sorting.offer.no_line lines"},
 		{"a line twice", []sorting.LineID{line(t, "m1"), line(t, "m2"), line(t, "m1")}, nil, nil, "invalid sorting.offer.line_twice lines"},
 		{"the zero line", []sorting.LineID{line(t, "m1"), noLine}, nil, nil, "invalid sorting.offer.zero_line lines"},
-		{"the zero task", []sorting.LineID{line(t, "m1")}, []sorting.TaskID{noTask}, nil, "invalid sorting.offer.zero_task tasks"},
+		{"the zero task", []sorting.LineID{line(t, "m1")}, []sorting.TaskRef{noTask}, nil, "invalid sorting.offer.zero_task tasks"},
 		{"no lane named as one", []sorting.LineID{line(t, "m1")}, nil, []sorting.Lane{sorting.ParseLane("")}, "invalid sorting.offer.zero_lane lanes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -181,7 +181,7 @@ func TestTheValuesHoldTheirLimits(t *testing.T) {
 		{"a title with a line break", domaintest.Fails(t, sorting.ParseTitle("one\ntwo")), "invalid sorting.title.line_break title"},
 		{"a title too long", domaintest.Fails(t, sorting.ParseTitle(strings.Repeat("字", 121))), "invalid sorting.title.too_long title"},
 		{"a reason too long", domaintest.Fails(t, sorting.ParseReason(strings.Repeat("x", 1001))), "invalid sorting.reason.too_long reason"},
-		{"a task id too long", domaintest.Fails(t, sorting.ParseTaskID(strings.Repeat("x", 201))), "invalid sorting.task.too_long task"},
+		{"a task id too long", domaintest.Fails(t, sorting.ParseTaskRef(strings.Repeat("x", 201))), "invalid sorting.task.too_long task"},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.name, tc.got, tc.want)
@@ -189,12 +189,12 @@ func TestTheValuesHoldTheirLimits(t *testing.T) {
 	}
 	domaintest.Ok(t, sorting.ParseTitle(strings.Repeat("字", 120)))
 	domaintest.Ok(t, sorting.ParseReason(strings.Repeat("x", 1000)))
-	domaintest.Ok(t, sorting.ParseTaskID(strings.Repeat("x", 200)))
+	domaintest.Ok(t, sorting.ParseTaskRef(strings.Repeat("x", 200)))
 }
 
 func TestTheZeroValuesAreDefects(t *testing.T) {
 	var noOffer sorting.Offer
-	var noTask sorting.TaskID
+	var noTask sorting.TaskRef
 	var noOpening sorting.Opening
 	var noSorted sorting.Sorted
 	var noLine sorting.LineID

@@ -36,16 +36,16 @@ func lineIDRule(parts []fail.Invalid, raw string) []fail.Invalid {
 // Wire is the line id as the wire carries it. Adapters only.
 func (l LineID) Wire() string { return l.line }
 
-// TaskID is one of the owner's tasks, by the Task Kernel's id. The zero TaskID is no task; ParseTaskID never makes one,
+// TaskRef is one of the owner's tasks, by the Task Kernel's id. The zero TaskRef is no task; ParseTaskRef never makes one,
 // and every function handed it raises a defect.
-type TaskID struct{ task string }
+type TaskRef struct{ taskRef string }
 
-// ParseTaskID is the task raw names; blank text, or more than taskIDMax bytes, is invalid.
-func ParseTaskID(raw string) (out outcome.Of[TaskID, Fail]) {
+// ParseTaskRef is the task raw names; blank text, or more than taskIDMax bytes, is invalid.
+func ParseTaskRef(raw string) (out outcome.Of[TaskRef, Fail]) {
 	if parts := taskIDRule(nil, raw); len(parts) > 0 {
 		return out.Err(invalidParts(parts))
 	}
-	return out.Ok(TaskID{task: raw})
+	return out.Ok(TaskRef{taskRef: raw})
 }
 
 // taskIDRule adds what is wrong with raw as a task id to parts.
@@ -55,7 +55,7 @@ func taskIDRule(parts []fail.Invalid, raw string) []fail.Invalid {
 }
 
 // Wire is the task id as the wire carries it. Adapters only.
-func (x TaskID) Wire() string { return x.task }
+func (x TaskRef) Wire() string { return x.taskRef }
 
 // Title is a new task's title, in the owner's language. The zero Title is no title; ParseTitle never makes one, and
 // every function handed it raises a defect.
