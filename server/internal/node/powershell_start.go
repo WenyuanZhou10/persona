@@ -28,7 +28,8 @@ func windowsPowerShellProgram(shell string) bool {
 	return shell == "powershell" || shell == "pwsh"
 }
 
-// windowsShellProgram includes cmd and Windows PowerShell for the classic pane's dispatch decision.
+// windowsShellProgram includes cmd and Windows PowerShell for the classic pane's dispatch decision, and on Windows for
+// whether a pane's shell is at rest (paneShellProgram).
 func windowsShellProgram(shell string) bool {
 	name := windowsShellName(shell)
 	return name == "cmd" || name == "powershell" || shells[name]
@@ -88,7 +89,8 @@ func windowsPaneShellError(shells ...string) error {
 // innermost PowerShell or pwsh, under any of its Windows names, becomes the sentinel a new PowerShell pane gets, so
 // the start takes the same Git Bash handoff (#9854). Every other stack, Git Bash started from PowerShell included,
 // stays the raw programs and keeps main's bytes. The list itself is not changed: the shell-prompt checks before a
-// start still read it with the shared shellProgram, and takesAssign is not taught these names.
+// start still read it with the shared shellProgram (Run Agent Here in a herdr pane with windowsPromptShell, which
+// knows powershell.exe: panefront.go), and takesAssign is not taught these names.
 func windowsAdoptedPaneShells(names []string) []string {
 	if len(names) > 0 && windowsPowerShellProgram(names[len(names)-1]) {
 		return []string{windowsPowerShellPane}
