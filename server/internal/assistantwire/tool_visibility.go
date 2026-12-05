@@ -2,6 +2,7 @@ package assistantwire
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"time"
 
@@ -134,8 +135,27 @@ type MCPToolsReply struct {
 	Tools          []proto.Tool            `json:"tools,omitzero"`
 	Revision       string                  `json:"revision,omitempty"`
 	Unchanged      bool                    `json:"unchanged,omitempty"`
+	OpIDDedup      bool                    `json:"op_id_dedup,omitempty"`
 	Error          MCPDiscoveryFailure     `json:"error,omitempty"`
 	ToolVisibility *ToolVisibilityDecision `json:"tool_visibility,omitempty"`
+}
+
+// MCPCallRequest is the node-to-manager wire payload for method "mcp.call".
+type MCPCallRequest struct {
+	Name                   string                 `json:"name"`
+	Args                   json.RawMessage        `json:"args"`
+	SessionID              string                 `json:"session_id"`
+	CallerCwd              string                 `json:"caller_cwd,omitempty"`
+	Origin                 string                 `json:"origin,omitempty"`
+	Assistant              bool                   `json:"assistant,omitempty"`
+	Guest                  bool                   `json:"guest,omitempty"`
+	WaitUpdates            bool                   `json:"wait_updates,omitempty"`
+	CallID                 json.RawMessage        `json:"call_id,omitempty"`
+	OpID                   string                 `json:"op_id,omitempty"`
+	SourcePermission       proto.SourcePermission `json:"source_permission,omitzero"`
+	VisibilitySessionID    wireids.SessionID      `json:"visibility_session_id,omitempty"`
+	VisibilityUnattributed bool                   `json:"visibility_unattributed,omitempty"`
+	VerifiedEventCaller    bool                   `json:"verified_event_caller,omitempty"`
 }
 
 // MCPLocalToolsReply is the node.sock reply. The MCP process synthesizes Work Guide search from the listed tools.
