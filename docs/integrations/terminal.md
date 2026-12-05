@@ -772,6 +772,46 @@ A new agent can start in a Git worktree of its own, so agents on the same reposi
   that project (`repo.rm`, which keeps files; `orcaProjectRootAt` in `node/hostorca_agentworktree.go`).
 - All three are full-device routes like section 23's, and extension tokens never reach them. The body is read field by field, plus the two switches (`flags`, booleans only).
 
+### Cached folders in a new worktree (#23207)
+
+A new worktree also lacks the repository's ignored dependency and build caches (`node_modules`, `.venv`, `target`), so
+its first install or build starts from nothing and every finished task leaves one more full copy on the disk.
+`.worktreeinclude` (next section) copies small files byte for byte and is no way to carry them. A `.worktreeclone` file
+at the top of the main checkout names what to bring along as copy-on-write clones instead, an idea taken from
+Worktrunk's `copy-ignored` step:
+
+```text
+# one path per line, relative to the top of the main checkout
+.venv
+web/node_modules
+packages/*/node_modules
+target
+```
+
+- **Where**: every worktree that gets the `.worktreeinclude` files below, at the same moment and just before them, so a
+  file both name comes with the clone (`node/worktree_clone.go`, called from `copyLocalFiles`).
+- **How**: macOS clones each entry with `clonefile(2)`: on APFS a whole tree in milliseconds, with no extra blocks until
+  either side writes. Linux runs `cp -a --reflink=auto` only after a clone ioctl from one of the entry's files into
+  the new checkout has worked (Btrfs, XFS with reflink, bcachefs, OpenZFS with block cloning). Another volume, a file
+  system without clones (HFS+, ext4) or another system leaves the entry out: never a full copy.
+- **What**: a line is a literal path whose components may hold `*`, `?` and `[…]`; `**`, `..`, `.git`, a backslash,
+  a negation and an absolute path that leaves the checkout are refused. An entry is cloned only when it is a real
+  folder or regular file in the main checkout, no component of its path is a symbolic link on either side, Git tracks
+  nothing at or under it, Git ignores it in both checkouts, and the new checkout has nothing there yet. At most 64
+  entries, within two minutes; links inside a cloned tree stay links, as in the source.
+- **Lock files**: what a running tool keeps while it works is removed from the clone, never from the source: Cargo's
+  `.cargo-lock`, `.lock`, `LOCK`, `index.lock`, `*.lck`, `*.pid`, and sockets, named pipes and devices.
+- **Caveats**: a clone is a snapshot of the main checkout's cache, made while a build there may be running. Tools that
+  write absolute paths into their cache (a Python virtual environment's scripts and `pyvenv.cfg`) still point at the
+  main checkout's copy; recreate such an environment in the worktree when that matters.
+- **Failures**: what was cloned, kept or left out, and whether the file system cannot clone, goes to the node's log
+  (`worktree <path>: cloned …`). The worktree and the Agent's start go on without the missing entries.
+- **Tests**: `node/worktree_clone_test.go`: parsing and refused lines, cloning at listed depths and through globs,
+  links kept as links, lock files removed, tracked, unignored and differently ignored entries left out, links on
+  either side refused, existing entries kept, the entry limit, an unsupported file system leaving nothing behind, the
+  order against `.worktreeinclude`, and the real clone of the system the test runs on (clonefile on macOS; a reflink
+  where Linux has one, skipped otherwise).
+
 ### Local files in a new worktree (#20492)
 
 A checkout holds only tracked files, so a new worktree lacks what the repository keeps out of Git: `.env`, signing
@@ -811,6 +851,36 @@ config/secrets.json
   refused, another repository refused, `includePathspecs`; and the node's ways in: `worktree.add`, `worktree.create`
   through herdr, `worktree.snapshot` and a local task workspace. `node/worktree_live_test.go` (`herdrlive`) checks the
   `.env` in a worktree a real herdr makes.
+
+### Ports for a worktree's dev servers (#23209)
+
+Agents working in parallel worktrees of one repository would all start their dev servers on the framework defaults
+(3000, 5173, 8000…), so the second one fails or talks to the first one's server. Borrowing Worktrunk's `hash_port`, every
+linked worktree gets a block of 10 ports of its own in 20000–29999 (below the Linux and macOS ephemeral ranges), and the
+shell of each start tab the node opens in it is given:
+
+| Variable | Value |
+| --- | --- |
+| `PERSONA_PORT` | the block's first port, for example `24130` |
+| `PERSONA_PORT_RANGE` | the whole block, for example `24130-24139` |
+| `PORT` | the same as `PERSONA_PORT`: the variable most dev servers already read |
+
+- **Which block**: FNV-1a of the worktree's branch (a task's `task/<todo id>`; the folder when detached) picks one of
+  1,000 blocks, so restarts, resumes and every Agent in the worktree get the same ports. The repository's worktrees are
+  taken together: in the order of their keys, each takes its own block or the next free one, so two worktrees of one
+  repository never share a block. The answer depends only on which worktrees exist. Its limit: a new worktree whose
+  key sorts earlier and lands on an existing worktree's block takes it for later starts; Agents already running keep
+  the environment they started with.
+- **Where**: start tabs on engines that take an environment for a new shell (herdr, the Herdr App, Orca), in a linked
+  worktree. The main checkout, a folder outside a repository and a bare repository get nothing and keep the defaults;
+  so do Tern's tabs (no environment) and terminals the user opens. The variables are not startup switches: the typed
+  start line keeps them (`node/startenv.go`).
+- **Metadata**: `worktree.status` reports the block as `port` and `port_range` (`docs/protocol/protocol.md`).
+- **Not a reservation**: nothing holds the ports; a program outside Persona can still take one. The range only keeps
+  Persona's worktrees apart from each other and from the defaults.
+- **Tests**: `node/worktree_ports_test.go`: the hash's range and determinism, collision probing, order independence,
+  the main checkout and folders outside a repository, two real `git worktree add` worktrees, and the start tab's
+  environment.
 
 ## 24. Full herdr UI: a PTY client, switchable beside Single pane (#2357)
 

@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -60,6 +61,9 @@ var toolNames = []string{"resource_status", "ask_user", "ask_user_withdraw", "no
 // Tools are the assistant's tools (assistant.tools).
 func (s *Service) Tools(ctx context.Context) []proto.Tool {
 	tools := toolsNamed(toolNames)
+	if s.SettingsV2Enabled(ctx) {
+		settings.DescribeFilteredTool(tools, s.toolLanguage(ctx))
+	}
 	// The knowledge-history module's four kb_history_* tools are declared in its module.json mcp_tools and listed
 	// through its provider seam (knowledgeuihost.Tools, knowledge_ui.go): static per build and switch, so discovery
 	// before the layer is built lists them exactly as the switch says.
@@ -1045,7 +1049,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			} else {
 				model, a.Model = layModel, layModel
 				tierChoice = &pick
-				a.Host = cmp.Or(a.Host, t.startHost())
+				a.Host = cmp.Or(a.Host, t.StartHost())
 				if a.Speed == "" && (model == "" || proto.SameLauncherModel(model, t.Model)) {
 					a.Speed = t.Speed
 				}
@@ -1142,7 +1146,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			where += " · " + swapped
 		case tier != "":
 			selected := pickOf(run)
-			runs = ModelTier{Launcher: selected.launcher, Model: selected.model, Effort: selected.effort, Speed: selected.speed, PermissionMode: selected.permission, Host: &a.Host}.runs()
+			runs = ModelTier{Launcher: selected.launcher, Model: selected.model, Effort: selected.effort, Speed: selected.speed, PermissionMode: selected.permission, Host: &a.Host}.Runs()
 			where += i18n.T(s.lang(ctx), "assistant-tools.with_tier", i18n.Args{"tier": tier, "runs": runs})
 		case a.Model != "":
 			where += i18n.T(s.lang(ctx), "assistant-tools.with_model", i18n.Args{"model": a.Model})

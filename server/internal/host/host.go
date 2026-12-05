@@ -12,6 +12,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/dialogwire"
 )
 
 // Host kinds. Herdr panes are stored and sent without a prefix (see PaneRef).
@@ -388,7 +390,9 @@ type Agent struct {
 	// Name is the agent's name in the host (NameAgent).
 	Name string
 	// AgentStatus is the host's state for the agent (proto.Status*), "" when it has none.
-	AgentStatus    string
+	AgentStatus string
+	// OSC7501 is the host's copy of the program's immutable status report, nil when absent.
+	OSC7501        *dialogwire.OSC7501Status
 	Cwd            string
 	ForegroundCwd  string
 	ForegroundPID  int

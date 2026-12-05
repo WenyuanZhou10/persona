@@ -86,7 +86,8 @@ describe("a waiting card cut off below the dock's box", () => {
     say("p_1", true);
     const line = card("p_1").querySelector<HTMLButtonElement>("[data-card-answers]")!;
     expect(line.closest("[data-card-actions]")).not.toBeNull();
-    expect(line.textContent).toBe(`${t("chat-interactions.permission_title", { tool: "Bash" })} · swift test`);
+    const title = t("approval-action.sentence", { actions: t("approval-action.action_unknown") });
+    expect(line.textContent).toBe(`${title} · swift test`);
     // a pointer reads the whole of it, however much the line truncates
     expect(line.title).toBe(line.textContent);
     expect(line.getAttribute("aria-label")).toBe(`${t("chat-interactions.show_card")}: ${line.textContent}`);
@@ -107,6 +108,17 @@ describe("a waiting card cut off below the dock's box", () => {
     act(() => card("p_1").querySelector<HTMLButtonElement>("[data-card-answers]")!.click());
     expect(scrolled).toHaveBeenCalledWith({ block: "nearest" });
     expect(document.activeElement).toBe(whole);
+  });
+
+  it("only previews the current question when scrolling hides its title", () => {
+    const second = "Where should the reports go?";
+    draw([{ ...question, questions: [...question.questions!, { question: second }] }], true);
+    const next = card(question.id).querySelector<HTMLButtonElement>(`[role="group"] button[aria-label="${t("chat-interactions.next_question")}"]`)!;
+    act(() => next.click());
+    say(question.id, true);
+    expect(card(question.id).querySelector("[data-card-answers]")).toBeNull();
+    say(question.id, true, false);
+    expect(card(question.id).querySelector("[data-card-answers]")?.textContent).toBe(second);
   });
 
   it("keeps the permission action group in the trailing flex item across clipping and confirmation", () => {

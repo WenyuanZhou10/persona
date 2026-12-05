@@ -14,7 +14,7 @@ import type { TaskBrief } from "./brief";
 import type { RuleSuggestion } from "./rule-suggestion";
 import type { PlanStartView, PlanTaskCoveredBy } from "./plan-start-wire";
 import { deleteTodo, type TaskResultReport, type Todo, type TodoAsk } from "./todos";
-import { getInbox, itemPath } from "./inbox";
+import { getInbox, itemPath, loadRoutedItem } from "./inbox";
 import { closePanel, getPanel } from "./panel";
 import { BUILTIN_MANAGER, conversationManager, defaultManager, itemHeaders, MANAGER_HEADER, managerHeaderFor, noteConversation, routedConversationManager, sameManager, stampedHeaders } from "./manager-choice";
 import { canonicalMcpToolName, stripToolResultTimestampHeaders, type ChatLine } from "./turns";
@@ -694,10 +694,26 @@ onHubEvent("assistant_feed", (m) => {
     received([it]);
   }
 });
+const reconnectFeeds = new Map<string, number>();
+let reconnectReaders = 0;
+
+async function refreshReconnectFeeds() {
+  reconnectReaders++;
+  try {
+    for (const [conversation, scope] of reconnectFeeds) {
+      reconnectFeeds.delete(conversation);
+      if (scope === conversationDeletionScope()) await loadFeed(conversation);
+    }
+  } finally {
+    reconnectReaders--;
+  }
+}
+
 // A connection that did not resume missed events: the conversations open here read their feed (and cards) again.
 onHubEvent("hello", (m) => {
   if (isResumed(m)) return;
-  for (const c of Object.keys(st.feeds)) void loadFeed(c);
+  for (const conversation of Object.keys(st.feeds)) reconnectFeeds.set(conversation, conversationDeletionScope());
+  while (reconnectReaders < 4 && reconnectFeeds.size) void refreshReconnectFeeds();
 });
 onHubEvent("task_plan", (m) => {
   const p = m.plan as TaskPlan | undefined;
@@ -943,10 +959,12 @@ export async function sendMessage(card: FeedItem, text: string, selectedSender?:
   if (blank) throw new Error(t("lib-feed.draft_blank", { blank }));
   set({ busy: { ...st.busy, [card.id]: true } });
   try {
-    // the item is in the inbox of the card's conversation's manager (the one its page noted), else of the one manager
-    // whose list has that id (docs/assistant/managers.md "Clients"); none: the default's
-    const listed = getInbox().items.filter((it) => it.id === itemId);
-    const manager = conversationManager(card.conversation) ?? (listed.length === 1 ? listed[0].manager : undefined);
+    const { items, history } = getInbox();
+    const listed = items.filter((it) => it.id === itemId);
+    const headers = draftHeaders(card, listed.length === 1 ? listed[0].manager : undefined);
+    const manager = headers[MANAGER_HEADER];
+    if (!listed.some((it) => sameManager(it.manager, manager))
+      && !history.some((it) => it.id === itemId && sameManager(it.manager, manager))) await loadRoutedItem(itemId, manager);
     await api(`${itemPath(itemId)}/reply`, {
       method: "POST",
       json: {
@@ -955,7 +973,7 @@ export async function sendMessage(card: FeedItem, text: string, selectedSender?:
         ...(selectedSender ? { selected_sender: selectedSender } : {}),
         ...(clientId ? { client_id: clientId } : {}),
       },
-      headers: draftHeaders(card, manager),
+      headers,
     });
     // The hub's assistant_feed event brings the card as it recorded it; this draws it sent without waiting.
     const now = latest();

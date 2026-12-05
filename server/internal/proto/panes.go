@@ -358,12 +358,24 @@ type WorktreeStatus struct {
 	Checkouts  string `json:"checkouts,omitempty"`
 	Dirty      int    `json:"dirty"`
 	Unmerged   int    `json:"unmerged"`
+	// Port and PortRange: the block of ports the node gives this linked worktree's start tabs for dev servers
+	// (PERSONA_PORT, PERSONA_PORT_RANGE, PORT; #23209). Absent for the main checkout and on runtime engines.
+	Port      int    `json:"port,omitempty"`
+	PortRange string `json:"port_range,omitempty"`
 }
 
 // WorktreeRemoved is what worktree.remove did.
 type WorktreeRemoved struct {
 	Removed       bool `json:"removed"`
 	BranchDeleted bool `json:"branch_deleted"`
+}
+
+// WorktreeReclaimed is worktree.reclaim's answer (#23208): a closed task's own worktree was removed (its branch kept)
+// because nothing in it would be lost. Every other outcome is a coded refusal.
+type WorktreeReclaimed struct {
+	Removed bool   `json:"removed"`
+	Path    string `json:"path"`
+	Branch  string `json:"branch"`
 }
 
 // WorktreeCreateResult is what worktree.create opened: the new workspace, and the checkout it is in.

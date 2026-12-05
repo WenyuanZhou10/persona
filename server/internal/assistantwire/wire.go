@@ -65,6 +65,9 @@ type Hello struct {
 	// ApprovalMirrors: the hub validates deterministic display copies, normalizes their actions to the authoritative
 	// interaction and withdraws them with it. An older hub omits this; the manager then sends only authoritative cards.
 	ApprovalMirrors bool `json:"approval_mirrors,omitempty"`
+	// WebBundleReviewSelection means the Hub binds an optional reviewer choice
+	// to the owner request and supports jobs executed entirely by the manager.
+	WebBundleReviewSelection bool `json:"web_bundle_review_selection,omitempty"`
 	// QuietPush: the hub's push tiering switch (the low-distraction switch, docs/server/server.md) is on. The manager
 	// then holds back what is its own to send, by the same levels the hub filters pushes by: a supervised card is not
 	// handed to the owner on a timeout, a P1 escalation and conclusion / progress cards post nothing. An older hub never
@@ -123,6 +126,9 @@ type Placement struct {
 	TaskExecutionLegacyFallback *bool `json:"task_execution_legacy_fallback,omitempty"`
 	// NodeUpdateHandoffGraceSeconds bounds natural-idle update waits before new headless turns are refused (default 60).
 	NodeUpdateHandoffGraceSeconds *int `json:"node_update_handoff_grace_seconds,omitempty"`
+	// ClosedWorktreeTTLHours is manager.json's assistant.closed_worktree_ttl_hours (#23208): a closed task's own
+	// worktree is reclaimed this many hours after the task closed, when nothing in it would be lost. Nil or zero is off.
+	ClosedWorktreeTTLHours *int `json:"closed_worktree_ttl_hours,omitempty"`
 	// AssistantRewindOff disables Assistant conversation rewind and in-place editing when set to true via
 	// manager.json ("assistant_rewind_enabled": false). Default is enabled (false); never disables read-only viewing
 	// of already saved historical branches (#18238).

@@ -655,10 +655,17 @@ func New(version string) (*Node, error) {
 	return n, nil
 }
 
-// ServeStdio runs the node protocol on stdin/stdout until the hub disconnects.
+// ServeStdio runs the node protocol on stdin/stdout until the hub disconnects or ctx ends (SIGTERM, stdio_stop.go).
 func (n *Node) ServeStdio(ctx context.Context) error {
 	n.autoCompanions = true
-	return n.Serve(ctx, os.Stdin, os.Stdout)
+	return n.serveStdio(ctx, os.Stdin, os.Stdout)
+}
+
+// serveStdio is ServeStdio on in / out. in may be a read nothing interrupts: the connection still ends with ctx.
+func (n *Node) serveStdio(ctx context.Context, in io.Reader, out io.Writer) error {
+	r, release := readUntilDone(ctx, in)
+	defer release()
+	return n.Serve(ctx, r, out)
 }
 
 // Serve runs the node protocol for one hub connection on r / w until it ends. One Node serves one connection:
@@ -1620,6 +1627,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return ok(n.setUltracode(ctx, p.SessionID, p.Ultracode, p.DismissLost))
 	}
 	if method == "session.fork" && p.Side { // a side chat (fork_side.go): before a runtime is asked to fork
+		if _, _, held := n.agyOpenCall(method, p.SessionID); held { // its native fork would load it in the companion's agy
+			return nil, refusal(codeAgyInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_in_terminal"), nil)
+		}
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
 		return n.side(ctx, p.SessionID, p.Text, p.Lang, opts.ClientMsgID)
@@ -1638,6 +1648,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if hasSelectedSkills {
 			return nil, skillSelectionError(assistantskills.ErrReference)
 		}
+		if pane, a, held := n.agyOpenCall(method, targetSID); held { // a leased route never drives what a terminal agy has open
+			return n.agyHeldCall(ctx, method, targetSID, pane, a, params, paneMessage{Text: p.Text, Images: p.Images, Source: p.MessageSource})
+		}
 		cleanParams := cleanRuntimeRouteParams(params, targetSID)
 		if err := n.switchNowElsewhere(method, targetSID, cleanParams); err != nil {
 			return nil, err
@@ -1648,19 +1661,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	} else if hasRoute && (route.Kind == proto.SessionRouteAppServer || route.Kind == proto.SessionRouteTerminal) {
 		// Manager-leased app_server or terminal route bypasses runtime interception (#12604).
 	} else if pane, a, held := n.agyOpenCall(method, p.SessionID); held {
-		// The companion's agy-<conversation> while an agy in a terminal has it open (agypresence.go, #13603): a message
-		// or an interrupt goes to the pane running it; nothing else may drive it from the companion.
-		if pane != "" && (method == "session.send" || method == "session.interrupt") {
-			if res, err, handled := n.workAgentCalls(ctx, method, pane, a, params, paneMessage{Text: p.Text, Images: p.Images, Source: p.MessageSource}); handled {
-				return res, err
-			}
-		}
-		if pane == "" { // an agy in a terminal no engine runs, started with a token the node can read (agyoutside.go)
-			if res, err, handled := n.agyOutsideCall(ctx, method, p.SessionID, params, paneMessage{Text: p.Text, Images: p.Images, Source: p.MessageSource}); handled {
-				return res, err
-			}
-		}
-		return nil, refusal(codeAgyInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_in_terminal"), nil)
+		return n.agyHeldCall(ctx, method, p.SessionID, pane, a, params, paneMessage{Text: p.Text, Images: p.Images, Source: p.MessageSource})
 	} else if h, err := n.runtimeFor(ctx, method, p.SessionID); err != nil {
 		return nil, err
 	} else if h != nil {
@@ -3910,6 +3911,7 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		Runners:            n.runnerInventory(), // runner_handover.go: only with node_runner_v1
 		RunnersBefore:      before,
 		RunnersReattached:  reattached,
+		Handover:           n.handoverReport(), // runner_handover.go: only with session_host_v1
 		Signing:            n.signingInfo(ctx), // darwin code-signing state for the signing-setup offer (#21415); nil off macOS
 	}
 }

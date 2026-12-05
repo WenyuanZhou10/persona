@@ -140,7 +140,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `shortcuts` (version 1) | `shortcut.` | `id`, `title` (1–40 characters), `description?` (≤ 200 characters), `params?` (≤ 8 `{name, title, kind: text / number / toggle / choice, choices?, required?}`), `ui?` (a full page from the same extension) | Process speaks the protocol | Actions in Shortcuts and Siri (iPhone, Mac, Apple Watch), see "System-level placements" below |
 | `skills` (version 1) | — | `id`, `title?` (≤ 40 characters, for the contribution switch), `dir` (a directory in the package with `SKILL.md`), `source?` (`package` / `data`: with `data`, `dir` is in the extension's data directory and holds one skill per subdirectory), `programs?` (program name → one package path per `darwin-*` / `linux-*` / `windows-*`; at most 2, not with `source: data`), `agents?` (`true`: the Agents Persona starts on every computer get the skill too; not with `source: data`; only a package from the official market or one under `personad extension dev`) | Declarative is enough | The assistant's skills, delivered the same way as `assistant.skills`, and with `agents` the Agents' plugin on every computer, see "Declarative contributions", "Programs in a skill", "Skills for Agents on every computer" and "Assistant content from the data directory" below |
 | `prompts` (version 1) | — | `id`, `kind`: `instructions` (`file`: an `.md` in the package, or in the data directory with `source: "data"`) / `quick` (`title`, `text`) / `project_context` (`dir` in the data directory) / `inbox_context` (`file` in the data directory, `never_quote?`); `source?` (`package` / `data`, not for `quick`; the two context kinds are always `data`) | Declarative is enough | Instructions appended to the assistant's CLAUDE.md; quick prompts in the App's input box; a new Agent's project background; the Inbox's triage and draft prompts; see "Declarative contributions" and "Assistant content from the data directory" |
-| `themes` (version 1) | — | `id`, `name`, `light` / `dark`: `#RRGGBB` for the role colors `accent` (required), `positive`, `caution`, `danger`, `ai` | Declarative is enough | One more option in **Settings › Appearance › Theme Color**, see "Declarative contributions" |
+| `themes` (version 1) | — | `id`, `name`, `light` / `dark`: `#RRGGBB` for the role colors `accent` (required), `positive`, `caution`, `danger`, `ai`. Optional `tokens` for Settings v2 | Declarative is enough | Theme Color or [static theme Design Tokens](#static-theme-design-tokens) |
 | `looks` (version 1) | — | `id` (`^[a-z0-9][a-z0-9-]{0,31}$`), `name`, `names?`, `subtitle?`, `subtitles?`, `avatar` (`sizes`: PNG, `svg?`, `safe?`, `dark?`), `colors?`, `dot?`, `app_icon_fallback` (id of a built-in avatar) | Declarative is enough; the package has the images it names | One more **Avatar** in settings: Persona's name, picture, colors and status dot, plus the App icon where it can be changed; see "Avatars" below |
 | `triage_templates` (version 1) | — | `id`, `title` (≤ 40 characters), `text` (≤ 4000 characters) | Declarative is enough | Templates to pick from when filling in Inbox triage rules (`triage_rules`), see "Declarative contributions" |
 | `agent_filters` (version 1) | — | `id`, `title?` (≤ 40 characters), `when?` (name of a boolean field in the config), `agents?` (`claude` / `codex`), `originators?`, `added_dirs?`, `first_message_prefixes?` (at least one kind) | Declarative is enough | Which Agent sessions on your computers stay out of Agents, see "Agent filters" below |
@@ -161,6 +161,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `code_intelligence` (version 1) | `code_intel.` | `id` (`^[a-z0-9][a-z0-9_-]{0,63}$`), `name?` (1–80 characters), `capabilities` (at least one, each once: `definition`, `implementation`, `references`, `hover`, `symbols`; `workspace_symbols` and `call_hierarchy` are reserved and not asked yet), `languages?` (Language Server Protocol ids, each once, at most 64) | Process speaks the protocol | Code intelligence for the built-in file viewer: where a name is defined or implemented, where it is used, what it is, and a file's outline (`code_intel.status`, `code_intel.definition`, `code_intel.implementation`, `code_intel.references`, `code_intel.hover`, `code_intel.symbols`; `schema/extension/code_intelligence.schema.json`); see "Code intelligence for the file viewer" below |
 | `track_kinds` (version 1, #14574) | `track_kinds.` | `id`, `title`, `config` (`schema: 1`, the declarative `assistantwire.TrackKindConfig`: template, context, categories, rhythms, attention, supervision, usage, assembly, capture target, channels and sidebar) | Declarative only; the manager validates every field and option | The headless assistant track registry and execution policy. The optional `space-conversations` extension contributes the `space` kind. An extension-provided kind is read-only through the custom-kind API; disabling its provider hides its surface but preserves existing records and conversations. |
 | `web_shells` (version 1, #15396) | — | `id` (`a-z0-9_-`, not `builtin` / `default`), `name` (1–40 characters), `description?` (≤ 200 characters), `dir` (a directory in the package containing `index.html`) | Declarative is enough; every file stays inside `dir` (no symlinks or hidden files, ≤ 512 files, ≤ 8 MiB per file, ≤ 16 MiB total) | Opt-in custom Web/Desktop frontend shells served on the hub origin (**Settings › Advanced › Appearance**, `GET /api/v1/extensions/-/web-shells`), with a guaranteed `?shell=builtin` escape hatch and `/pake/*` fallback to the built-in OPAQUE assets; see "Web shells" below |
+| `web_surfaces` (version 1, #23336) | — | `id`, `name`, `description?`, `dir` | Declarative is enough. The bundle directory and its contents are link-free | [Read-only Web surfaces](#read-only-web-surfaces) for Settings v2 |
 
 Extension points the hub doesn't know: the extension still installs (it may be written for a newer hub), that item has no effect, and the preview and list show a warning. When adding extension points later (knowledge base sources, link recognition…), add a row to this table.
 
@@ -1170,11 +1171,12 @@ Each row has:
 - `durable`: the manifest's durable flag; omitted when the job is not durable.
 - `state`, the server-computed owner state:
   - `on` — the extension is enabled, the job's own contribution switch is on (the item is in the effective manifest), setup is complete (`Registry.Missing` empty), the extension has no compatibility `Problem` and this hub is not a mesh member. `next_run` is the row's next due time as RFC 3339 UTC.
-  - `off` — the whole extension is disabled or the job's `schedules/<id>` contribution is switched off. The row is paused and kept with its history; `next_run` is omitted and the newest last run stays visible.
-  - `held` — the job is enabled and its switch is on but it cannot run now: the extension needs setup (a required secret or setting absent or rejected after an upgrade, or a dependency not ready), reports a compatibility problem, or this hub is a mesh member whose loop claims nothing. `next_run` is omitted.
+  - `off` — the whole extension is disabled or the job's `schedules/<id>` contribution is switched off. The row is paused and kept with its history; `next_run` and `next_text` are omitted and the newest last run stays visible.
+  - `held` — the job is enabled and its switch is on but it cannot run now: the extension needs setup (a required secret or setting absent or rejected after an upgrade, or a dependency not ready), reports a compatibility problem, or this hub is a mesh member whose loop claims nothing. `next_run` and `next_text` are omitted.
+- `next_text`: the next-run instant as one owner-facing phrase written by the server in the request language and in the owner's time zone — the zone `Manager.userLocation` resolves (the configured owner zone, else the machine zone), exactly the zone the scheduler matches cron rules in and the same language source as `rule_text` — with a short unambiguous UTC-offset label (`GMT+8`, `GMT-5`, `GMT+5:30`; the offset is the one in effect at that instant, so a DST transition is handled). The English shape is `Next: Mon, Dec 7, 07:00 GMT+8`. The translated zh-Hans and ja renderings use the same `extension-schedules` catalog keys (`next_at`, `next_when`, `weekday_1`…`weekday_7`, `month_1`…`month_12`), shipped in `server/internal/i18n/locales/en/extension-schedules.json`, `server/internal/i18n/locales/zh-Hans/extension-schedules.json` and `server/internal/i18n/locales/ja/extension-schedules.json`; their exact bytes, including the Shanghai zh-Hans and Tokyo/Ja and Kolkata half-hour cases, are pinned by `TestScheduleNextTextFormatting` and the wired `TestScheduleViewsNextText` in `server/internal/extmgr/schedules_view_test.go`, so this English-only row quotes no non-English literals and needs no ignore marker. It is present exactly when `next_run` is present (an `on` row with a due pointer); clients show it verbatim and never derive the owner's zone or format the timestamp in the device zone. `next_run` is unchanged and stays for older clients and for an older hub's fallback.
 - `last_run`: the newest occurrence, omitted when the job has never run. An open occurrence with a live lease is synthesized as `{run, due, started, status: "running", attempt}` with localized `status_text` ("Running", "运行中", "実行中"). Otherwise it is the newest stored record with `status` `ok`, `failed`, `interrupted` or `skipped` and a localized `status_text`: "Done" / "Failed" / "Interrupted" / "Skipped" with the matching zh-Hans and ja words in the same catalog. A `failed` record carries only the kept safe `error_code` (the program's error message is never stored or sent); a `skipped` record carries `skip_reason` `missed` (a cron occurrence more than 30 minutes late that collapsed without running) or `unavailable` (the extension's program was not running when it was due). `start_delay_ms` is `started - due` and `duration_ms` is `finished - started`, reported apart (principle 7); both are nullable pointer fields so an explicit zero stays on the wire, and a crash record whose real finish is unknown keeps `started` and `start_delay_ms` but omits `finished` and `duration_ms`. The quoted `status_text` words are the shipped zh-Hans and ja catalog values the server returns in those languages, so the non-English literals must stay byte-identical to the locale files. <!-- i18n-ignore -->
 
-The per-job switch is the existing contribution switch in the list above this section, not a control inside the read-only rows: `PUT /api/v1/extensions/{id}/-/contributions/schedules/{id}` with `{"enabled": false}`. Switching a job off (or disabling the extension) is what makes its row `off` and pauses it; switching it back on re-arms from the current instant with no catch-up, as described in "When a job is on". The clients show each row's title on the first line and the rule words, "Next: <time>" and "Last: <status words>" on the second; when there is no last run the last part is omitted.
+The per-job switch is the existing contribution switch in the list above this section, not a control inside the read-only rows: `PUT /api/v1/extensions/{id}/-/contributions/schedules/{id}` with `{"enabled": false}`. Switching a job off (or disabling the extension) is what makes its row `off` and pauses it; switching it back on re-arms from the current instant with no catch-up, as described in "When a job is on". The clients show each row's title on the first line and the rule words, the server-worded `next_text` (the "Next" phrase in the owner's zone and language) and "Last: <status words>" on the second; the next part is omitted when the row has no next run and the last part when there is no last run. A client talking to an older manager that sends `next_run` without `next_text` may format that UTC instant itself, but must label the zone it uses.
 
 **Writing the program.** The SDK dispatches `schedule.run` by the job's contribution id. Register one runner per declared job in `ext.Program.Schedules` (Go) or `program.schedules` (TypeScript):
 
@@ -2138,7 +2140,7 @@ API (devices with full access):
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/v1/extensions/{id}/-/` | The details get an extra `contributions: [{point, id, title?, enabled, can_disable, via?}]` (by extension point, then in manifest order); the old `contributes` (extension point → ids) is still the full set. An extension declaring `contributes.schedules` also gets `schedules: [ExtensionScheduleView]` — one owner-facing row per job of the full manifest with translated title, typed rule and rule words, server-computed `state` (`on`/`off`/`held`), `next_run` and newest `last_run` with localized status words; the field is omitted when there are no jobs. The per-job switch is the `schedules/<id>` contribution toggle in the next row; see "Scheduled jobs (#13402)" › "What the owner sees" |
+| `GET /api/v1/extensions/{id}/-/` | The details get an extra `contributions: [{point, id, title?, enabled, can_disable, via?}]` (by extension point, then in manifest order); the old `contributes` (extension point → ids) is still the full set. An extension declaring `contributes.schedules` also gets `schedules: [ExtensionScheduleView]` — one owner-facing row per job of the full manifest with translated title, typed rule and rule words, server-computed `state` (`on`/`off`/`held`), `next_run` (RFC 3339 UTC) with the server-worded `next_text` in the owner's zone and request language (zone label included), and newest `last_run` with localized status words; `next_text` is omitted exactly when `next_run` is; the field is omitted when there are no jobs. The per-job switch is the `schedules/<id>` contribution toggle in the next row; see "Scheduled jobs (#13402)" › "What the owner sees" |
 | `PUT /api/v1/extensions/{id}/-/contributions/{point}/{cid}` `{enabled}` | Toggles one item and returns the details (including the refreshed `schedules` rows); 404 if the item doesn't exist, 409 `read_only` for manager.json ones. The old path `/api/v1/plugins/…` works too |
 
 CLI: `personad extension contributions <id>` (list), `personad extension contribution <id> <point>/<cid> on|off`.
@@ -3517,6 +3519,22 @@ standard-view button follows the manifest's `fallback_ui`.
 The installer verifies and seals the package's declared Web files. The Hub owner starts a restricted Agent
 review before granting access to the current page. Both an exact passing receipt and an active grant are required.
 The review uses bounded evidence and refuses to authorize a review whose evidence could not be read in full.
+
+The owner's status response from `GET /api/v1/extensions/{id}/-/web-bundles/{page}` can include
+`review_options`. Each option has a `label` and `provider` ID, with `model` and `effort` when set. The
+automatic reviewer carries `default: true`. Persona uses the owner's Assistant model when it can review in
+isolation, then prefers a configured direct API connection, then a supported Claude Code, Codex or Antigravity
+CLI on the trusted Assistant computer. Every reviewer receives the same sealed evidence and must return a
+verdict from a single turn without tool calls. Antigravity CLI can still declare its internal
+`manage_task` helper with the agent's tool list empty, as tracked in
+[google-antigravity/antigravity-cli#1015](https://github.com/google-antigravity/antigravity-cli/issues/1015).
+A turn that uses it is rejected.
+
+An empty `POST` to the same path with `/review` appended starts the automatic review for the current page.
+A JSON body can include a `reviewer` object with `provider` and optional `model` and `effort` overrides. Send
+the status's `page_revision` and `digest` together to fence the request to the displayed page. If the page
+has changed, the Hub returns a conflict and no review runs. An unavailable or invalid explicit selection
+requires a new choice. The review still needs a passing receipt before the owner can grant access.
 
 The trusted Web host gets the entry HTML and local resources from
 `GET /api/v1/extensions/{id}/web-bundles/{page}/payload?digest=…`. It passes the HTML, linked classic scripts, and
@@ -4932,6 +4950,29 @@ What extensions with only a manifest and a few files, no program, can do (model 
 - **Quick prompts**: clients list them in input quick prompts / slash menus (single-line truncated titles); selection puts `text` in the input, without sending it.
 - **Triage templates**: when editing a source's **Triage Rules** in Settings, available templates add **Fill from Template**; selection fills `text` (confirm before replacing).
 
+### Static theme Design Tokens
+
+An extension author can add `tokens` to a `themes` item to describe the appearance of ordinary content and message
+bubbles. The manifest still requires the light and dark role-color fields. Persona owns the colors and placement of
+official approval cards, identity chrome, and recovery controls.
+
+| Token | Accepted values |
+| --- | --- |
+| `colors` | `light` and `dark`, each with a `content` pair and an optional `bubble` pair. Each pair supplies an opaque `surface`, `text`, and optional `muted_text` in `#RRGGBB`. The hub requires at least 4.5:1 contrast for each text color against its paired surface. A host applies the text and surface together. |
+| `radii` | Both `panel` and `bubble`, whole numbers from 0 to 24 logical pixels |
+| `shadow` | `none`, `subtle`, `raised` |
+| `border_strength` | `subtle`, `standard`, `strong` |
+| `density` | `compact`, `comfortable`, `spacious` |
+| `typography` | `system`, `sans`, `serif` |
+| `bubble_style` | `filled`, `outlined`, `plain` |
+
+Supply at least one token. Unknown fields are rejected at every level. The contract accepts only the listed values,
+so selectors, CSS declarations, external fonts and URLs, and layout or visibility controls are invalid.
+
+With the owning assistant's `settings_v2` enabled, `GET /api/v1/extensions/-/theme-tokens` returns
+`{themes: [{extension, extension_name, id, name, tokens}]}` for enabled contributions. It returns an empty list
+when the preference is off or unavailable. The legacy Theme Color route lists entries without `tokens`.
+
 ### Apple management and declarative contributions (#1861)
 
 - Details prioritize individual `contributions` switches. `can_disable: false` is not actionable; `via: connector` says "Follows connector". Older hubs without these fields still show the original `contributes` summary, without guessing switches. `depends` shows current dependency state; `extension_pack` lists bundle members.
@@ -5969,7 +6010,26 @@ App-configured upstreams need no hub restart: changing settings/keys restarts th
 - **Opt-in same-origin activation**: installing a `web_shells` extension never activates it automatically, and cross-site GET `?shell=...` links cannot activate a custom shell. The user opts in explicitly per browser from **Settings › Advanced › Appearance** (same-origin `persona_web_shell` cookie, `SameSite=Lax`, clearing built-in Service Worker caches before reload). Native mobile clients ignore `web_shells`.
 - **Same-origin API & Service Worker isolation**: when selected, the hub serves the extension's bundle on the hub origin with `X-Persona-Web-Shell`, `Vary: Cookie`, private cache headers, and `<base>` rewriting for reverse-proxy subpaths; `/pake/*` falls back to built-in OPAQUE assets when unbundled. Custom Web Shells cannot register a Hub-origin Service Worker (`Service-Worker: script` returns `404`), and the built-in Service Worker drops its caches and unregisters itself on `X-Persona-Web-Shell` responses.
 - **Guaranteed fallback**: navigating to `?shell=builtin` on any Web UI path (for example `/?shell=builtin`) bypasses the Service Worker, clears the shell cookie server-side, sends `Clear-Site-Data: "cache"` (preserving `localStorage` login tokens), and redirects to a strictly same-origin path back to the built-in Web UI. Disabling or uninstalling the active shell extension automatically falls back to the built-in Web UI.
+- **Safe UI recovery.** Open `/?safe_ui=1` to reach the built-in interface when a shell, theme or extension slot prevents normal use. It uses the same shell and cache reset while keeping `safe_ui=1` on the URL. The page skips extension themes and slots, and keeps the saved theme choice for the next normal visit. Theme validation and painting code loads for a saved theme or when the theme picker opens.
 - **Permission consent**: `web_shells` IDs are part of `extension.Digest` and `MorePermissions`, and `ExplainWith` discloses that the extension renders an opt-in Web/Desktop UI on the hub origin. A reference 4-layer workspace template lives in `sdk/templates/web-shell/`.
+
+## Read-only Web surfaces
+
+An extension can provide a dashboard or report as a local HTML bundle for a host-owned Web surface. The
+`web_surfaces` item names a package-relative `dir` containing `index.html`. Names are 1–40 characters and
+descriptions are at most 200 characters. Use a dedicated directory for each surface, separate from any Web Shell,
+reviewed Web Bundle or Deno backend. The shell file limits also apply here. Discovery checks the unpacked package
+root, each directory component and every asset. It rejects symbolic links, hidden paths, and paths outside the package.
+
+With `settings_v2` enabled on the owning assistant, `GET /api/v1/extensions/-/web-surfaces` lists its enabled,
+locally available surface descriptors. Each descriptor includes the read contract `version` (currently 1).
+`GET /api/v1/extensions/{id}/-/web-surfaces/{surface}` returns `{entry, html, assets, resources?}` as JSON.
+The host passes these resources to the existing HTML worker and opaque frame. Scripts and styles resolve from the
+bundle, and the worker has no network access, hub credentials, or action bridge. Persona owns the frame's placement
+and recovery controls.
+
+With the preference off or unavailable, discovery returns an empty list and a direct payload request returns 404.
+Both reads use live manager state. A disconnected manager cannot replay a cached offer.
 
 ## Custom Web page review and authorization
 

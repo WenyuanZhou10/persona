@@ -3,8 +3,9 @@ import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
 import { refreshAgentsDisplay, retryAgentsDisplay, saveAgentsDisplay, useAgentsDisplay } from "../../lib/agents-display";
 import { href } from "../../lib/router";
-import { setTurnChangesShown, useTurnChangesShown } from "../../lib/turn-changes-shown";
+import { refreshTurnChangesSetting, retryTurnChangesSetting, setTurnChangesShown, useTurnChangesSetting } from "../../lib/turn-changes-shown";
 import { Spinner } from "../../ui/atoms";
+import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Row, RowFailed, SettingsHint, Switch } from "./SettingsParts";
 
 // Only while botmux sessions are shown, and only from a hub that has it.
@@ -12,23 +13,25 @@ const BotmuxOwnerField = lazy(() => import("./BotmuxOwnerField").then((m) => ({ 
 
 export function AgentsDisplayRow() {
   const { value, saving, error, change } = useAgentsDisplay();
-  const turnChanges = useTurnChangesShown();
-  useEffect(() => { void refreshAgentsDisplay(); }, []);
+  const turnChanges = useTurnChangesSetting();
+  useEffect(() => { void refreshAgentsDisplay(); void refreshTurnChangesSetting(); }, []);
   return <>
-    {/* kept in this browser, not the hub's like the rows under it (lib/turn-changes-shown.ts) */}
-    <Row label={t("settings.turn_changes_card")} hint={t("settings.turn_changes_card_hint")} wrapHint anchor="turn-changes-card">
-      <Switch on={turnChanges} onChange={setTurnChangesShown} label={t("settings.turn_changes_card")} />
+    {/* the hub's, every device's (lib/turn-changes-shown.ts); an older hub has none: off, and nothing to turn on */}
+    <Row label={t("settings.turn_changes_card")} hint={t(turnChanges.unsupported ? "settings.turn_changes_card_unsupported" : "settings.turn_changes_card_hint")} wrapHint anchor="turn-changes-card">
+      {turnChanges.shown === null && turnChanges.error === undefined ? <Spinner /> :
+        <Switch on={turnChanges.shown === true} disabled={turnChanges.saving || !turnChanges.canWrite} onChange={(on) => void setTurnChangesShown(on)} label={t("settings.turn_changes_card")} />}
     </Row>
+    {turnChanges.error !== undefined && <RowFailed text={errorText(turnChanges.error)} retry={t("app.retry")} onRetry={() => void retryTurnChangesSetting()} />}
     <Row label={t("settings.show_botmux")} hint={t("settings.show_botmux_hint")} wrapHint anchor="botmux-display">
       {value ? <Switch on={value.show_botmux} disabled={saving} onChange={(on) => void saveAgentsDisplay(on)} label={t("settings.show_botmux")} /> : !error && <Spinner />}
     </Row>
     <SettingsHint>{t("settings.show_botmux_inventory")} <a className="text-accent hover:underline" href={href({ name: "machines" })}>{t("settings.show_botmux_computers")}</a></SettingsHint>
-    {value?.show_botmux && value.botmux_owner_union_id !== undefined && <details>
-      <summary className="touch-hit cursor-pointer px-4 py-2 text-meta text-ink-2">{t("settings.botmux_owner_details")}</summary>
+    {value?.show_botmux && value.botmux_owner_union_id !== undefined && <DisclosureSection
+      headerClassName="touch-hit flex w-full min-w-0 items-center gap-2 px-4 py-2 text-meta text-ink-2" header={t("settings.botmux_owner_details")}>
       <Suspense fallback={null}>
         <BotmuxOwnerField saved={value.botmux_owner_union_id} disabled={saving} />
       </Suspense>
-    </details>}
+    </DisclosureSection>}
     {value?.use_herdr_tab_name !== undefined && <Row label={t("settings.use_herdr_tab_name")} hint={t("settings.use_herdr_tab_name_hint")} wrapHint anchor="herdr-tab-session-name">
       <Switch on={value.use_herdr_tab_name} disabled={saving} onChange={(on) => void saveAgentsDisplay({ use_herdr_tab_name: on })} label={t("settings.use_herdr_tab_name")} />
     </Row>}

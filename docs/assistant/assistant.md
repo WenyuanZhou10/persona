@@ -571,6 +571,17 @@ Assistant-owned cards that can prepare their operation also offer **Have a quest
 
 ## Setting cards
 
+The Settings v2 Labs preference is off by default. When enabled, chats that support tool discovery load
+`persona_settings` when needed. The tool's `list` action accepts optional `category` and `query` strings and
+returns up to 24 concise entries within 8 KiB. Category names come from each owner's catalog and default to the
+setting key's namespace. Search matches words against keys, categories, titles, and descriptions.
+
+The assistant's settings component reads the manager and extension catalogs locally and requests the hub's own
+entries through `settings.list_filtered`. Each owner filters its own metadata before returning summaries.
+A disconnected or older hub can leave its catalog unavailable while the other entries remain usable. With Labs off,
+the tool uses the original `settings.list` route and full descriptions. Setting changes continue to use the
+existing owner and its approval flow.
+
 A `persona_settings` change of one of the assistant's own settings (set, add, remove) is a card on the phone. Under the
 change itself (before → after) the card's text says which setting it is (title and key), why the assistant asks and the
 owner's own words that asked for it, and whether it can be undone (`assistant/settingcard/settingcard.go`). The tool takes
@@ -694,8 +705,16 @@ tool boundary: behind a long foreground command (a download without a timeout, a
 merges such a message into the turn with `turn/steer` ("Codex" below); a Claude in a terminal pane has Send Now (#1097).
 
 - **Switch**: `interject_background` in the assistant's settings (`GET/PUT /api/v1/assistant`, `persona_settings` key
-  `assistant.interject_background`), **off by default**. The manager adds `interject_background: true` to `assistant.send` and to the
-  `session.send` parameters it fills in (`SendParams`) while it is on. It decides for rounds the owner started.
+  `assistant.interject_background`), **off by default** (**Queue**). All clients (Web, Android, and iPhone/iPad/Mac) show this as a
+  two-option **Follow-up messages** selector (**Queue (default)** vs **Send immediately**; hidden against older hubs that omit
+  `interject_background`). The manager adds `interject_background: true` to `assistant.send` and to the `session.send` parameters
+  it fills in (`SendParams`) while it is on (and node `assistant_runtime.go` translates `interject_background: true` into
+  `steer: true` on runtimes such as Antigravity). It decides for rounds the owner started: while off, Antigravity queues
+  follow-ups and Claude waits for the current foreground step; while on, Antigravity steers unchanged-option follow-ups into
+  the active turn immediately (marking steered user items `queued: true` so the active turn does not split) and Claude 2.1.139+
+  moves foreground work to the background. Users can also force immediate delivery on individual queued items via **Send now**
+  (`session.queue.send_now`), which prefers non-destructive steering on Antigravity when eligible and falls back to cancelling
+  the active turn when options change or an approval ask is open.
 - **A round the owner did not start is always preempted** (#4926, `assistant/owner_preempt.go`). The default in one sentence:
   Persona answers you first when you write into a round you did not start. On a round of the background supervisor
   ([unified-entry.md](unified-entry.md) "Each round starts clean"), your message first waits for the round's turn to end, up to
@@ -1539,7 +1558,7 @@ A recurring check-in sent back to a direction's lead conversation includes up to
 - Two runs are at least 5 minutes apart (as `interval`), checked from the minute and hour fields. `@every`, a seconds field, `TZ=` / `CRON_TZ=` and an expression that matches no date in five years are refused with the field and what it takes (`assistant-schedule.cron_*`; English for the tools).
 - The words for an expression (`cron_text`, the preview's `text`) come from `github.com/lnquy/cron` in en / zh-Hans / ja; none when a day field is a step from `*` and the other is restricted, since the words would read Vixie's "both" as "either". `next_runs` always shows what it does.
 - `schedule_routine` takes `cron` instead of `time` / `weekdays`, `schedule_followup` instead of `at` / `every` (a run of a one-off that reschedules itself with `cron` turns it into a cron task). Their replies give the expression, its words, the time zone and the next 5 runs, so the model can check them against what was asked.
-- A routine can set `run_if` through `schedule_routine` (with the owner's approval) or through `PUT /api/v1/assistant/tasks/{id}`. Give a shell `command`, an optional `timeout_s` (default 30, from 1 to 60), and `on_error` (`run` by default or `skip`). The node runs it in the owner's shell before any briefing facts or conversation turn. Exit 0 proceeds, exit 1 skips and records the first line of output, and other failures (including timeout or an unreachable node) follow `on_error`. If the run proceeds after a check failure, its history entry includes `run_if_error`. A skip sends no push and does not advance briefing state. One-off follow-ups, **Run now**, and automatic retries of an already admitted run bypass the check. Omit `run_if` to keep it, or send null to remove it.
+- A routine can set `run_if` through `schedule_routine` (with the owner's approval) or from one of the user's own signed-in devices through `POST` / `PUT` / `PATCH /api/v1/assistant/tasks`. Adding a new `run_if` or substantively changing an existing one over REST with any other credential (the hub master token, an unredeemed pairing code, an extension, or a restricted device) is refused with `403 routine_check_needs_device`; omitting `run_if`, echoing an unchanged `run_if`, or sending `null` to remove it remains allowed. Give a shell `command`, an optional `timeout_s` (default 30, from 1 to 60), and `on_error` (`run` by default or `skip`). The node runs it in the owner's shell before any briefing facts or conversation turn. Exit 0 proceeds, exit 1 skips and records the first line of output, and other failures (including timeout or an unreachable node) follow `on_error`. If the run proceeds after a check failure, its history entry includes `run_if_error`. A skip sends no push and does not advance briefing state. One-off follow-ups, **Run now**, and automatic retries of an already admitted run bypass the check. Omit `run_if` to keep it, or send null to remove it.
 - Older apps: iOS reads an unknown `repeat` as `once`, and Android and the web send it back without `cron`; a `PUT` without `cron` keeps a cron task's rule and saves the rest (title, prompt, on / off, permission mode). The legacy `GET /api/v1/assistant/followups` lists cron tasks with the other non-daily ones. Clients show cron tasks when the hub has `task_cron`.
 
 `until` is optional on a repeating task. It is stored and compared in UTC and shown in the user's time zone. One-off tasks ignore it, and saving a one-off clears it. Omitting `until` on update keeps the stored time; `null` clears it. Once that time is reached the task is turned off and a skipped run is recorded instead of running.
@@ -2206,19 +2225,22 @@ operation then read as accepted and the bubble waited for the transcript and wen
 - **Device signed out** (#10708). The hub gives the manager the sending device's credential ID when it keeps a
   message. Signing out that device fails its kept messages. Their rows say why and offer Delete. Messages kept
   before the hub recorded the sending credential have no device to match.
-- **Messages that need no reply** (#11614, #12867, `server/internal/assistant/relay_later.go`). `conversation_send` with
-  `wake: false` is for acknowledgements and information the receiver does not have to act on. The message is kept
-  for the receiver (`relayState.Later`, kept across a restart, at most 20 per conversation and 7 days) and goes in,
+- **Messages that need no reply** (#11614, #12867, #22979, `server/internal/assistant/relay_later.go`,
+  `server/internal/assistant/keptwatch/store.go`). `conversation_send` with `wake: false` is for acknowledgements and
+  information the receiver does not have to act on. The message is kept for the receiver (stored per item in
+  `assistant_relay_later`, with per-delivery carry reservations in `assistant_relay_later_sends` — migrated lazily and
+  idempotently out of the legacy `assistant.relay` settings JSON blob on first load so single enqueue, reservation,
+  consumption, and expiry operations touch only the target rows; at most 20 per conversation and 7 days) and goes in,
   as a context block in front (`prompts/assistant/relay_later.md`), with the next message delivered to that
   conversation for anything else: a supervision message, another conversation's message, a scheduled follow-up,
   a notice, or an owner message sent from an app or web client (`assistant.send_params` and `session.assistant_sent`,
   or kept undelivered retries). It starts no turn of its own, costs no hop and no place in the relay rate, and is
   dropped (publishing the refreshed queue state immediately) only once the message carrying it went in. Before a manager
-  send with a `once_id`, its quiet-message context (including an empty one) is saved in `relayState.LaterSends` for
+  send with a `once_id`, its quiet-message context (including an empty one) is saved in `assistant_relay_later_sends` for
   seven days and reused on retries, including after restart. For an owner send with a `client_msg_id` (unnamed sends
   without a `client_msg_id` leave `Later` untouched so every carry has a durable settlement key), a reservation is saved
   only when quiet messages are actually waiting to be carried (empty queues do zero relay writes), is deleted in the
-  same save once delivery is confirmed (or when a kept undelivered message is deleted), and expires after 24 hours
+  same transaction once delivery is confirmed (or when a kept undelivered message is deleted), and expires after 24 hours
   (`ownerLaterKeep`, matching `undeliveredGiveUp`) if never settled; reusing a `client_msg_id` for a non-carrying send
   (such as a slash command or approval reply) clears any unkept stale reservation without dropping `Later`, and an owner
   Retry of an earlier in-doubt kept send only reuses an existing reservation without picking up later arrivals. If the
@@ -2660,41 +2682,6 @@ conversation as a message kept without waking it (`keepRelayLater`, setting `ass
 of the six kinds, and kind 0 by source. It is never pushed to the owner and the briefing does not carry it. The ledger
 only records; which cards are pushed is decided where they are made. Its report is internal-only: it is kept for
 the main conversation but left out of the queue shown above the composer.
-
-### Tool risk classes (#19851)
-
-Every tool has a typed risk class, a closed set in the shared kernel `server/internal/toolrisk`, from least to most
-risky: `read_only`, `local_write` (changes something of the owner's inside Persona or on their own devices),
-`unknown`, `outward` (acts as the owner outside Persona: sends, replies, comments or posts in their name), `money`,
-`irreversible` (deletes or destroys what cannot be brought back) and `identity_only` (only the owner in person: secrets,
-forms, Persona's own settings and permissions, standing authorizations). `unknown` ranks above the two classes that need
-no owner decision and below every class that names one; `Class.Riskier` keeps the higher of two.
-
-Its adapter `server/internal/toolrisk/toolriskadapt` holds the rest:
-
-- **Built-in MCP tools**: one class per tool in `builtin.go`, the riskiest of what the tool does. Its ratchet
-  (`TestEveryBuiltinToolHasAClass`) fails on a tool of the prompts registry (`prompts.ToolNames`) without a class and on
-  a listed name that is no tool.
-- **Phone tools**: one class per name in `phone.go`. `TestEveryPhoneToolHasAClass` reads the names the iOS and Android
-  apps declare, file by file; CI's server lane watches those directories (`scripts/ci/paths.py`). A name the table does
-  not know is `unknown`.
-- **Connector and extension tools**: `ConnectorTool` and `ExtensionTool` derive the class from facts Persona already
-  has: whether the tool is a write behind the hub's gate, the write verb its name carries (`connector.WriteVerb`,
-  classed by `proto.ConnectorVerbDecisionClass`) and the connector's `sends_as_user`. An extension MCP server's allow and
-  deny lists say what runs without asking, not what a tool does, so they change nothing. No manifest field declares a
-  class yet. `Declared` is the rule for when one does: a declaration only raises the derived class, never lowers it.
-- **Wire names and decision classes**: `FromWire` decodes any name it does not know, the empty one included, to
-  `unknown`, never to a safer class. `DecisionClass` maps a class to the owner decision class above: none for
-  `read_only`, `local_write` and `unknown`, then `outward`, `money`, `irreversible` and `in_person`. A table test pins the
-  whole mapping.
-
-A class is the tool's worst case, not the decision for a call. A later policy decides each call from the class, the
-call's own typed facts (recipient, account, amount, target site) and the owner's explicit rules: an owner rule such as
-"mail to these contacts goes without a card" may let a single call of an `outward` or `irreversible` tool through. The
-floor that never auto-confirms by class alone limits extensions and unattested callers, not the owner's own rules. Such a
-policy must treat `unknown` as needing a card unless an owner rule names the call. Nothing reads the class yet: approval
-routing (`ask_route.go`'s words and verbs), cards and the tool lists sent to models are unchanged. Using it is the rest
-of #19440.
 
 ## Hand-off latency (#22427, #22428)
 

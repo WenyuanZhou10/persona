@@ -5,19 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/workspacenaming"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
 // putSettings is PUT /api/v1/assistant: what the body sets changes ("-" as main clears it); a launcher is checked
@@ -60,7 +61,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	labsSeen, err := normalizeLabsSeen(in.LabsSeen)
+	labsSeen, err := settings.NormalizeLabsSeen(in.LabsSeen)
 	if err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
@@ -68,7 +69,11 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if in.LabsSeen != nil {
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(raw, &fields) == nil && len(fields) == 1 {
-			s.putLabsSeen(w, ctx, labsSeen)
+			if err := settings.PutLabsSeen(ctx, settingsHost{s}, labsSeen); err != nil {
+				writeSettingsSaveError(w, err)
+			} else {
+				apierr.WriteJSON(w, s.view(ctx, false))
+			}
 			return
 		}
 	}
@@ -83,12 +88,12 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (in.Permission != nil || in.WorkGuide != nil || in.TodosV2 != nil || in.RestartAutoResume != nil ||
-		in.TasksKernel.isSet() ||
+		in.TasksKernel.isSet() || in.SettingsV2.isSet() ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
 		in.IntegrationsV2 != nil || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.MemoryExtensionStandingBytes != nil ||
-		in.MemoryDreaming != nil) && !s.explicitSettingsTarget(w, r) {
+		in.MemoryDreaming != nil || in.ApprovalPlainExplain != nil) && !s.explicitSettingsTarget(w, r) {
 		return
 	}
 	if in.Readonly != nil {
@@ -164,7 +169,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	before, readable := s.settingsLastGood(ctx)
 	before = s.effective(ctx, before)
-	if _, err := applyLabsSeen(&before, labsSeen); err != nil {
+	before.LabsSeen, err = settings.MergeLabsSeen(before.LabsSeen, labsSeen)
+	if err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
@@ -406,10 +412,12 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	saved, err := s.updateSettingsSave(ctx, func(v *Settings) error {
 		beforeTodoSettings = *v
-		var err error
-		if labsSeenChanged, err = applyLabsSeen(v, labsSeen); err != nil {
+		seen, err := settings.MergeLabsSeen(v.LabsSeen, labsSeen)
+		if err != nil {
 			return err
 		}
+		labsSeenChanged = len(seen) > len(v.LabsSeen)
+		v.LabsSeen = seen
 		if in.WorkGuide != nil && in.ExpectedWorkGuide != nil && *in.ExpectedWorkGuide != v.workGuideOn() {
 			return errGuideChanged
 		}
@@ -458,6 +466,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.SupervisedTasksQuietUnread != nil {
 			v.SupervisedTasksQuietUnread = in.SupervisedTasksQuietUnread
+		}
+		if in.ApprovalPlainExplain != nil {
+			v.ApprovalPlainExplain = in.ApprovalPlainExplain
 		}
 		if in.ApprovalMirrorMain != nil {
 			v.ApprovalMirrorMain = in.ApprovalMirrorMain
@@ -562,6 +573,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.TasksKernel.isSet() {
 			v.TasksKernel = in.TasksKernel
+		}
+		if in.SettingsV2.isSet() {
+			v.SettingsV2 = in.SettingsV2
 		}
 		if in.TodosV2 != nil {
 			v.TodosV2 = in.TodosV2
@@ -752,21 +766,14 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			apierr.WriteCode(w, http.StatusConflict, "configuration_conflict", err)
 			return
 		}
-		if errors.Is(err, errLabsSeenLimit) {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		if errors.Is(err, errAssistantSettingsUnread) {
-			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
-			return
-		}
-		apierr.Write(w, http.StatusInternalServerError, err)
+		writeSettingsSaveError(w, err)
 		return
 	}
 	if labsSeenChanged {
-		s.publishLabsSeen(ctx, saved.LabsSeen)
+		settings.PublishLabsSeen(ctx, settingsHost{s}, saved.LabsSeen)
 	}
-	if guideChanged || saved.tasksKernelOn() != beforeTodoSettings.tasksKernelOn() {
+	settingsV2Changed := saved.SettingsV2.enabled() != beforeTodoSettings.SettingsV2.enabled()
+	if guideChanged || settingsV2Changed || saved.tasksKernelOn() != beforeTodoSettings.tasksKernelOn() {
 		s.mcpChanges.Notify()
 	}
 	todoProjectionChanged := todoRevisionPrefsOf(saved) != todoRevisionPrefsOf(beforeTodoSettings)
@@ -777,6 +784,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		saved.todosV2QuietHours() != beforeTodoSettings.todosV2QuietHours() ||
 		saved.todosV2DigestWindowMinutes() != beforeTodoSettings.todosV2DigestWindowMinutes() ||
 		saved.tasksKernelOn() != beforeTodoSettings.tasksKernelOn() ||
+		settingsV2Changed ||
 		saved.agentsHighlightsOn() != beforeTodoSettings.agentsHighlightsOn() ||
 		saved.timelineHighlightsOn() != beforeTodoSettings.timelineHighlightsOn() ||
 		saved.supervisedTasksQuietUnreadOn() != beforeTodoSettings.supervisedTasksQuietUnreadOn() {
@@ -869,4 +877,15 @@ func zoneWritten(saved Settings, zone string, picked *bool) string {
 		return saved.Timezone
 	}
 	return zone
+}
+
+func writeSettingsSaveError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, settings.ErrLabsSeenLimit):
+		apierr.Write(w, http.StatusBadRequest, err)
+	case errors.Is(err, errAssistantSettingsUnread):
+		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+	default:
+		apierr.Write(w, http.StatusInternalServerError, err)
+	}
 }

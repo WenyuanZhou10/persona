@@ -1,12 +1,12 @@
 import { memo, useEffect, useId, useRef, useState } from "react";
-import { handOffToMain, itemRoute, itemKey, getInbox, loadRoutedItem, suggestionAct, uncertainReplyKey, useInbox, type InboxItem } from "../../lib/inbox";
+import { handOffToMain, isDone, itemRoute, itemKey, getInbox, loadRoutedItem, sameItem, suggestionAct, uncertainReplyKey, useInbox, type InboxItem } from "../../lib/inbox";
 import { chainTime, suggestionButtons } from "../../lib/inbox-events";
 import { handoffCardBody, handoffCardState, wrapUpItems, wrapUpWait, type HandoffCardBody, type HandoffCardState } from "../../lib/handoff-card";
 import { later, useFeed, type FeedItem } from "../../lib/feed";
 import { navigate } from "../../lib/router";
 import { errorText } from "../../lib/api";
 import { uuid } from "../../lib/format";
-import { Button, cx, toast } from "../../ui/atoms";
+import { Button, cx, IconButton, Menu, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { t } from "../../i18n";
 import { useScope, scoped } from "../../lib/current-assistant";
@@ -26,7 +26,7 @@ function useCardItem(id: string): { item?: InboxItem; asking: boolean } {
   const loaded = useInbox((s) => s.loaded);
   const asking = useInbox((s) => s.routing.some((k) => k.endsWith(`\u0000${id}`)));
   useEffect(() => {
-    if (!item && loaded) loadRoutedItem(id, scope.several ? scope.id : undefined);
+    if (id && !item && loaded) void loadRoutedItem(id, scope.several ? scope.id : undefined);
   }, [id, item, loaded, scope.several, scope.id]);
   return { item, asking: !item && (asking || !loaded) };
 }
@@ -51,6 +51,7 @@ function sourceName(card: HandoffCardBody): string {
 }
 
 export const HandoffCard = memo(function HandoffCard({ item: feed }: { item: FeedItem }) {
+  const menu = useMenu();
   const card = handoffCardBody(feed);
   const id = feed.ref ?? "";
   const { item } = useCardItem(id);
@@ -227,13 +228,17 @@ export const HandoffCard = memo(function HandoffCard({ item: feed }: { item: Fee
         </>
       )}
       {live && !targetStale && (
-        <div className="flex flex-col gap-2 sm:flex-row">
+        <div className="flex items-center gap-2">
           <Button tone="accent" busy={sending} disabled={reply && (!draft.trim() || !sender.canSend || toneAdapt.converting)} onClick={() => void confirm()} className="min-h-11 flex-1" testId="handoff-card-confirm">
             {suggestionButtons({ version: card.version, kind: card.kind, text: card.text }).confirm}
           </Button>
-          <Button disabled={sending} onClick={() => later(feed.id)} className="min-h-11">
-            {t("assistant-task-actions.later")}
-          </Button>
+          {/* Later is in ⋯, as on a decision and a draft (#23314) */}
+          <IconButton icon="more" label={t("assistant-task-actions.more_actions")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={sending} size={44} />
+          {menu.anchor && (
+            <Menu anchor={menu.anchor} onClose={menu.close} side="top" align="right" width={264} items={[
+              { key: "later", label: t("assistant-task-actions.later"), detail: t("assistant-task-actions.later_detail"), onSelect: () => later(feed.id) },
+            ]} />
+          )}
         </div>
       )}
     </div>
@@ -246,7 +251,10 @@ export const HandoffCard = memo(function HandoffCard({ item: feed }: { item: Fee
  *  gone (wrapUpItems). */
 export const WrapUpChips = memo(function WrapUpChips({ conversation }: { conversation: string }) {
   const scope = useScope();
-  const items = useInbox((s) => wrapUpItems(scoped(s.items, scope), conversation));
+  const items = useInbox((s) => {
+    const routed = s.history.filter((it) => !isDone(it) && !s.items.some((row) => sameItem(row, it)));
+    return wrapUpItems(scoped(routed.length ? [...s.items, ...routed] : s.items, scope), conversation);
+  });
   const [busy, setBusy] = useState<string | null>(null);
   if (!items.length) return null;
   const wrapUp = async (it: InboxItem) => {
@@ -257,7 +265,8 @@ export const WrapUpChips = memo(function WrapUpChips({ conversation }: { convers
     setBusy(it.id);
     try {
       await handOffToMain(it, t("assistant-handoffcard.wrap_up_ask"), uuid(), true);
-      const current = getInbox().items.find((x) => itemKey(x) === itemKey(it));
+      const { items, history } = getInbox();
+      const current = items.find((row) => sameItem(row, it)) ?? history.find((row) => sameItem(row, it));
       if (current?.suggestion) revealCurrentSuggestion(current);
     } catch (e) {
       toast(t("assistant-handoffcard.wrap_up_failed", { error: errorText(e) }), "error");
