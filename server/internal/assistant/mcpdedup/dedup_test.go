@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -60,14 +59,8 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
-func sampleReq(session, opID, name, args string) assistantwire.MCPCallRequest {
-	return assistantwire.MCPCallRequest{
-		SessionID: session,
-		OpID:      opID,
-		Name:      name,
-		Args:      json.RawMessage(args),
-		Assistant: true,
-	}
+func sampleReq(session, opID, name, args string) Request {
+	return NewRequest(session, opID, name, json.RawMessage(args)).WithAssistant(true)
 }
 
 func TestSequentialReplayExecutesOnceAndReturnsSameResult(t *testing.T) {
@@ -80,9 +73,8 @@ func TestSequentialReplayExecutesOnceAndReturnsSameResult(t *testing.T) {
 		SourceDevicePlatform: "ios",
 	}
 
-	req1 := sampleReq("sess-1", "op-seq-1", "todo_create", `{"title":"demo","priority":1}`)
-	req1.CallID = json.RawMessage(`"call-attempt-1"`)
-	req1.WaitUpdates = true
+	req1 := sampleReq("sess-1", "op-seq-1", "todo_create", `{"title":"demo","priority":1}`).
+		WithTransport(json.RawMessage(`"call-attempt-1"`), true)
 
 	got1, err := d.Do(t.Context(), nil, "node-a", req1, func(context.Context) Outcome {
 		runs.Add(1)
@@ -96,9 +88,8 @@ func TestSequentialReplayExecutesOnceAndReturnsSameResult(t *testing.T) {
 	}
 
 	// Replay with differently ordered JSON keys and a new transport call_id must hit the cached receipt.
-	req2 := sampleReq("sess-1", "op-seq-1", "todo_create", `{"priority":1, "title": "demo"}`)
-	req2.CallID = json.RawMessage(`"call-attempt-2"`)
-	req2.WaitUpdates = false
+	req2 := sampleReq("sess-1", "op-seq-1", "todo_create", `{"priority":1, "title": "demo"}`).
+		WithTransport(json.RawMessage(`"call-attempt-2"`), false)
 
 	got2, err := d.Do(t.Context(), nil, "node-a", req2, func(context.Context) Outcome {
 		runs.Add(1)
@@ -226,12 +217,102 @@ func TestConcurrentLeaderCancelKeepsFlightAliveForWaiter(t *testing.T) {
 		t.Fatalf("runs = %d, want 1", runs.Load())
 	}
 
-	// Sole caller cancel cancels execCtx immediately.
+	// Disconnect-after-send followed by reconnect retry: sole caller cancels mid-flight, execution stays alive within
+	// detach grace, retry re-attaches and receives the real outcome with zero duplicate execution.
+	disconnCtx, cancelDisconn := context.WithCancel(t.Context())
+	disconnStarted := make(chan struct{})
+	disconnRelease := make(chan struct{})
+	disconnDone := make(chan struct{})
+	var disconnRuns atomic.Int32
+	disconnReq := sampleReq("sess-race", "op-disconnect-retry", "todo_create", `{"title":"survive drop"}`)
+	disconnKey := opKey{machine: "node-a", session: "sess-race", opID: "op-disconnect-retry"}
+	go func() {
+		defer close(disconnDone)
+		_, _ = d.Do(disconnCtx, nil, "node-a", disconnReq, func(execCtx context.Context) Outcome {
+			disconnRuns.Add(1)
+			close(disconnStarted)
+			select {
+			case <-disconnRelease:
+				return Done(proto.TextResult("completed-once", false))
+			case <-execCtx.Done():
+				return Uncertain(proto.TextResult("aborted-early", true), execCtx.Err())
+			}
+		})
+	}()
+	<-disconnStarted
+	cancelDisconn()
+	waitUntil(t, "sole caller detached into grace window", func() bool {
+		return d.flightWaiters(disconnKey) == 0
+	})
+	retryDone := make(chan reply, 1)
+	go func() {
+		res, err := d.Do(t.Context(), nil, "node-a", disconnReq, func(context.Context) Outcome {
+			disconnRuns.Add(1)
+			return Done(proto.TextResult("duplicate", false))
+		})
+		retryDone <- reply{res, err}
+	}()
+	waitUntil(t, "reconnect retry re-attached to in-flight execution", func() bool {
+		return d.flightWaiters(disconnKey) == 1
+	})
+	close(disconnRelease)
+	gotRetry := <-retryDone
+	<-disconnDone
+	if gotRetry.err != nil || gotRetry.res.IsError || len(gotRetry.res.Content) != 1 || gotRetry.res.Content[0].Text != "completed-once" {
+		t.Fatalf("disconnect retry = (%+v, %v), want completed-once", gotRetry.res, gotRetry.err)
+	}
+	if disconnRuns.Load() != 1 {
+		t.Fatalf("disconnect retry runs = %d, want 1", disconnRuns.Load())
+	}
+
+	// Disconnect-after-send where execution finishes within detach grace BEFORE retry arrives: outcome is persisted
+	// and the subsequent retry receives the cached done receipt without re-executing.
+	postStore := NewMemStore(nil, 64)
+	postCtx, cancelPost := context.WithCancel(t.Context())
+	postStarted := make(chan struct{})
+	postRelease := make(chan struct{})
+	postDone := make(chan struct{})
+	var postRuns atomic.Int32
+	postReq := sampleReq("sess-race", "op-disconnect-finished", "todo_create", `{"title":"finish before retry"}`)
+	postKey := opKey{machine: "node-a", session: "sess-race", opID: "op-disconnect-finished"}
+	go func() {
+		defer close(postDone)
+		_, _ = d.Do(postCtx, postStore, "node-a", postReq, func(execCtx context.Context) Outcome {
+			postRuns.Add(1)
+			close(postStarted)
+			select {
+			case <-postRelease:
+				return Done(proto.TextResult("persisted-after-drop", false))
+			case <-execCtx.Done():
+				return Uncertain(proto.TextResult("aborted-early", true), execCtx.Err())
+			}
+		})
+	}()
+	<-postStarted
+	cancelPost()
+	waitUntil(t, "post-drop caller detached into grace window", func() bool {
+		return d.flightWaiters(postKey) == 0
+	})
+	close(postRelease)
+	<-postDone
+	gotAfterDrop, err := d.Do(t.Context(), postStore, "node-a", postReq, func(context.Context) Outcome {
+		postRuns.Add(1)
+		return Done(proto.TextResult("duplicate", false))
+	})
+	if err != nil || gotAfterDrop.IsError || len(gotAfterDrop.Content) != 1 || gotAfterDrop.Content[0].Text != "persisted-after-drop" {
+		t.Fatalf("retry after persisted drop = (%+v, %v), want persisted-after-drop", gotAfterDrop, err)
+	}
+	if postRuns.Load() != 1 {
+		t.Fatalf("post-drop runs = %d, want 1", postRuns.Load())
+	}
+
+	// Abandoned sole caller with no retry cancels execCtx once detach grace expires.
+	short := New(WithDetachGrace(25 * time.Millisecond))
 	soleCtx, cancelSole := context.WithCancel(t.Context())
 	execCancelled := make(chan struct{})
 	soleReq := sampleReq("sess-race", "op-sole-cancel", "ask_user", `{}`)
 	go func() {
-		_, _ = d.Do(soleCtx, nil, "node-a", soleReq, func(execCtx context.Context) Outcome {
+		_, _ = short.Do(soleCtx, nil, "node-a", soleReq, func(execCtx context.Context) Outcome {
 			<-execCtx.Done()
 			close(execCancelled)
 			return Retryable(proto.ToolResult{IsError: true, ErrorKind: proto.ToolErrorUnanswered}, nil)
@@ -241,7 +322,7 @@ func TestConcurrentLeaderCancelKeepsFlightAliveForWaiter(t *testing.T) {
 	select {
 	case <-execCancelled:
 	case <-time.After(2 * time.Second):
-		t.Fatal("sole caller cancel did not cancel execCtx")
+		t.Fatal("abandoned sole caller did not cancel execCtx after detach grace")
 	}
 }
 

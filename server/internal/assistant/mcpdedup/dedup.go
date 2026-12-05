@@ -13,7 +13,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,6 +23,9 @@ const (
 	// DefaultLateFinishGrace is how long a retry waits for a previous manager slot to finalize a receipt that
 	// RecoverMCPCallOps marked unknown at startup (matching hub client_ops's 30 s grace).
 	DefaultLateFinishGrace = 30 * time.Second
+	// DefaultDetachGrace is how long an in-flight local execution continues after its last active caller disconnects
+	// so a reconnect retry carrying the same op_id can seamlessly observe its completion instead of forcing unknown.
+	DefaultDetachGrace = 30 * time.Second
 	// DefaultPollInterval is how often a cross-process waiter polls the durable store for an in-flight outcome.
 	DefaultPollInterval = 100 * time.Millisecond
 	// DefaultWaitTimeout bounds how long a cross-process waiter polls a remote pending/recovering receipt.
@@ -108,6 +110,11 @@ func WithLateFinishGrace(grace time.Duration) Option {
 	return func(d *Deduper) { d.lateGrace = grace }
 }
 
+// WithDetachGrace overrides how long an in-flight local execution keeps running after all waiters disconnect.
+func WithDetachGrace(grace time.Duration) Option {
+	return func(d *Deduper) { d.detachGrace = grace }
+}
+
 // WithPollInterval overrides how often cross-process waiters poll the durable store.
 func WithPollInterval(every time.Duration) Option {
 	return func(d *Deduper) { d.pollEvery = every }
@@ -134,6 +141,7 @@ type Deduper struct {
 	clock        func() time.Time
 	retentionTTL time.Duration
 	lateGrace    time.Duration
+	detachGrace  time.Duration
 	pollEvery    time.Duration
 	waitLimit    time.Duration
 	cleanupEvery time.Duration
@@ -162,10 +170,12 @@ type flight struct {
 	outcome   Outcome
 	hasResult bool
 
-	mu         sync.Mutex
-	waiters    int
-	execCancel context.CancelFunc
-	finished   bool
+	mu          sync.Mutex
+	waiters     int
+	execCancel  context.CancelFunc
+	detachGrace time.Duration
+	detachTimer *time.Timer
+	finished    bool
 }
 
 func (f *flight) addWaiter() bool {
@@ -175,6 +185,10 @@ func (f *flight) addWaiter() bool {
 		return false
 	}
 	f.waiters++
+	if f.detachTimer != nil {
+		f.detachTimer.Stop()
+		f.detachTimer = nil
+	}
 	return true
 }
 
@@ -185,12 +199,33 @@ func (f *flight) releaseWaiter() {
 		return
 	}
 	f.waiters--
-	cancel := f.waiters == 0
-	fn := f.execCancel
-	f.mu.Unlock()
-	if cancel && fn != nil {
-		fn()
+	if f.waiters > 0 {
+		f.mu.Unlock()
+		return
 	}
+	grace := f.detachGrace
+	fn := f.execCancel
+	if grace <= 0 {
+		f.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
+		return
+	}
+	if f.detachTimer != nil {
+		f.detachTimer.Stop()
+	}
+	f.detachTimer = time.AfterFunc(grace, func() {
+		f.mu.Lock()
+		shouldCancel := !f.finished && f.waiters == 0
+		cancel := f.execCancel
+		f.detachTimer = nil
+		f.mu.Unlock()
+		if shouldCancel && cancel != nil {
+			cancel()
+		}
+	})
+	f.mu.Unlock()
 }
 
 func (d *Deduper) now() time.Time {
@@ -212,6 +247,13 @@ func (d *Deduper) lateFinishGrace() time.Duration {
 		return d.lateGrace
 	}
 	return DefaultLateFinishGrace
+}
+
+func (d *Deduper) detachGracePeriod() time.Duration {
+	if d.detachGrace > 0 {
+		return d.detachGrace
+	}
+	return DefaultDetachGrace
 }
 
 func (d *Deduper) pollInterval() time.Duration {
@@ -314,7 +356,7 @@ func (d *Deduper) Cleanup(ctx context.Context, st Store) {
 
 // Digest computes the deterministic request fingerprint bound to (machine, session, op_id). Transient transport fields
 // such as call_id and wait_updates are intentionally excluded so retries over a new connection match the same digest.
-func Digest(machine string, req assistantwire.MCPCallRequest) string {
+func Digest(machine string, req Request) string {
 	payload := struct {
 		Machine                string `json:"machine"`
 		SessionID              string `json:"session_id"`
@@ -327,14 +369,14 @@ func Digest(machine string, req assistantwire.MCPCallRequest) string {
 		VerifiedEventCaller    bool   `json:"verified_event_caller"`
 	}{
 		Machine:                machine,
-		SessionID:              req.SessionID,
-		Name:                   req.Name,
-		Args:                   canonicalArgs(req.Args),
-		Assistant:              req.Assistant,
-		Guest:                  req.Guest,
-		VisibilitySessionID:    req.VisibilitySessionID.String(),
-		VisibilityUnattributed: req.VisibilityUnattributed,
-		VerifiedEventCaller:    req.VerifiedEventCaller,
+		SessionID:              req.sessionID,
+		Name:                   req.name,
+		Args:                   canonicalArgs(req.args),
+		Assistant:              req.assistant,
+		Guest:                  req.guest,
+		VisibilitySessionID:    req.visibilitySessionID.String(),
+		VisibilityUnattributed: req.visibilityUnattributed,
+		VerifiedEventCaller:    req.verifiedEventCaller,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
@@ -364,22 +406,22 @@ func (d *Deduper) MayStillFinish(op *db.MCPCallOp, now time.Time) bool {
 	return now.UTC().Sub(op.RecoveredAt.UTC()) < d.lateFinishGrace()
 }
 
-// Do executes run at most once for a non-empty req.OpID within (machine, req.SessionID). Legacy callers that omit
+// Do executes run at most once for a non-empty req.OpID() within (machine, req.SessionID()). Legacy callers that omit
 // op_id bypass deduplication and run directly.
 func (d *Deduper) Do(
 	ctx context.Context,
 	st Store,
 	machine string,
-	req assistantwire.MCPCallRequest,
+	req Request,
 	run func(context.Context) Outcome,
 ) (proto.ToolResult, error) {
-	opID := strings.TrimSpace(req.OpID)
+	opID := strings.TrimSpace(req.opID)
 	if opID == "" {
 		out := run(ctx)
 		return out.result, out.err
 	}
 
-	key := opKey{machine: machine, session: req.SessionID, opID: opID}
+	key := opKey{machine: machine, session: req.sessionID, opID: opID}
 	digest := Digest(machine, req)
 	backing := d.storeOrMem(st)
 
@@ -397,10 +439,11 @@ func (d *Deduper) Do(
 	}
 	execCtx, execCancel := context.WithCancel(context.WithoutCancel(ctx))
 	f := &flight{
-		digest:     digest,
-		done:       make(chan struct{}),
-		waiters:    1,
-		execCancel: execCancel,
+		digest:      digest,
+		done:        make(chan struct{}),
+		waiters:     1,
+		execCancel:  execCancel,
+		detachGrace: d.detachGracePeriod(),
 	}
 	if d.inflight == nil {
 		d.inflight = make(map[opKey]*flight)
@@ -452,6 +495,10 @@ func waitFlight(ctx context.Context, f *flight) (proto.ToolResult, error) {
 func (d *Deduper) finishFlight(key opKey, f *flight, out Outcome, hasResult bool) {
 	f.mu.Lock()
 	f.finished = true
+	if f.detachTimer != nil {
+		f.detachTimer.Stop()
+		f.detachTimer = nil
+	}
 	f.mu.Unlock()
 
 	f.outcome = out
