@@ -3840,15 +3840,22 @@ conversation, while what it summarizes stays relevant until the next one.
 - **Folded** (the default): one line, a tap target: a list icon, the card's title (semibold), the rest of its plain-text
   fallback in caption type, secondary color, cut at the line's end, and a chevron. The words are the hub's (the card's
   own fallback), never worked out by the client.
-- **Open**: the summary gives way to the card itself, drawn by the shared card renderer with its pages and actions, at
-  most `pinnedCardShare` of the page (iPhone `Theme.Size.pinnedCardShare`, web `max-h-[60vh]`) and scrolling inside past
-  that; the bar's chevron folds it. Open or folded is the page's own state: a new card starts folded.
+- **Open**: the card is drawn over the conversation, which keeps its place (the conversation leaves only the folded
+  line free): an opaque surface with the bar's hairline under it and a shadow, at most `pinnedCardShare` of the page
+  under the top bar (iPhone `Theme.Size.pinnedCardShare`, web `max-h-[60vh]`), scrolling inside past that, so the card's
+  last action can always be reached. The bar then says the card's status (the first line of its fallback after the
+  title) in place of the summary, and the card, drawn by the shared card renderer with its pages and actions, leaves out
+  on its first page the title and a leading section keyed `status`, and its own card frame: it starts with its first
+  section. The chevron, a tap anywhere else on the page, or Escape (web) folds it. Open or folded is the page's own
+  state: a new card starts folded.
 - **The transcript** leaves a pinned card out wherever the bar draws it; anywhere else (an embedded chat, a client
   without the bar) the card stays where it was shown, which is also how an older hub's cards look.
-- **Tokens and components**: the topics bar's surface and line (web `bg-surface`, `border-line`); iPhone `.bar` material,
-  `Theme.Font.secondary` and `caption`, `Theme.Space.page`, `Theme.Icon.list`, `expand` / `collapse`, a `tapTargetHeight`
-  row, `Theme.Motion.standard`. Accessibility: one button named for the card with the summary as its value (iPhone) or
-  in its label (web), `aria-expanded` / the hint saying whether it opens or folds.
+- **Tokens and components**: the topics bar's surface and line (web `bg-surface`, `border-line`, open `shadow-overlay`);
+  iPhone `.bar` material over `Theme.pageBackground` (opaque), open an inline shadow (black 0.1, 0.4 in dark, radius 12,
+  y 4; Apple has no shadow tokens, 2.6), `Theme.Font.secondary` and `caption`, `Theme.Space.page`, `Theme.Icon.list`,
+  `expand` / `collapse`, a `tapTargetHeight` row, `Theme.Motion.standard`. Accessibility: one button named for the card
+  with the summary (open, the status) as its value (iPhone) or in its label (web), `aria-expanded` / the hint saying
+  whether it opens or folds; VoiceOver's escape gesture (iPhone) and Escape (web) fold an open card.
 
 ## Presenting a weekly review (#19125)
 

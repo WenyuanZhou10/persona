@@ -18,11 +18,22 @@ export function pinnedCard(views: Record<string, AssistantView>): AssistantView 
   return out;
 }
 
-/** What the bar says folded, after the card's title: the rest of its plain-text fallback, on one line. */
-export function pinnedSummary(v: AssistantView): string {
+/** The rest of a pinned card's plain-text fallback after its title, a line each (the hub's words, never the client's). */
+function pinnedLines(v: AssistantView): string[] {
   const lines = (v.view.fallback ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
   if (lines[0] === (v.view.title ?? "").trim()) lines.shift();
-  return lines.join(" · ");
+  return lines;
+}
+
+/** What the bar says folded, after the card's title: the rest of its plain-text fallback, on one line. */
+export function pinnedSummary(v: AssistantView): string {
+  return pinnedLines(v).join(" · ");
+}
+
+/** What the bar says open, after the card's title: the first line of the rest (the progress card's update time), which
+ *  the open card leaves out with its title. */
+export function pinnedStatus(v: AssistantView): string {
+  return pinnedLines(v)[0] ?? "";
 }
 
 // The conversations a bar draws a pinned card for: the transcript leaves that card out there.

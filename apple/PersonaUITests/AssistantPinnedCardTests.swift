@@ -1,7 +1,8 @@
 import XCTest
 
 /// A live card pinned to the top of its conversation (#23000): the local mock serves the shared progress card, then
-/// pins it; the real app moves it from the transcript into the bar under the top bar, folded, and opens it in place.
+/// pins it; the real app moves it from the transcript into the bar under the top bar, folded, and opens it over the
+/// conversation without the title the bar says, scrolling to its end inside; a tap outside or the chevron folds it.
 /// TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:<port> xcodebuild test … -only-testing:PersonaUITests/AssistantPinnedCardTests
 /// For dark, `xcrun simctl ui <udid> appearance dark` first and `TEST_RUNNER_PERSONA_LOOK=dark`.
 final class AssistantPinnedCardTests: XCTestCase {
@@ -73,13 +74,33 @@ final class AssistantPinnedCardTests: XCTestCase {
         XCTAssertLessThan(toggle.frame.minY, app.windows.firstMatch.frame.height / 3, "the bar is not at the top")
         shot("folded", scheme)
 
-        // Open: the card itself, in place under the bar.
+        // Open: the card itself under the bar, without the title the bar already says, at most about 60% of the page.
+        let title = toggle.label
         toggle.tap()
+        let panel = app.descendants(matching: .any)["pinned-card-panel"]
         XCTAssertTrue(app.otherElements["assistant-view-card"].waitForExistence(timeout: 10), "the bar did not open to the card")
-        XCTAssertTrue(app.descendants(matching: .any)["pinned-card-panel"].exists)
-        shot("open", scheme)
+        XCTAssertTrue(panel.exists)
+        XCTAssertEqual(panel.staticTexts.matching(NSPredicate(format: "label == %@", title)).count, 0, "the open card repeats the bar's title")
+        let window = app.windows.firstMatch.frame
+        XCTAssertLessThanOrEqual(panel.frame.height, window.height * 0.62, "the open card takes more than about 60% of the page")
+        shot("open (top)", scheme)
+
+        // Its own scroll reaches the card's end: the last line sits inside the panel.
+        for _ in 0..<4 { panel.swipeUp() }
+        let lines = panel.staticTexts.allElementsBoundByIndex
+        let last = try XCTUnwrap(lines.max { $0.frame.maxY < $1.frame.maxY }, "the open card has no lines")
+        XCTAssertLessThanOrEqual(last.frame.maxY, panel.frame.maxY + 1, "the card's last line (\(last.label)) cannot be scrolled into the panel")
+        XCTAssertGreaterThanOrEqual(last.frame.minY, panel.frame.minY - 1, "the card's last line (\(last.label)) is above the panel")
+        shot("open (bottom)", scheme)
+
+        // A tap outside folds it, and so does the chevron.
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: window.midX, dy: min(panel.frame.maxY + 60, window.maxY - 120))).tap()
+        let folded = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: panel)
+        await fulfillment(of: [folded], timeout: 5)
         toggle.tap()
-        let gone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: app.descendants(matching: .any)["pinned-card-panel"])
+        XCTAssertTrue(panel.waitForExistence(timeout: 5), "the bar did not open again")
+        toggle.tap()
+        let gone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: panel)
         await fulfillment(of: [gone], timeout: 5)
     }
 }

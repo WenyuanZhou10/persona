@@ -9,6 +9,18 @@ nonisolated struct AssistantCardLocation: Hashable, Sendable {
 
 extension EnvironmentValues {
     @Entry var assistantCardConversation: SessionKey? = nil
+    /// The card is drawn open in its pinned bar (#23000, `PinnedCardBar`), which already shows its title and status: on
+    /// its first page it leaves out its title row and a leading section keyed `status`, and draws no card frame of its own.
+    @Entry var assistantCardInPinnedBar = false
+}
+
+/// A card's page without its leading section keyed `status`, the line a pinned card's bar says instead (#23000); a
+/// `status` section anywhere else stays.
+func withoutLeadingStatus(_ view: ExtensionView) -> ExtensionView {
+    guard view.sections.first?.key == "status" else { return view }
+    var v = view
+    v.sections.removeFirst()
+    return v
 }
 
 /// Hosts the shared Extension components, card-local navigation and one native confirmation.
@@ -26,6 +38,7 @@ struct InteractiveAssistantViewCard: View {
     @Environment(\.openLink) private var openLink
     /// The conversation's stack: an Agent a card links to is pushed on it, with Back to the card (#12006).
     @Environment(\.pushInboxChat) private var pushChat
+    @Environment(\.assistantCardInPinnedBar) private var inPinnedBar
 
     init(view: ExtensionView, version: Int64 = 1, complete: Bool = true, registered: Bool,
          location: AssistantCardLocation, deps: AssistantViewModel.Deps) {
@@ -36,10 +49,16 @@ struct InteractiveAssistantViewCard: View {
     private var link: Binding<LinkTarget?> {
         Binding(get: { nil }, set: { if let url = $0?.url { openCardURL(url) } })
     }
-    var body: some View {
+    /// On its first page in the pinned bar, the bar says the title and the status (`assistantCardInPinnedBar`).
+    private var headless: Bool { inPinnedBar && model.page == nil }
+    /// What the sections draw: without a leading `status` section where the bar says it.
+    private var shown: ExtensionView { headless ? withoutLeadingStatus(model.view) : model.view }
+
+    /// The card's title row, sections, fallback and answer, top to bottom.
+    private var content: some View {
         let supported = AssistantRichMarkdown.supports(model.root)
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
-            if let title = model.view.title, !title.isEmpty {
+        return VStack(alignment: .leading, spacing: Theme.Space.m) {
+            if !headless, let title = model.view.title, !title.isEmpty {
                 HStack(spacing: Theme.Space.s) {
                     if model.page != nil {
                         Button { model.back() } label: { ThemedIcon(Theme.Icon.back) }
@@ -52,7 +71,7 @@ struct InteractiveAssistantViewCard: View {
                     .themedButton()
             }
             if supported {
-                ExtensionViewStack(view: model.view, model: model, cards: false, titles: true, link: link)
+                ExtensionViewStack(view: shown, model: model, cards: false, titles: true, link: link)
                     .environment(\.pluginUICompact, true)
                     .environment(\.assistantHTMLRendering, AssistantHTMLRenderingContext(version: model.version, fallback: model.root.fallback,
                         answered: model.record != nil || model.attempt != nil,
@@ -87,8 +106,19 @@ struct InteractiveAssistantViewCard: View {
                 .themedButton().accessibilityIdentifier("assistant-view-retry")
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .card(padding: Theme.Space.m)
+    }
+
+    /// The card in its frame, or, open in the pinned bar, on the bar's own surface.
+    @ViewBuilder private var framed: some View {
+        if inPinnedBar {
+            content.frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            content.frame(maxWidth: .infinity, alignment: .leading).card(padding: Theme.Space.m)
+        }
+    }
+
+    var body: some View {
+        framed
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("assistant-view-card")
         .accessibilityValue(model.pending != nil ? String(localized: "Waiting for confirmation") : model.record != nil ? String(localized: "Selected [Interactive Assistant View Card 3f4ebc]") : String(localized: "Ready [Interactive Assistant View Card 1ee890]"))

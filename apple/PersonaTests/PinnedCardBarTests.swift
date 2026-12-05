@@ -21,4 +21,14 @@ final class PinnedCardBarTests: XCTestCase {
     func testFoldedItSaysTheRestOfTheCardsFallbackOnOneLine() {
         XCTAssertEqual(pinnedCardSummary(card("a", "2026-12-04T10:00:00Z", pin: .top)), "Updated 18:38 · In progress: 2")
     }
+
+    func testOpenTheBarSaysTheStatusTheCardLeavesOut() {
+        XCTAssertEqual(pinnedCardStatus(card("a", "2026-12-04T10:00:00Z", pin: .top)), "Updated 18:38")
+        let status = ExtensionSection(key: "status", items: [])
+        let working = ExtensionSection(key: "working", title: "In progress", items: [])
+        let view = ExtensionView(title: "While you were away", sections: [status, working])
+        XCTAssertEqual(withoutLeadingStatus(view).sections.map(\.key), ["working"])
+        let later = ExtensionView(title: "While you were away", sections: [working, status])
+        XCTAssertEqual(withoutLeadingStatus(later).sections.map(\.key), ["working", "status"], "only a leading status section is the bar's")
+    }
 }

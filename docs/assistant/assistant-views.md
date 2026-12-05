@@ -90,8 +90,10 @@ Broadcast `assistant_view` with payload `{conversation, view: {id, version, view
 At most 64 KB per card, 200 cards per chat. Persist content first; push events are limited to once per second per card. Coalesce only notifications, never merely queue unsaved content in memory. Creation and updates do not send separate notifications; the assistant uses notify_user when the user needs reminding.
 
 **Pinned to the top (#23000).** The envelope's optional `pin` (`top`) moves a card out of the transcript into a bar under
-the conversation's top bar: one line, the card's title and the rest of its fallback, that opens to the card in place
-(web `views/chat/PinnedCardSlot.tsx`, iOS `PinnedCardBar`). Only the manager pins a card: today the progress
+the conversation's top bar: one line, the card's title and the rest of its fallback, that opens to the card over the
+conversation (web `views/chat/PinnedCardSlot.tsx`, iOS `PinnedCardBar`). Open, the bar says the card's status, the first
+line of its fallback after the title, so the card's first page leaves out its title and a leading section keyed `status`
+(the progress card's update time); its other pages keep their titles. Only the manager pins a card: today the progress
 conversation's ([owner-utterances.md](owner-utterances.md) "Progress"); the model's `view_show` and `view_update` neither set
 nor keep it, and `view_update` refuses the progress card. A conversation has at most one pinned card
 (`assistant_views_one_pin`): a newer one takes the pin from the one before in the same write. A client without the

@@ -42,8 +42,9 @@ export function AssistantCard(props: { lang: string; code: string; fallback: Rea
   );
 }
 
-/** A live card of the feed (kind view): the newest version the hub sent, drawn in place. */
-export function LiveCard(props: { conversation: string; id: string; first?: AssistantView }) {
+/** A live card of the feed (kind view): the newest version the hub sent, drawn in place. `inBar`: open in its pinned
+ *  bar (#23000), which says the title and the status, so the first page leaves them out. */
+export function LiveCard(props: { conversation: string; id: string; first?: AssistantView; inBar?: boolean }) {
   return (
     <Suspense fallback={null}>
       <LiveCardBody {...props} />

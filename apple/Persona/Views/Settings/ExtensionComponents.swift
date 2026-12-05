@@ -22,6 +22,9 @@ struct ExtensionComponentRowLabel<Trailing: View>: View {
                 Text(row.title).font(Theme.Font.body).lineLimit(1).minimumScaleFactor(0.8)
                 if let s = row.subtitle, !s.isEmpty { Text(s).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(2) }
             }
+            // A row with an action is a button's label, and a button centers the lines of its text: a subtitle on two
+            // lines stays leading like every other row (#23000).
+            .multilineTextAlignment(.leading)
             Spacer(minLength: Theme.Space.s)
             details(lines: 1)
             if let action = row.action, model?.selected(action.id) == true {

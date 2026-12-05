@@ -8,7 +8,7 @@ import { blockKey, blockOf, cardKnown, checkCard } from "../lib/assistant-blocks
 import { hasHtml, HTML_BRIDGE_FEATURE } from "../lib/assistant-html";
 import { conversationCards, draftKey, submitAction, updateDraft, useCards, type CardDraft } from "../lib/assistant-views";
 import type { AssistantView, ViewAction } from "../lib/extension-wire";
-import { fieldValues, numberProblem, readView, type UIAction, type UIItem, type UIView } from "../lib/extension-ui";
+import { fieldValues, numberProblem, readView, withoutLeadingStatus, type UIAction, type UIItem, type UIView } from "../lib/extension-ui";
 import { ExtensionOwnerScope } from "../lib/extension-owner";
 import { useLinkManager } from "../lib/manager-choice";
 import { hubHas, useStore } from "../lib/store";
@@ -47,7 +47,7 @@ export function AssistantCardBody({ lang, code, fallback }: { lang: string; code
 }
 
 /** A live card of the feed (kind view): the newest version the hub sent, drawn in place. */
-export function LiveCardBody({ conversation, id, first }: { conversation: string; id: string; first?: AssistantView }) {
+export function LiveCardBody({ conversation, id, first, inBar }: { conversation: string; id: string; first?: AssistantView; inBar?: boolean }) {
   const stored = useCards((s) => conversationCards(conversation, s).views[id]);
   const htmlRuns = useHtmlRuns(!!conversation && !!id);
   const v = stored && (!first || stored.version >= first.version) ? stored : first;
@@ -56,7 +56,7 @@ export function LiveCardBody({ conversation, id, first }: { conversation: string
   const fb = typeof raw.fallback === "string" ? raw.fallback : "";
   if (!cardKnown(raw)) return <FallbackCard text={fb} />;
   if (hasHtml(raw) && !htmlRuns) return <HtmlFallback text={fb} title={typeof raw.title === "string" ? raw.title : undefined} />;
-  return <CardBody raw={raw} conversation={conversation} cardKey={v.id} version={v.version} source="live" htmlRuns={htmlRuns} />;
+  return <CardBody raw={raw} conversation={conversation} cardKey={v.id} version={v.version} source="live" htmlRuns={htmlRuns} inBar={inBar} />;
 }
 
 function LegacyCard({ lang, code, fallback }: { lang: string; code: string; fallback: React.ReactNode }) {
@@ -176,7 +176,7 @@ interface Asking {
 
 const NO_DRAFT: CardDraft = { values: {}, stack: [] };
 
-function CardBody({ raw, conversation, cardKey, version, source, htmlRuns }: { raw: Record<string, unknown>; conversation: string; cardKey: string; version: number; source: "text" | "live"; htmlRuns?: boolean }) {
+function CardBody({ raw, conversation, cardKey, version, source, htmlRuns, inBar }: { raw: Record<string, unknown>; conversation: string; cardKey: string; version: number; source: "text" | "live"; htmlRuns?: boolean; inBar?: boolean }) {
   const manager = useLinkManager();
   const takesAnswers = useStore((s) => hubHas(s.features, VIEWS_FEATURE));
   const keyed = !!conversation && !!cardKey;
@@ -197,6 +197,9 @@ function CardBody({ raw, conversation, cardKey, version, source, htmlRuns }: { r
   else break;
   const page = stack.at(-1) ?? "";
   const view = useMemo(() => pageView(raw, page, !!htmlRuns), [raw, page, htmlRuns]);
+  // open in its pinned bar, the first page leaves out the title and the leading status the bar says (#23000)
+  const headless = !!inBar && !page;
+  const shown = useMemo(() => (view && headless ? withoutLeadingStatus(view) : view), [view, headless]);
   const rootTitle = typeof raw.title === "string" ? raw.title : undefined;
   if (!view) return <FallbackCard text={String(raw.fallback ?? "")} />;
 
@@ -239,7 +242,7 @@ function CardBody({ raw, conversation, cardKey, version, source, htmlRuns }: { r
     void send({ action: a, sem: actions.get(a.id) ?? {}, page: sending.page, values: sending.values, version: sending.expectedVersion }, sending.confirmed);
   };
 
-  const title = view.title ?? rootTitle;
+  const title = headless ? undefined : (view.title ?? rootTitle);
   const replies = [...actions.values()].some((a) => a.reply);
   const hint = !keyed || !replies || answered ? undefined : !registered ? "waiting" : !takesAnswers ? "unsupported" : undefined;
   // Whose card this is scopes what a graph's `key` keeps (lib/extension-owner.tsx): the conversation and the card's
@@ -258,7 +261,7 @@ function CardBody({ raw, conversation, cardKey, version, source, htmlRuns }: { r
           </div>
         )}
         <ViewSections
-          view={view}
+          view={shown ?? view}
           values={values}
           setValue={(name, v) => !answered && patch((d) => ({ ...d, values: { ...d.values, [name]: v }, error: undefined }))}
           busy={sending?.inFlight ? sending.action : ""}

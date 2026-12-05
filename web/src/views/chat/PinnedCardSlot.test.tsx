@@ -5,12 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
 import { applyView, setHub } from "../../lib/assistant-views";
 import type { AssistantView } from "../../lib/extension-wire";
-import { PinnedCardSlot, pinnedCard, pinnedSummary, usePinnedBarShown } from "./PinnedCardSlot";
+import { withoutLeadingStatus, type UIView } from "../../lib/extension-ui";
+import { PinnedCardSlot, pinnedCard, pinnedStatus, pinnedSummary, usePinnedBarShown } from "./PinnedCardSlot";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 vi.mock("../../ui/AssistantCard", () => ({
-  LiveCard: ({ id }: { id: string }) => <div data-testid="live-card">{id}</div>,
+  LiveCard: ({ id, inBar }: { id: string; inBar?: boolean }) => <div data-testid="live-card" data-in-bar={inBar ? "yes" : "no"}>{id}</div>,
 }));
 
 const card = (id: string, at: string, pin?: "top", title = "While you were away"): AssistantView => ({
@@ -29,6 +30,15 @@ describe("a card pinned to the top of its conversation (#23000)", () => {
     expect(pinnedCard({ c: views.c })).toBeUndefined();
     expect(pinnedCard({ d: { ...views.c, pin: "side" as unknown as "top" } })).toBeUndefined();
     expect(pinnedSummary(views.b)).toBe("Updated 18:38 · Waiting for your decision: 1 · In progress: 2");
+    expect(pinnedStatus(views.b)).toBe("Updated 18:38");
+  });
+
+  it("open, the card leaves out only a leading status section, which the bar says", () => {
+    const status = { key: "status", items: [] };
+    const working = { key: "working", title: "In progress", items: [] };
+    const view: UIView = { title: "While you were away", sections: [status, working] };
+    expect(withoutLeadingStatus(view).sections.map((s) => s.key)).toEqual(["working"]);
+    expect(withoutLeadingStatus({ ...view, sections: [working, status] }).sections.map((s) => s.key)).toEqual(["working", "status"]);
   });
 
   describe("the bar", () => {
@@ -65,7 +75,22 @@ describe("a card pinned to the top of its conversation (#23000)", () => {
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
       await act(async () => toggle.click());
       expect(toggle.getAttribute("aria-expanded")).toBe("true");
-      expect(host.querySelector('[data-testid="live-card"]')?.textContent).toBe("view_progress_run_1");
+      const live = host.querySelector<HTMLElement>('[data-testid="live-card"]');
+      expect(live?.textContent).toBe("view_progress_run_1");
+      // open, the card is drawn as the bar's (no title or status of its own) and the bar says the status
+      expect(live?.dataset.inBar).toBe("yes");
+      expect(host.querySelector('[data-testid="pinned-card-summary"]')?.textContent).toBe("Updated 18:38");
+
+      // a press outside folds it, and so does Escape
+      await act(async () => document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(host.querySelector('[data-testid="pinned-card-panel"]')).toBeNull();
+      await act(async () => toggle.click());
+      await act(async () => host.querySelector('[data-testid="pinned-card-panel"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      await act(async () => toggle.click());
 
       // A newer version without the pin (a newer run took it): the bar goes and the transcript draws the card again.
       await act(async () => applyView("main", { ...card("view_progress_run_1", "2026-12-04T10:00:00Z"), version: 2 }));

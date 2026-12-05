@@ -411,7 +411,7 @@ struct AssistantView: View {
         // A space conversation's categories under the bar (#13500); the conversation leaves their height free.
         .overlay(alignment: .top) { spaceCategories }
         // The conversation's pinned card under the bar (#23000), and under the categories when there are any; the
-        // conversation leaves its height free and leaves the card out of the transcript.
+        // conversation leaves its folded line free and leaves the card out of the transcript.
         .overlay(alignment: .top) { pinnedCard }
         .environment(\.assistantTopExtra, (currentSpace == nil ? 0 : categoriesHeight) + pinnedHeight)
         .environment(\.pinnedCardBarShown, true)
@@ -1014,12 +1014,12 @@ struct AssistantView: View {
         present(.space(slug))
     }
 
-    /// The conversation's pinned card, under the bar (and the categories): nothing while it has none (#23000).
+    /// The conversation's pinned card, under the bar (and the categories): nothing while it has none (#23000). The
+    /// conversation leaves its folded line free; open, the card is drawn over the conversation.
     @ViewBuilder private var pinnedCard: some View {
         if let key = current, pending == nil {
             GeometryReader { g in
-                PinnedCardBar(conversation: key, page: g.size.height)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pinnedHeight = $0 }
+                PinnedCardBar(conversation: key, page: g.size.height, room: $pinnedHeight)
             }
             .padding(.top, AssistantTopBar.room(railEdge) + (currentSpace == nil ? 0 : categoriesHeight))
         }
