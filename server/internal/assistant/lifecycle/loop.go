@@ -172,6 +172,33 @@ func (r *Runner) processClaim(ctx context.Context, policy policy, now time.Time,
 	}
 
 	r.checkAskWriteback(ctx, row, result, policy.Mode != ModeObserve)
+
+	// A row whose pre-claim review_at was NULL (PreviousReviewAt nil), never reviewed and still in the initial
+	// state reached the sweep through a path that bypassed creation defaults (e.g. a direct CreateTodoTx).
+	// Establish its kind-based clocks from CreatedAt and stay Active: do not escalate it to needs_recheck or
+	// expired within its first minute and do not skip the ask expiry that CreationDefaults would have set.
+	firstClock := claim.PreviousReviewAt == nil && row.ReviewCount == 0 && row.LifecycleState == ""
+	if firstClock {
+		base := *row
+		base.ReviewAt = nil // the claim lease is not the creation clock; ItemLifecycleDefaults fills from CreatedAt
+		defaulted := ItemLifecycleDefaults(base, withPolicy(policy))
+		updated, err := r.deps.items.UpdateTodoLifecycle(ctx, row.ID, *claim.ReviewAt, db.TodoLifecycleUpdate{
+			ReviewAt:          *defaulted.ReviewAt,
+			ExpiresAt:         defaulted.ExpiresAt,
+			ReviewIntervalSec: defaulted.ReviewIntervalSec,
+			LifecycleState:    db.ItemLifecycleActive,
+			LastReviewedAt:    now,
+		})
+		if err != nil {
+			r.logf("todo %s: first-clock repair: %v", row.ID, err)
+			return
+		}
+		if updated {
+			result.completed++
+		}
+		return
+	}
+
 	state := row.LifecycleState
 	expired := IsAskTodo(row.ID) && row.ExpiresAt != nil && !row.ExpiresAt.After(now)
 	if policy.Mode != ModeObserve && state != db.ItemLifecycleRecipientInvalid {

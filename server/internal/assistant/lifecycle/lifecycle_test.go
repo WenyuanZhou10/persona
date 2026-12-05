@@ -245,8 +245,9 @@ func TestSweepRenewsAskAndDoesNotCloseExpired(t *testing.T) {
 
 func TestSweepRepairsUnclockedTodo(t *testing.T) {
 	// A to-do inserted through a path that bypassed CreationDefaults (direct db.CreateTodoTx): no review clock.
+	created := testNow.Add(-2 * time.Hour)
 	unclocked := &db.TodoRow{ID: "todo_personal_delegate_x", Title: "delegated task",
-		CreatedAt: testNow.Add(-2 * time.Hour), UpdatedAt: testNow.Add(-2 * time.Hour)}
+		CreatedAt: created, UpdatedAt: created}
 	store := newFakeStore(unclocked)
 	runner := newTestRunner(store)
 
@@ -254,12 +255,14 @@ func TestSweepRepairsUnclockedTodo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.claimed != 1 || result.completed != 1 {
+	if result.claimed != 1 || result.completed != 1 || result.needsRecheck != 0 || result.expired != 0 {
 		t.Fatalf("result = %+v", result)
 	}
 	row := store.row(unclocked.ID)
-	if row.ReviewAt == nil || !row.ReviewAt.Equal(testNow.Add(24*time.Hour)) {
-		t.Fatalf("unclocked row next review = %v, want %v", row.ReviewAt, testNow.Add(24*time.Hour))
+	// First-clock repair derives the review from CreatedAt with the deterministic ±10% jitter on the 24h work clock:
+	// created(testNow-2h) + [21.6h,26.4h] -> [testNow+19.6h, testNow+24.4h].
+	if row.ReviewAt == nil || row.ReviewAt.Before(testNow.Add(19*time.Hour)) || row.ReviewAt.After(testNow.Add(25*time.Hour)) {
+		t.Fatalf("repaired review = %v, want a creation-based 24h clock near testNow+22h", row.ReviewAt)
 	}
 	if row.LifecycleState != db.ItemLifecycleActive || row.ReviewCount != 1 || row.LastReviewedAt == nil {
 		t.Fatalf("repaired row metadata = %+v", row)
@@ -271,6 +274,41 @@ func TestSweepRepairsUnclockedTodo(t *testing.T) {
 	}
 	if second.claimed != 0 || second.completed != 0 {
 		t.Fatalf("repaired row reclaimed: %+v", second)
+	}
+}
+
+func TestSweepFirstClockRepairKeepsUnclockedAskActiveAndSetsExpiry(t *testing.T) {
+	// A bypass-inserted todo_ask_* must get its ask expiry and stay Active on its first repair — not be escalated
+	// to needs_recheck within a minute of creation (Orca review refinement).
+	created := testNow.Add(-time.Hour)
+	unclockedAsk := &db.TodoRow{ID: "todo_ask_bypassed_one", Title: "bypassed ask",
+		CreatedAt: created, UpdatedAt: created}
+	store := newFakeStore(unclockedAsk)
+	runner := newTestRunner(store)
+
+	result, err := runner.Sweep(context.Background(), testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.claimed != 1 || result.completed != 1 || result.needsRecheck != 0 || result.expired != 0 {
+		t.Fatalf("result = %+v", result)
+	}
+	row := store.row(unclockedAsk.ID)
+	if row.LifecycleState != db.ItemLifecycleActive {
+		t.Fatalf("first-clock ask state = %q, want active", row.LifecycleState)
+	}
+	if row.ReviewAt == nil || !row.ReviewAt.After(testNow) {
+		t.Fatalf("ask review clock missing/past: %v", row.ReviewAt)
+	}
+	if row.ExpiresAt == nil {
+		t.Fatal("unclocked ask did not receive its ask expiry")
+	}
+	// Policy default AskExpiryDays=7 with the deterministic ±10% jitter -> created + [6.3d, 7.7d].
+	if row.ExpiresAt.Before(created.Add(6*24*time.Hour)) || row.ExpiresAt.After(created.Add(8*24*time.Hour)) {
+		t.Fatalf("ask expiry = %v, want created+7d with jitter (created %v)", row.ExpiresAt, created)
+	}
+	if row.ReviewCount != 1 {
+		t.Fatalf("review count = %d, want 1", row.ReviewCount)
 	}
 }
 

@@ -10,10 +10,12 @@ ALTER TABLE todos ADD COLUMN lifecycle_state text NOT NULL DEFAULT ''
 ALTER TABLE todos ADD COLUMN last_reviewed_at timestamptz NULL;
 ALTER TABLE todos ADD COLUMN review_count integer NOT NULL DEFAULT 0 CHECK (review_count >= 0);
 
--- Simple partial indexes back the sweep's due predicates (review_at <= now and expires_at <= now). The sweep orders by
--- the least of the two clocks; the indexes keep each predicate index-backed at the open-row subset.
-CREATE INDEX todos_lifecycle_review_idx ON todos (review_at)
-  WHERE done_at IS NULL AND review_at IS NOT NULL;
+-- Partial indexes back the sweep's predicates at the open-row subset. The review index is on review_at
+-- NULLS FIRST over every open row: one index serves both the review_at IS NULL first-clock repair and the
+-- review_at <= now due comparison (the old review_at IS NOT NULL predicate would have forced a seq scan for the
+-- NULL branch every 60s). The sweep orders by the least of the two clocks.
+CREATE INDEX todos_lifecycle_review_idx ON todos (review_at NULLS FIRST)
+  WHERE done_at IS NULL;
 CREATE INDEX todos_lifecycle_expires_idx ON todos (expires_at)
   WHERE done_at IS NULL AND expires_at IS NOT NULL;
 
