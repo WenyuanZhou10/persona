@@ -14,7 +14,6 @@ import (
 type progressWords struct {
 	responses map[int64]db.UtteranceResponseRow
 	progress  map[string]db.TaskProgressRow
-	renewals  int
 }
 
 func (s *Store) progressWords() *progressWords {
@@ -102,18 +101,6 @@ func (s *Store) WriteProgress(_ context.Context, x db.ProgressWrite) error {
 	if x.Progress != nil {
 		pw.progress[x.TaskID] = *x.Progress
 	}
-	return nil
-}
-
-// RenewManagerBackgroundLease keeps the lease its holder has, counting renewals.
-func (s *Store) RenewManagerBackgroundLease(_ context.Context, l *db.ManagerBackgroundLease, ttl time.Duration) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if l == nil || s.words().held != l.Holder {
-		return db.ErrConversationLeaseLost
-	}
-	s.progressWords().renewals++
-	l.ExpiresAt = time.Now().Add(ttl)
 	return nil
 }
 
