@@ -117,6 +117,8 @@ go server/internal/assistant/launch core
 go server/internal/assistant/launcherlist core
 go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
+go server/internal/assistant/lifecycle core
+go server/internal/assistant/overviewdigest core
 go server/internal/assistant/ownerwords core
 go server/internal/assistant/ownerwords/ownerwordstest core
 go server/internal/assistant/ownerwords/source core
@@ -127,6 +129,7 @@ go server/internal/assistant/platform/platformtest core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/saved core
+go server/internal/assistant/schedulebackoff core
 go server/internal/assistant/spaceorder core
 go server/internal/assistant/spaceorder/spaceorderadapt core
 go server/internal/assistant/supervisionrole core
@@ -505,6 +508,7 @@ web web/src/views/link core
 web web/src/views/machines core
 web web/src/views/messages core
 web web/src/views/overview core
+web web/src/views/overview/digest core
 web web/src/views/palette core
 web web/src/views/session core
 web web/src/views/session/files core
