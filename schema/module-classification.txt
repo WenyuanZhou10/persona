@@ -144,6 +144,7 @@ go server/internal/assistant/segmentrotate core
 go server/internal/assistant/spaceorder core
 go server/internal/assistant/spaceorder/spaceorderadapt core
 go server/internal/assistant/spaceprofile core
+go server/internal/assistant/spaceprofile/spaceprofileadapt core
 go server/internal/assistant/supervisionrole core
 go server/internal/assistant/supervisionrole/supervisionroleadapt core
 go server/internal/assistant/task core
@@ -524,6 +525,7 @@ web web/src/views/link core
 web web/src/views/machines core
 web web/src/views/messages core
 web web/src/views/overview core
+web web/src/views/overview/charts core
 web web/src/views/palette core
 web web/src/views/session core
 web web/src/views/session/files core

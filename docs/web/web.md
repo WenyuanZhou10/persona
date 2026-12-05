@@ -1536,10 +1536,11 @@ interject note (`<persona-context kind="context" title="插话">`) is stripped i
 owner-bubble quote chip; `e2e/leader-background-rounds.mjs` checks the leader chat with synthetic data and takes the
 before/after screenshots.
 Opened, its inputs are source blocks, not raw model input; a scheduled task's or follow-up's input shows only its line,
-never the prompt (`promptHidden`), folded or not. Opening a quiet supervision round shows each task, why Persona checked it,
-and any Agent update, evidence or question. Task, Agent and source links use the existing Web routes. The full prompt stays
-under **Show raw prompt**. Unrecognized inputs still show the original text. The summary loads on the first expansion
-through `views/chat/SupervisionTrace.tsx` (#21759).
+never the prompt (`promptHidden`), folded or not. Opening a quiet supervision round shows each task and the reason Persona
+checked it in a compact header above the Agent report, evidence or question. The task and Agent session link to the full
+details, and a source link appears for a different conversation. The card skips the quoted request, returned file list and
+intermediate screenshots. Unrecognized text stays readable, and image-only inputs keep their thumbnails. The summary loads
+on the first expansion through `views/chat/SupervisionTrace.tsx` (#21759, #23168).
 
 The supervision visibility rule (`supervisionVisible`) keeps rounds that
 asked or told the user shown. By default, a completed, nonempty reply from another conversation appears in the main chat
@@ -3918,7 +3919,9 @@ Conventions (languages, fallback, glossary) are in [i18n.md](../protocol/i18n.md
   (`initI18n(undefined, adminCatalog)`; the admin UI also uses `common.*` and the shared components' strings). At build time they go into `admin/assets/` with the admin code.
   In `vite build` and under Vitest (`process.env.VITEST`) the plugin inlines each catalog as one flattened module, `export default JSON.parse("…")` plus its `fallbacks` (under Vitest the JSON comes from a file, below), instead of one import per namespace file; only the dev server keeps the imports, so editing a namespace file still reloads just that file.
   In the bundle the inline form is about 27 KB smaller gzipped per language than ~300 object literals run through `flatten` (en catalog chunk 147,010 → 119,326 B gzip -9, raw +72 KB from escaped quotes), and the browser evaluates it in less than half the time (cold, headless Chrome: en 46 → 18 ms); under Vitest, ~300 JSON modules per language were most of the suite's setup time. `web/i18n-catalogs.test.ts` checks the inlined catalogs and their fallbacks equal the import form's, and that the build inlines while the dev server imports.
-  Under Vitest the module reads the same JSON from a file instead (`import { readFileSync } from "node:fs"; export default JSON.parse(readFileSync("…"))`, the file under `web/node_modules/.cache/persona-i18n-catalogs/`, named by its content): every test file's fresh worker loads the zh-Hans catalogs again, and fetching and compiling `client-rest` as one ~0.8 MB string literal was most of each file's setup (#23131: the suite's summed setup time 253 → 88 s).
+  Under Vitest the module reads the same JSON from a generated file in `node_modules/.cache/persona-i18n-catalogs/` relative to the web package.
+  The file is named by its content. Each test file's fresh worker loads the zh-Hans catalogs again, and fetching and compiling `client-rest`
+  as one ~0.8 MB string literal was most of each file's setup (#23131: the suite's summed setup time 253 → 88 s).
 - **Adding a language**: add a resource directory and `_meta.json`; the picker, loaders, and preload script discover it automatically. See [i18n.md](../protocol/i18n.md).
 - **Strings**: `src/i18n/locales/<lang>/<namespace>.json`, flat `"name": "text"`, with keys written as `namespace.name`. **One namespace per page or feature block** (`settings-general`, `inbox`, `admin-devices`…),
   so several people editing at once don't collide on the same file. `common.json` only holds what's used everywhere (Cancel, Save, Loading); don't pile things into it.
