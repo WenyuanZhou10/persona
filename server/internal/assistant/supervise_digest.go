@@ -1733,9 +1733,12 @@ func (s *Service) setEntryOrigin(ctx context.Context, t Todo, web string, e *pro
 // ---- the main conversation's pushes ----
 
 // shouldHoldSupervisionPushes reports whether a supervision relay to conversation to should hold the turn's finish
-// push. Main chat, direction leads, and the background supervisor always hold pushes; a side conversation holds
+// push. Routed internal card reviews and main/lead/background supervision always hold pushes; a side conversation holds
 // info-level and routine monitoring rounds, and lets user-level supervision rounds push the owner.
 func (s *Service) shouldHoldSupervisionPushes(ctx context.Context, to string, msg relayMsg) bool {
+	if msg.standalonePermission() {
+		return true
+	}
 	if msg.Tool != superviseTool {
 		return false
 	}

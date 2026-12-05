@@ -32,5 +32,6 @@
   "approval_finished": "Approval finished",
   "approval_consumed": "Approved retry is no longer available",
   "approval_invalidated": "Approval cleared after restart",
-  "approval_question_invalidated": "Question cleared after restart"
+  "approval_question_invalidated": "Question cleared after restart",
+  "supervise_card": "Supervision: internal card review ({title})"
 }

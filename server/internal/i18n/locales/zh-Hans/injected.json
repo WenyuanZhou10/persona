@@ -31,5 +31,6 @@
   "approval_finished": "审批已结束",
   "approval_consumed": "已批准的重试不再可用",
   "approval_invalidated": "重启后审批已失效",
-  "approval_question_invalidated": "重启后问题已失效"
+  "approval_question_invalidated": "重启后问题已失效",
+  "supervise_card": "督办：内部卡片审核（{title}）"
 }

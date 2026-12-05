@@ -111,6 +111,7 @@ func ParseInjected(text string) *proto.Injected {
 		return nil
 	}
 	srcMeta, hasSrcMeta := sourceMetadata(text)
+	relayID := RelayMessageID(text)
 	if _, end := compat.FindLeadingContextBlocks(text); end > 0 {
 		text = text[end:]
 	}
@@ -217,8 +218,76 @@ func ParseInjected(text string) *proto.Injected {
 			line = fmt.Sprintf("node 重启过，%d 个后台任务停了", n)
 		}
 		return &proto.Injected{Kind: proto.InjectedSystem, State: "lost_tasks", Line: line}
+	default:
+		if in := parseRoutedCardInjected(head, rest, srcMeta, hasSrcMeta, relayID); in != nil {
+			return in
+		}
 	}
 	return nil
+}
+
+var routedCardSources = map[string]bool{
+	"agent_permission":    true,
+	"agent_question":      true,
+	"agent_plan":          true,
+	"extension_approval":  true,
+	"park_watch_approval": true,
+	"tool_permission":     true,
+	"ask_user":            true,
+	"confirm_outbound":    true,
+}
+
+func isCardWakeRetryPrefix(line string) bool {
+	return strings.HasPrefix(line, "上一个回合没有处理这张卡片。请在本回合处理。") ||
+		strings.HasPrefix(line, "前のターンでこのカードが処理されませんでした。このターンで対応してください。") ||
+		strings.HasPrefix(line, "The previous turn left this card unhandled. Take action in this turn.")
+}
+
+// IsRoutedCardReview reports whether in was parsed from an internal routed-card review prompt.
+func IsRoutedCardReview(in *proto.Injected) bool {
+	return in != nil && in.Kind == proto.InjectedSystem && in.State == "supervise" && routedCardSources[in.Title]
+}
+
+// parseRoutedCardInjected recognizes the canonical internal card review prompt
+// rendered by assistant/routed_card.md (including its card_wake_retry wrapper)
+// ONLY when backed by supervision provenance (message-source metadata + relay
+// delivery ID) and an allowlisted card source, failing open on unmarked or
+// historical plain text. Callers handling untrusted/historical transcript items
+// must additionally bind to a server-authoritative delivery credential.
+func parseRoutedCardInjected(head, rest string, srcMeta *proto.MessageSource, hasSrcMeta bool, relayID string) *proto.Injected {
+	if !hasSrcMeta || srcMeta == nil || relayID == "" || srcMeta.Kind != proto.SourceSupervision {
+		return nil
+	}
+	if isCardWakeRetryPrefix(head) {
+		head, rest, _ = strings.Cut(strings.TrimLeft(rest, "\r\n"), "\n")
+	}
+	var src string
+	switch {
+	case strings.HasPrefix(head, "请审核这张内部卡片（") && strings.HasSuffix(head, "）。"):
+		src = strings.TrimSuffix(strings.TrimPrefix(head, "请审核这张内部卡片（"), "）。")
+	case strings.HasPrefix(head, "この内部カード（") && strings.HasSuffix(head, "）を審査してください。"):
+		src = strings.TrimSuffix(strings.TrimPrefix(head, "この内部カード（"), "）を審査してください。")
+	case strings.HasPrefix(head, "Non-owner card (") && strings.HasSuffix(head, ") routed to you for a decision."):
+		src = strings.TrimSuffix(strings.TrimPrefix(head, "Non-owner card ("), ") routed to you for a decision.")
+	case strings.HasPrefix(head, "Card (") && strings.HasSuffix(head, ") routed to you for a decision."):
+		src = strings.TrimSuffix(strings.TrimPrefix(head, "Card ("), ") routed to you for a decision.")
+	default:
+		return nil
+	}
+	if !routedCardSources[src] {
+		return nil
+	}
+	metaLine, _, _ := strings.Cut(rest, "\n")
+	if !strings.HasPrefix(metaLine, "interaction_id=") || !strings.Contains(metaLine, " kind=") {
+		return nil
+	}
+	return &proto.Injected{
+		Kind:  proto.InjectedSystem,
+		State: "supervise",
+		Level: "triage",
+		Title: src,
+		Line:  "督办：内部卡片审核（" + src + "）",
+	}
 }
 
 // wakeMetadata is the language-independent identity of newly localized wakes.

@@ -106,7 +106,7 @@ func promotedSupervisionRound(items []proto.Item, uses map[string]proto.Item) bo
 	return false
 }
 
-var supervisionTools = []string{"notify_user", "ask_user", "supervision_finish", "task_review"}
+var supervisionTools = []string{"notify_user", "ask_user", "supervision_finish", "task_review", "ask_escalate"}
 
 // IsSupervisionToolName reports whether name is one of Persona's supervision tools
 // whose arguments or results affect supervision round visibility classification.
@@ -155,6 +155,12 @@ func supervisionUserAction(run []proto.Item, uses map[string]proto.Item) bool {
 		switch supervisionToolName(use.ToolName) {
 		case "notify_user", "ask_user":
 			return true
+		case "ask_escalate":
+			// Escalating up an internal custody chain stays internal; escalating to the owner is user-visible.
+			body := strings.TrimSpace(StripToolResultTimestampHeaders(result.Text))
+			if !strings.HasPrefix(body, "The card went one level up its custody chain") {
+				return true
+			}
 		case "supervision_finish":
 			if supervisionFinishVisibility(result) == "user" {
 				return true
