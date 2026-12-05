@@ -159,3 +159,31 @@ func PostRejected(err error) bool {
 	}
 	return strings.Contains(lowerMsg, "post") || strings.Contains(lowerMsg, "markdown")
 }
+
+// codeSensitiveAudit is Feishu's content-audit rejection: the message/card does not pass the
+// audit because it contains sensitive data (the observed 2026-12-03 digest/board storm carried
+// "ext=contain sensitive data: EMAIL_ADDRESS"). The same body is refused on every retry and even
+// on the rich-text/plain fallbacks (they carry the same text), so callers must switch to a fixed
+// content-free fallback card instead of retrying or re-sending the original body.
+const codeSensitiveAudit = 230028
+
+// SensitiveContentRejected reports whether err is the 230028 content-audit / PII rejection class,
+// recognized from a structured APIError code or from the canonical "feishu <op>: 230028 ..."
+// text (the form an error carries across the app bus and in logs). The detector marker
+// EMAIL_ADDRESS / "sensitive data" is matched case-insensitively so a future audit subtype with
+// the same shape is still caught.
+func SensitiveContentRejected(err error) bool {
+	if err == nil {
+		return false
+	}
+	if ErrorCode(err) == codeSensitiveAudit {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "230028") {
+		return true
+	}
+	return strings.Contains(msg, "email_address") ||
+		strings.Contains(msg, "contain sensitive data") ||
+		strings.Contains(msg, "do not pass the audit")
+}
