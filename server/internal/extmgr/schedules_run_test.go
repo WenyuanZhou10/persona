@@ -1113,6 +1113,18 @@ func TestScheduleRunStartErrorFinalizesInterruptedWhileFenced(t *testing.T) {
 	if len(recs) != 1 || recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted || recs[0].Attempt != 1 {
 		t.Fatalf("start-error record = %s", row.Runs)
 	}
+	// Finding 3: Start rejected the lease and the program was never invoked, so the record must not carry
+	// fabricated started/start_delay_ms/duration_ms timing.
+	if !recs[0].Started.IsZero() || !recs[0].Finished.IsZero() ||
+		recs[0].StartDelayMs != nil || recs[0].DurationMs != nil {
+		t.Fatalf("the Start-rejected attempt must omit execution timing: %+v", recs[0])
+	}
+	rawFirst := mustRawRecords(t, row.Runs)[0]
+	for _, key := range []string{`"started"`, `"finished"`, `"start_delay_ms"`, `"duration_ms"`} {
+		if bytes.Contains(rawFirst, []byte(key)) {
+			t.Fatalf("the Start-rejected record JSON must omit %s: %s", key, rawFirst)
+		}
+	}
 }
 
 // TestScheduleRunDisabledDuringFlightRecordsInterrupted is the spec-required in-flight disable

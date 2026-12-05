@@ -43,6 +43,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -65,6 +66,19 @@ const scheduleLeaseMargin = 15 * time.Second
 // even when cancellation lands inside the Finish RPC; if the store is unreachable for the whole budget the crash
 // rule applies (the lease ends within scheduleLease).
 const scheduleFinishWriteBudget = 2 * time.Second
+
+// scheduleReadinessBudget bounds the semantic runnable/binding registry read (Registry.Missing may read secrets).
+// It runs on a context detached from the dispatch's cancellation: a planned shutdown cancels the run context while
+// the finalize still has to decide whether a durable occurrence keeps its retry, and a canceled secret/store read
+// must not make a healthy job look non-runnable and discard the occurrence (#23098 blocking finding 2). The budget
+// keeps the shutdown WaitGroup drain bounded; the background pool-role value is preserved by WithoutCancel.
+const scheduleReadinessBudget = 2 * time.Second
+
+// scheduleReadinessContext detaches a registry readiness read from the dispatch context's cancellation and bounds
+// it. Callers must cancel the returned context.
+func scheduleReadinessContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), scheduleReadinessBudget)
+}
 
 // scheduleCallFunc performs one schedule.run for a claimed job against the captured runtime target. It returns the
 // call error (nil on success); target replacement and runnability are derived by the dispatcher from the runtime
@@ -106,12 +120,16 @@ func (s *scheduler) bound(ctx context.Context, job scheduleJob) bool {
 	if epoch != job.epoch || epoch&1 != 0 {
 		return false
 	}
-	return sameScheduleJob(s.scheduleJobsOf(ctx, ps.reg, p, epoch), job)
+	rctx, cancel := scheduleReadinessContext(ctx)
+	defer cancel()
+	return sameScheduleJob(s.scheduleJobsOf(rctx, ps.reg, p, epoch), job)
 }
 
 // runnableNow is the semantic post-call check: the same runnable predicate without the epoch-equality requirement, so
 // an unrelated completed edit that moved the epoch but left the job's identity and gates intact does not turn a
 // successful call into an interruption. The F5 generation check in dispatch separately catches the off transition.
+// The registry read uses a cancellation-detached bounded context so a shutdown-canceled dispatch does not read a
+// canceled secret/store and wrongly conclude the job is gone (which would drop a durable retry).
 func (s *scheduler) runnableNow(ctx context.Context, job scheduleJob) bool {
 	ps := s.h.extensions
 	if ps == nil || ps.reg == nil {
@@ -121,7 +139,9 @@ func (s *scheduler) runnableNow(ctx context.Context, job scheduleJob) bool {
 	if p == nil || p.Record.ID != job.ext {
 		return false
 	}
-	return sameScheduleJob(s.scheduleJobsOf(ctx, ps.reg, p, 0), job)
+	rctx, cancel := scheduleReadinessContext(ctx)
+	defer cancel()
+	return sameScheduleJob(s.scheduleJobsOf(rctx, ps.reg, p, 0), job)
 }
 
 // scheduleClaimDecide wraps the pure planner with the locked row's identity fence: the claim only plans when the
@@ -147,6 +167,14 @@ func (s *scheduler) callProgram(ctx context.Context, hp *hubExtension, params wi
 	}
 	var raw json.RawMessage
 	return hp.proc.Call(ctx, scheduleRunMethod, params, &raw)
+}
+
+// scheduleCallWaitTimedOut reports whether the schedule.run wait ended on the host's per-call timeout or the
+// lease-derived call deadline (a client-side give-up), as opposed to an explicit cancellation, a dropped transport,
+// or a program-returned RPC error. In the timeout case the remote handler may still be executing in the program, so
+// the durable retry must stay behind the original lease fence.
+func scheduleCallWaitTimedOut(err error) bool {
+	return host.IsCallTimeout(err) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // runDue claims and dispatches every currently due job once. It returns quickly: each dispatch runs in its own
@@ -350,21 +378,37 @@ func (s *scheduler) dispatch(ctx context.Context, job scheduleJob, row db.Extens
 		status = extwire.ExtensionScheduleRunStatusInterrupted
 	}
 	retryAt := planFinish(job.trigger, status, skip, row.Attempt, runnable, finished)
+	// Finding 1's overlap tail: when schedule.run returned because the host per-call bound or the lease-derived
+	// deadline elapsed while waiting for the reply, the program's handler may still be running inside the extension
+	// process — the hub's client-side RPC timeout does not cancel an in-process handler (the Round-1 GPT fixture
+	// reproduced two concurrent attempts of one run id when a >60 s handler outlived the 30 s host timeout and the
+	// durable retry was due 30 s after that early return). Keep such a retry fenced behind THIS claim's original
+	// lease end (row.LeaseUntil on the store/DB clock): the Finish writes next_due there and clears the token, so no
+	// second claim/call is due inside the original three-minute lease window. Explicit cancellation (a planned
+	// stop, which stops the manager's programs), a dropped transport/exit and a program-reported coded timeout are
+	// decided ends with no orphaned handler and keep the ordinary 30 s retry.
+	if !retryAt.IsZero() && scheduleCallWaitTimedOut(err) && !row.LeaseUntil.IsZero() && row.LeaseUntil.After(retryAt) {
+		retryAt = row.LeaseUntil
+	}
 	record := scheduleRecord(row.RunID, row.RunDue, started, finished, status, row.Attempt, code, skip)
 
 	ok, finishErr := s.finishRun(ctx, ss, key, token, record, retryAt)
 	if finishErr != nil {
 		h.logf("extension schedules: finish %s/%s run %s: %v", key.Extension, key.Contribution, row.RunID, finishErr)
 	}
-	logScheduleVerdict(h, job, row, status, row.Attempt, started, finished, ok)
+	logScheduleVerdict(h, job, row, status, row.Attempt, started, finished, true, ok)
 }
 
 // finishUncalled closes a claimed occurrence whose schedule.run was deliberately never invoked (D0-D3): the run
 // context was done, Start did not confirm a live fenced lease (store error, expired lease, paused row, deleted row or
 // reclaimed token), the pre-call F1/F5 gate failed, or the call deadline had passed. It writes an interrupted record
 // through the same token-fenced Finish on the detached budget; the retry decision uses the F5 generation and the
-// semantic runnable check so an off transition suppresses the retry (I5). When the token no longer owns the row the
-// Finish returns false and writes nothing.
+// semantic runnable check (read on a cancellation-detached context) so an off transition suppresses the retry while a
+// shutdown cancellation does not. When the token no longer owns the row the Finish returns false and writes nothing.
+//
+// Because the program never ran, the record carries no started/finished/start_delay_ms/duration_ms: the dispatch's
+// local clock span (which an injected or jumped clock can inflate) is execution-adjacent bookkeeping, not an owner
+// facing run metric (#23098 blocking finding 3).
 func (s *scheduler) finishUncalled(ctx context.Context, ss scheduleStore, job scheduleJob, row db.ExtensionScheduleRow,
 	token string, started time.Time, off0 uint64) {
 	key := row.ExtensionScheduleKey
@@ -373,14 +417,14 @@ func (s *scheduler) finishUncalled(ctx context.Context, ss scheduleStore, job sc
 	status := extwire.ExtensionScheduleRunStatusInterrupted
 	runnable := s.offGenOf(key) == off0 && s.runnableNow(ctx, job)
 	retryAt := planFinish(job.trigger, status, "", row.Attempt, runnable, finished)
-	// The call never reached the program; the record keeps the claim's run identity and the short span from the
-	// dispatch start to this safe finalize.
-	record := scheduleRecord(row.RunID, row.RunDue, started, finished, status, row.Attempt, "", "")
+	// No execution began: pass zero times so scheduleRecord omits every timing field. The claim's run identity and
+	// due are retained; the retry planner keeps the same run id at the next attempt when durable and runnable.
+	record := scheduleRecord(row.RunID, row.RunDue, time.Time{}, time.Time{}, status, row.Attempt, "", "")
 	ok, finishErr := s.finishRun(ctx, ss, key, token, record, retryAt)
 	if finishErr != nil {
 		h.logf("extension schedules: finish %s/%s run %s: %v", key.Extension, key.Contribution, row.RunID, finishErr)
 	}
-	logScheduleVerdict(h, job, row, status, row.Attempt, started, finished, ok)
+	logScheduleVerdict(h, job, row, status, row.Attempt, started, finished, false, ok)
 }
 
 // finishRun writes the run record fenced by token. The write ALWAYS runs on a context detached from the run's
@@ -396,16 +440,23 @@ func (s *scheduler) finishRun(ctx context.Context, ss scheduleStore, key db.Exte
 }
 
 // logScheduleVerdict writes the one verdict line per run with ids, state and the two latency
-// numbers only. The call error's message is never logged: it may contain private extension
-// text (design 7.5/13). finishOK is false when the token no longer owns the row.
+// numbers only when the program was actually invoked. For an uncalled attempt it logs "(not called)"
+// instead of a start-delay/run span that would measure the finalize path rather than an execution. The
+// call error's message is never logged: it may contain private extension text (design 7.5/13).
+// finishOK is false when the token no longer owns the row.
 func logScheduleVerdict(h *Manager, job scheduleJob, row db.ExtensionScheduleRow,
-	status extwire.ExtensionScheduleRunStatus, attempt int, started, finished time.Time, finishOK bool) {
-	startDelayMS := started.Sub(row.RunDue).Milliseconds()
-	ranMS := finished.Sub(started).Milliseconds()
+	status extwire.ExtensionScheduleRunStatus, attempt int, started, finished time.Time, called, finishOK bool) {
 	leaseLost := ""
 	if !finishOK {
 		leaseLost = " (lease lost)"
 	}
+	if !called {
+		h.logf("extension %s: schedule %s run %s %s attempt %d (not called)%s",
+			job.ext, job.item.ID, row.RunID, status, attempt, leaseLost)
+		return
+	}
+	startDelayMS := started.Sub(row.RunDue).Milliseconds()
+	ranMS := finished.Sub(started).Milliseconds()
 	h.logf("extension %s: schedule %s run %s %s attempt %d (start delay %d ms, ran %d ms)%s",
 		job.ext, job.item.ID, row.RunID, status, attempt, startDelayMS, ranMS, leaseLost)
 }

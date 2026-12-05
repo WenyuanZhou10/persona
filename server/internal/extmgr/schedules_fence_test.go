@@ -1,8 +1,11 @@
 package extmgr
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,15 +18,18 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// This file pins the round-3 GPT blocking findings on PR #23098 (slice T13402-9):
+// Regression tests for the fenced schedule-run dispatch described in docs/extensions/extensions.md
+// ("Scheduled jobs"):
 //
-//   - B1: Start must require a live, unpaused lease on the store/DB clock before authorizing schedule.run, and an
-//     expired lease that is reclaimed must not overlap two dispatches.
-//   - B2: an off→on ABA pair (whole-extension enable or a contribution switch) completing between reconcile and
-//     runDue must discard the stale due occurrence and re-arm from now, via the synchronous hook pause plus the
-//     settings-epoch/off-generation fences.
-//   - B3: the final fenced Finish runs on a cancellation-detached context and Manager.Run joins it even when
-//     cancellation lands inside the blocked Finish write.
+//   - Lease liveness: Start authorizes schedule.run only for a live, unpaused token measured on the store/DB
+//     clock; an expired-but-unreclaimed lease refuses Start, and an expired lease reclaimed by a second scheduler
+//     never overlaps two calls for one run id. The call deadline ends before the lease and a remaining lease at or
+//     below the margin makes the attempt uncalled.
+//   - Binding generations: an off→on pair (whole-extension enable or a contribution switch) completing between
+//     reconcile and runDue pauses the row synchronously in the change hook and forces a re-arm from now, so the
+//     stale due occurrence is discarded.
+//   - Shutdown fencing: the final token-CAS Finish always runs on a cancellation-detached, budgeted context and
+//     Manager.Run joins the in-flight dispatch, so cancellation inside a blocked Finish still releases the lease.
 //
 // Every test binds jobs through the real schedule fixture + install + reconcile (bindScheduleFixture); no
 // hand-seeded map jobs and no fixed sleeps.
@@ -52,6 +58,13 @@ func TestScheduleRunLeaseExpiredBeforeStartMakesNoCall(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	h.opts.Lang = func() i18n.Lang { return i18n.En }
 	h.opts.Timezone = func() string { return "UTC" }
+	var logMu sync.Mutex
+	var logs []string
+	h.opts.Logf = func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
 	s, mem, clk := newTestScheduleScheduler(t, h)
 	const id = "sched-b1-expired-start"
 	key := bindScheduleFixture(t, h, s, id,
@@ -86,6 +99,27 @@ func TestScheduleRunLeaseExpiredBeforeStartMakesNoCall(t *testing.T) {
 	recs := scheduleDecodeRecords(t, row.Runs)
 	if len(recs) != 1 || recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted || recs[0].Attempt != 1 {
 		t.Fatalf("the uncalled expired-start attempt must be recorded interrupted a1: %s", row.Runs)
+	}
+	// Finding 3: the program never ran, so the stored owner-facing record must carry no execution timing even
+	// though the injected clock jumped ~181 s inside the Start hook (the old code logged "ran 181000 ms").
+	if !recs[0].Started.IsZero() || !recs[0].Finished.IsZero() ||
+		recs[0].StartDelayMs != nil || recs[0].DurationMs != nil {
+		t.Fatalf("the uncalled attempt must omit started/finished/start_delay_ms/duration_ms: %+v", recs[0])
+	}
+	rawFirst := mustRawRecords(t, row.Runs)[0]
+	for _, key := range []string{`"started"`, `"finished"`, `"start_delay_ms"`, `"duration_ms"`} {
+		if bytes.Contains(rawFirst, []byte(key)) {
+			t.Fatalf("the uncalled record JSON must omit %s: %s", key, rawFirst)
+		}
+	}
+	logMu.Lock()
+	verdict := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(verdict, "attempt 1 (not called)") {
+		t.Fatalf("the uncalled verdict log must say (not called) without a fabricated span:\n%s", verdict)
+	}
+	if strings.Contains(verdict, "ran ") {
+		t.Fatalf("the uncalled verdict log must not print a run duration:\n%s", verdict)
 	}
 	runID := string(recs[0].Run)
 	wantRetry := base.Add(scheduleLease + time.Second + scheduleRetryAfter)
@@ -546,5 +580,205 @@ func TestScheduleRunManagerShutdownJoinsDetachedFinish(t *testing.T) {
 	}
 	if gate.finishCalls.Load() != 1 {
 		t.Fatalf("Finish gate calls = %d, want 1", gate.finishCalls.Load())
+	}
+}
+
+// cancelAwareScheduleSecretStore wraps the test extension store so ExtensionSecrets honors the caller's context:
+// a canceled context makes the read fail with context.Canceled, modeling a production secret/Postgres read that
+// honors cancellation during a planned shutdown.
+type cancelAwareScheduleSecretStore struct {
+	*extensionStore
+}
+
+func (s *cancelAwareScheduleSecretStore) ExtensionSecrets(ctx context.Context, id string) (map[string]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.extensionStore.ExtensionSecrets(ctx, id)
+}
+
+// TestScheduleRunCanceledFinalizeKeepsDurableRetry pins blocking finding 2: when a durable occurrence's call is
+// interrupted by canceling the dispatch context (a planned shutdown), the finalize's semantic runnable read must run
+// on a cancellation-detached bounded context. Otherwise Registry.Missing's secret read fails with the canceled
+// context and the healthy job looks non-runnable, so planFinish drops the durable retry and Finish closes the
+// occurrence (run_id="", attempt=0) instead of retaining the same run id for attempt 2. With the detached readiness
+// read the retry is scheduled and a later runDue dispatches the same run id at attempt 2. Reverting the
+// scheduleReadinessContext detachment in runnableNow makes the retained-retry assertions fail.
+func TestScheduleRunCanceledFinalizeKeepsDurableRetry(t *testing.T) {
+	h := newTestManager(t)
+	baseStore := newExtensionStore()
+	h.store = &cancelAwareScheduleSecretStore{extensionStore: baseStore}
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	startTestExtensions(t, h)
+
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	const id = "sched-b2-cancel-retry"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5,"durable":true}]`, scheduleRunFixtureOpts{})
+	base := clk.now()
+	forceMemScheduleNextDue(mem, key, base)
+
+	// Precondition: the registry's secret read really fails on a canceled context through the wrapped store, so the
+	// test exercises the canceled-ctx Missing path rather than a no-op secret backend.
+	canceledCtx, cancelPre := context.WithCancel(context.Background())
+	cancelPre()
+	if _, err := h.extensions.reg.Secrets(canceledCtx, id); !errors.Is(err, context.Canceled) {
+		t.Fatalf("precondition: cancel-aware secret store must return context.Canceled, got %v", err)
+	}
+
+	entered := make(chan struct{}, 1)
+	var calls atomic.Int32
+	s.call = func(callCtx context.Context, _ *hubExtension, _ wire.ScheduleRunParams) error {
+		n := calls.Add(1)
+		if n == 1 {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			// Attempt 1 is interrupted by the shutdown cancellation.
+			<-callCtx.Done()
+			return callCtx.Err()
+		}
+		// Attempt 2 runs after the retry delay with a live context and succeeds.
+		return nil
+	}
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	s.runDue(runCtx)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the attempt-1 schedule.run never entered")
+	}
+	cancelRun()
+
+	row := waitScheduleRowRecords(t, s, mem, key, 1)
+	if calls.Load() != 1 {
+		t.Fatalf("attempt-1 calls = %d, want 1", calls.Load())
+	}
+	// The canceled durable attempt must be RETAINED as an open retry, not closed with run_id/attempt cleared.
+	if row.RunID == "" || row.Attempt != 1 {
+		t.Fatalf("the canceled durable attempt must retain run id and attempt 1 for retry: %+v", row)
+	}
+	runID := row.RunID
+	wantRetry := base.Add(scheduleRetryAfter)
+	if !row.NextDue.Equal(wantRetry) {
+		t.Fatalf("retry next_due = %v, want %v (interrupted finish + %s)", row.NextDue, wantRetry, scheduleRetryAfter)
+	}
+	if row.LeaseToken != "" {
+		t.Fatalf("the fenced finish must release the lease: %+v", row)
+	}
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 1 || recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted || recs[0].Attempt != 1 {
+		t.Fatalf("canceled attempt-1 record = %s", row.Runs)
+	}
+
+	// After the retry delay the same run id is dispatched as attempt 2 exactly once and succeeds.
+	clk.advance(scheduleRetryAfter + time.Second)
+	s.runDue(context.Background())
+	row = waitScheduleRowRecords(t, s, mem, key, 2)
+	if calls.Load() != 2 {
+		t.Fatalf("total calls = %d, want 2 (attempt 1 interrupted + attempt 2 ok)", calls.Load())
+	}
+	recs = scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 2 {
+		t.Fatalf("history = %s", row.Runs)
+	}
+	if recs[0].Run != extwire.ExtensionScheduleRunID(runID) || recs[0].Attempt != 2 ||
+		recs[0].Status != extwire.ExtensionScheduleRunStatusOk {
+		t.Fatalf("attempt-2 record = %+v, want ok attempt 2 of retained run %s", recs[0], runID)
+	}
+	if recs[1].Run != extwire.ExtensionScheduleRunID(runID) || recs[1].Attempt != 1 ||
+		recs[1].Status != extwire.ExtensionScheduleRunStatusInterrupted {
+		t.Fatalf("attempt-1 record = %+v, want interrupted attempt 1 of %s", recs[1], runID)
+	}
+}
+
+// TestScheduleRunTimedOutCallRetryFencedThroughLease pins the Round-1 overlap finding's tail: the host's 30 s call
+// bound returns a timeout to the scheduler while the program's handler may keep running (the RPC timeout does not
+// cancel the in-process handler). A durable retry planned 30 s after that early return would dispatch attempt 2 at
+// ~60 s, inside the original 3-minute lease, overlapping the still-running attempt-1 work (the GPT fixture reproduced
+// two concurrent attempts of one run id). The dispatcher must clamp that timeout-uncertain retry to the original
+// claim's lease end, so advancing only the ordinary 30 s retry delay produces no attempt 2; after the lease fence the
+// same run id is dispatched as attempt 2. Reverting the clamp in dispatch makes the NextDue assertion (and the early
+// second call) fail. A dropped transport or explicit cancellation keeps the ordinary 30 s retry (covered by the
+// three-attempt and shutdown tests).
+func TestScheduleRunTimedOutCallRetryFencedThroughLease(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	const id = "sched-b1-timeout-fence"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5,"durable":true}]`, scheduleRunFixtureOpts{})
+	base := clk.now()
+	forceMemScheduleNextDue(mem, key, base)
+
+	var calls atomic.Int32
+	var orphanActive atomic.Bool
+	s.call = func(_ context.Context, _ *hubExtension, _ wire.ScheduleRunParams) error {
+		n := calls.Add(1)
+		if n == 1 {
+			// The host wait timed out; model the program handler that is still executing in the extension process.
+			orphanActive.Store(true)
+			return host.ErrCallTimeout
+		}
+		orphanActive.Store(false)
+		return nil
+	}
+
+	s.runDue(context.Background())
+	row := waitScheduleRowRecords(t, s, mem, key, 1)
+	if calls.Load() != 1 {
+		t.Fatalf("attempt-1 calls = %d, want 1", calls.Load())
+	}
+	if !orphanActive.Load() {
+		t.Fatal("precondition: attempt 1 models an orphaned handler still running after the call timeout")
+	}
+	runID := row.RunID
+	if runID == "" || row.Attempt != 1 {
+		t.Fatalf("the timed-out durable attempt must stay an open retry: %+v", row)
+	}
+	wantFence := base.Add(scheduleLease)
+	if !row.NextDue.Equal(wantFence) {
+		t.Fatalf("the timeout retry next_due = %v, want the original lease fence %v (finished+%s would be %v)",
+			row.NextDue, wantFence, scheduleRetryAfter, base.Add(scheduleRetryAfter))
+	}
+	if row.LeaseToken != "" {
+		t.Fatalf("the fenced finish must release the token: %+v", row)
+	}
+
+	// Only the ordinary 30 s retry delay has elapsed; the lease fence is still ~150 s away. The orphan is still
+	// modeled active, so an early attempt 2 would be the overlap the finding describes.
+	clk.advance(scheduleRetryAfter + time.Second)
+	s.runDue(context.Background())
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("attempt 2 dispatched at clock %v (only %s past base) before the lease fence; calls=%d orphan=%v",
+			clk.now(), scheduleRetryAfter+time.Second, got, orphanActive.Load())
+	}
+	if row = memScheduleRow(t, mem, key); !row.NextDue.Equal(wantFence) {
+		t.Fatalf("next_due moved to %v, want the lease fence %v", row.NextDue, wantFence)
+	}
+
+	// Past the original lease end the same run id is claimed as attempt 2 and succeeds.
+	clk.advance(scheduleLease)
+	s.runDue(context.Background())
+	row = waitScheduleRowRecords(t, s, mem, key, 2)
+	if calls.Load() != 2 {
+		t.Fatalf("total calls = %d, want 2 after the lease fence", calls.Load())
+	}
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 2 {
+		t.Fatalf("history = %s", row.Runs)
+	}
+	if recs[0].Run != extwire.ExtensionScheduleRunID(runID) || recs[0].Attempt != 2 ||
+		recs[0].Status != extwire.ExtensionScheduleRunStatusOk {
+		t.Fatalf("attempt-2 record = %+v, want ok attempt 2 of fenced run %s", recs[0], runID)
+	}
+	if recs[1].Run != extwire.ExtensionScheduleRunID(runID) || recs[1].Attempt != 1 ||
+		recs[1].Status != extwire.ExtensionScheduleRunStatusInterrupted {
+		t.Fatalf("attempt-1 record = %+v, want interrupted attempt 1 of %s", recs[1], runID)
 	}
 }
