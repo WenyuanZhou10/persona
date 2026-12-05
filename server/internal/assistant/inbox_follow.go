@@ -51,6 +51,7 @@ const (
 	NowDoneDismissed  = "done_dismissed"  // done: the user dismissed it
 	NowDoneMuted      = "done_muted"      // done: muted (done_by read; the newest done entry has By "muted")
 	NowDoneSuperseded = "done_superseded" // done: a newer item took its place
+	NowDoneAgedOut    = "done_aged_out"   // done: folded noise aged out
 )
 
 // inboxFollowUpAskChecks is how many consecutive looks with nothing new send the matter back to the user.
@@ -85,6 +86,8 @@ func (it *InboxItem) nowKey() string {
 			return NowDoneDismissed
 		case "superseded":
 			return NowDoneSuperseded
+		case doneByAgedOut:
+			return NowDoneAgedOut
 		default:
 			return ""
 		}

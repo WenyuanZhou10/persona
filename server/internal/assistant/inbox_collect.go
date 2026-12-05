@@ -175,6 +175,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 		// Recovery must not wake or maintain any unrelated Inbox item.
 		return nil
 	}
+	s.ageOutInboxNoise(ctx, time.Now())
 	s.handoffLarkMentions(ctx)
 	if st := s.inboxDB(); st != nil {
 		s.purgeInboxHistory(ctx, st, now)
