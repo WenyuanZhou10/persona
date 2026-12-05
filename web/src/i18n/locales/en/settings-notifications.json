@@ -73,5 +73,8 @@
   "low_distraction_load_failed": "Couldn't load push grading",
   "low_distraction_unsupported": "This hub doesn't support push grading yet. Update the hub to turn it on here.",
   "urgent_title": "Urgent Calls",
-  "urgent_computers": "Ring Computers Too"
+  "urgent_computers": "Ring Computers Too",
+  "extension_alerts_title": "Extension alerts",
+  "extension_alerts_footer": "Turning an alert off stops it on all your devices.",
+  "extension_alerts_failed": "Couldn't change this alert: {error}"
 }

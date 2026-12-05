@@ -71,5 +71,8 @@
   "low_distraction_load_failed": "プッシュ通知の優先度フィルターを読み込めません",
   "low_distraction_unsupported": "このハブはまだプッシュ通知の優先度フィルターに対応していません。ハブを更新するとここでオンにできます。",
   "urgent_title": "緊急コール",
-  "urgent_computers": "コンピュータでも鳴らす"
+  "urgent_computers": "コンピュータでも鳴らす",
+  "extension_alerts_title": "拡張機能の通知",
+  "extension_alerts_footer": "オフにすると、すべてのデバイスでこの通知が届かなくなります。",
+  "extension_alerts_failed": "この通知を変更できませんでした：{error}"
 }

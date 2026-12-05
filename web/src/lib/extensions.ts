@@ -10,6 +10,7 @@ import { EXTENSIONS_CHANGED } from "./extension-prompts";
 import type { Contribution, DependencyState, PackMember } from "./extension-model";
 import type { ExtensionAuth, ExtensionTool } from "./extension-auth";
 import type { Platform, SetupGuideSpec, SetupGuideStep } from "./extension-wire";
+import type { ExtensionScheduleView } from "./extension-schedules-wire";
 import { clock } from "./format";
 import type { SecretReference } from "./secret-reference";
 import type { ScopedAssistantClient } from "./scoped-assistant-api";
@@ -301,6 +302,8 @@ export interface HubExtensionDetail extends HubExtension {
   /** The field (format machine) that picks the computers its program runs on; their rows say how it is there. */
   node_machines?: string;
   contributions?: Contribution[];
+  /** The extension's declared scheduled jobs with server words and state (#13402); omitted when it declares none. */
+  schedules?: ExtensionScheduleView[];
   depends?: DependencyState[];
   extension_pack?: PackMember[];
   /** A pack whose Enabled switch takes its installed members along (#1830); a hub before it switches the pack alone. */
@@ -504,8 +507,13 @@ export function permissionDetail(p: { key: string; detail?: string }): string {
   return p.detail ?? "";
 }
 
+/** The extension contribution point in plain words, never the hub's internal key for the points owners see (#13402). */
 export function pointText(name: string): string {
-  return name === "connectors" ? t("lib-extensions.point_connectors") : name === "voice" ? t("lib-extensions.point_voice") : name;
+  if (name === "connectors") return t("lib-extensions.point_connectors");
+  if (name === "voice") return t("lib-extensions.point_voice");
+  if (name === "schedules") return t("lib-extensions.point_schedules");
+  if (name === "notification_categories") return t("lib-extensions.point_notification_categories");
+  return name;
 }
 
 /** The detail's line under the name: state · version · source. */

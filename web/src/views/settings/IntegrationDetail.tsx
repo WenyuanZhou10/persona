@@ -3,7 +3,7 @@
 // capability-section IntegrationDetailShell, mounted stably by canonical resource identity
 // `(manager, kind, id)` so crossing the 740px split breakpoint preserves configuration state.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { formatList, t } from "../../i18n";
+import { formatList, formatDate, t } from "../../i18n";
 import { ExtensionClientSupport } from "./ExtensionClientSupport";
 import { ConnectedWorkGroup, useExternalBindingSummary } from "../../features/external-sources/ConnectedWorkGroup";
 import { externalProviderForConnector } from "../../features/external-sources/ExternalSourceSettingsEntry";
@@ -19,6 +19,7 @@ import {
 import { authLogout, authStateText, canSignOut, needsSignIn, shownPages, signInAsked, signInLabel, takeSignIn } from "../../lib/extension-auth";
 import { marketOf } from "../../lib/extension-market";
 import { dependencyText, dependentError, type Contribution, type Dependent } from "../../lib/extension-model";
+import type { ExtensionScheduleView } from "../../lib/extension-schedules-wire";
 import {
   channelOf, extensionTone, fieldLabel, pointText, revokeImpliedEvents, runNote, sandboxState,
   saveFooter, secretState, setContribution, setExtensionAutoUpgrade, setExtensionEnabled, setupSecret, stateLine,
@@ -764,6 +765,39 @@ type ExtensionCapabilityProps = {
   onOpenSources?: (state?: string, manager?: string) => void;
   onOpenChannel?: (id: string, manager: string) => void;
 };
+
+/** The second line of an Automatic runs row (#13402): the server's rule words, the server-computed off/held word
+ *  when the job is not runnable, then the next run and the newest run's status words in the UI language. The client
+ *  never formats the rule, computes the state or maps the status enum; absent optional fields simply leave a segment
+ *  out (an on job before its first run has no last run; a live lease or an unavailable skip may carry no status text). */
+function scheduleRowHint(s: ExtensionScheduleView): string {
+  const parts = [s.rule_text];
+  if (s.state === "off") parts.push(t("settings-extensions.schedule_off"));
+  else if (s.state === "held") parts.push(t("settings-extensions.schedule_held"));
+  if (s.next_run) {
+    const when = formatDate(s.next_run, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    parts.push(t("settings-extensions.schedule_next", { time: when }));
+  }
+  if (s.last_run?.status_text) parts.push(t("settings-extensions.schedule_last", { status: s.last_run.status_text }));
+  return parts.join(" · ");
+}
+
+/** Automatic runs (#13402): one row per job of the extension's full manifest, including switched-off jobs, right
+ *  after the Contributions list whose per-job switches are the `schedules/<id>` contribution toggles above. The
+ *  section is omitted entirely when the details answer has no `schedules` field (an older hub/manager). */
+function ExtensionSchedulesSection({ schedules }: { schedules?: ExtensionScheduleView[] }) {
+  if (!schedules?.length) return null;
+  return (
+    <DisclosureRow icon="clock" anchor="schedules" title={t("settings-extensions.schedules_title")} defaultOpen>
+      <div className="divide-y divide-line">
+        {schedules.map((s) => (
+          <Row key={s.id} label={s.title} hint={scheduleRowHint(s)} wrapHint />
+        ))}
+        <SettingsHint>{t("settings-extensions.schedules_footer")}</SettingsHint>
+      </div>
+    </DisclosureRow>
+  );
+}
 
 function ExtensionCapabilityDetail(props: ExtensionCapabilityProps) {
   const binding = useExtensionBinding(props.target.id, ownedAssistant(props.manager));
@@ -1714,6 +1748,8 @@ function ExtensionCapabilityResource({
             </div>
           </DisclosureRow>
         )}
+
+        <ExtensionSchedulesSection schedules={p.schedules} />
 
         {!!p.depends?.length && (() => {
           const badDeps = p.depends.filter((d) => d.state !== "ok").length;

@@ -71,5 +71,8 @@
   "low_distraction_load_failed": "无法加载推送分级设置",
   "low_distraction_unsupported": "当前 hub 暂不支持推送分级，升级 hub 后即可在此开启。",
   "urgent_title": "加急来电",
-  "urgent_computers": "电脑上也响铃"
+  "urgent_computers": "电脑上也响铃",
+  "extension_alerts_title": "扩展提醒",
+  "extension_alerts_footer": "关闭后，你的所有设备都不再收到这类提醒。",
+  "extension_alerts_failed": "无法更改这类提醒：{error}"
 }
