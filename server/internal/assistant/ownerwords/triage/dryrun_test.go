@@ -289,3 +289,30 @@ func TestDryRunRowsKeepTheAnswerThatDidNotHold(t *testing.T) {
 		t.Fatalf("rows: %q\n%s", got, out.String())
 	}
 }
+
+// A join to another line's new task is read in the two spellings a model wrote it on a real hub, besides the prompt's
+// "task":"new:m1": the line in a field of its own, and the line named in "task" without the prefix.
+func TestDryRunReadsAJoinHoweverItIsSpelled(t *testing.T) {
+	_, client := newModel(t, func(prompts.OwnerWordsTriageInput) string {
+		return rows(`{"id":"m1","outcome":"new","title":"Write the release notes","reason":"New work."}`,
+			`{"id":"m2","outcome":"attach","new":"m1","reason":"More of the notes."}`,
+			`{"id":"m3","outcome":"attach","task":"m1","reason":"Still the notes."}`,
+			`{"id":"m4","outcome":"attach","task":"todo_login","new":"m1","reason":"The login fix."}`)
+	})
+	var out bytes.Buffer
+	if err := triage.DryRun(t.Context(), dryStore(), client, i18n.En, windowLines(), &out, true, 1); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, l := range strings.Split(out.String(), "\n") {
+		var r struct{ Line, Triage, Title string }
+		if json.Unmarshal([]byte(l), &r) == nil && r.Line != "" {
+			got[r.Line] = r.Triage + " " + r.Title
+		}
+	}
+	opened := strings.TrimPrefix(strings.Fields(got["m1"])[0], "new:")
+	if !strings.HasPrefix(got["m1"], "new:todo_") || got["m2"] != "task:"+opened+" Write the release notes" ||
+		got["m3"] != got["m2"] || got["m4"] != "task:todo_login Fix the login page" {
+		t.Fatalf("rows: %q\n%s", got, out.String())
+	}
+}

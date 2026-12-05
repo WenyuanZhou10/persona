@@ -341,11 +341,14 @@ func ask(ctx context.Context, j judge, system, user string) (string, string, err
 	}
 }
 
-// answerRow is one row of the model's answer, decoded strictly.
+// answerRow is one row of the model's answer, decoded strictly. New is a join written the other way round: an attach
+// row naming the line whose new task it joins in a field of its own ({"new":"m12"} for "task":"new:m12"), which the
+// model wrote for most joins on a real hub.
 type answerRow struct {
 	ID      string `json:"id"`
 	Outcome string `json:"outcome"`
 	Task    string `json:"task"`
+	New     string `json:"new"`
 	Title   string `json:"title"`
 	Project string `json:"project"`
 	Lane    string `json:"lane"`
@@ -366,6 +369,10 @@ func rowsOf(answer string, lines []prompts.OwnerWordsTriageLine) []sortingadapt.
 		}
 		return out
 	}
+	shown := make(map[string]bool, len(lines))
+	for _, l := range lines {
+		shown[l.ID] = true
+	}
 	out := make([]sortingadapt.Record, 0, len(top.Lines))
 	for _, raw := range top.Lines {
 		var r answerRow
@@ -377,10 +384,34 @@ func rowsOf(answer string, lines []prompts.OwnerWordsTriageLine) []sortingadapt.
 			out = append(out, sortingadapt.Record{Line: named.ID})
 			continue
 		}
-		out = append(out, sortingadapt.Record{Line: r.ID, Outcome: r.Outcome, Task: r.Task, Title: textfmt.OneLine(r.Title),
+		out = append(out, sortingadapt.Record{Line: r.ID, Outcome: r.Outcome, Task: joinOf(r, shown), Title: textfmt.OneLine(r.Title),
 			Project: r.Project, Lane: r.Lane, Reason: strings.TrimSpace(r.Reason)})
 	}
 	return out
+}
+
+// answerAttach and answerJoin are the prompt's words for an attach row and the prefix of a join to another line's new
+// task (prompts/assistant/owner_words_triage.md).
+const (
+	answerAttach = "attach"
+	answerJoin   = "new:"
+)
+
+// joinOf is the task an attach row names, with the two ways a model writes a join to another line's new task read as
+// the one the prompt asks for ("new:<line>"): the line in a field of its own ("new"), or a line of the batch named in
+// "task" without the prefix. Which task the line belongs to stays the model's answer; only its spelling is read here.
+func joinOf(r answerRow, shown map[string]bool) string {
+	task := strings.TrimSpace(r.Task)
+	if strings.TrimSpace(r.Outcome) != answerAttach {
+		return r.Task
+	}
+	if line := strings.TrimPrefix(strings.TrimSpace(r.New), answerJoin); task == "" && line != "" {
+		return answerJoin + line
+	}
+	if shown[task] {
+		return answerJoin + task
+	}
+	return r.Task
 }
 
 // answerKeeper is a ground that keeps, for a hand check, what the model answered for a line whose answer did not
