@@ -176,5 +176,7 @@
   "schedule_next": "下次：{time}",
   "schedule_last": "上次：{status}",
   "schedule_off": "已关闭",
-  "schedule_held": "等扩展可以运行时再开始"
+  "schedule_held": "等扩展可以运行时再开始",
+  "schedules_zone": "规则时间与下次运行均以所有者时区（{zone}）为准。",
+  "schedules_zone_browser": "规则时间与下次运行以所有者时区（{zone}）为准；当前浏览器时区为 {browser}。"
 }

@@ -28,6 +28,7 @@ import {
 import { ago } from "../../lib/format";
 import { useRoster } from "../../lib/managers";
 import { ownedAssistant } from "../../lib/scoped-assistant-api";
+import { useStore } from "../../lib/store";
 import { Button, cx, Dialog, Loading, Pill, toast } from "../../ui/atoms";
 import { ExtensionLogo } from "../../ui/ExtensionLogo";
 import { Icon } from "../../ui/icons";
@@ -766,34 +767,68 @@ type ExtensionCapabilityProps = {
   onOpenChannel?: (id: string, manager: string) => void;
 };
 
+/** The browser's IANA zone, read the same way Routines does for scheduled tasks. It is the zone the row's time
+ *  would use when no authoritative owner zone is known (an older hub or a snapshot that has not loaded). */
+function browserTimeZone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone;
+}
+
+/** The zone the server reads cron rules in: the owner's assistant timezone, the same effective settings value the
+ *  extension schedule planner uses (the extmgr `Timezone` option is `assistant.Service.userTZ`). The server words
+ *  `rule_text` from the cron's wall fields in that zone and stamps `next_run` as an absolute UTC instant, so the next
+ *  run must be wall-formatted in this zone too; formatting it in the browser zone instead shows a different clock
+ *  time for the same run whenever the device is elsewhere (PR #23142 round 1). Undefined on an older hub / before the
+ *  assistant snapshot loads, when the browser zone remains the best available label. */
+function scheduleOwnerZone(assistantTimezone: string | undefined): string | undefined {
+  const zone = assistantTimezone?.trim();
+  return zone ? zone : undefined;
+}
+
 /** The second line of an Automatic runs row (#13402): the server's rule words, the server-computed off/held word
- *  when the job is not runnable, then the next run and the newest run's status words in the UI language. The client
- *  never formats the rule, computes the state or maps the status enum; absent optional fields simply leave a segment
- *  out (an on job before its first run has no last run; a live lease or an unavailable skip may carry no status text). */
-function scheduleRowHint(s: ExtensionScheduleView): string {
+ *  when the job is not runnable, then the next run formatted in the owner/schedule zone (so it agrees with the cron
+ *  rule words) and the newest run's status words in the UI language. The client never formats the rule, computes the
+ *  state or maps the status enum; absent optional fields simply leave a segment out (an on job before its first run
+ *  has no last run; a live lease or an unavailable skip may carry no status text). */
+function scheduleRowHint(s: ExtensionScheduleView, ownerZone?: string): string {
   const parts = [s.rule_text];
   if (s.state === "off") parts.push(t("settings-extensions.schedule_off"));
   else if (s.state === "held") parts.push(t("settings-extensions.schedule_held"));
   if (s.next_run) {
-    const when = formatDate(s.next_run, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    const when = formatDate(s.next_run, {
+      month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+      ...(ownerZone ? { timeZone: ownerZone } : {}),
+    });
     parts.push(t("settings-extensions.schedule_next", { time: when }));
   }
   if (s.last_run?.status_text) parts.push(t("settings-extensions.schedule_last", { status: s.last_run.status_text }));
   return parts.join(" · ");
 }
 
+/** The zone note under the rows: name the owner zone the rule and next-run times use, and when the browser is in a
+ *  different zone name both so a remote viewer is never left comparing two unexplained clocks (the Routines footer
+ *  uses the same two-zone wording). Empty when the owner zone is unknown. */
+function scheduleZoneNote(ownerZone?: string, browserZone = browserTimeZone()): string {
+  if (!ownerZone) return "";
+  return ownerZone === browserZone
+    ? t("settings-extensions.schedules_zone", { zone: ownerZone })
+    : t("settings-extensions.schedules_zone_browser", { zone: ownerZone, browser: browserZone });
+}
+
 /** Automatic runs (#13402): one row per job of the extension's full manifest, including switched-off jobs, right
  *  after the Contributions list whose per-job switches are the `schedules/<id>` contribution toggles above. The
  *  section is omitted entirely when the details answer has no `schedules` field (an older hub/manager). */
 function ExtensionSchedulesSection({ schedules }: { schedules?: ExtensionScheduleView[] }) {
+  const ownerZone = scheduleOwnerZone(useStore((s) => s.assistant?.timezone));
   if (!schedules?.length) return null;
+  const zoneNote = scheduleZoneNote(ownerZone);
   return (
     <DisclosureRow icon="clock" anchor="schedules" title={t("settings-extensions.schedules_title")} defaultOpen>
       <div className="divide-y divide-line">
         {schedules.map((s) => (
-          <Row key={s.id} label={s.title} hint={scheduleRowHint(s)} wrapHint />
+          <Row key={s.id} label={s.title} hint={scheduleRowHint(s, ownerZone)} wrapHint />
         ))}
         <SettingsHint>{t("settings-extensions.schedules_footer")}</SettingsHint>
+        {zoneNote ? <SettingsHint id="schedules-zone-note">{zoneNote}</SettingsHint> : null}
       </div>
     </DisclosureRow>
   );

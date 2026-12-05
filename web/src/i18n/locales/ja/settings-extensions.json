@@ -176,5 +176,7 @@
   "schedule_next": "次回：{time}",
   "schedule_last": "前回：{status}",
   "schedule_off": "オフ",
-  "schedule_held": "拡張機能が実行できるまで待機中"
+  "schedule_held": "拡張機能が実行できるまで待機中",
+  "schedules_zone": "ルールの時刻と次回実行は、オーナーのタイムゾーン（{zone}）で表示されます。",
+  "schedules_zone_browser": "ルールの時刻と次回実行はオーナーのタイムゾーン（{zone}）です。このブラウザーのタイムゾーンは {browser} です。"
 }

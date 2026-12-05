@@ -4,13 +4,17 @@
 // `schedules` field (an older hub/manager), and the new contribution points get plain labels in the Contributions list.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import fixture from "../../../../spec/fixtures/extension-schedules/views.json";
-import { formatDate } from "../../i18n";
+import { formatDate, t } from "../../i18n";
+import type { State } from "../../lib/store";
 import type { HubExtensionDetail } from "../../lib/extensions";
 import type { ExtensionScheduleView } from "../../lib/extension-schedules-wire";
 
 const hub = vi.hoisted(() => ({ detail: null as unknown as HubExtensionDetail, set: vi.fn() }));
+// The real store is a module-private external store with no test setter; delegate useStore to it but patch the
+// assistant timezone the Automatic runs section reads, so the zone under test is deterministic.
+const tzOverride = vi.hoisted(() => ({ timezone: undefined as string | undefined }));
 vi.mock("../../lib/extensions", async (original) => ({
   ...(await original<typeof import("../../lib/extensions")>()),
   extensionDetail: () => Promise.resolve(hub.detail),
@@ -23,6 +27,16 @@ vi.mock("../../ui/atoms", async (original) => ({
   ...(await original<typeof import("../../ui/atoms")>()),
   toast: vi.fn(),
 }));
+vi.mock("../../lib/store", async (original) => {
+  const actual = await original<typeof import("../../lib/store")>();
+  return {
+    ...actual,
+    useStore: <T,>(select: (s: State) => T): T => actual.useStore((s) => {
+      if (!tzOverride.timezone) return select(s);
+      return select({ ...s, assistant: { ...(s.assistant ?? {}), timezone: tzOverride.timezone } as State["assistant"] });
+    }),
+  };
+});
 import { IntegrationDetail } from "../../test/legacy-integration-detail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -65,6 +79,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  tzOverride.timezone = undefined;
 });
 
 describe("extension Automatic runs", () => {
@@ -122,5 +137,58 @@ describe("extension Automatic runs", () => {
     // pointText maps the raw point keys to the catalog labels; the id stays in the hint.
     expect(text()).toContain("自动运行 · water-reminders");
     expect(text()).toContain("提醒 · medication");
+  });
+
+  describe("time zone correctness", () => {
+    const savedTZ = process.env.TZ;
+    beforeAll(() => {
+      // A remote browser in Asia/Shanghai while the owner's schedule zone is UTC: the fixture cron `0 7 * * 1-5`
+      // words "Weekdays at 07:00" and its next run is the 07:00Z instant (15:00 in the browser zone).
+      process.env.TZ = "Asia/Shanghai";
+    });
+    afterAll(() => {
+      if (savedTZ === undefined) delete process.env.TZ;
+      else process.env.TZ = savedTZ;
+    });
+
+    it("formats next_run in the owner zone and names both zones when the browser differs", async () => {
+      const cronView = views.find((v) => v.id === "morning-digest") as ExtensionScheduleView;
+      hub.detail = detail([cronView]);
+      tzOverride.timezone = "UTC";
+      await renderDetail();
+
+      const iso = "2026-12-07T07:00:00Z";
+      const opts = { month: "short" as const, day: "numeric" as const, hour: "2-digit" as const, minute: "2-digit" as const };
+      const ownerTime = formatDate(iso, { ...opts, timeZone: "UTC" });
+      const browserTime = formatDate(iso, opts);
+      // The TZ switch must move the browser formatter; otherwise the differing-zone assertion proves nothing.
+      expect(Intl.DateTimeFormat().resolvedOptions().timeZone).toBe("Asia/Shanghai");
+      expect(browserTime).not.toBe(ownerTime);
+
+      const row = [...host.querySelectorAll("[data-row]")].find((r) => r.textContent?.includes("Morning digest"));
+      expect(row).toBeTruthy();
+      // The rule's 07:00 is the owner-zone wall time; the next run must print that same clock, not 15:00 Shanghai.
+      expect(row?.textContent).toContain("Weekdays at 07:00");
+      expect(row?.textContent).toContain(`下次：${ownerTime}`);
+      expect(row?.textContent).not.toContain(`下次：${browserTime}`);
+
+      const note = host.querySelector("#schedules-zone-note");
+      expect(note?.textContent).toBe(t("settings-extensions.schedules_zone_browser", { zone: "UTC", browser: "Asia/Shanghai" }));
+    });
+
+    it("shows the same-zone note when the browser and owner zones match", async () => {
+      const cronView = views.find((v) => v.id === "morning-digest") as ExtensionScheduleView;
+      hub.detail = detail([cronView]);
+      tzOverride.timezone = "Asia/Shanghai";
+      await renderDetail();
+
+      const note = host.querySelector("#schedules-zone-note");
+      expect(note?.textContent).toBe(t("settings-extensions.schedules_zone", { zone: "Asia/Shanghai" }));
+      const ownerTime = formatDate("2026-12-07T07:00:00Z", {
+        month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Shanghai",
+      });
+      const row = [...host.querySelectorAll("[data-row]")].find((r) => r.textContent?.includes("Morning digest"));
+      expect(row?.textContent).toContain(`下次：${ownerTime}`);
+    });
   });
 });

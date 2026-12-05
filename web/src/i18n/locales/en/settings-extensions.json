@@ -180,5 +180,7 @@
   "schedule_next": "Next: {time}",
   "schedule_last": "Last: {status}",
   "schedule_off": "Off",
-  "schedule_held": "Waiting until the extension can run"
+  "schedule_held": "Waiting until the extension can run",
+  "schedules_zone": "The rule times and the next run are in the owner's time zone ({zone}).",
+  "schedules_zone_browser": "The rule times and the next run are in the owner's time zone ({zone}); this browser is in {browser}."
 }
