@@ -483,6 +483,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if n.codexBlocked(id) {
 			markCodexConflict(&s)
 		}
+		if s.Status == proto.StatusDone {
+			if a.Agent == "codex" && !isCodexWaitID(id) && (pass == nil || !pass.unavailable[id]) && n.codexSessionArchived(id, pass) {
+				s.Status = proto.StatusIdle
+			} else if a.Agent == traexAgent && cachedCodexArchivedInDB(n.traexHome(), id) {
+				s.Status = proto.StatusIdle
+			}
+		}
 		n.decorateIn(&s, pass)
 		if a.Agent == "codex" && !isCodexWaitID(id) && pass != nil && !pass.unavailable[id] {
 			if pass.liveRows == nil {
@@ -680,6 +687,14 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if out = foldDesktopEarlier(out, folds, n.alwaysListed()); len(out) == 0 {
 			n.foregroundStall.observe(nil, now, nil)
 			return nil // as above
+		}
+	}
+	for i := range out {
+		s := &out[i]
+		if s.Status == proto.StatusDone && (s.Agent == "" || s.Agent == "claude") &&
+			(s.SourceKind == proto.SourceClaudeDesktop || s.AgentSurface == transcript.SurfaceDesktop) &&
+			n.offlineDesktopArchived(s.SessionID) {
+			s.Status = proto.StatusIdle
 		}
 	}
 	parents, origins := n.offlineDesktop()

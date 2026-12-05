@@ -309,6 +309,9 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 		default:
 			s.Status = proto.StatusUnknown
 		}
+		if s.Archived && s.Status == proto.StatusDone {
+			s.Status = proto.StatusIdle
+		}
 		if s.Title == "" && s.Cwd != "" {
 			s.Title = filepath.Base(s.Cwd)
 		}

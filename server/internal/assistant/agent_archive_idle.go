@@ -1338,8 +1338,8 @@ func (svc *Service) stageIdleArchiveRecord(ctx context.Context, row proto.Sessio
 	if err := b.lock(ctx); err != nil {
 		return idleArchiveStage{}, err
 	}
-	defer b.unlock()
 	if err := svc.loadAgentArchivesLocked(ctx); err != nil {
+		b.unlock()
 		return idleArchiveStage{}, err
 	}
 	snapshot := archiveSnapshot(row)
@@ -1358,9 +1358,14 @@ func (svc *Service) stageIdleArchiveRecord(ctx context.Context, row proto.Sessio
 	next := maps.Clone(b.records)
 	next[key] = rec
 	if err := svc.saveAgentArchivesLocked(ctx, next); err != nil {
+		b.unlock()
 		return idleArchiveStage{}, err
 	}
 	delete(b.pending, key)
+	b.unlock()
+	if !provisionalClose {
+		markArchivedSessionRead(svc, ctx, row)
+	}
 	return idleArchiveStage{
 		key:       key,
 		hadPrev:   hadPrev,
