@@ -27,7 +27,7 @@ import {
 } from "../../lib/extensions";
 import { ago } from "../../lib/format";
 import { useRoster } from "../../lib/managers";
-import { ownedAssistant } from "../../lib/scoped-assistant-api";
+import { ownedAssistant, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
 import { useStore } from "../../lib/store";
 import { Button, cx, Dialog, Loading, Pill, toast } from "../../ui/atoms";
 import { ExtensionLogo } from "../../ui/ExtensionLogo";
@@ -777,11 +777,43 @@ function browserTimeZone(): string {
  *  extension schedule planner uses (the extmgr `Timezone` option is `assistant.Service.userTZ`). The server words
  *  `rule_text` from the cron's wall fields in that zone and stamps `next_run` as an absolute UTC instant, so the next
  *  run must be wall-formatted in this zone too; formatting it in the browser zone instead shows a different clock
- *  time for the same run whenever the device is elsewhere (PR #23142 round 1). Undefined on an older hub / before the
- *  assistant snapshot loads, when the browser zone remains the best available label. */
+ *  time for the same run whenever the device is elsewhere (PR #23142 round 1). Undefined when no zone is known, when
+ *  the browser zone remains the best available label. */
 function scheduleOwnerZone(assistantTimezone: string | undefined): string | undefined {
   const zone = assistantTimezone?.trim();
   return zone ? zone : undefined;
+}
+
+/** Resolve the Automatic runs zone through the SAME manager-scoped assistant that owns this extension detail. The
+ *  page is opened for `client.managerId` (the `props.manager` deep link, e.g. a `work` assistant while the sidebar's
+ *  current profile is `home`), so the global store's `assistant.timezone` is the CURRENT profile's zone and can be the
+ *  wrong owner; the scoped `GET /assistant` carries the detail's manager header and is fenced by the binding's
+ *  credential/scope lifecycle (the same read `integrations/model.ts` uses for routing). When the scoped profile is
+ *  unavailable — an older hub, a transient failure, or no timezone field — fall back to the current store zone and then
+ *  the browser zone (undefined timeZone), preserving the round-1 behavior. The binding is remade (and this section
+ *  remounted via the resource key) on manager or credential change. */
+function useOwnerTimezone(client: ScopedAssistantClient): string | undefined {
+  const currentZone = scheduleOwnerZone(useStore((s) => s.assistant?.timezone));
+  const [scopedZone, setScopedZone] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    let alive = true;
+    const controller = new AbortController();
+    setScopedZone(undefined);
+    client
+      .read<{ manager?: string; timezone?: string }>("/assistant", { signal: controller.signal })
+      .then((info) => {
+        // Only the opened owner's profile may set the zone; a late or mismatched answer is ignored.
+        if (alive && info?.manager === client.managerId) setScopedZone(scheduleOwnerZone(info.timezone));
+      })
+      .catch(() => {
+        // Abort on scope change/unmount is expected; any other failure keeps the store/browser fallback.
+      });
+    return () => {
+      alive = false;
+      controller.abort();
+    };
+  }, [client]);
+  return scopedZone ?? currentZone;
 }
 
 /** The second line of an Automatic runs row (#13402): the server's rule words, the server-computed off/held word
@@ -816,9 +848,10 @@ function scheduleZoneNote(ownerZone?: string, browserZone = browserTimeZone()): 
 
 /** Automatic runs (#13402): one row per job of the extension's full manifest, including switched-off jobs, right
  *  after the Contributions list whose per-job switches are the `schedules/<id>` contribution toggles above. The
- *  section is omitted entirely when the details answer has no `schedules` field (an older hub/manager). */
-function ExtensionSchedulesSection({ schedules }: { schedules?: ExtensionScheduleView[] }) {
-  const ownerZone = scheduleOwnerZone(useStore((s) => s.assistant?.timezone));
+ *  section is omitted entirely when the details answer has no `schedules` field (an older hub/manager). The zone used
+ *  for `next_run` is resolved from the extension's own scoped assistant (`client`), not the global current profile. */
+function ExtensionSchedulesSection({ schedules, client }: { schedules?: ExtensionScheduleView[]; client: ScopedAssistantClient }) {
+  const ownerZone = useOwnerTimezone(client);
   if (!schedules?.length) return null;
   const zoneNote = scheduleZoneNote(ownerZone);
   return (
@@ -1784,7 +1817,7 @@ function ExtensionCapabilityResource({
           </DisclosureRow>
         )}
 
-        <ExtensionSchedulesSection schedules={p.schedules} />
+        <ExtensionSchedulesSection schedules={p.schedules} client={binding.client} />
 
         {!!p.depends?.length && (() => {
           const badDeps = p.depends.filter((d) => d.state !== "ok").length;

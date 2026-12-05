@@ -20,11 +20,15 @@ export const NOTIFICATION_CATEGORIES_POINT = "notification_categories";
  * Loads the owner's alert categories with their localized titles and switch state. Returns the unwrapped list, or
  * null when the route is missing (an older manager/hub answers 404) or the read fails for any reason: the caller hides
  * the whole Extension alerts section rather than showing an error row, because the feature gate already means a hub
- * that announces the flag and a transient read failure is retried on the next mount.
+ * that announces the flag and a transient read failure is retried on the next mount. The optional signal aborts the
+ * read when the mounted section retires its credential generation (sign-in/out or another tab replacing the token).
  */
-export async function loadAlertCategories(): Promise<ExtensionAlertCategory[] | null> {
+export async function loadAlertCategories(signal?: AbortSignal): Promise<ExtensionAlertCategory[] | null> {
   try {
-    const answer = await api<ExtensionAlertCategories>(`${extRoot()}/-/notification-categories`);
+    const answer = await api<ExtensionAlertCategories>(
+      `${extRoot()}/-/notification-categories`,
+      signal ? { signal } : undefined,
+    );
     return Array.isArray(answer?.categories) ? answer.categories : [];
   } catch {
     return null;

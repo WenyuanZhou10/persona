@@ -6,6 +6,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fixture from "../../../../spec/fixtures/extension-notifications/categories.json";
+import { setToken } from "../../lib/api";
 import type { ExtensionAlertCategory } from "../../lib/extension-notifications-wire";
 
 const hub = vi.hoisted(() => ({ features: [] as string[], readOnlySession: false }));
@@ -149,5 +150,138 @@ describe("Extension alerts settings", () => {
     for (const c of categories) {
       expect(switchNamed(c.title)?.disabled, c.title).toBe(true);
     }
+  });
+});
+
+// Round-2 GPT verifier finding: a mounted Extension alerts section must follow credential generation exactly like
+// the other mounted notification controls (NotificationConsumers.credential.test.tsx). A token replacement retires the
+// old login's categories, reads and writes: stale rows must hide at once, the old read is aborted/fenced, and a write
+// already in flight cannot apply or toast into the replacement login.
+describe("Extension alerts follow credential generation", () => {
+  const titled = (suffix: string) => categories.map((c) => ({ ...c, title: `${c.title}${suffix}` }));
+  const loadSignal = (callIndex: number): AbortSignal => alerts.load.mock.calls[callIndex][0] as AbortSignal;
+  const controlledRead = <T,>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  };
+
+  afterEach(() => {
+    // Unmount before resetting the credential so the token change cannot start another read against an
+    // exhausted once-mock queue; the file-level afterEach unmounts/removes the host again (idempotent).
+    act(() => root.unmount());
+    act(() => setToken(""));
+    localStorage.clear();
+  });
+
+  it("hides a loaded login's rows immediately and rereads the replacement login's list", async () => {
+    hub.features = [FLAG];
+    const nextCategories = titled(" (work)");
+    const nextRead = controlledRead<ExtensionAlertCategory[] | null>();
+    alerts.load.mockResolvedValueOnce(categories).mockImplementationOnce(() => nextRead.promise);
+    await render();
+    await flush();
+    expect(switchNamed("Medication reminders")).toBeTruthy();
+    expect(alerts.load).toHaveBeenCalledTimes(1);
+    expect(loadSignal(0).aborted).toBe(false);
+
+    await act(async () => setToken("test-token-b"));
+
+    // The old login's rows are gone in the same render; the old read is aborted and a new read is started but pending.
+    for (const c of categories) expect(switchNamed(c.title), `old row ${c.title}`).toBeNull();
+    expect(host.querySelector("[data-group-title]")).toBeNull();
+    expect(loadSignal(0).aborted).toBe(true);
+    expect(alerts.load).toHaveBeenCalledTimes(2);
+    expect(loadSignal(1).aborted).toBe(false);
+
+    await act(async () => nextRead.resolve(nextCategories));
+    await flush();
+    expect(switchNamed("Medication reminders (work)")).toBeTruthy();
+    expect(switchNamed("Water reminders (work)")?.getAttribute("aria-checked")).toBe(
+      String(nextCategories[1].enabled),
+    );
+    // The old login's exact titles never come back.
+    for (const c of categories) expect(switchNamed(c.title)).toBeNull();
+  });
+
+  it("aborts a pending old-credential read and drops its late answer before showing the new list", async () => {
+    hub.features = [FLAG];
+    const oldRead = controlledRead<ExtensionAlertCategory[] | null>();
+    const newRead = controlledRead<ExtensionAlertCategory[] | null>();
+    const nextCategories = titled(" (new)");
+    alerts.load.mockImplementationOnce(() => oldRead.promise).mockImplementationOnce(() => newRead.promise);
+    await render();
+    await flush();
+    expect(alerts.load).toHaveBeenCalledTimes(1);
+    expect(loadSignal(0).aborted).toBe(false);
+    expect(host.querySelector("[data-group-title]")).toBeNull();
+
+    await act(async () => setToken("test-token-b"));
+    expect(loadSignal(0).aborted).toBe(true);
+    expect(alerts.load).toHaveBeenCalledTimes(2);
+    expect(loadSignal(1).aborted).toBe(false);
+    expect(host.querySelector("[data-group-title]")).toBeNull();
+
+    // The superseded read answers late with the old login's categories: the fence must drop it.
+    await act(async () => oldRead.resolve(categories));
+    await flush();
+    expect(host.querySelector("[data-group-title]")).toBeNull();
+    for (const c of categories) expect(switchNamed(c.title)).toBeNull();
+
+    // The replacement read resolves with the new login's categories.
+    await act(async () => newRead.resolve(nextCategories));
+    await flush();
+    await vi.waitFor(() => expect(switchNamed("Medication reminders (new)")).toBeTruthy());
+    expect(host.textContent).toContain("Water reminders (new)");
+  });
+
+  it("fences a write started under the old credential so its late result cannot revert or toast into the new login", async () => {
+    hub.features = [FLAG];
+    const nextCategories = titled(" (new)");
+    alerts.load.mockResolvedValue(categories);
+    await render();
+    await flush();
+
+    const water = categories[1]; // enabled: true
+    const oldSwitch = switchNamed("Water reminders")!;
+    expect(oldSwitch.getAttribute("aria-checked")).toBe("true");
+
+    let settlePut: (error?: unknown) => void = () => {};
+    const put = new Promise<void>((resolve, reject) => {
+      settlePut = (error) => (error ? reject(error) : resolve());
+    });
+    alerts.set.mockImplementationOnce(() => put);
+    await act(async () => oldSwitch.click());
+    expect(switchNamed("Water reminders")?.getAttribute("aria-checked")).toBe("false"); // optimistic
+    expect(alerts.set).toHaveBeenCalledWith(water, false);
+
+    // Replace the credential while the old PUT is still in flight; the reread answers with the new login's list.
+    const nextRead = controlledRead<ExtensionAlertCategory[] | null>();
+    alerts.load.mockImplementationOnce(() => nextRead.promise);
+    toast.mockClear();
+    await act(async () => setToken("test-token-b"));
+    expect(switchNamed("Water reminders")).toBeNull(); // stale rows hidden immediately
+    expect(alerts.load).toHaveBeenCalledTimes(2);
+
+    // The old write refuses late: the fenced continuation must neither toast nor revert the new generation.
+    await act(async () => settlePut(new Error("500 old login refused")));
+    await flush();
+    expect(toast).not.toHaveBeenCalled();
+
+    await act(async () => nextRead.resolve(nextCategories));
+    await flush();
+    await vi.waitFor(() => expect(switchNamed("Water reminders (new)")).toBeTruthy());
+    const newSwitch = switchNamed("Water reminders (new)")!;
+    expect(newSwitch.getAttribute("aria-checked")).toBe(String(nextCategories[1].enabled));
+    expect(newSwitch.disabled).toBe(false); // the old generation's pending key was cleared
+
+    // A click on the replacement login's row saves the NEW category object through the contribution path.
+    alerts.set.mockResolvedValue(undefined);
+    await act(async () => newSwitch.click());
+    expect(alerts.set).toHaveBeenLastCalledWith(nextCategories[1], false);
+    await flush();
+    expect(switchNamed("Water reminders (new)")?.getAttribute("aria-checked")).toBe("false");
   });
 });

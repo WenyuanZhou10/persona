@@ -7,6 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import fixture from "../../../../spec/fixtures/extension-schedules/views.json";
 import { formatDate, t } from "../../i18n";
+import { MANAGER_HEADER } from "../../lib/manager-choice";
 import type { State } from "../../lib/store";
 import type { HubExtensionDetail } from "../../lib/extensions";
 import type { ExtensionScheduleView } from "../../lib/extension-schedules-wire";
@@ -189,6 +190,70 @@ describe("extension Automatic runs", () => {
       });
       const row = [...host.querySelectorAll("[data-row]")].find((r) => r.textContent?.includes("Morning digest"));
       expect(row?.textContent).toContain(`下次：${ownerTime}`);
+    });
+
+    it("uses the OPENED extension owner's scoped zone when the global current assistant is another profile", async () => {
+      // Round-2 GPT verifier finding: the detail is bound to manager `work` while the store still holds the current
+      // `home` profile (the Settings.integrations-switch home/work scenario). The zone must come from the work-scoped
+      // /assistant read, not the global store's home timezone. Browser TZ is Asia/Shanghai from the describe hook.
+      const cronView = views.find((v) => v.id === "morning-digest") as ExtensionScheduleView;
+      hub.detail = detail([cronView]);
+      tzOverride.timezone = "Asia/Shanghai"; // the global current (home) profile's zone
+
+      const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const manager = new Headers(init?.headers).get(MANAGER_HEADER);
+        if (url.includes("/api/v1/managers")) {
+          return Response.json({
+            default: "home",
+            managers: [
+              { id: "home", name: "Home", default: true, online: true },
+              { id: "work", name: "Work", online: true },
+            ],
+          });
+        }
+        if (url.includes("/api/v1/assistant")) {
+          // The scoped read for the opened `work` detail answers with the Work owner's New York zone; an unscoped
+          // read (no manager header) stands in for the current Home profile.
+          const zone = manager === "work" ? "America/New_York" : "Asia/Shanghai";
+          return Response.json({ machine_id: "example-machine", manager: manager ?? "home", timezone: zone });
+        }
+        return new Response("not found", { status: 404 });
+      });
+      vi.stubGlobal("fetch", fetchStub);
+      try {
+        await act(async () => root.render(<IntegrationDetail target={{ kind: "extension", id: "schedule-sample", manager: "work" }} />));
+
+        const iso = "2026-12-07T07:00:00Z";
+        const opts = { month: "short" as const, day: "numeric" as const, hour: "2-digit" as const, minute: "2-digit" as const };
+        const workTime = formatDate(iso, { ...opts, timeZone: "America/New_York" });
+        const homeTime = formatDate(iso, { ...opts, timeZone: "Asia/Shanghai" });
+        expect(workTime).not.toBe(homeTime);
+
+        // Wait for the scoped work profile read to land and reformat the row in the Work owner's zone.
+        const row = await vi.waitFor(() => {
+          const found = [...host.querySelectorAll("[data-row]")].find((r) => r.textContent?.includes("Morning digest"));
+          if (!found?.textContent?.includes(`下次：${workTime}`)) throw new Error("work-zone next run not rendered yet");
+          return found;
+        });
+        expect(row.textContent).toContain("Weekdays at 07:00");
+        expect(row.textContent).toContain(`下次：${workTime}`);
+        // The global home zone (and the browser zone) must not be used for the work-owned run.
+        expect(row.textContent).not.toContain(`下次：${homeTime}`);
+
+        const note = host.querySelector("#schedules-zone-note");
+        expect(note?.textContent).toBe(
+          t("settings-extensions.schedules_zone_browser", { zone: "America/New_York", browser: "Asia/Shanghai" }),
+        );
+
+        // The timezone read went through the detail binding's work-scoped manager header.
+        const assistantCalls = fetchStub.mock.calls.filter(([url]) => String(url).includes("/api/v1/assistant"));
+        expect(assistantCalls.length).toBeGreaterThan(0);
+        const scopedCall = assistantCalls.find(([, init]) => new Headers(init?.headers).get(MANAGER_HEADER) === "work");
+        expect(scopedCall).toBeDefined();
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
   });
 });
