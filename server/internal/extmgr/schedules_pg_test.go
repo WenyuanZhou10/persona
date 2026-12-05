@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -65,29 +66,48 @@ func schedulePGRecordCount(t *testing.T, row db.ExtensionScheduleRow) int {
 	return len(records)
 }
 
+// schedulePGExec runs raw SQL against the test database through a short-lived connection (the db.DB pool is
+// unexported); used to place rows at deterministic clock states such as a due next_due or an expired lease.
+func schedulePGExec(t *testing.T, query string, args ...any) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, schedulePGURL(t))
+	if err != nil {
+		t.Fatalf("connect raw pg for exec: %v", err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, query, args...); err != nil {
+		t.Fatalf("pg exec %q: %v", query, err)
+	}
+}
+
+// schedulePGFakeCall is the injected schedule.run transport for PG runner tests.
+func schedulePGFakeCall(calls *[]wire.ScheduleRunParams, mu *sync.Mutex) scheduleCallFunc {
+	return func(_ context.Context, _ *hubExtension, p wire.ScheduleRunParams) error {
+		mu.Lock()
+		*calls = append(*calls, p)
+		mu.Unlock()
+		return nil
+	}
+}
+
 // TestSchedulePGTwoSchedulersOncePerRun is the database counterpart of
-// TestScheduleTwoSchedulersSharedStoreOncePerRun: two schedulers share one *db.DB and drive 20 forced occurrences
-// with an injected call func. The row lock and lease token make the two claimants serialize, so every run id is
-// dispatched exactly once.
+// TestScheduleTwoSchedulersSharedStoreOncePerRun: two schedulers share one *db.DB and drive the 20 jobs declared by
+// the three race fixture packages with an injected call func. The row lock and lease token make the two claimants
+// serialize, so every run id is dispatched exactly once.
 func TestSchedulePGTwoSchedulersOncePerRun(t *testing.T) {
 	d := openSchedulePG(t)
 	ctx := context.Background()
 	const n = scheduleRaceJobCount
-	base := time.Now().Add(-time.Minute).UTC()
-	keys := make([]db.ExtensionScheduleKey, n)
-	for i := 0; i < n; i++ {
-		key := db.ExtensionScheduleKey{Extension: fmt.Sprintf("pg-two-%02d", i), Contribution: "job"}
-		keys[i] = key
-		if err := d.ArmExtensionSchedule(ctx, db.ExtensionScheduleRow{
-			ExtensionScheduleKey: key, InstalledAt: base, Trigger: "every:5", NextDue: base,
-		}); err != nil {
-			t.Fatalf("arm %s: %v", key.Extension, err)
-		}
-	}
 
-	h := newTestManager(t)
+	h, _ := extensionTestHub(t)
 	h.opts.Lang = func() i18n.Lang { return i18n.En }
 	h.opts.Timezone = func() string { return "UTC" }
+	logPath := filepath.Join(t.TempDir(), "pg-race-run-log")
+	for _, dir := range scheduleRacePackageDirs(t, logPath) {
+		installForTest(t, h, dir)
+	}
+
 	mkScheduler := func() *scheduler {
 		s := newScheduler(h)
 		s.setStore(d)
@@ -95,21 +115,21 @@ func TestSchedulePGTwoSchedulersOncePerRun(t *testing.T) {
 		return s
 	}
 	s1, s2 := mkScheduler(), mkScheduler()
-	trig := scheduleTrigger{every: 5}
-	item := wire.ScheduleItem{ID: "job", EveryMinutes: 5}
-	for _, key := range keys {
-		seedSchedulerJob(s1, key, trig, item)
-		seedSchedulerJob(s2, key, trig, item)
+	h.schedules = s1
+	s1.reconcile(ctx)
+	s2.reconcile(ctx)
+	if got := len(s1.jobs); got != n {
+		t.Fatalf("s1 jobs = %d, want %d", got, n)
 	}
+	if got := len(s2.jobs); got != n {
+		t.Fatalf("s2 jobs = %d, want %d", got, n)
+	}
+	// The reconciles armed next_due = now + cadence; force every row due on the database clock.
+	schedulePGExec(t, `UPDATE extension_schedules SET next_due = now() - interval '1 second'`)
 
 	var callMu sync.Mutex
 	var calls []wire.ScheduleRunParams
-	fakeCall := func(_ context.Context, _ scheduleJob, p wire.ScheduleRunParams) (error, bool) {
-		callMu.Lock()
-		calls = append(calls, p)
-		callMu.Unlock()
-		return nil, false
-	}
+	fakeCall := schedulePGFakeCall(&calls, &callMu)
 	s1.call = fakeCall
 	s2.call = fakeCall
 
@@ -148,7 +168,7 @@ func TestSchedulePGTwoSchedulersOncePerRun(t *testing.T) {
 	seen := make(map[string]int, n)
 	for _, p := range gotCalls {
 		seen[p.Run]++
-		if p.Attempt != 1 || p.Language != "en" || p.TimeZone != "UTC" || p.Contribution != "job" {
+		if p.Attempt != 1 || p.Language != "en" || p.TimeZone != "UTC" || p.Contribution == "" {
 			t.Fatalf("PG dispatch params wrong: %+v", p)
 		}
 	}
@@ -160,11 +180,17 @@ func TestSchedulePGTwoSchedulersOncePerRun(t *testing.T) {
 			t.Fatalf("PG run id %s dispatched %d times", runID, count)
 		}
 	}
-	for _, key := range keys {
-		row := schedulePGRow(t, d, key)
+	rows, err := d.ExtensionSchedules(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != n {
+		t.Fatalf("PG rows = %d, want %d", len(rows), n)
+	}
+	for _, row := range rows {
 		recs := scheduleDecodeRecords(t, row.Runs)
 		if len(recs) != 1 || recs[0].Status != extwire.ExtensionScheduleRunStatusOk || recs[0].Attempt != 1 {
-			t.Fatalf("PG row %s/%s history = %s", key.Extension, key.Contribution, row.Runs)
+			t.Fatalf("PG row %s/%s history = %s", row.Extension, row.Contribution, row.Runs)
 		}
 	}
 }
@@ -177,13 +203,21 @@ func TestSchedulePGCrashExpiredLeaseRetriesSameRun(t *testing.T) {
 	url := schedulePGURL(t)
 	ctx := context.Background()
 	key := db.ExtensionScheduleKey{Extension: "pg-crash-durable", Contribution: "job"}
-	base := time.Now().Add(-time.Minute).UTC()
-	if err := d.ArmExtensionSchedule(ctx, db.ExtensionScheduleRow{
-		ExtensionScheduleKey: key, InstalledAt: base, Trigger: "every:5", NextDue: base,
-	}); err != nil {
-		t.Fatal(err)
-	}
 	trig := scheduleTrigger{every: 5, durable: true}
+
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s := newScheduler(h)
+	s.setStore(d)
+	s.now = time.Now
+	h.schedules = s
+	dir := scheduleRunPackageDir(t, key.Extension,
+		`[{"id":"job","title":"Job","every_minutes":5,"durable":true}]`, scheduleRunFixtureOpts{})
+	installForTest(t, h, dir)
+	s.reconcile(ctx)
+	schedulePGExec(t, `UPDATE extension_schedules SET next_due = now() - interval '1 minute'
+		WHERE extension = $1 AND contribution = $2`, key.Extension, key.Contribution)
 
 	// Simulate a manager that claimed the occurrence under token dead-token-1 and then crashed before Start/Finish.
 	claimed, dispatch, err := d.ClaimExtensionSchedule(ctx, key, "dead-token-1", scheduleLease,
@@ -207,22 +241,9 @@ func TestSchedulePGCrashExpiredLeaseRetriesSameRun(t *testing.T) {
 		t.Fatalf("expire lease in SQL: %v", err)
 	}
 
-	h := newTestManager(t)
-	h.opts.Lang = func() i18n.Lang { return i18n.En }
-	h.opts.Timezone = func() string { return "UTC" }
-	s := newScheduler(h)
-	s.setStore(d)
-	s.now = time.Now
-	seedSchedulerJob(s, key, trig, wire.ScheduleItem{ID: "job", EveryMinutes: 5, Durable: true})
-
 	var callMu sync.Mutex
 	var calls []wire.ScheduleRunParams
-	s.call = func(_ context.Context, _ scheduleJob, p wire.ScheduleRunParams) (error, bool) {
-		callMu.Lock()
-		calls = append(calls, p)
-		callMu.Unlock()
-		return nil, false
-	}
+	s.call = schedulePGFakeCall(&calls, &callMu)
 
 	s.runDue(ctx)
 	waitLong(t, "the expired-lease crash record and durable redispatch", func() bool {
@@ -270,20 +291,20 @@ func TestSchedulePGStartFenceLostAfterDeleteMakesNoCall(t *testing.T) {
 	d := openSchedulePG(t)
 	ctx := context.Background()
 	key := db.ExtensionScheduleKey{Extension: "pg-fence-delete", Contribution: "job"}
-	base := time.Now().Add(-time.Minute).UTC()
-	if err := d.ArmExtensionSchedule(ctx, db.ExtensionScheduleRow{
-		ExtensionScheduleKey: key, InstalledAt: base, Trigger: "every:5", NextDue: base,
-	}); err != nil {
-		t.Fatal(err)
-	}
 
-	h := newTestManager(t)
+	h, _ := extensionTestHub(t)
 	h.opts.Lang = func() i18n.Lang { return i18n.En }
 	h.opts.Timezone = func() string { return "UTC" }
 	s := newScheduler(h)
 	s.now = time.Now
-	trig := scheduleTrigger{every: 5}
-	seedSchedulerJob(s, key, trig, wire.ScheduleItem{ID: "job", EveryMinutes: 5})
+	h.schedules = s
+	dir := scheduleRunPackageDir(t, key.Extension,
+		`[{"id":"job","title":"Job","every_minutes":5}]`, scheduleRunFixtureOpts{})
+	installForTest(t, h, dir)
+	s.setStore(d)
+	s.reconcile(ctx)
+	schedulePGExec(t, `UPDATE extension_schedules SET next_due = now() - interval '1 second'
+		WHERE extension = $1 AND contribution = $2`, key.Extension, key.Contribution)
 
 	race := &scheduleStartHookStore{
 		scheduleStore: d,
@@ -295,9 +316,9 @@ func TestSchedulePGStartFenceLostAfterDeleteMakesNoCall(t *testing.T) {
 	}
 	s.setStore(race)
 	var calls atomic.Int32
-	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
 		calls.Add(1)
-		return nil, false
+		return nil
 	}
 
 	s.runDue(ctx)
@@ -315,4 +336,119 @@ func TestSchedulePGStartFenceLostAfterDeleteMakesNoCall(t *testing.T) {
 			t.Fatalf("the deleted PG row was resurrected by the stale dispatch: %+v", row)
 		}
 	}
+}
+
+// TestSchedulePGLeaseExpiredBeforeStartReclaimedNoOverlap is the Postgres counterpart of the mem two-scheduler B1
+// regression: scheduler A's Start is gated after its claim; the lease is expired in SQL and scheduler B reclaims the
+// durable occurrence (crash attempt 1, dispatch attempt 2) before A's Start proceeds. A's Start then fails the
+// database-clock liveness predicate and A's fenced Finish is a no-op (token lost). Exactly the attempt-2 call happens
+// and the overlap detector never sees two concurrent calls for one run.
+func TestSchedulePGLeaseExpiredBeforeStartReclaimedNoOverlap(t *testing.T) {
+	d := openSchedulePG(t)
+	url := schedulePGURL(t)
+	ctx := context.Background()
+	key := db.ExtensionScheduleKey{Extension: "pg--b1-reclaim", Contribution: "job"}
+
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s1 := newScheduler(h)
+	s1.now = time.Now
+	h.schedules = s1
+	dir := scheduleRunPackageDir(t, key.Extension,
+		`[{"id":"job","title":"Job","every_minutes":5,"durable":true}]`, scheduleRunFixtureOpts{})
+	installForTest(t, h, dir)
+	s1.setStore(d)
+	s1.reconcile(ctx)
+	schedulePGExec(t, `UPDATE extension_schedules SET next_due = now() - interval '1 second'
+		WHERE extension = $1 AND contribution = $2`, key.Extension, key.Contribution)
+	s2 := newScheduler(h)
+	s2.setStore(d)
+	s2.now = time.Now
+	s2.reconcile(ctx)
+
+	detector := newScheduleOverlapDetector()
+	var callMu sync.Mutex
+	var callHistory []string // "attempt:<n>" in call order
+	mkCall := func(s *scheduler) scheduleCallFunc {
+		return func(_ context.Context, _ *hubExtension, p wire.ScheduleRunParams) error {
+			leave := detector.enter(p.Run)
+			defer leave()
+			callMu.Lock()
+			callHistory = append(callHistory, fmt.Sprintf("%s:attempt:%d", p.Run, p.Attempt))
+			callMu.Unlock()
+			return nil
+		}
+	}
+	s1.call = mkCall(s1)
+	s2.call = mkCall(s2)
+
+	// Gate A inside Start: signal entered, then wait for the driver to expire the lease and let B reclaim.
+	startEntered := make(chan struct{}, 1)
+	releaseAStart := make(chan struct{})
+	var releaseOnce sync.Once
+	race := &scheduleStartHookStore{
+		scheduleStore: d,
+		beforeStart: func(k db.ExtensionScheduleKey, tokenA string) {
+			select {
+			case startEntered <- struct{}{}:
+			default:
+			}
+			<-releaseAStart
+		},
+	}
+	s1.setStore(race)
+
+	// Drive A's runDue in a goroutine: it claims token A and its dispatch blocks in the Start hook.
+	go s1.runDue(ctx)
+	select {
+	case <-startEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("scheduler A's Start hook never entered")
+	}
+
+	// Expire A's lease on the DB clock and run B's due pass: B claims the expired row as the crash path
+	// (attempt 1 interrupted, attempt 2 dispatched under token B). B's call runs to completion.
+	conn, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("connect raw pg: %v", err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, `UPDATE extension_schedules SET lease_until = now() - interval '1 second'
+		WHERE extension = $1 AND contribution = $2`, key.Extension, key.Contribution); err != nil {
+		t.Fatalf("expire A lease in SQL: %v", err)
+	}
+	s2.runDue(ctx)
+	waitLong(t, "scheduler B's attempt-2 dispatch to finish", func() bool { return s2.scheduleInflight() == 0 })
+
+	// Release A's gated Start: its underlying Start now refuses the expired/wrong-token fence; A finalizes uncalled
+	// and its Finish is fenced out by B's token.
+	releaseOnce.Do(func() { close(releaseAStart) })
+	waitScheduleDispatchIdle(t, s1, race)
+
+	if got := detector.maxOverlap(); got > 1 {
+		t.Fatalf("overlap detector saw %d concurrent calls for one run, want at most 1", got)
+	}
+	callMu.Lock()
+	history := append([]string(nil), callHistory...)
+	callMu.Unlock()
+	if len(history) != 1 || !containsSuffix(history[0], ":attempt:2") {
+		t.Fatalf("call history = %v, want exactly the reclaimed attempt-2 call", history)
+	}
+	row := schedulePGRow(t, d, key)
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 2 {
+		t.Fatalf("b1 reclaim history = %s", row.Runs)
+	}
+	// Newest first: B's ok attempt 2, then the crash record for A's attempt 1 written by B's claim.
+	if recs[0].Attempt != 2 || recs[0].Status != extwire.ExtensionScheduleRunStatusOk {
+		t.Fatalf("newest record = %+v, want ok attempt 2", recs[0])
+	}
+	if recs[1].Attempt != 1 || recs[1].Status != extwire.ExtensionScheduleRunStatusInterrupted {
+		t.Fatalf("older record = %+v, want interrupted attempt 1", recs[1])
+	}
+}
+
+func containsSuffix(s, suffix string) bool {
+	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
 }

@@ -226,11 +226,52 @@ func forceMemScheduleNextDue(mem *memScheduleStore, key db.ExtensionScheduleKey,
 	row.NextDue = at
 }
 
-// seedSchedulerJob puts one job into a scheduler's map without a reconcile (used by the injected-call runner tests).
-func seedSchedulerJob(s *scheduler, key db.ExtensionScheduleKey, trig scheduleTrigger, item wire.ScheduleItem) {
+// bindScheduleFixture installs the real PERSONA_TEST_PLUGIN=schedule package declaring schedulesJSON (a single job
+// in the fence tests) through the manager routes and runs one reconcile, so the scheduler binds the job through the
+// real registry settings epoch and the row is armed in the scheduler's injected store. It returns the row key (the
+// extension id and the first declared schedule item's id). Tests that inject s.call still get the real registry slot
+// and runtime target; only the transport is replaced.
+func bindScheduleFixture(t *testing.T, h *Manager, s *scheduler, id, schedulesJSON string,
+	opts scheduleRunFixtureOpts) db.ExtensionScheduleKey {
+	t.Helper()
+	var items []map[string]any
+	if err := json.Unmarshal([]byte(schedulesJSON), &items); err != nil || len(items) == 0 {
+		t.Fatalf("bindScheduleFixture schedules JSON must be a non-empty array: %v", err)
+	}
+	cid, _ := items[0]["id"].(string)
+	if cid == "" {
+		t.Fatalf("bindScheduleFixture first schedule item has no id: %s", schedulesJSON)
+	}
+	dir := scheduleRunPackageDir(t, id, schedulesJSON, opts)
+	installForTest(t, h, dir)
+	s.reconcile(context.Background())
+	return scheduleKey(id, cid)
+}
+
+// scheduleBoundEpoch reads the bound job's settings epoch from the scheduler map.
+func scheduleBoundEpoch(t *testing.T, s *scheduler, key db.ExtensionScheduleKey) uint64 {
+	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.jobs[key] = scheduleJob{trigger: trig, installedAt: time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC), ext: key.Extension, item: item}
+	job, ok := s.jobs[key]
+	if !ok {
+		t.Fatalf("scheduler has no bound job %+v", key)
+	}
+	return job.epoch
+}
+
+// scheduleManifestDeclares reports whether m's effective schedules point still declares the contribution id (test
+// precondition helper; the production fence uses scheduleJobsOf/sameScheduleJob).
+func scheduleManifestDeclares(m *extension.Manifest, id string) bool {
+	if m == nil {
+		return false
+	}
+	for _, item := range m.Schedules() {
+		if item.ID.String() == id {
+			return true
+		}
+	}
+	return false
 }
 
 // scheduleMemRecordTotal counts every stored run record across the mem store (safe to call from a driver goroutine).
@@ -532,30 +573,26 @@ func TestScheduleRunNonDurableExitRecordsInterruptedOnce(t *testing.T) {
 // A durable job interrupted by a dropped call is retried with the SAME run id and attempt 2 after the 30 s retry
 // delay, then attempt 3; the third attempt closes the occurrence and there is never a fourth dispatch of it.
 func TestScheduleRunDurableRetriesSameRunThreeAttempts(t *testing.T) {
-	h := newTestManager(t)
+	h, _ := extensionTestHub(t)
 	h.opts.Lang = func() i18n.Lang { return i18n.En }
 	h.opts.Timezone = func() string { return "UTC" }
 	s, mem, clk := newTestScheduleScheduler(t, h)
-	key := scheduleKey("dur", "job")
-	trig := scheduleTrigger{every: 5, durable: true}
-	seedSchedulerJob(s, key, trig, wire.ScheduleItem{ID: "job", EveryMinutes: 5, Durable: true})
+	const id = "sched-durable-retry"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5,"durable":true}]`, scheduleRunFixtureOpts{})
 	base := clk.now()
-	if err := mem.ArmExtensionSchedule(context.Background(), db.ExtensionScheduleRow{
-		ExtensionScheduleKey: key, InstalledAt: base, Trigger: trig.canonical(), NextDue: base,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	forceMemScheduleNextDue(mem, key, base)
 
 	var callMu sync.Mutex
 	var calls []wire.ScheduleRunParams
 	// Every attempt fails with a dropped transport, which scheduleOutcome classifies interrupted; planFinish then
 	// schedules the durable retry. The fake records the exact params so the same run id and increasing attempts are
 	// asserted through both the call log and the stored records.
-	s.call = func(_ context.Context, _ scheduleJob, p wire.ScheduleRunParams) (error, bool) {
+	s.call = func(_ context.Context, _ *hubExtension, p wire.ScheduleRunParams) error {
 		callMu.Lock()
 		calls = append(calls, p)
 		callMu.Unlock()
-		return rpc.ErrDropped, false
+		return rpc.ErrDropped
 	}
 	ctx := context.Background()
 
@@ -638,22 +675,21 @@ func TestScheduleRunDurableRetriesSameRunThreeAttempts(t *testing.T) {
 // Cancelling the run's context while the call is in flight classifies the attempt interrupted and finishes it on a
 // detached two-second context, leaving the row with no lease and the occurrence closed (non-durable here).
 func TestScheduleRunCancelReleasesLeaseInterrupted(t *testing.T) {
-	h := newTestManager(t)
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
 	s, mem, clk := newTestScheduleScheduler(t, h)
-	key := scheduleKey("cancel", "job")
-	seedSchedulerJob(s, key, scheduleTrigger{every: 5}, wire.ScheduleItem{ID: "job", EveryMinutes: 5})
+	const id = "sched-cancel-lease"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5}]`, scheduleRunFixtureOpts{})
 	base := clk.now()
-	if err := mem.ArmExtensionSchedule(context.Background(), db.ExtensionScheduleRow{
-		ExtensionScheduleKey: key, InstalledAt: base, Trigger: "every:5", NextDue: base,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	forceMemScheduleNextDue(mem, key, base)
 
 	started := make(chan struct{}, 1)
-	s.call = func(ctx context.Context, _ scheduleJob, _ wire.ScheduleRunParams) (error, bool) {
+	s.call = func(ctx context.Context, _ *hubExtension, _ wire.ScheduleRunParams) error {
 		started <- struct{}{}
 		<-ctx.Done()
-		return ctx.Err(), false
+		return ctx.Err()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -678,21 +714,18 @@ func TestScheduleRunCancelReleasesLeaseInterrupted(t *testing.T) {
 
 // A mesh member's scheduler claims nothing and makes no call even when rows are due (design 7.8).
 func TestScheduleRunMeshMemberMakesNoCall(t *testing.T) {
-	h := newTestManager(t)
+	h, _ := extensionTestHub(t)
 	h.isMemberNow.Store(true)
 	s, mem, clk := newTestScheduleScheduler(t, h)
-	key := scheduleKey("member", "job")
-	seedSchedulerJob(s, key, scheduleTrigger{every: 5}, wire.ScheduleItem{ID: "job", EveryMinutes: 5})
+	const id = "sched-mesh-member"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5}]`, scheduleRunFixtureOpts{})
 	base := clk.now()
-	if err := mem.ArmExtensionSchedule(context.Background(), db.ExtensionScheduleRow{
-		ExtensionScheduleKey: key, InstalledAt: base, Trigger: "every:5", NextDue: base,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	forceMemScheduleNextDue(mem, key, base)
 	var calls atomic.Int32
-	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
 		calls.Add(1)
-		return nil, false
+		return nil
 	}
 
 	s.runDue(context.Background())
@@ -856,7 +889,7 @@ type scheduleStartHookStore struct {
 }
 
 func (w *scheduleStartHookStore) StartExtensionScheduleRun(ctx context.Context, key db.ExtensionScheduleKey,
-	token string, at time.Time) (bool, error) {
+	token string, at time.Time) (time.Duration, bool, error) {
 	w.startCalls.Add(1)
 	if w.beforeStart != nil {
 		w.beforeStart(key, token)
@@ -872,8 +905,74 @@ type scheduleStartErrorStore struct {
 }
 
 func (w *scheduleStartErrorStore) StartExtensionScheduleRun(context.Context, db.ExtensionScheduleKey,
-	string, time.Time) (bool, error) {
-	return false, w.startErr
+	string, time.Time) (time.Duration, bool, error) {
+	return 0, false, w.startErr
+}
+
+// scheduleFinishGateStore blocks inside FinishExtensionScheduleRun until release or the call context ends, modeling a
+// blocked fenced write (the real Postgres Finish aborts when its context is canceled). It lets the shutdown finding
+// (B3) pin that the finish runs on a cancellation-detached context and Manager.Run joins it.
+type scheduleFinishGateStore struct {
+	scheduleStore
+	entered     chan struct{}
+	release     chan struct{}
+	once        sync.Once
+	finishCalls atomic.Int32
+}
+
+func (g *scheduleFinishGateStore) FinishExtensionScheduleRun(ctx context.Context, key db.ExtensionScheduleKey,
+	token string, record json.RawMessage, retryAt time.Time) (bool, error) {
+	g.finishCalls.Add(1)
+	g.once.Do(func() { close(g.entered) })
+	select {
+	case <-g.release:
+	case <-ctx.Done():
+		// Model the canceled SQL write aborting before the row is touched.
+		return false, ctx.Err()
+	}
+	return g.scheduleStore.FinishExtensionScheduleRun(ctx, key, token, record, retryAt)
+}
+
+// scheduleOverlapDetector counts in-flight calls per run id and records the maximum concurrency. A call fake enters
+// before the call and leaves after; Overlap closes the first time two calls for one run are in flight at once, so a
+// race test can wait on it with a timer instead of polling sleeps (the sleep ratchet).
+type scheduleOverlapDetector struct {
+	mu       sync.Mutex
+	inflight map[string]int
+	max      int
+	overlap  chan struct{}
+	once     sync.Once
+}
+
+func newScheduleOverlapDetector() *scheduleOverlapDetector {
+	return &scheduleOverlapDetector{inflight: map[string]int{}, overlap: make(chan struct{})}
+}
+
+// Overlap returns the channel closed when two calls for the same run are concurrently in flight.
+func (d *scheduleOverlapDetector) Overlap() <-chan struct{} { return d.overlap }
+
+// enter records a call start for run and returns the leave function.
+func (d *scheduleOverlapDetector) enter(run string) func() {
+	d.mu.Lock()
+	d.inflight[run]++
+	if d.inflight[run] > d.max {
+		d.max = d.inflight[run]
+	}
+	if d.inflight[run] >= 2 {
+		d.once.Do(func() { close(d.overlap) })
+	}
+	d.mu.Unlock()
+	return func() {
+		d.mu.Lock()
+		d.inflight[run]--
+		d.mu.Unlock()
+	}
+}
+
+func (d *scheduleOverlapDetector) maxOverlap() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.max
 }
 
 // waitScheduleDispatchIdle waits until the scheduler has no dispatch slot and the start hook ran at
@@ -890,17 +989,13 @@ func waitScheduleDispatchIdle(t *testing.T, s *scheduler, hook *scheduleStartHoo
 // old-id delete, while the id canonicalizes to the successor) must block the schedule.run call and
 // must not resurrect or write the deleted row: the fenced finalize is a no-op.
 func TestScheduleRunStartFenceLostAfterDeleteMakesNoCall(t *testing.T) {
-	h := newTestManager(t)
+	h, _ := extensionTestHub(t)
 	s, mem, clk := newTestScheduleScheduler(t, h)
-	key := scheduleKey("fence-delete", "job")
-	trig := scheduleTrigger{every: 5}
-	seedSchedulerJob(s, key, trig, wire.ScheduleItem{ID: "job", EveryMinutes: 5})
+	const id = "sched-fence-delete"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5}]`, scheduleRunFixtureOpts{})
 	base := clk.now()
-	if err := mem.ArmExtensionSchedule(context.Background(), db.ExtensionScheduleRow{
-		ExtensionScheduleKey: key, InstalledAt: base, Trigger: trig.canonical(), NextDue: base,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	forceMemScheduleNextDue(mem, key, base)
 
 	race := &scheduleStartHookStore{
 		scheduleStore: mem,
@@ -913,9 +1008,9 @@ func TestScheduleRunStartFenceLostAfterDeleteMakesNoCall(t *testing.T) {
 	}
 	s.setStore(race)
 	var calls atomic.Int32
-	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
 		calls.Add(1)
-		return nil, false
+		return nil
 	}
 
 	s.runDue(context.Background())
@@ -937,17 +1032,14 @@ func TestScheduleRunStartFenceLostAfterDeleteMakesNoCall(t *testing.T) {
 // occurrence must block the stale call; the stale fenced finalize writes nothing, so the
 // replacement's crash/retry history is not duplicated.
 func TestScheduleRunStartFenceReclaimedMakesNoCall(t *testing.T) {
-	h := newTestManager(t)
+	h, _ := extensionTestHub(t)
 	s, mem, clk := newTestScheduleScheduler(t, h)
-	key := scheduleKey("fence-reclaim", "job")
-	trig := scheduleTrigger{every: 5, durable: true}
-	seedSchedulerJob(s, key, trig, wire.ScheduleItem{ID: "job", EveryMinutes: 5, Durable: true})
+	const id = "sched-fence-reclaim"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5,"durable":true}]`, scheduleRunFixtureOpts{})
 	base := clk.now()
-	if err := mem.ArmExtensionSchedule(context.Background(), db.ExtensionScheduleRow{
-		ExtensionScheduleKey: key, InstalledAt: base, Trigger: trig.canonical(), NextDue: base,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	forceMemScheduleNextDue(mem, key, base)
+	trig := scheduleTrigger{every: 5, durable: true}
 
 	race := &scheduleStartHookStore{
 		scheduleStore: mem,
@@ -967,9 +1059,9 @@ func TestScheduleRunStartFenceReclaimedMakesNoCall(t *testing.T) {
 	}
 	s.setStore(race)
 	var calls atomic.Int32
-	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
 		calls.Add(1)
-		return nil, false
+		return nil
 	}
 
 	s.runDue(context.Background())
@@ -991,24 +1083,20 @@ func TestScheduleRunStartFenceReclaimedMakesNoCall(t *testing.T) {
 // A Start that returns a transient error while the token still fences the row must skip the call
 // and safely finalize the attempt interrupted through the fenced Finish, releasing the lease.
 func TestScheduleRunStartErrorFinalizesInterruptedWhileFenced(t *testing.T) {
-	h := newTestManager(t)
+	h, _ := extensionTestHub(t)
 	s, mem, clk := newTestScheduleScheduler(t, h)
-	key := scheduleKey("fence-starterr", "job")
-	trig := scheduleTrigger{every: 5}
-	seedSchedulerJob(s, key, trig, wire.ScheduleItem{ID: "job", EveryMinutes: 5})
+	const id = "sched-fence-starterr"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5}]`, scheduleRunFixtureOpts{})
 	base := clk.now()
-	if err := mem.ArmExtensionSchedule(context.Background(), db.ExtensionScheduleRow{
-		ExtensionScheduleKey: key, InstalledAt: base, Trigger: trig.canonical(), NextDue: base,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	forceMemScheduleNextDue(mem, key, base)
 
 	bad := &scheduleStartErrorStore{scheduleStore: mem, startErr: errors.New("schedule store unavailable")}
 	s.setStore(bad)
 	var calls atomic.Int32
-	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
 		calls.Add(1)
-		return nil, false
+		return nil
 	}
 
 	s.runDue(context.Background())
@@ -1063,7 +1151,7 @@ func TestScheduleRunDisabledDuringFlightRecordsInterrupted(t *testing.T) {
 	var releaseOnce sync.Once
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	var calls atomic.Int32
-	s.call = func(callCtx context.Context, _ scheduleJob, _ wire.ScheduleRunParams) (error, bool) {
+	s.call = func(callCtx context.Context, _ *hubExtension, _ wire.ScheduleRunParams) error {
 		calls.Add(1)
 		select {
 		case entered <- struct{}{}:
@@ -1071,7 +1159,7 @@ func TestScheduleRunDisabledDuringFlightRecordsInterrupted(t *testing.T) {
 		}
 		<-release
 		// The in-flight call fails as the disabled extension's program is stopped; its message is private.
-		return errors.New(privateMarker), false
+		return errors.New(privateMarker)
 	}
 
 	s.runDue(ctx)
@@ -1147,14 +1235,14 @@ func TestScheduleRunDisabledDuringSuccessfulCallMarksInterrupted(t *testing.T) {
 	var releaseOnce sync.Once
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	var calls atomic.Int32
-	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
 		calls.Add(1)
 		select {
 		case entered <- struct{}{}:
 		default:
 		}
 		<-release
-		return nil, false // the call completed around the disable
+		return nil // the call completed around the disable
 	}
 
 	s.runDue(ctx)
@@ -1210,14 +1298,14 @@ func TestScheduleRunManagerShutdownJoinsInFlightDispatch(t *testing.T) {
 	var releaseOnce sync.Once
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	var calls atomic.Int32
-	s.call = func(callCtx context.Context, _ scheduleJob, _ wire.ScheduleRunParams) (error, bool) {
+	s.call = func(callCtx context.Context, _ *hubExtension, _ wire.ScheduleRunParams) error {
 		calls.Add(1)
 		select {
 		case entered <- struct{}{}:
 		default:
 		}
 		<-release
-		return errors.New(privateMarker), false
+		return errors.New(privateMarker)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1348,12 +1436,13 @@ func (g *scheduleDeleteGateStore) DeleteExtensionSchedules(ctx context.Context, 
 	return g.memScheduleStore.DeleteExtensionSchedules(ctx, extension)
 }
 
-// TestScheduleRunSwitchOffInReconcileWindowMakesNoCall is the direct regression for the round-2 blocking finding:
-// reconcile builds and binds the job, then the owner switches the schedule contribution off BEFORE runDue runs in
-// the same loop tick. The completed change only queues a wake (the next reconcile is after this runDue), so the
-// stale s.jobs entry is still present and the row is still unpaused and due. The pre-claim revision fence must
-// reject the bound job against the new effective manifest, and the real schedule fixture's handler must never run.
-// A follow-up reconcile (the queued wake, driven directly here) pauses the row.
+// TestScheduleRunSwitchOffInReconcileWindowMakesNoCall is the direct regression for the round-2/round-3 ABA finding:
+// reconcile binds the job at an even settings epoch, then the owner switches the schedule contribution off BEFORE
+// runDue runs in the same loop tick. The Change hook now runs the synchronous settle pass as its first statement: it
+// bumps offGen and pauses the row before SetContribution returns (the coalesced wake only drives the next reconcile
+// after this runDue). The pre-claim F1 epoch fence also rejects the stale binding because the mutation moved the
+// epoch. Either fence alone blocks the claim; the real schedule fixture's handler must never run. A follow-up
+// reconcile keeps the paused row (history kept).
 func TestScheduleRunSwitchOffInReconcileWindowMakesNoCall(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	h.opts.Lang = func() i18n.Lang { return i18n.En }
@@ -1369,11 +1458,9 @@ func TestScheduleRunSwitchOffInReconcileWindowMakesNoCall(t *testing.T) {
 	key := scheduleKey(id, "water")
 
 	s.reconcile(ctx)
-	s.mu.Lock()
-	bound := s.jobs[key]
-	s.mu.Unlock()
-	if bound.manifest == nil {
-		t.Fatal("reconcile must bind each job to its exact effective manifest revision")
+	boundEpoch := scheduleBoundEpoch(t, s, key)
+	if boundEpoch == 0 || boundEpoch&1 != 0 {
+		t.Fatalf("reconcile must bind each job at a nonzero even settings epoch, got %d", boundEpoch)
 	}
 	clk.advance(5 * time.Minute)
 	forceMemScheduleNextDue(mem, key, clk.now().Add(-time.Second))
@@ -1383,13 +1470,18 @@ func TestScheduleRunSwitchOffInReconcileWindowMakesNoCall(t *testing.T) {
 	if err := h.extensions.reg.SetContribution(ctx, id, "schedules", "water", false, "test"); err != nil {
 		t.Fatal(err)
 	}
-	if p := h.extensions.reg.SnapshotExact(id); p == nil || p.Manifest == bound.manifest {
-		t.Fatalf("precondition: the switch-off must replace the effective manifest revision: %+v", p)
+	// F1: the completed mutation moved the monotonic epoch, so the bound epoch is stale.
+	if !h.extensions.reg.SettingsMoved(id, boundEpoch) {
+		t.Fatalf("precondition: the switch-off must move the settings epoch %d", boundEpoch)
+	}
+	// F2/I4: the hook paused the row synchronously before the mutating call returned, with no reconcile.
+	if paused := memScheduleRow(t, mem, key); paused.PausedAt.IsZero() || !paused.NextDue.IsZero() {
+		t.Fatalf("the Change hook must pause the switched-off row synchronously: %+v", paused)
 	}
 
 	s.runDue(ctx)
 
-	// The pre-claim fence skipped the row before reserving a slot or claiming: no lease, no run, no record.
+	// The paused/stale window job is not claimed: no lease, no run, no record.
 	row := memScheduleRow(t, mem, key)
 	if row.LeaseToken != "" || row.RunID != "" || memScheduleRecordCount(t, row) != 0 {
 		t.Fatalf("the stale window job must not be claimed: %+v", row)
@@ -1402,11 +1494,11 @@ func TestScheduleRunSwitchOffInReconcileWindowMakesNoCall(t *testing.T) {
 	}
 
 	// The queued registry-change wake drives the next reconcile: the job is gone from the effective manifest and
-	// its row is paused (history kept).
+	// its row stays paused (history kept).
 	s.reconcile(ctx)
 	paused := memScheduleRow(t, mem, key)
 	if paused.PausedAt.IsZero() || !paused.NextDue.IsZero() {
-		t.Fatalf("the follow-up reconcile must pause the switched-off job: %+v", paused)
+		t.Fatalf("the follow-up reconcile must keep the switched-off job paused: %+v", paused)
 	}
 	if params := readScheduleRunLog(t, logPath); len(params) != 0 {
 		t.Fatalf("the paused switched-off job was called after the settle reconcile: %+v", params)
@@ -1432,11 +1524,9 @@ func TestScheduleRunUpgradeDropInReconcileWindowMakesNoCall(t *testing.T) {
 	key := scheduleKey(id, "water")
 
 	s.reconcile(ctx)
-	s.mu.Lock()
-	bound := s.jobs[key]
-	s.mu.Unlock()
-	if bound.manifest == nil {
-		t.Fatal("reconcile must bind each job to its exact effective manifest revision")
+	boundEpoch := scheduleBoundEpoch(t, s, key)
+	if boundEpoch == 0 || boundEpoch&1 != 0 {
+		t.Fatal("reconcile must bind each job at a nonzero even settings epoch")
 	}
 	clk.advance(5 * time.Minute)
 	forceMemScheduleNextDue(mem, key, clk.now().Add(-time.Second))
@@ -1460,9 +1550,16 @@ func TestScheduleRunUpgradeDropInReconcileWindowMakesNoCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	current := h.extensions.reg.SnapshotExact(id)
-	if current == nil || current.Manifest == bound.manifest || scheduleManifestDeclares(current.Manifest, "water") ||
-		!scheduleManifestDeclares(current.Manifest, "replacement") {
+	if current == nil || !scheduleManifestDeclares(current.Manifest, "replacement") ||
+		scheduleManifestDeclares(current.Manifest, "water") {
 		t.Fatalf("precondition: the upgrade must replace the manifest and drop water: %+v", current)
+	}
+	// F1: the upgrade moved the settings epoch; F2: the hook synchronously paused the dropped water row.
+	if !h.extensions.reg.SettingsMoved(id, boundEpoch) {
+		t.Fatalf("precondition: the upgrade must move the settings epoch %d", boundEpoch)
+	}
+	if dropped := memScheduleRow(t, mem, key); dropped.PausedAt.IsZero() {
+		t.Fatalf("the Change hook must pause the dropped water row synchronously: %+v", dropped)
 	}
 
 	s.runDue(ctx)
@@ -1481,7 +1578,7 @@ func TestScheduleRunUpgradeDropInReconcileWindowMakesNoCall(t *testing.T) {
 	s.reconcile(ctx)
 	paused := memScheduleRow(t, mem, key)
 	if paused.PausedAt.IsZero() || !paused.NextDue.IsZero() {
-		t.Fatalf("the follow-up reconcile must pause the dropped job: %+v", paused)
+		t.Fatalf("the follow-up reconcile must keep the dropped job paused: %+v", paused)
 	}
 	if params := readScheduleRunLog(t, logPath); len(params) != 0 {
 		t.Fatalf("the paused dropped job was called after the settle reconcile: %+v", params)
@@ -1619,9 +1716,9 @@ func TestScheduleRunRenameInReconcileWindowMakesNoCall(t *testing.T) {
 	forceMemScheduleNextDue(mem, oldKey, time.Now().Add(-time.Second))
 
 	var calls atomic.Int32
-	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
 		calls.Add(1)
-		return nil, false
+		return nil
 	}
 	s.runDue(ctx)
 	if calls.Load() != 0 {
@@ -1692,9 +1789,9 @@ func TestScheduleRunRevisionInvalidatedBetweenClaimAndCallMakesNoCall(t *testing
 	}
 	s.setStore(hook)
 	var calls atomic.Int32
-	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
 		calls.Add(1)
-		return nil, false
+		return nil
 	}
 
 	s.runDue(ctx)

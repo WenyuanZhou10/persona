@@ -5,31 +5,32 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-// scheduleListGateStore wraps the in-memory schedule store and parks the first full-list call (extension == "")
+// scheduleListGateStore wraps the in-memory schedule store and parks the FIRST full-list call (extension == "")
 // after signaling listed. It reproduces the uninstall/rename interleaving the round-3 GPT review found
 // (#22929): reconcile has taken its registry snapshot — the extension still looks runnable — but has not yet
 // read the rows when the registry change hook deletes them. The gate blocks inside the list call, before
 // reconcile takes its operation lock, so the uninstall's delete runs in the snapshot/list gap exactly as in
-// production.
+// production. Only the first full-list caller is parked (a CAS flag, not sync.Once): the Change hook's own
+// synchronous settle pass also lists rows and must pass through to the store while the reconcile list is parked,
+// otherwise the hook would wait on the gate's once and the uninstall route could never release the gate.
 type scheduleListGateStore struct {
 	*memScheduleStore
-	once    sync.Once
-	listed  chan struct{}
-	release chan struct{}
+	firstList atomic.Bool
+	listed    chan struct{}
+	release   chan struct{}
 }
 
 func (g *scheduleListGateStore) ExtensionSchedules(ctx context.Context, extension string) ([]db.ExtensionScheduleRow, error) {
-	if extension == "" {
-		g.once.Do(func() {
-			close(g.listed)
-			<-g.release
-		})
+	if extension == "" && g.firstList.CompareAndSwap(false, true) {
+		close(g.listed)
+		<-g.release
 	}
 	return g.memScheduleStore.ExtensionSchedules(ctx, extension)
 }

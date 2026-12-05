@@ -2,28 +2,38 @@
 //
 // The loop reconciles the declared jobs (schedules.go) and then calls runDue once per tick: it lists the stored
 // rows, selects the ones that are due (a schedule pointer reached, or a leased occurrence whose lease ran out),
-// keeps only keys the latest reconcile still knows as runnable jobs, and claims each under the store's row lock with
-// a fresh random lease token. The claim's planner (schedule_plan.go) decides the occurrence: a fresh run, a durable
-// retry with the same run id and the next attempt, a missed cron skip, or a crashed lease recorded interrupted.
+// keeps only keys the latest reconcile bound, and claims each under the store's row lock with a fresh random lease
+// token. The claim's planner (schedule_plan.go) decides the occurrence: a fresh run, a durable retry with the same
+// run id and the next attempt, a missed cron skip, or a crashed lease recorded interrupted.
+//
+// Five fences make "two managers never run one occurrence concurrently" and "a change between reconcile and runDue
+// discards the stale occurrence" hold, each owned by one party:
+//
+//   - F1 Binding (registry settings epoch). A claim or call needs the key settled (offGen == settledGen), the exact
+//     registry slot at the job's even settings epoch unchanged (SnapshotExactWithSettingsEpoch + SettingsMoved), and
+//     the single runnable predicate (scheduleJobsOf) to derive the same job identity. The epoch is monotonic and
+//     moves on every completed mutation, so an off→on ABA pair that restores the same immutable Manifest pointer is
+//     still rejected; an odd epoch means a mutation is in flight.
+//   - F2 Persistent off (row). The registry Change hook runs the synchronous settleOff pass as the first statement
+//     of extensions.changed: a job that stops being runnable (or changes identity) gets offGen bumped and its row
+//     paused (or deleted for uninstall/rename) BEFORE the mutating call returns. Claim and Start refuse a paused row;
+//     Finish on a paused row closes the occurrence; re-arming always starts from now through Arm.
+//   - F3 Ownership (token CAS). Every runner write after the claim compares lease_token to the 128 random bits minted
+//     per claim, so a dispatcher that lost the row writes nothing.
+//   - F4 Lease liveness (database clock). Start(T) succeeds only when lease_until > now(), paused_at IS NULL and the
+//     token matches, and returns the remaining lease measured on the database clock. The call runs under a deadline
+//     sent + remaining - scheduleLeaseMargin, which ends before lease_until in real time; a remaining at or below the
+//     margin skips the call.
+//   - F5 Off during the run (scheduler generation). The dispatcher records off0 := offGen[key] before the claim. If
+//     offGen moved by the call gate or the result, the call is skipped (before) or the outcome becomes interrupted
+//     with no retry (after).
 //
 // A claimed dispatch runs in its own goroutine (at most scheduleMostRunning across all extensions, at most one per
-// job): it stamps the start and only calls `schedule.run` after StartExtensionScheduleRun confirms the lease token
-// still fences the row. On a lost fence (the row deleted by an uninstall/rename, or the lease reclaimed) or a Start
-// error, the program is never called and the attempt is finalized interrupted through the token-fenced Finish, which
-// writes only while the token still matches. Separately, every scheduleJob is bound at reconcile to the exact
-// effective manifest revision it was derived from: runDue re-validates that binding against the live EXACT registry
-// slot (the enabled/problem/protocol/setup gates and presence of the schedule contribution) before the claim, and
-// dispatch plus callProgram validate it again immediately before the call, capturing one runtime target and calling
-// that same target. A contribution switch-off, an upgrade that replaces/drops the job, a disable/needs-setup change
-// or a rename/uninstall committing in the reconcile→claim→call window therefore skips the claim or closes the
-// claimed attempt interrupted without invoking the program (#23098 round-2 finding). A confirmed call goes to the
-// extension's own program through the host process (which wakes an on_call program exactly like any other call), classifies the outcome into a stored record
-// that keeps only an error code, asks planFinish for the durable retry delay, and finishes the run fenced by the
-// lease token. A finish whose token no longer owns the row (a replaced manager, or a lease the next claim already
-// took) writes nothing and the log marks the line `(lease lost)`. When the run's context is done (a planned stop),
-// the finish uses a fresh two-second context so the lease is released at once instead of waiting out the
-// three-minute lease. The loop and every dispatch are tracked by the scheduler's WaitGroup; Manager.Run stops
-// admitting claims on shutdown and joins them through their fenced finishes before returning.
+// job) through the D0-D5 state machine: D0 an already-done context finalizes uncalled; D1 Start confirms F3+F4+F2 or
+// the attempt is finalized interrupted; D2 captures the ONE runtime target; D3 re-checks the mesh gate, F1 and F5
+// and the call deadline; D4 issues the bounded schedule.run; D5 classifies and finishes on a cancellation-detached
+// two-second context (F3). Every dispatch reaches Finish and the scheduler WaitGroup joins it, so Manager.Run cannot
+// return while a lease is still stored.
 //
 // Mesh members never claim: the same isMember gate the assistant's schedule loop uses.
 package extmgr
@@ -37,7 +47,6 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
@@ -46,115 +55,98 @@ import (
 // is a named constant so the wire ratchet's literal-call rule sees no method string at a .Call site (guard rule 4).
 const scheduleRunMethod = "schedule.run"
 
-// scheduleFinishWriteBudget bounds the fenced finish write after the run's own context has ended (planned stop or
-// test cancellation): the lease must be released promptly so the next manager retries at once, while a short
-// budget still lets the record land.
+// scheduleLeaseMargin is the safety gap between the call deadline and the lease end: it covers the Start/claim and
+// call setup latency and any host/DB clock skew so the host never issues a call whose lease has already expired. The
+// lease itself is scheduleLease (3 minutes); the margin must leave enough for program start-up (host.ReadyWithin).
+const scheduleLeaseMargin = 15 * time.Second
+
+// scheduleFinishWriteBudget bounds the fenced finish write. The finish always runs on a context detached from the
+// run's cancellation (context.WithoutCancel plus this timeout), so a planned shutdown releases the lease promptly
+// even when cancellation lands inside the Finish RPC; if the store is unreachable for the whole budget the crash
+// rule applies (the lease ends within scheduleLease).
 const scheduleFinishWriteBudget = 2 * time.Second
 
-// scheduleCallFunc performs one schedule.run for a claimed job. It returns the call error (nil on success) and
-// whether the extension's target was replaced or the bound job became invalid while the run was being fenced, which
-// scheduleOutcome treats as an interruption even when the call returned. Tests inject a fake; production uses
-// scheduler.callProgram.
-type scheduleCallFunc func(ctx context.Context, job scheduleJob, params wire.ScheduleRunParams) (err error, replaced bool)
+// scheduleCallFunc performs one schedule.run for a claimed job against the captured runtime target. It returns the
+// call error (nil on success); target replacement and runnability are derived by the dispatcher from the runtime
+// pointer and the scheduler/registry fences. Tests inject a fake; production uses scheduler.callProgram.
+type scheduleCallFunc func(ctx context.Context, hp *hubExtension, p wire.ScheduleRunParams) error
 
-// scheduleJobCurrent re-validates a job bound to the exact effective manifest revision reconcile captured, at the
-// moment a claim is about to be taken (runDue) and again immediately before the program call (dispatch and
-// callProgram). It returns the current exact registry snapshot when the bound revision is still the effective
-// manifest for the same canonical exact id and every runnable gate holds and the job's contribution is still
-// declared; otherwise nil.
-//
-// This closes the reconcile→runDue window the round-2 GPT finding identified: reconcile builds s.jobs from a
-// snapshot and the loop calls runDue separately, so a contribution switched off, an upgrade that replaces or drops
-// the job, a disable/needs-setup change, or a rename/uninstall that removes the exact id slot can commit in the
-// gap. That change only queues a wake; the next reconcile (which pauses the row and rebuilds the map) runs after
-// this tick's runDue, so trusting the stale map entry alone would claim the unpaused row and call the replaced
-// runtime. Reading SnapshotExact — never Registry.Snapshot, which canonicalizes a committed rename's old-id alias
-// to the successor — and comparing the bound manifest pointer makes the completed change visible here. The caller
-// treats nil as "do not invoke the program; finalize the claimed occurrence interrupted" (or skip the claim).
-func (s *scheduler) scheduleJobCurrent(ctx context.Context, job scheduleJob) *extension.Extension {
-	ps := s.h.extensions
-	if ps == nil || ps.reg == nil || job.manifest == nil {
-		// No revision binding (a hand-seeded unit job): the map membership and the Start token fence still apply.
-		return nil
-	}
-	p := ps.reg.SnapshotExact(job.ext)
-	if p == nil || p.Record.ID != job.ext {
-		// The exact slot is gone: an uninstall removed it, or a committed rename moved the canonical id to a
-		// successor and the stale key is only an alias.
-		return nil
-	}
-	if !p.Record.Enabled || p.Problem != "" || p.Manifest == nil || !p.Manifest.Runtime.SpeaksRPC() {
-		return nil
-	}
-	if missing := ps.reg.Missing(ctx, p); len(missing) > 0 {
-		return nil
-	}
-	if p.Manifest != job.manifest {
-		// The effective manifest revision changed after reconcile: a contribution switch replaces it through
-		// Manifest.Without, an upgrade/reinstall parses a new manifest, or a module/dormant rebuild did. The bound
-		// job is stale even when the same contribution id happens to survive in the new revision.
-		return nil
-	}
-	if !scheduleManifestDeclares(p.Manifest, job.item.ID.String()) {
-		// Defense in depth: the bound pointer equality already implies this, but the semantic presence check is the
-		// runnable gate design 7.1 states directly (the item is in the effective manifest's schedules).
-		return nil
-	}
-	return p
-}
-
-// scheduleManifestDeclares reports whether m's effective schedules point still declares the contribution id.
-func scheduleManifestDeclares(m *extension.Manifest, id string) bool {
-	if m == nil {
-		return false
-	}
-	for _, item := range m.Schedules() {
-		if item.ID.String() == id {
+// sameScheduleJob reports whether the runnable predicate re-derived `current` for one exact slot still contains the
+// bound job's load-bearing identity: row key, canonical trigger and normalized installed_at, and contribution id.
+// The settings epoch is compared separately by bound (it must equal the bound even epoch).
+func sameScheduleJob(current []scheduleJob, want scheduleJob) bool {
+	for _, j := range current {
+		if j.key == want.key &&
+			j.trigger.canonical() == want.trigger.canonical() &&
+			j.installedAt.Equal(want.installedAt) &&
+			j.item.ID == want.item.ID {
 			return true
 		}
 	}
 	return false
 }
 
-// callProgram is the production schedule.run transport. It re-validates the reconcile-bound job immediately before
-// the call, then resolves and captures the ONE live runtime target and calls that same target (the old code read
-// the runtime twice and compared two possibly-different pointers around the call). A missing extension or process
-// is host.ErrNotRunning, which the outcome classifier maps to skipped/unavailable (a durable job may retry). The
-// target identity is compared after the call against the bound manifest revision and the captured hubExtension,
-// exactly as routineTarget.current does: the effective manifest pointer changes on a contribution switch or
-// upgrade, and the hubExtension pointer changes when the runtime is replaced.
-func (s *scheduler) callProgram(ctx context.Context, job scheduleJob, params wire.ScheduleRunParams) (error, bool) {
+// bound is the F1 claim/call fence: the key must be settled (F2 generation written to the row), the exact registry
+// slot must still exist with Record.ID == job.ext, its settings epoch must equal the job's even bound epoch (rejecting
+// an in-flight odd mutation and every completed mutation including an off→on ABA that restored the same manifest
+// pointer), and the single runnable predicate must derive the same job identity. It reads only the registry and never
+// the runtime map.
+func (s *scheduler) bound(ctx context.Context, job scheduleJob) bool {
+	if !s.settled(job.key) {
+		return false
+	}
 	ps := s.h.extensions
 	if ps == nil || ps.reg == nil {
-		return host.ErrNotRunning, false
+		return false
 	}
-	// Last-line revision fence at the transport: a state change in the claim→call gap invalidates the bound job and
-	// the program must not be reached. Report replaced so scheduleOutcome records the attempt interrupted.
-	if job.manifest != nil && s.scheduleJobCurrent(ctx, job) == nil {
-		return nil, true
+	p, epoch := ps.reg.SnapshotExactWithSettingsEpoch(job.ext)
+	if p == nil || p.Record.ID != job.ext {
+		return false
 	}
-	hp := ps.get(job.ext)
-	if hp == nil || hp.proc == nil {
-		return host.ErrNotRunning, false
+	if epoch != job.epoch || epoch&1 != 0 {
+		return false
 	}
-	boundManifest := job.manifest
-	var raw json.RawMessage
-	err := hp.proc.Call(ctx, scheduleRunMethod, params, &raw)
+	return sameScheduleJob(s.scheduleJobsOf(ctx, ps.reg, p, epoch), job)
+}
 
-	after := ps.reg.SnapshotExact(job.ext)
-	replaced := false
-	switch {
-	case after == nil:
-		// The extension slot disappeared while the call ran (uninstall or rename).
-		replaced = true
-	case boundManifest != nil && after.Manifest != boundManifest:
-		// The effective manifest was replaced relative to the reconcile revision (a contribution switch or upgrade).
-		replaced = true
-	case ps.get(job.ext) != hp:
-		// The running runtime was replaced (process restart under a new hubExtension).
-		replaced = true
+// runnableNow is the semantic post-call check: the same runnable predicate without the epoch-equality requirement, so
+// an unrelated completed edit that moved the epoch but left the job's identity and gates intact does not turn a
+// successful call into an interruption. The F5 generation check in dispatch separately catches the off transition.
+func (s *scheduler) runnableNow(ctx context.Context, job scheduleJob) bool {
+	ps := s.h.extensions
+	if ps == nil || ps.reg == nil {
+		return false
 	}
-	return err, replaced
+	p, _ := ps.reg.SnapshotExactWithSettingsEpoch(job.ext)
+	if p == nil || p.Record.ID != job.ext {
+		return false
+	}
+	return sameScheduleJob(s.scheduleJobsOf(ctx, ps.reg, p, 0), job)
+}
+
+// scheduleClaimDecide wraps the pure planner with the locked row's identity fence: the claim only plans when the
+// locked row's stored trigger and installed_at still equal the bound job's identity. A mismatch (a trigger/reinstall
+// change that the reconcile arm has not yet written, or a stale map entry) rolls the claim back unchanged.
+func scheduleClaimDecide(job scheduleJob, loc *time.Location) func(now time.Time, row db.ExtensionScheduleRow) (db.ExtensionScheduleClaim, bool) {
+	plan := planClaim(job.trigger, loc, newScheduleRunID)
+	return func(now time.Time, row db.ExtensionScheduleRow) (db.ExtensionScheduleClaim, bool) {
+		if row.Trigger != job.trigger.canonical() || !row.InstalledAt.Equal(job.installedAt) {
+			return db.ExtensionScheduleClaim{}, false
+		}
+		return plan(now, row)
+	}
+}
+
+// callProgram is the production schedule.run transport. It resolves and captures the ONE live runtime target for the
+// exact extension id (runtimeAt, never the alias-canonicalizing ps.get) and calls that same target; a missing
+// extension or process is host.ErrNotRunning, which the outcome classifier maps to skipped/unavailable (a durable job
+// may retry). No registry reads happen here: all fencing is in dispatch before the call.
+func (s *scheduler) callProgram(ctx context.Context, hp *hubExtension, params wire.ScheduleRunParams) error {
+	if hp == nil || hp.proc == nil {
+		return host.ErrNotRunning
+	}
+	var raw json.RawMessage
+	return hp.proc.Call(ctx, scheduleRunMethod, params, &raw)
 }
 
 // runDue claims and dispatches every currently due job once. It returns quickly: each dispatch runs in its own
@@ -196,7 +188,7 @@ func (s *scheduler) runDue(ctx context.Context) {
 		}
 		// Due on the schedule pointer (a fresh occurrence or a finish-scheduled retry), or on an expired lease
 		// (a crashed attempt the claim must record interrupted and possibly retry). The claim transaction repeats
-		// the live-lease refusal against the database clock; this filter only avoids pointless claims.
+		// the live-lease/paused refusal against the database clock; this filter only avoids pointless claims.
 		due := false
 		if !row.NextDue.IsZero() && !row.NextDue.After(now) {
 			due = true
@@ -210,18 +202,15 @@ func (s *scheduler) runDue(ctx context.Context) {
 		s.mu.Lock()
 		job, known := s.jobs[key]
 		s.mu.Unlock()
-		// The job map is the latest reconcile's runnable set: a disabled, switched-off, needs-setup or dropped
-		// job is paused by reconcile and absent from the map, so it is never claimed.
+		// The job map is the latest reconcile's bound runnable set; a disabled, switched-off, needs-setup or dropped
+		// job is paused by the hook/reconcile and absent (or its binding fails F1), so it is never claimed.
 		if !known {
 			continue
 		}
-		// Revision fence for the reconcile→runDue window (#23098 round-2 finding): the job is bound to the exact
-		// effective manifest revision reconcile walked. If the registry committed a switch-off, upgrade/drop,
-		// disable/setup change or rename/uninstall after that snapshot, the bound job no longer validates against
-		// the live exact slot. Skip the claim without reserving a slot or invoking anything; the change's wake makes
-		// the loop reconcile again immediately, which pauses the row (switch-off/drop/disable) or deletes it
-		// (uninstall/rename). The next tick then sees the authoritative state.
-		if job.manifest != nil && s.scheduleJobCurrent(ctx, job) == nil {
+		// F1 binding fence for the reconcile→runDue window: the bound epoch must still be the exact even epoch and
+		// the runnable identity must match. A change committing after reconcile moves the epoch and/or pauses the
+		// row synchronously; skip the claim without reserving a slot or invoking anything.
+		if !s.bound(ctx, job) {
 			continue
 		}
 		if !s.beginRunSlot(key) {
@@ -236,8 +225,10 @@ func (s *scheduler) runDue(ctx context.Context) {
 			continue
 		}
 		token := hex.EncodeToString(tokenBytes)
+		// F5 generation baseline: any off-transition after this point is visible to dispatch.
+		off0 := s.offGenOf(key)
 		row2, dispatch, err := ss.ClaimExtensionSchedule(ctx, key, token, scheduleLease,
-			planClaim(job.trigger, loc, newScheduleRunID))
+			scheduleClaimDecide(job, loc))
 		if err != nil {
 			s.endRunSlot(key)
 			h.logf("extension schedules: claim %s/%s: %v", key.Extension, key.Contribution, err)
@@ -253,7 +244,7 @@ func (s *scheduler) runDue(ctx context.Context) {
 		// happens while the loop's own runWG item is still outstanding (or the test driver is
 		// the caller), so Wait can never observe a zero counter that later gains an Add.
 		s.runWG.Add(1)
-		go s.dispatch(ctx, job, row2, token)
+		go s.dispatch(ctx, job, row2, token, off0)
 	}
 }
 
@@ -281,8 +272,9 @@ func (s *scheduler) endRunSlot(key db.ExtensionScheduleKey) {
 	s.mu.Unlock()
 }
 
-// dispatch runs one claimed occurrence to its fenced finish. It is the only place a schedule.run call is made.
-func (s *scheduler) dispatch(ctx context.Context, job scheduleJob, row db.ExtensionScheduleRow, token string) {
+// dispatch runs one claimed occurrence through the D0-D5 state machine to its fenced finish. It is the only place a
+// schedule.run call is made. off0 is the key's off-generation captured before the claim (F5).
+func (s *scheduler) dispatch(ctx context.Context, job scheduleJob, row db.ExtensionScheduleRow, token string, off0 uint64) {
 	// runWG.Done runs after endRunSlot (defers are LIFO): the per-key slot is released first,
 	// then the lifecycle counter, so a shutdown Wait joins the fully finished dispatch.
 	defer s.runWG.Done()
@@ -292,29 +284,40 @@ func (s *scheduler) dispatch(ctx context.Context, job scheduleJob, row db.Extens
 	ss := s.storeFor(h)
 
 	started := s.now()
-	startOK, startErr := ss.StartExtensionScheduleRun(ctx, key, token, started)
-	if startErr != nil {
-		h.logf("extension schedules: start %s/%s run %s: %v", key.Extension, key.Contribution, row.RunID, startErr)
-	}
-	if startErr != nil || !startOK {
-		// The lease fence was not confirmed. Never invoke the program: a stale scheduler that
-		// lost its lease — the old row deleted during a rename while the id canonicalizes to the
-		// successor, or an expired lease reclaimed by a replacement — must not make an
-		// unleased, unrecorded call. Finalize the attempt as interrupted only while our token
-		// still fences the row; the fenced Finish is a no-op when the row was deleted or the
-		// token was replaced, and the competing transition owns the row.
-		s.finishUncalledInterrupted(ctx, job, row, token, started)
+	// D0: the run context is already done (a canceled test or shutdown before Start). Finalize uncalled on the
+	// detached finish path so the lease is released.
+	if ctx.Err() != nil {
+		s.finishUncalled(ctx, ss, job, row, token, started, off0)
 		return
 	}
 
-	// Second revision fence, immediately before the call: the claim passed the pre-claim validation, but a
-	// switch-off, upgrade/drop, disable/setup change or rename can commit in the claim→start gap (the Start hook
-	// in tests reproduces it deterministically). Re-validate the exact bound revision against the live registry and
-	// never reach the program when the job is no longer effective. The claimed occurrence is closed interrupted
-	// through the token-fenced Finish; the following reconcile pauses/deletes the row and a durable retry is
-	// suppressed by that non-runnable settle.
-	if job.manifest != nil && s.scheduleJobCurrent(ctx, job) == nil {
-		s.finishUncalledInterrupted(ctx, job, row, token, started)
+	// D1: F3 token CAS + F4 database-clock lease liveness + F2 unpaused, all in the Start SQL/mirror. The returned
+	// remaining is measured on the store clock.
+	sent := time.Now()
+	remaining, startOK, startErr := ss.StartExtensionScheduleRun(ctx, key, token, started)
+	if startErr != nil {
+		h.logf("extension schedules: start %s/%s run %s: %v", key.Extension, key.Contribution, row.RunID, startErr)
+	}
+	if startErr != nil || !startOK || remaining <= scheduleLeaseMargin {
+		// The lease fence was not confirmed live: a transient store error, an expired-but-unreclaimed lease, a
+		// paused row, or the token lost to a delete/reclaim. Never invoke the program. Finalize interrupted only
+		// while our token still fences the row; the fenced Finish is a no-op when the row was deleted or the token
+		// replaced, and the competing transition owns the row.
+		s.finishUncalled(ctx, ss, job, row, token, started, off0)
+		return
+	}
+
+	// D2: capture the ONE runtime target for the exact id before the call gate.
+	hp := h.extensions.runtimeAt(job.ext)
+
+	// The call deadline ends scheduleLeaseMargin before the lease end measured on the store clock; the margin
+	// absorbs setup latency and clock skew, so the call window closes before lease_until in real time (I1/F4).
+	deadline := sent.Add(remaining - scheduleLeaseMargin)
+
+	// D3: last gates before reaching the program: a mesh transition, F1 binding moved, F5 off-generation moved, or
+	// the deadline already passed. Any failure skips the call and closes the claimed attempt interrupted.
+	if h.isMember() || !s.bound(ctx, job) || s.offGenOf(key) != off0 || !time.Now().Before(deadline) {
+		s.finishUncalled(ctx, ss, job, row, token, started, off0)
 		return
 	}
 
@@ -330,18 +333,20 @@ func (s *scheduler) dispatch(ctx context.Context, job scheduleJob, row db.Extens
 	if call == nil {
 		call = s.callProgram
 	}
-	err, replaced := call(ctx, job, params)
+	// D4: the bounded call. Deadline expiry inside Proc.call returns a raw context.DeadlineExceeded, which
+	// scheduleOutcome classifies as interrupted ("anything else").
+	callCtx, cancel := context.WithDeadline(ctx, deadline)
+	err := call(callCtx, hp, params)
+	cancel()
 	finished := s.now()
 
+	// D5: derive replacement and runnability after the call. The runtime pointer change means the process was
+	// replaced; the off-generation move means the job switched off/changed during the call (F5); runnableNow is
+	// the semantic registry re-check. An ok that is no longer runnable is accounted interrupted with no retry.
+	replaced := h.extensions.runtimeAt(job.ext) != hp
+	runnable := s.offGenOf(key) == off0 && s.runnableNow(ctx, job)
 	status, skip, code := scheduleOutcome(err, replaced)
-	s.mu.Lock()
-	_, runnable := s.jobs[key]
-	s.mu.Unlock()
-	if !runnable && status == extwire.ExtensionScheduleRunStatusOk {
-		// The job was disabled, switched off, removed or renamed while the call was in flight:
-		// the latest reconcile removed it from the runnable map and the disable/delete
-		// transition owns the row. The in-flight attempt is accounted interrupted (the slice's
-		// "a run in flight finishes interrupted" acceptance) rather than a clean completion.
+	if status == extwire.ExtensionScheduleRunStatusOk && !runnable {
 		status = extwire.ExtensionScheduleRunStatusInterrupted
 	}
 	retryAt := planFinish(job.trigger, status, skip, row.Attempt, runnable, finished)
@@ -354,28 +359,23 @@ func (s *scheduler) dispatch(ctx context.Context, job scheduleJob, row db.Extens
 	logScheduleVerdict(h, job, row, status, row.Attempt, started, finished, ok)
 }
 
-// finishUncalledInterrupted closes a claimed occurrence whose schedule.run was deliberately never invoked:
-// StartExtensionScheduleRun did not confirm the lease token (a transient store error or a lost fence — the row
-// deleted by an uninstall/rename, or the lease reclaimed), or the pre-call revision fence found the bound job no
-// longer effective (a switch-off, upgrade/drop, disable/setup change or rename committed in the claim→call gap).
-// It writes an interrupted record through the same token-fenced Finish: when the fence is still ours the record
-// lands and the lease is released, with a durable retry planned per planFinish (the next reconcile's pause removes
-// the job from the runnable map and cancels that retry); when the row was deleted or the lease reclaimed, Finish
-// returns false and writes nothing.
-func (s *scheduler) finishUncalledInterrupted(ctx context.Context, job scheduleJob, row db.ExtensionScheduleRow,
-	token string, started time.Time) {
+// finishUncalled closes a claimed occurrence whose schedule.run was deliberately never invoked (D0-D3): the run
+// context was done, Start did not confirm a live fenced lease (store error, expired lease, paused row, deleted row or
+// reclaimed token), the pre-call F1/F5 gate failed, or the call deadline had passed. It writes an interrupted record
+// through the same token-fenced Finish on the detached budget; the retry decision uses the F5 generation and the
+// semantic runnable check so an off transition suppresses the retry (I5). When the token no longer owns the row the
+// Finish returns false and writes nothing.
+func (s *scheduler) finishUncalled(ctx context.Context, ss scheduleStore, job scheduleJob, row db.ExtensionScheduleRow,
+	token string, started time.Time, off0 uint64) {
 	key := row.ExtensionScheduleKey
 	h := s.h
-	ss := s.storeFor(h)
 	finished := s.now()
 	status := extwire.ExtensionScheduleRunStatusInterrupted
-	// The call never reached the program; the record keeps the claim's run identity and the
-	// short span from the dispatch start to this safe finalize.
-	record := scheduleRecord(row.RunID, row.RunDue, started, finished, status, row.Attempt, "", "")
-	s.mu.Lock()
-	_, runnable := s.jobs[key]
-	s.mu.Unlock()
+	runnable := s.offGenOf(key) == off0 && s.runnableNow(ctx, job)
 	retryAt := planFinish(job.trigger, status, "", row.Attempt, runnable, finished)
+	// The call never reached the program; the record keeps the claim's run identity and the short span from the
+	// dispatch start to this safe finalize.
+	record := scheduleRecord(row.RunID, row.RunDue, started, finished, status, row.Attempt, "", "")
 	ok, finishErr := s.finishRun(ctx, ss, key, token, record, retryAt)
 	if finishErr != nil {
 		h.logf("extension schedules: finish %s/%s run %s: %v", key.Extension, key.Contribution, row.RunID, finishErr)
@@ -383,18 +383,15 @@ func (s *scheduler) finishUncalledInterrupted(ctx context.Context, job scheduleJ
 	logScheduleVerdict(h, job, row, status, row.Attempt, started, finished, ok)
 }
 
-// finishRun writes the run record fenced by token. When the run's own context has ended (a
-// planned stop or a canceled test context), the write runs on a detached context with a short
-// budget so the lease is released at once instead of waiting out the three-minute lease; the
-// caller's WaitGroup join in Manager.Run waits for this write to complete.
+// finishRun writes the run record fenced by token. The write ALWAYS runs on a context detached from the run's
+// cancellation (context.WithoutCancel keeps the db background pool-role value) with the short scheduleFinishWriteBudget:
+// a planned stop cancels Run's context while a Finish RPC may already be blocked, and detaching from the outset (rather
+// than only when ctx.Err() is already set on entry) guarantees the canceled write is not aborted mid-flight and the
+// lease is released before Manager.Run's WaitGroup drain returns (#23098 round-3 finding B3/I6).
 func (s *scheduler) finishRun(ctx context.Context, ss scheduleStore, key db.ExtensionScheduleKey, token string,
 	record json.RawMessage, retryAt time.Time) (bool, error) {
-	finishCtx := ctx
-	if ctx.Err() != nil {
-		var cancel context.CancelFunc
-		finishCtx, cancel = context.WithTimeout(context.Background(), scheduleFinishWriteBudget)
-		defer cancel()
-	}
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), scheduleFinishWriteBudget)
+	defer cancel()
 	return ss.FinishExtensionScheduleRun(finishCtx, key, token, record, retryAt)
 }
 

@@ -1,0 +1,550 @@
+package extmgr
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+)
+
+// This file pins the round-3 GPT blocking findings on PR #23098 (slice T13402-9):
+//
+//   - B1: Start must require a live, unpaused lease on the store/DB clock before authorizing schedule.run, and an
+//     expired lease that is reclaimed must not overlap two dispatches.
+//   - B2: an off→on ABA pair (whole-extension enable or a contribution switch) completing between reconcile and
+//     runDue must discard the stale due occurrence and re-arm from now, via the synchronous hook pause plus the
+//     settings-epoch/off-generation fences.
+//   - B3: the final fenced Finish runs on a cancellation-detached context and Manager.Run joins it even when
+//     cancellation lands inside the blocked Finish write.
+//
+// Every test binds jobs through the real schedule fixture + install + reconcile (bindScheduleFixture); no
+// hand-seeded map jobs and no fixed sleeps.
+
+// scheduleRemainingStore makes Start return a crafted remaining lease without touching the wrapped store's Start
+// (the claim/finish/list paths still use the real mem store).
+type scheduleRemainingStore struct {
+	scheduleStore
+	remaining time.Duration
+	startWall time.Time
+}
+
+func (s *scheduleRemainingStore) StartExtensionScheduleRun(_ context.Context, _ db.ExtensionScheduleKey,
+	_ string, _ time.Time) (time.Duration, bool, error) {
+	s.startWall = time.Now()
+	return s.remaining, true, nil
+}
+
+// TestScheduleRunLeaseExpiredBeforeStartMakesNoCall pins B1's core ordering on the mem mirror: A claims the durable
+// occurrence under token A; the clock advances past the lease BEFORE A's Start (the lease is expired but not yet
+// reclaimed). Start must refuse on the lease liveness predicate, A never calls, and A's token-fenced finish writes
+// attempt 1 interrupted with a +30 s retry. After the retry delay a second runDue dispatches the SAME run id at
+// attempt 2 exactly once. Reverting the mem Start liveness check (or the dispatch remaining guard) breaks the
+// no-call/attempt-2 assertions.
+func TestScheduleRunLeaseExpiredBeforeStartMakesNoCall(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	const id = "sched-b1-expired-start"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5,"durable":true}]`, scheduleRunFixtureOpts{})
+	base := clk.now()
+	forceMemScheduleNextDue(mem, key, base)
+
+	var calls atomic.Int32
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
+		calls.Add(1)
+		return nil
+	}
+
+	var advanceOnce sync.Once
+	hook := &scheduleStartHookStore{
+		scheduleStore: mem,
+		beforeStart: func(_ db.ExtensionScheduleKey, _ string) {
+			// The lease expires on the injected clock before A's Start; advance only for the first attempt so the
+			// retry's own Start sees a live lease.
+			advanceOnce.Do(func() { clk.advance(scheduleLease + time.Second) })
+		},
+	}
+	s.setStore(hook)
+
+	s.runDue(context.Background())
+	waitScheduleDispatchIdle(t, s, hook)
+
+	if calls.Load() != 0 {
+		t.Fatalf("an expired-but-unreclaimed lease authorized %d schedule.run calls", calls.Load())
+	}
+	row := memScheduleRow(t, mem, key)
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 1 || recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted || recs[0].Attempt != 1 {
+		t.Fatalf("the uncalled expired-start attempt must be recorded interrupted a1: %s", row.Runs)
+	}
+	runID := string(recs[0].Run)
+	wantRetry := base.Add(scheduleLease + time.Second + scheduleRetryAfter)
+	if !row.NextDue.Equal(wantRetry) {
+		t.Fatalf("retry next_due = %v, want %v (expiry finish + %s)", row.NextDue, wantRetry, scheduleRetryAfter)
+	}
+	if row.LeaseToken != "" {
+		t.Fatalf("A's fenced finish must release the token: %+v", row)
+	}
+
+	// After the durable retry delay the same occurrence is claimed again as attempt 2.
+	clk.advance(scheduleRetryAfter + time.Second)
+	s.runDue(context.Background())
+	row = waitScheduleRowRecords(t, s, mem, key, 2)
+	if calls.Load() != 1 {
+		t.Fatalf("the re-armed occurrence produced %d calls, want exactly 1 (attempt 2)", calls.Load())
+	}
+	recs = scheduleDecodeRecords(t, row.Runs)
+	if recs[0].Run != extwire.ExtensionScheduleRunID(runID) || recs[0].Attempt != 2 ||
+		recs[0].Status != extwire.ExtensionScheduleRunStatusOk {
+		t.Fatalf("attempt-2 record = %+v, want ok attempt 2 of %s", recs[0], runID)
+	}
+}
+
+// TestScheduleRunLeaseExpiredBeforeStartReclaimedNoOverlap is the two-scheduler B1 interleaving on the mem store:
+// scheduler A is gated inside Start after its claim; the lease expires on the clock; scheduler B reclaims the expired
+// durable row (crash attempt 1, dispatch attempt 2) and completes its call; only then is A's Start released. A's
+// Start is refused (liveness/token) and A's Finish is fenced out. The overlap detector never sees two concurrent
+// calls for one run and the history is exactly [attempt 2 ok, attempt 1 interrupted].
+func TestScheduleRunLeaseExpiredBeforeStartReclaimedNoOverlap(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	clk := &scheduleTestClock{t: time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)}
+	mem := newMemScheduleStore(clk.now)
+	const id = "sched-b1-reclaim-mem"
+	key := scheduleKey(id, "job")
+
+	s1 := newScheduler(h)
+	s1.setStore(mem)
+	s1.now = clk.now
+	h.schedules = s1
+	dir := scheduleRunPackageDir(t, id,
+		`[{"id":"job","title":"Job","every_minutes":5,"durable":true}]`, scheduleRunFixtureOpts{})
+	installForTest(t, h, dir)
+	s1.reconcile(context.Background())
+	s2 := newScheduler(h)
+	s2.setStore(mem)
+	s2.now = clk.now
+	s2.reconcile(context.Background())
+	forceMemScheduleNextDue(mem, key, clk.now())
+
+	detector := newScheduleOverlapDetector()
+	var histMu sync.Mutex
+	var history []string
+	mkCall := func() scheduleCallFunc {
+		return func(_ context.Context, _ *hubExtension, p wire.ScheduleRunParams) error {
+			leave := detector.enter(p.Run)
+			defer leave()
+			histMu.Lock()
+			history = append(history, fmt.Sprintf("attempt:%d", p.Attempt))
+			histMu.Unlock()
+			return nil
+		}
+	}
+	s1.call = mkCall()
+	s2.call = mkCall()
+
+	startEntered := make(chan struct{}, 1)
+	releaseStart := make(chan struct{})
+	startGate := &scheduleStartHookStore{
+		scheduleStore: mem,
+		beforeStart: func(_ db.ExtensionScheduleKey, _ string) {
+			select {
+			case startEntered <- struct{}{}:
+			default:
+			}
+			<-releaseStart
+		},
+	}
+	s1.setStore(startGate)
+
+	ctx := context.Background()
+	go s1.runDue(ctx)
+	select {
+	case <-startEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("scheduler A's gated Start never entered")
+	}
+
+	// Expire A's lease on the injected clock; B reclaims the expired row and runs attempt 2 to completion.
+	clk.advance(scheduleLease + time.Second)
+	s2.runDue(ctx)
+	waitLong(t, "scheduler B's reclaim dispatch to finish", func() bool { return s2.scheduleInflight() == 0 })
+
+	// Release A's delayed Start: the fence is gone; A must make no call and its Finish writes nothing.
+	close(releaseStart)
+	waitScheduleDispatchIdle(t, s1, startGate)
+
+	if max := detector.maxOverlap(); max > 1 {
+		t.Fatalf("overlap detector saw %d concurrent calls for one run, want at most 1", max)
+	}
+	histMu.Lock()
+	gotHistory := append([]string(nil), history...)
+	histMu.Unlock()
+	if len(gotHistory) != 1 || gotHistory[0] != "attempt:2" {
+		t.Fatalf("call history = %v, want exactly [attempt:2]", gotHistory)
+	}
+	row := memScheduleRow(t, mem, key)
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 2 {
+		t.Fatalf("reclaim history = %s, want 2 records", row.Runs)
+	}
+	if recs[0].Attempt != 2 || recs[0].Status != extwire.ExtensionScheduleRunStatusOk {
+		t.Fatalf("newest record = %+v, want ok attempt 2", recs[0])
+	}
+	if recs[1].Attempt != 1 || recs[1].Status != extwire.ExtensionScheduleRunStatusInterrupted {
+		t.Fatalf("older record = %+v, want interrupted attempt 1", recs[1])
+	}
+}
+
+// TestScheduleRunCallDeadlineEndsBeforeLease pins F4's call deadline: when Start reports only scheduleLeaseMargin+
+// 300 ms of remaining lease, the call context deadline must be about 300 ms after the Start instant (i.e. the call
+// window ends scheduleLeaseMargin before the lease). The gated fake observes the deadline and returns when it fires;
+// the attempt is recorded interrupted and the lease released. Dropping WithDeadline would let the call run unbounded.
+func TestScheduleRunCallDeadlineEndsBeforeLease(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, _ := newTestScheduleScheduler(t, h)
+	const id = "sched-b1-deadline"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5}]`, scheduleRunFixtureOpts{})
+	forceMemScheduleNextDue(mem, key, time.Now().Add(-time.Second))
+
+	rem := &scheduleRemainingStore{scheduleStore: mem, remaining: scheduleLeaseMargin + 300*time.Millisecond}
+	s.setStore(rem)
+
+	entered := make(chan struct{}, 1)
+	var deadline time.Time
+	var hasDeadline bool
+	s.call = func(ctx context.Context, _ *hubExtension, _ wire.ScheduleRunParams) error {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		if dl, ok := ctx.Deadline(); ok {
+			deadline, hasDeadline = dl, true
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	s.runDue(context.Background())
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the deadline-gated call never entered")
+	}
+	row := waitScheduleRowRecords(t, s, mem, key, 1)
+
+	if !hasDeadline {
+		t.Fatal("the schedule.run call context must carry a deadline")
+	}
+	offset := deadline.Sub(rem.startWall)
+	if offset < 200*time.Millisecond || offset > 500*time.Millisecond {
+		t.Fatalf("call deadline offset from Start = %v, want about 300 ms (remaining %s minus margin %s)",
+			offset, scheduleLeaseMargin+300*time.Millisecond, scheduleLeaseMargin)
+	}
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted || recs[0].Attempt != 1 {
+		t.Fatalf("deadline-expired call record = %+v", recs[0])
+	}
+	if row.LeaseToken != "" || row.RunID != "" {
+		t.Fatalf("the deadline attempt must close and release the lease: %+v", row)
+	}
+}
+
+// TestScheduleRunStartRemainingBelowMarginMakesNoCall pins the second F4 guard: a Start that reports remaining at or
+// below scheduleLeaseMargin is too close to the lease end to issue a bounded call, so the dispatcher finalizes
+// interrupted without calling.
+func TestScheduleRunStartRemainingBelowMarginMakesNoCall(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	s, mem, _ := newTestScheduleScheduler(t, h)
+	const id = "sched-b1-margin"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5}]`, scheduleRunFixtureOpts{})
+	forceMemScheduleNextDue(mem, key, time.Now().Add(-time.Second))
+
+	rem := &scheduleRemainingStore{scheduleStore: mem, remaining: scheduleLeaseMargin - time.Millisecond}
+	s.setStore(rem)
+	var calls atomic.Int32
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
+		calls.Add(1)
+		return nil
+	}
+
+	s.runDue(context.Background())
+	waitLong(t, "the below-margin dispatch to finish", func() bool { return s.scheduleInflight() == 0 })
+	if calls.Load() != 0 {
+		t.Fatalf("a remaining lease below the margin authorized %d calls", calls.Load())
+	}
+	row := memScheduleRow(t, mem, key)
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 1 || recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted {
+		t.Fatalf("below-margin attempt record = %s", row.Runs)
+	}
+	if row.LeaseToken != "" {
+		t.Fatalf("the uncalled attempt must release the lease: %+v", row)
+	}
+}
+
+// TestScheduleLeaseCoversStartAndCall pins the budget invariant behind F4: the lease minus the call margin must
+// still cover program start-up (host.ReadyWithin) plus the host's bounded call window with room to spare.
+func TestScheduleLeaseCoversStartAndCall(t *testing.T) {
+	need := host.ReadyWithin + 2*time.Minute
+	if have := scheduleLease - scheduleLeaseMargin; have < need {
+		t.Fatalf("lease %s minus margin %s = %s does not cover ReadyWithin %s + 2m (%s)",
+			scheduleLease, scheduleLeaseMargin, have, host.ReadyWithin, need)
+	}
+}
+
+// TestScheduleRunDisableEnableInReconcileWindowRearmsFromNow pins B2's whole-extension ABA hole: reconcile binds at
+// epoch E and forces the occurrence due; SetEnabled(false) then SetEnabled(true) both complete between reconcile and
+// runDue with no reconcile in between. The off hook pauses the row synchronously and moves the epoch; the on hook
+// does not un-pause. The window runDue must make no call; the following reconcile re-arms from the current instant
+// (next_due = now + 5m, never the stale due), and only the re-armed occurrence is dispatched after the cadence.
+func TestScheduleRunDisableEnableInReconcileWindowRearmsFromNow(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	const id = "sched-aba-disable"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"job","title":"Job","every_minutes":5}]`, scheduleRunFixtureOpts{})
+	ctx := context.Background()
+
+	clk.advance(5 * time.Minute)
+	staleDue := clk.now().Add(-time.Second)
+	forceMemScheduleNextDue(mem, key, staleDue)
+	epoch := scheduleBoundEpoch(t, s, key)
+
+	var calls atomic.Int32
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
+		calls.Add(1)
+		return nil
+	}
+
+	// ABA transition pair inside the reconcile→runDue window.
+	if err := h.extensions.reg.SetEnabled(ctx, id, false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if paused := memScheduleRow(t, mem, key); paused.PausedAt.IsZero() {
+		t.Fatalf("the disable hook must pause the row synchronously: %+v", paused)
+	}
+	if err := h.extensions.reg.SetEnabled(ctx, id, true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if !h.extensions.reg.SettingsMoved(id, epoch) {
+		t.Fatalf("the disable/enable pair must move the bound epoch %d", epoch)
+	}
+	if row := memScheduleRow(t, mem, key); row.PausedAt.IsZero() || !row.NextDue.IsZero() {
+		t.Fatalf("the re-enabled row must stay paused until reconcile re-arms from now: %+v", row)
+	}
+
+	// This tick's runDue (no reconcile between the transitions and it) must discard the stale occurrence.
+	s.runDue(ctx)
+	if calls.Load() != 0 {
+		t.Fatalf("the ABA stale occurrence was dispatched %d times in the window", calls.Load())
+	}
+	if row := memScheduleRow(t, mem, key); row.LeaseToken != "" || row.RunID != "" || memScheduleRecordCount(t, row) != 0 {
+		t.Fatalf("the stale ABA row must not be claimed: %+v", row)
+	}
+
+	// The queued reconcile re-arms from now with no catch-up.
+	s.reconcile(ctx)
+	rearmed := memScheduleRow(t, mem, key)
+	if !rearmed.PausedAt.IsZero() {
+		t.Fatalf("the reconcile must clear the pause on re-arm: %+v", rearmed)
+	}
+	wantDue := clk.now().Add(5 * time.Minute)
+	if !rearmed.NextDue.Equal(wantDue) {
+		t.Fatalf("re-arm next_due = %v, want %v (now + 5m); stale due was %v", rearmed.NextDue, wantDue, staleDue)
+	}
+
+	// The re-armed occurrence becomes due only after the cadence and then runs exactly once.
+	clk.advance(5 * time.Minute)
+	s.runDue(ctx)
+	row := waitScheduleRowRecords(t, s, mem, key, 1)
+	if calls.Load() != 1 {
+		t.Fatalf("the re-armed occurrence produced %d calls, want 1", calls.Load())
+	}
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if recs[0].Status != extwire.ExtensionScheduleRunStatusOk || recs[0].Attempt != 1 {
+		t.Fatalf("re-armed run record = %+v", recs[0])
+	}
+}
+
+// TestScheduleRunContributionOffOnInReconcileWindowRearmsFromNow is the contribution-switch ABA half of B2: the
+// schedule contribution is switched off and back on (restoring the same effective manifest pointer) between
+// reconcile and runDue. The epoch fence and the synchronous pause must still discard the stale due occurrence and
+// re-arm from now.
+func TestScheduleRunContributionOffOnInReconcileWindowRearmsFromNow(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	const id = "sched-aba-contrib"
+	key := bindScheduleFixture(t, h, s, id,
+		`[{"id":"water","title":"Water","every_minutes":5}]`, scheduleRunFixtureOpts{})
+	ctx := context.Background()
+
+	clk.advance(5 * time.Minute)
+	staleDue := clk.now().Add(-time.Second)
+	forceMemScheduleNextDue(mem, key, staleDue)
+	epoch := scheduleBoundEpoch(t, s, key)
+
+	var calls atomic.Int32
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
+		calls.Add(1)
+		return nil
+	}
+
+	if err := h.extensions.reg.SetContribution(ctx, id, "schedules", "water", false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if paused := memScheduleRow(t, mem, key); paused.PausedAt.IsZero() {
+		t.Fatalf("the contribution-off hook must pause the row synchronously: %+v", paused)
+	}
+	if err := h.extensions.reg.SetContribution(ctx, id, "schedules", "water", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if !h.extensions.reg.SettingsMoved(id, epoch) {
+		t.Fatalf("the off/on pair must move the bound epoch %d even though the manifest pointer is restored", epoch)
+	}
+	if row := memScheduleRow(t, mem, key); row.PausedAt.IsZero() || !row.NextDue.IsZero() {
+		t.Fatalf("the contribution-back-on row must stay paused until reconcile: %+v", row)
+	}
+
+	s.runDue(ctx)
+	if calls.Load() != 0 {
+		t.Fatalf("the contribution ABA stale occurrence was dispatched %d times", calls.Load())
+	}
+
+	s.reconcile(ctx)
+	rearmed := memScheduleRow(t, mem, key)
+	if !rearmed.PausedAt.IsZero() || !rearmed.NextDue.Equal(clk.now().Add(5*time.Minute)) {
+		t.Fatalf("contribution re-arm must clear pause and start from now+5m: %+v", rearmed)
+	}
+	clk.advance(5 * time.Minute)
+	s.runDue(ctx)
+	waitScheduleRowRecords(t, s, mem, key, 1)
+	if calls.Load() != 1 {
+		t.Fatalf("the re-armed contribution job produced %d calls, want 1", calls.Load())
+	}
+}
+
+// TestScheduleRunManagerShutdownJoinsDetachedFinish pins B3/I6 with the cancellation landing INSIDE a blocked Finish
+// write: the dispatch reaches the finish gate and blocks; Manager.Run's context is canceled; Run must not return
+// while the gate is closed and the row still carries the lease (the old conditional-detach path passed the
+// cancelable run context to the blocked write, which the gate models as an aborted SQL write). Releasing the gate
+// lets the ALWAYS-detached finish clear the lease and write the record; only then does Run return.
+func TestScheduleRunManagerShutdownJoinsDetachedFinish(t *testing.T) {
+	h := newRunOrderTestManager(t)
+	h.store = newExtensionStore()
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+
+	mem := newMemScheduleStore(time.Now)
+	gate := &scheduleFinishGateStore{
+		scheduleStore: mem,
+		entered:       make(chan struct{}),
+		release:       make(chan struct{}),
+	}
+	s := h.schedules
+	s.setStore(gate)
+
+	const id = "sched-b3-finish"
+	key := scheduleKey(id, "job")
+	dir := scheduleRunPackageDir(t, id, `[{"id":"job","title":"Job","every_minutes":5}]`, scheduleRunFixtureOpts{})
+	var calls atomic.Int32
+	s.call = func(context.Context, *hubExtension, wire.ScheduleRunParams) error {
+		calls.Add(1)
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runErr := make(chan error, 1)
+	go func() { runErr <- h.Run(ctx) }()
+	select {
+	case <-h.Started():
+	case <-time.After(30 * time.Second):
+		t.Fatal("Manager.Run did not reach Started within 30s")
+	}
+
+	installForTest(t, h, dir)
+	waitLong(t, "the loop arms the B3 schedule job", func() bool {
+		rows, err := mem.ExtensionSchedules(context.Background(), id)
+		if err != nil {
+			return false
+		}
+		for _, r := range rows {
+			if r.Contribution == "job" {
+				return true
+			}
+		}
+		return false
+	})
+	waitLong(t, "the scheduler job map knows the B3 key", func() bool {
+		s.mu.Lock()
+		_, ok := s.jobs[key]
+		s.mu.Unlock()
+		return ok
+	})
+	forceMemScheduleNextDue(mem, key, time.Now().Add(-time.Second))
+	h.schedulesChanged()
+
+	select {
+	case <-gate.entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the dispatch never entered the gated Finish")
+	}
+	waitLong(t, "the claimed row holds its lease at Finish entry", func() bool {
+		return memScheduleRow(t, mem, key).LeaseToken != ""
+	})
+	if calls.Load() != 1 {
+		t.Fatalf("the B3 call count = %d, want 1", calls.Load())
+	}
+
+	cancel()
+	// Run's shutdown drain must block on the detached Finish while the gate is closed.
+	select {
+	case err := <-runErr:
+		t.Fatalf("Manager.Run returned while the Finish write was still blocked and the lease stored: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if row := memScheduleRow(t, mem, key); row.LeaseToken == "" {
+		t.Fatal("the lease was cleared before the gated Finish completed")
+	}
+
+	close(gate.release)
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("Manager.Run returned error after the detached finish: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Manager.Run did not return within 30s after releasing the Finish gate")
+	}
+
+	row := memScheduleRow(t, mem, key)
+	if row.LeaseToken != "" || row.RunID != "" || row.Attempt != 0 {
+		t.Fatalf("after Run joined the detached finish the occurrence must be closed with no lease: %+v", row)
+	}
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 1 {
+		t.Fatalf("the detached finish must write exactly one record, got %s", row.Runs)
+	}
+	if gate.finishCalls.Load() != 1 {
+		t.Fatalf("Finish gate calls = %d, want 1", gate.finishCalls.Load())
+	}
+}
