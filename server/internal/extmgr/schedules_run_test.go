@@ -1325,3 +1325,399 @@ func TestScheduleRunManagerShutdownJoinsInFlightDispatch(t *testing.T) {
 		t.Fatalf("the shutdown occurrence was dispatched %d times, want 1", calls.Load())
 	}
 }
+
+// scheduleDeleteGateStore parks the named extension's DeleteExtensionSchedules inside the delete hook after
+// signaling, so a test can hold the registry identity transition committed while the old-id schedule row still
+// exists: the reconcile→runDue window the round-2 GPT finding describes for a rename (the change hook's delete is
+// normally immediate, but the runner's revision fence must reject the stale job even when the row is still there).
+type scheduleDeleteGateStore struct {
+	*memScheduleStore
+	once      sync.Once
+	deleteExt string
+	entered   chan struct{}
+	release   chan struct{}
+}
+
+func (g *scheduleDeleteGateStore) DeleteExtensionSchedules(ctx context.Context, extension string) error {
+	if extension == g.deleteExt {
+		g.once.Do(func() {
+			close(g.entered)
+			<-g.release
+		})
+	}
+	return g.memScheduleStore.DeleteExtensionSchedules(ctx, extension)
+}
+
+// TestScheduleRunSwitchOffInReconcileWindowMakesNoCall is the direct regression for the round-2 blocking finding:
+// reconcile builds and binds the job, then the owner switches the schedule contribution off BEFORE runDue runs in
+// the same loop tick. The completed change only queues a wake (the next reconcile is after this runDue), so the
+// stale s.jobs entry is still present and the row is still unpaused and due. The pre-claim revision fence must
+// reject the bound job against the new effective manifest, and the real schedule fixture's handler must never run.
+// A follow-up reconcile (the queued wake, driven directly here) pauses the row.
+func TestScheduleRunSwitchOffInReconcileWindowMakesNoCall(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+
+	logPath := filepath.Join(t.TempDir(), "run-log")
+	const id = "sched-window-switchoff"
+	dir := scheduleRunPackageDir(t, id, `[{"id":"water","title":"Water","every_minutes":5}]`,
+		scheduleRunFixtureOpts{Log: logPath})
+	installForTest(t, h, dir)
+	ctx := context.Background()
+	key := scheduleKey(id, "water")
+
+	s.reconcile(ctx)
+	s.mu.Lock()
+	bound := s.jobs[key]
+	s.mu.Unlock()
+	if bound.manifest == nil {
+		t.Fatal("reconcile must bind each job to its exact effective manifest revision")
+	}
+	clk.advance(5 * time.Minute)
+	forceMemScheduleNextDue(mem, key, clk.now().Add(-time.Second))
+
+	// Switch the contribution off in the reconcile→runDue window, with no reconcile between the mutation and
+	// runDue — exactly the loop's sequential reconcile-then-runDue ordering (the wake is consumed only after runDue).
+	if err := h.extensions.reg.SetContribution(ctx, id, "schedules", "water", false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if p := h.extensions.reg.SnapshotExact(id); p == nil || p.Manifest == bound.manifest {
+		t.Fatalf("precondition: the switch-off must replace the effective manifest revision: %+v", p)
+	}
+
+	s.runDue(ctx)
+
+	// The pre-claim fence skipped the row before reserving a slot or claiming: no lease, no run, no record.
+	row := memScheduleRow(t, mem, key)
+	if row.LeaseToken != "" || row.RunID != "" || memScheduleRecordCount(t, row) != 0 {
+		t.Fatalf("the stale window job must not be claimed: %+v", row)
+	}
+	if got := s.scheduleInflight(); got != 0 {
+		t.Fatalf("no dispatch slot may be reserved for the rejected job: %d in flight", got)
+	}
+	if params := readScheduleRunLog(t, logPath); len(params) != 0 {
+		t.Fatalf("the switched-off schedule handler executed in the reconcile→runDue window: %+v", params)
+	}
+
+	// The queued registry-change wake drives the next reconcile: the job is gone from the effective manifest and
+	// its row is paused (history kept).
+	s.reconcile(ctx)
+	paused := memScheduleRow(t, mem, key)
+	if paused.PausedAt.IsZero() || !paused.NextDue.IsZero() {
+		t.Fatalf("the follow-up reconcile must pause the switched-off job: %+v", paused)
+	}
+	if params := readScheduleRunLog(t, logPath); len(params) != 0 {
+		t.Fatalf("the paused switched-off job was called after the settle reconcile: %+v", params)
+	}
+}
+
+// TestScheduleRunUpgradeDropInReconcileWindowMakesNoCall reproduces the upgrade/drop half of the finding: reconcile
+// binds the v1 manifest declaring the job; a real upgrade commits a v1.1.0 manifest that drops the schedules
+// contribution (replacing the manifest pointer and the runtime) before runDue. The stale bound job must fail the
+// pre-claim fence and the real fixture must receive no schedule.run; the next reconcile pauses the dropped row.
+func TestScheduleRunUpgradeDropInReconcileWindowMakesNoCall(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+
+	logPath := filepath.Join(t.TempDir(), "run-log")
+	const id = "sched-window-upgrade-drop"
+	dir := scheduleRunPackageDir(t, id, `[{"id":"water","title":"Water","every_minutes":5}]`,
+		scheduleRunFixtureOpts{Log: logPath})
+	installForTest(t, h, dir)
+	ctx := context.Background()
+	key := scheduleKey(id, "water")
+
+	s.reconcile(ctx)
+	s.mu.Lock()
+	bound := s.jobs[key]
+	s.mu.Unlock()
+	if bound.manifest == nil {
+		t.Fatal("reconcile must bind each job to its exact effective manifest revision")
+	}
+	clk.advance(5 * time.Minute)
+	forceMemScheduleNextDue(mem, key, clk.now().Add(-time.Second))
+
+	// Commit a real upgrade whose manifest drops the water job and declares a different replacement job (the
+	// schedules point stays non-empty and valid); editManifest preserves the runtime command/env block so the same
+	// fixture package is the upgraded program.
+	editManifest(t, dir, func(m map[string]any) {
+		m["version"] = "1.1.0"
+		m["contributes"] = map[string]any{
+			"schedules": []any{
+				map[string]any{"id": "replacement", "title": "Replacement job", "every_minutes": 5},
+			},
+		}
+	})
+	pv, err := h.extensions.reg.Preview(ctx, "dir:"+dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.installExtensionPlan(ctx, id, pv.ID, pv.Digest, nil, "test"); err != nil {
+		t.Fatal(err)
+	}
+	current := h.extensions.reg.SnapshotExact(id)
+	if current == nil || current.Manifest == bound.manifest || scheduleManifestDeclares(current.Manifest, "water") ||
+		!scheduleManifestDeclares(current.Manifest, "replacement") {
+		t.Fatalf("precondition: the upgrade must replace the manifest and drop water: %+v", current)
+	}
+
+	s.runDue(ctx)
+
+	row := memScheduleRow(t, mem, key)
+	if row.LeaseToken != "" || row.RunID != "" || memScheduleRecordCount(t, row) != 0 {
+		t.Fatalf("the dropped stale job must not be claimed: %+v", row)
+	}
+	if got := s.scheduleInflight(); got != 0 {
+		t.Fatalf("no dispatch slot may be reserved for the dropped job: %d in flight", got)
+	}
+	if params := readScheduleRunLog(t, logPath); len(params) != 0 {
+		t.Fatalf("the dropped job's handler ran after the upgrade in the window: %+v", params)
+	}
+
+	s.reconcile(ctx)
+	paused := memScheduleRow(t, mem, key)
+	if paused.PausedAt.IsZero() || !paused.NextDue.IsZero() {
+		t.Fatalf("the follow-up reconcile must pause the dropped job: %+v", paused)
+	}
+	if params := readScheduleRunLog(t, logPath); len(params) != 0 {
+		t.Fatalf("the paused dropped job was called after the settle reconcile: %+v", params)
+	}
+}
+
+// TestScheduleRunRenameInReconcileWindowMakesNoCall reproduces the rename half of the finding with a deterministic
+// window: a real market rename swaps the registry's exact slot from the old id to the new id (the old id survives
+// only as an alias) while a gate holds the old-id row delete inside the Change hook, so the old schedule row is
+// still present and due when runDue runs with the stale bound job. The exact-slot validation must reject it (a
+// Snapshot canonicalizing the alias to the successor would wrongly pass), the injected call seam must not fire, and
+// releasing the delete lets the transition remove the old rows; the follow-up reconcile arms the new id's job.
+func TestScheduleRunRenameInReconcileWindowMakesNoCall(t *testing.T) {
+	h, phone, _ := marketDevices(t)
+	mux := h.routes()
+	s, mem, _ := newTestScheduleScheduler(t, h)
+
+	const oldID = "sched-window-rename-old"
+	const newID = "sched-window-rename-new"
+	const contribution = "job"
+	schedulesJSON := `[{"id":"` + contribution + `","title":"Job","every_minutes":5}]`
+	ctx := context.Background()
+	oldKey := scheduleKey(oldID, contribution)
+	newKey := scheduleKey(newID, contribution)
+
+	dir, callsLog := schedulePackageDir(t, oldID, "1.0.0", schedulesJSON)
+	mk := newUpgradeMarket(t)
+	h.extensions.markets.client = mk.srv.Client()
+	mk.publish(dir)
+
+	code, market := call(t, mux, "POST", "/api/v1/extensions/-/markets", phone,
+		fmt.Sprintf(`{"spec":%q}`, mk.srv.URL+"/plugins/"))
+	if code != 200 {
+		t.Fatalf("add market: %d %+v", code, market)
+	}
+	mid, _ := market["id"].(string)
+	if mid == "" {
+		t.Fatalf("market response has no id: %+v", market)
+	}
+	code, pv := call(t, mux, "POST", "/api/v1/extensions/-/catalog/preview", phone,
+		fmt.Sprintf(`{"market":%q,"extension":%q}`, mid, oldID))
+	if code != 200 {
+		t.Fatalf("preview old id: %d %+v", code, pv)
+	}
+	code, installed := call(t, mux, "POST", "/api/v1/extensions/-/install", phone,
+		fmt.Sprintf(`{"preview_id":%q,"permissions_digest":%q}`, pv["preview_id"], pv["permissions_digest"]))
+	if code != 200 {
+		t.Fatalf("install old id from market: %d %+v", code, installed)
+	}
+
+	s.reconcile(ctx)
+	if _, ok := scheduleRowMap(t, mem)[oldKey]; !ok {
+		t.Fatal("setup reconcile did not arm the old-id job")
+	}
+
+	// Publish the renamed successor (new id, 1.1.0) whose catalog entry replaces the old id, then refresh the index.
+	editManifest(t, dir, func(m map[string]any) {
+		m["id"] = newID
+		m["version"] = "1.1.0"
+	})
+	mk.publish(dir)
+	mk.mu.Lock()
+	var catalog map[string]any
+	if err := json.Unmarshal(mk.index, &catalog); err != nil {
+		mk.mu.Unlock()
+		t.Fatal(err)
+	}
+	plugins, _ := catalog["plugins"].([]any)
+	if len(plugins) != 1 {
+		mk.mu.Unlock()
+		t.Fatalf("market index must list one plugin, got %d", len(plugins))
+	}
+	plugins[0].(map[string]any)["replaces"] = oldID
+	mk.index, _ = json.Marshal(catalog)
+	mk.mu.Unlock()
+	if _, err := h.marketRead(ctx, mid); err != nil {
+		t.Fatalf("refresh market index: %v", err)
+	}
+
+	// Hold the old-id row delete in the Change hook so the stale row survives into runDue.
+	gate := &scheduleDeleteGateStore{
+		memScheduleStore: mem,
+		deleteExt:        oldID,
+		entered:          make(chan struct{}),
+		release:          make(chan struct{}),
+	}
+	s.setStore(gate)
+	t.Cleanup(func() {
+		select {
+		case <-gate.release:
+		default:
+			close(gate.release)
+		}
+	})
+
+	renameDone := make(chan struct {
+		code int
+		out  map[string]any
+	}, 1)
+	go func() {
+		code, renamePV := call(t, mux, "POST", "/api/v1/extensions/-/catalog/preview", phone,
+			fmt.Sprintf(`{"market":%q,"extension":%q}`, mid, newID))
+		if code != 200 || renamePV["rename_from"] != oldID {
+			renameDone <- struct {
+				code int
+				out  map[string]any
+			}{code, renamePV}
+			return
+		}
+		code, changed := call(t, mux, "POST", "/api/v1/extensions/-/install", phone,
+			fmt.Sprintf(`{"preview_id":%q,"permissions_digest":%q}`, renamePV["preview_id"], renamePV["permissions_digest"]))
+		renameDone <- struct {
+			code int
+			out  map[string]any
+		}{code, changed}
+	}()
+
+	select {
+	case <-gate.entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the rename delete hook never entered the gated old-id delete")
+	}
+	if p := h.extensions.reg.SnapshotExact(oldID); p != nil {
+		t.Fatalf("precondition: the rename must remove the old exact slot, got %+v", p.Record)
+	}
+	if got := h.extensions.reg.CanonicalID(oldID); got != newID {
+		t.Fatalf("precondition: the old id must alias to %s, got %s", newID, got)
+	}
+	s.mu.Lock()
+	_, jobKnown := s.jobs[oldKey]
+	s.mu.Unlock()
+	if !jobKnown {
+		t.Fatal("precondition: the stale reconcile job must still be in the map inside the window")
+	}
+	forceMemScheduleNextDue(mem, oldKey, time.Now().Add(-time.Second))
+
+	var calls atomic.Int32
+	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+		calls.Add(1)
+		return nil, false
+	}
+	s.runDue(ctx)
+	if calls.Load() != 0 {
+		t.Fatalf("the renamed-away job's stale handler was dispatched %d times in the window", calls.Load())
+	}
+	oldRow := memScheduleRow(t, mem, oldKey)
+	if oldRow.LeaseToken != "" || oldRow.RunID != "" {
+		t.Fatalf("the stale old-id row must not be claimed by the rejected job: %+v", oldRow)
+	}
+
+	close(gate.release)
+	select {
+	case res := <-renameDone:
+		if res.code != 200 || res.out["id"] != newID {
+			t.Fatalf("rename install after releasing the delete gate: code=%d out=%+v", res.code, res.out)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the rename install did not finish within 30s after releasing the delete gate")
+	}
+
+	// The transition's delete removed the old-id rows and the fixture never saw a schedule.run.
+	if rows, err := mem.ExtensionSchedules(ctx, oldID); err != nil {
+		t.Fatal(err)
+	} else if len(rows) != 0 {
+		t.Fatalf("the rename delete must remove the old-id rows: %+v", rows)
+	}
+	if params := readScheduleRunLog(t, callsLog); len(params) != 0 {
+		t.Fatalf("the renamed-away job's program received schedule.run calls: %+v", params)
+	}
+
+	// The follow-up reconcile arms the renamed successor's job under the new exact id.
+	s.reconcile(ctx)
+	if _, ok := scheduleRowMap(t, mem)[newKey]; !ok {
+		t.Fatal("the renamed successor's job was not armed under the new id")
+	}
+}
+
+// TestScheduleRunRevisionInvalidatedBetweenClaimAndCallMakesNoCall covers the second validation point ("again
+// before calling"): the pre-claim fence passes, the claim takes the lease and Start confirms it, but the registry
+// changes in the claim→start gap (the Start hook switches the contribution off). The dispatch must re-validate the
+// bound revision, finalize the claimed occurrence interrupted through the token fence, and never reach the call
+// seam or the program.
+func TestScheduleRunRevisionInvalidatedBetweenClaimAndCallMakesNoCall(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+
+	const id = "sched-window-callgap"
+	dir := scheduleRunPackageDir(t, id, `[{"id":"water","title":"Water","every_minutes":5}]`,
+		scheduleRunFixtureOpts{})
+	installForTest(t, h, dir)
+	ctx := context.Background()
+	key := scheduleKey(id, "water")
+
+	s.reconcile(ctx)
+	clk.advance(5 * time.Minute)
+	forceMemScheduleNextDue(mem, key, clk.now().Add(-time.Second))
+
+	hook := &scheduleStartHookStore{
+		scheduleStore: mem,
+		beforeStart: func(k db.ExtensionScheduleKey, _ string) {
+			// The contribution is switched off after the claim but before Start stamps / the call.
+			if err := h.extensions.reg.SetContribution(ctx, id, "schedules", "water", false, "test"); err != nil {
+				t.Errorf("switch off in the Start hook: %v", err)
+			}
+		},
+	}
+	s.setStore(hook)
+	var calls atomic.Int32
+	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+		calls.Add(1)
+		return nil, false
+	}
+
+	s.runDue(ctx)
+	row := waitScheduleRowRecords(t, s, mem, key, 1)
+	if calls.Load() != 0 {
+		t.Fatalf("the call seam was reached %d times after the pre-call revision fence rejected the job", calls.Load())
+	}
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 1 || recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted || recs[0].Attempt != 1 {
+		t.Fatalf("the claim→call invalidation must close the attempt interrupted: %s", row.Runs)
+	}
+	if row.LeaseToken != "" || row.RunID != "" {
+		t.Fatalf("the interrupted attempt must release the lease and close the occurrence: %+v", row)
+	}
+
+	// The settle reconcile pauses the now-switched-off row; no retry may dispatch.
+	s.reconcile(ctx)
+	paused := memScheduleRow(t, mem, key)
+	if paused.PausedAt.IsZero() {
+		t.Fatalf("the follow-up reconcile must pause the switched-off row: %+v", paused)
+	}
+	s.runDue(ctx)
+	if calls.Load() != 0 {
+		t.Fatalf("the paused job was dispatched after settle: %d calls", calls.Load())
+	}
+}

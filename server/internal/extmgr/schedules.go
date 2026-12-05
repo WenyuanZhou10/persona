@@ -115,6 +115,14 @@ type scheduleJob struct {
 	installedAt time.Time
 	ext         string
 	item        wire.ScheduleItem
+	// manifest is the exact effective manifest revision the reconcile walk derived this job from (the snapshot's
+	// shared immutable *Manifest). The runner fences the reconcile→claim→call window against this pointer: a
+	// contribution switch-off replaces the effective manifest via Manifest.Without, an upgrade/reinstall parses a
+	// new one and may drop the job, and a rename/uninstall removes the exact id slot. Any of those committed after
+	// reconcile but before the claim or the call invalidates the bound job and the program is never invoked
+	// (#23098 round-2 finding). A hand-seeded unit job (seedSchedulerJob) leaves it nil and keeps the map/Start
+	// fences; every production job is bound.
+	manifest *extension.Manifest
 }
 
 // newScheduler builds the Manager's scheduler with its wake channel and clock. The store is resolved on first use
@@ -328,7 +336,15 @@ func (s *scheduler) reconcile(ctx context.Context) {
 			// every reconcile looked like a reinstall and re-armed next_due forward forever (#22929). Truncate is
 			// exactly pgx's encoding (Nanosecond()/1000), so the normalized value equals the scanned row.
 			installedAt := p.Record.InstalledAt.Truncate(time.Microsecond)
-			jobs[key] = scheduleJob{trigger: trigger, installedAt: installedAt, ext: extID, item: item}
+			jobs[key] = scheduleJob{
+				trigger:     trigger,
+				installedAt: installedAt,
+				ext:         extID,
+				item:        item,
+				// Bind the job to the exact effective manifest revision this walk read; runDue and dispatch
+				// re-validate it against the live exact slot before claiming and before calling.
+				manifest: p.Manifest,
+			}
 			wanted[key] = struct{}{}
 		}
 	}
