@@ -480,7 +480,7 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 				msg.ConfirmFails++
 			}
 			if !msg.DeliveryQueued && msg.ConfirmFails >= supervisionConfirmRetryLimit {
-				_ = s.rollbackSupervisionHold(context.Background(), to, res.holdLease, false)
+				_ = s.rollbackSupervisionHold(context.Background(), to, res.holdLease)
 				s.dropPendingSupervisionHold(context.Background(), to, relayMsgID(to, msg))
 				return msg, 0, errSupervisionConfirmExhausted
 			}
@@ -515,7 +515,7 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 		msg.ConfirmFails++
 	}
 	if !msg.DeliveryQueued && msg.ConfirmFails >= supervisionConfirmRetryLimit {
-		_ = s.rollbackSupervisionHold(context.Background(), to, res.holdLease, false)
+		_ = s.rollbackSupervisionHold(context.Background(), to, res.holdLease)
 		s.dropPendingSupervisionHold(context.Background(), to, relayMsgID(to, msg))
 		return msg, 0, errSupervisionConfirmExhausted
 	}

@@ -1338,7 +1338,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if len(cardWakes) > 0 {
 		if err := s.keepCardWakes(ctx, cardWakes); err != nil {
 			if msg.holdsSupervisionTurn() && hold {
-				_ = s.rollbackSupervisionHold(ctx, to, res.holdLease, msg.Interject)
+				_ = s.rollbackSupervisionHold(ctx, to, res.holdLease)
 			}
 			return superviseRoundReply{}, false, beforeNodeWrite(DeviceAssistantSend, err)
 		}
@@ -1359,9 +1359,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 			rollbackFollowup()
 		}
 		if msg.holdsSupervisionTurn() && !relayInDoubt(err) { // in doubt, callers defer and confirm against transcript
-			var re *rpc.Error
-			restorePrev := msg.Interject || (errors.As(err, &re) && slices.Contains(relayBusyCodes, re.Code))
-			_ = s.rollbackSupervisionHold(ctx, to, res.holdLease, restorePrev)
+			_ = s.rollbackSupervisionHold(ctx, to, res.holdLease)
 		}
 		handed(err)
 		return res, round, err

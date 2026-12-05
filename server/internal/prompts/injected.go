@@ -230,6 +230,7 @@ var routedCardSources = map[string]bool{
 	"agent_permission":    true,
 	"agent_question":      true,
 	"agent_plan":          true,
+	"device_control":      true,
 	"extension_approval":  true,
 	"park_watch_approval": true,
 	"tool_permission":     true,

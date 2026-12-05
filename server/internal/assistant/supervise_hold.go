@@ -458,10 +458,10 @@ func (s *Service) holdPushesForLease(ctx context.Context, id string, hold superv
 	return supervisionHoldLease{at: at, machine: hold.Machine, relayID: hold.RelayID, stalled: hold.Stalled}, nil
 }
 
-// rollbackSupervisionHold removes a single failed hold lease by lease.at without disturbing
-// concurrent leases or reviving already-deferred leases. If this lease (or any co-active lease)
-// was promoted to Visible=true before the RPC failure returned, the promoted hold is preserved.
-func (s *Service) rollbackSupervisionHold(ctx context.Context, id string, lease supervisionHoldLease, restorePrev bool) error {
+// rollbackSupervisionHold removes only this single failed hold lease by lease.at without
+// disturbing any other active leases or reviving already-deferred leases. If this lease was
+// promoted to Visible=true before the RPC failure returned, the promoted hold is preserved.
+func (s *Service) rollbackSupervisionHold(ctx context.Context, id string, lease supervisionHoldLease) error {
 	if lease.at.IsZero() {
 		return nil
 	}
@@ -487,15 +487,6 @@ func (s *Service) rollbackSupervisionHold(ctx context.Context, id string, lease 
 		return nil
 	}
 	delete(leases, lease.at)
-	if !restorePrev {
-		// On a definitive non-busy failure, also prune stale unpromoted leases that predate
-		// this attempt, while preserving any Visible=true or newer concurrent leases.
-		for at, h := range leases {
-			if !h.Visible && at.Before(lease.at) {
-				delete(leases, at)
-			}
-		}
-	}
 	s.syncActiveHoldLocked(key, now)
 	err := s.saveSupervisionHoldsLocked(ctx)
 	b.mu.Unlock()
