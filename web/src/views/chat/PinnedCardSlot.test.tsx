@@ -92,6 +92,25 @@ describe("a card pinned to the top of its conversation (#23000)", () => {
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
       await act(async () => toggle.click());
 
+      // Open, while more of the card is below, its bottom fades out before the edge; at its end it is drawn as it is. The
+      // fade is the scroller's, inside the surface that draws the line and the shadow under the card.
+      const scroller = host.querySelector<HTMLElement>('[data-testid="pinned-card-panel"]')!;
+      expect(scroller.parentElement?.className).toContain("shadow-overlay");
+      expect(scroller.className).not.toContain("shadow-overlay");
+      const fade = () => scroller.style.maskImage || scroller.style.webkitMaskImage || scroller.getAttribute("style") || "";
+      const scrollTo = async (top: number) => {
+        Object.defineProperties(scroller, {
+          scrollHeight: { value: 900, configurable: true },
+          clientHeight: { value: 540, configurable: true },
+          scrollTop: { value: top, configurable: true },
+        });
+        await act(async () => scroller.dispatchEvent(new Event("scroll")));
+      };
+      await scrollTo(0);
+      expect(fade()).toContain("linear-gradient");
+      await scrollTo(360);
+      expect(fade()).toBe("");
+
       // A newer version without the pin (a newer run took it): the bar goes and the transcript draws the card again.
       await act(async () => applyView("main", { ...card("view_progress_run_1", "2026-12-04T10:00:00Z"), version: 2 }));
       expect(host.querySelector('[data-testid="pinned-card-bar"]')).toBeNull();

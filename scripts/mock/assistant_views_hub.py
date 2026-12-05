@@ -16,6 +16,16 @@ from http.server import ThreadingHTTPServer
 from urllib.parse import urlparse
 
 
+def long_view(view):
+    """The sample with its steps listed four more times over: taller than a pinned card's share of an iPhone's page."""
+    long = copy.deepcopy(view)
+    items = long["sections"][0]["items"]
+    steps = [item for item in items if item["type"] == "row"]
+    for n in range(2, 6):
+        items += [dict(step, key=f"{step['key']}_{n}", title=f"{step['title']} {n}") for step in steps]
+    return long
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=0)
@@ -77,6 +87,11 @@ def main():
             if route == "/mock/views/pin":
                 # the card pinned to the top of the conversation (#23000), as the progress summary is
                 latest = dict(original, version=2, pin="top", updated_at=base.ago())
+                publish(latest)
+                return self.send_json({"ok": True, "version": 2})
+            if route == "/mock/views/pin-long":
+                # a pinned card longer than its share of the page: the open card scrolls inside (#23000)
+                latest = dict(original, version=2, pin="top", view=long_view(initial), updated_at=base.ago())
                 publish(latest)
                 return self.send_json({"ok": True, "version": 2})
             if route == "/mock/views/stale":

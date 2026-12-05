@@ -7,11 +7,16 @@ import type { AssistantView } from "../../lib/extension-wire";
 import { LiveCard } from "../../ui/AssistantCard";
 import { Icon } from "../../ui/icons";
 import { cx } from "../../ui/atoms";
+import { useFoldScroll } from "./fold-scroll";
 import { pinnedStatus, pinnedSummary } from "./PinnedCardSlot";
 
 export default function PinnedCardBar({ conversation, card }: { conversation: string; card: AssistantView }) {
   const [open, setOpen] = useState(false);
   const bar = useRef<HTMLElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  // open, while more of the card is below, a row cut by the edge fades out before it, so the card's end reads as its end
+  // against the conversation under it (iPhone: `edgeFade(.vertical, clear:)`)
+  const fade = useFoldScroll(scroller, open, [card.version]);
   const title = card.view.title || t("chat-pinnedcard.title_fallback");
   const line = open ? pinnedStatus(card) : pinnedSummary(card);
   const panel = `pinned-card-${card.id}`;
@@ -50,10 +55,13 @@ export default function PinnedCardBar({ conversation, card }: { conversation: st
         </button>
       </div>
       {open && (
-        // over the conversation, not pushing it down: opaque, with the bar's line under it and the overlay shadow
-        <div id={panel} data-testid="pinned-card-panel" className="absolute inset-x-0 top-full max-h-[60vh] overflow-y-auto border-b border-line bg-surface shadow-overlay">
-          <div className="mx-auto w-full max-w-[880px] px-5 pb-3 sm:px-8">
-            <LiveCard conversation={conversation} id={card.id} first={card} inBar />
+        // over the conversation, not pushing it down: opaque, with the bar's line under it and the overlay shadow; the card
+        // scrolls (and fades) inside, so the fade never takes the line or the shadow with it
+        <div id={panel} className="absolute inset-x-0 top-full border-b border-line bg-surface shadow-overlay">
+          <div ref={scroller} {...fade} data-testid="pinned-card-panel" className="max-h-[60vh] overflow-y-auto">
+            <div className="mx-auto w-full max-w-[880px] px-5 pb-3 sm:px-8">
+              <LiveCard conversation={conversation} id={card.id} first={card} inBar />
+            </div>
           </div>
         </div>
       )}

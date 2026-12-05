@@ -30,9 +30,11 @@ func pinnedCardStatus(_ v: ExtensionAssistantView) -> String {
 }
 
 /// A live card pinned to the top of its conversation (#23000, AssistantView.pin "top"): one line under the top bar, the
-/// card's title and the rest of its fallback, that opens to the card itself, drawn over the conversation. The progress
-/// summary ("While you were away", docs/assistant/owner-utterances.md "Progress") is the one the hub pins today. Without
-/// a pinned card it takes no room.
+/// card's title and the rest of its fallback, that opens to the card itself, drawn over the conversation (the page's
+/// overlay over the transcript, so nothing of the conversation is drawn over it, takes a tap inside it or, while it is
+/// open, is found by VoiceOver: `open`). The progress summary ("While you were away",
+/// docs/assistant/owner-utterances.md "Progress") is the one the hub pins today. Without a pinned card it takes no
+/// room.
 struct PinnedCardBar: View {
     var conversation: SessionKey
     /// The page's height under the top bar: the card open takes at most `Theme.Size.pinnedCardShare` of it, and scrolls
@@ -41,7 +43,10 @@ struct PinnedCardBar: View {
     /// The room the conversation leaves free under the top bar: the folded line's height, 0 without a pinned card. The
     /// open card is drawn over the conversation and takes none.
     @Binding var room: CGFloat
-    @State private var open = false
+    /// Whether the card is open: the page's, which takes the conversation under it out of VoiceOver's reach meanwhile,
+    /// as a tap there folds the card (without it, touch exploration found the conversation's lines through the card's
+    /// gaps). Folded again whenever the bar goes, so the conversation is never left hidden.
+    @Binding var open: Bool
     @State private var cardHeight: CGFloat = 0
     @Environment(AppModel.self) private var app
     @Environment(\.colorScheme) private var scheme
@@ -63,8 +68,9 @@ struct PinnedCardBar: View {
                 if let card { bar(card) }
             }
         }
-        // A newer card (a newer run's) starts folded.
+        // A newer card (a newer run's) starts folded, and none is open while the bar is gone.
         .onChange(of: card?.id) { open = false }
+        .onDisappear { open = false }
     }
 
     private func fold() {
@@ -122,6 +128,9 @@ struct PinnedCardBar: View {
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardHeight = $0 }
                 }
                 .scrollBounceBehavior(.basedOnSize)
+                // While more of the card is below, a row cut by the edge fades out before it and the last points are
+                // plain, so no sliver of it shows against the conversation under the card: its end reads as its end.
+                .edgeFade(.vertical, clear: Theme.Space.m)
                 .frame(height: min(cardHeight, page * Theme.Size.pinnedCardShare))
                 .accessibilityIdentifier("pinned-card-panel")
             }

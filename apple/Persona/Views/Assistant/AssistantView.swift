@@ -83,6 +83,8 @@ struct AssistantView: View {
     /// What a space conversation's category chips take under the top bar (#13500): the conversation leaves it free.
     @State private var categoriesHeight: CGFloat = 0
     @State private var pinnedHeight: CGFloat = 0
+    /// The pinned card is open over the conversation (#23000): the conversation is out of VoiceOver's reach meanwhile.
+    @State private var pinnedOpen = false
     @State private var showRecordings = false
     /// The sidebar (Chat History, or a drag to the right anywhere on the page): docs/apple/ios.md「Persona top bar and sidebar」.
     @State private var drawer = AssistantDrawer()
@@ -388,6 +390,9 @@ struct AssistantView: View {
     /// The conversation with its top bar and the lift layer.
     private var conversationPage: some View {
         AnyView(root)
+        // Under the open pinned card a tap folds it, so VoiceOver does not reach the conversation either; the top bar
+        // stays (#23000).
+        .accessibilityHidden(pinnedOpen)
         // No system bar: the top bar floats over the conversation with a fog under it (it scrolls beneath).
         .toolbarVisibility(.hidden, for: .navigationBar)
         .background { RootBarHidden(atRoot: atRoot, roots: embedded ? unified : nil) }
@@ -1019,7 +1024,7 @@ struct AssistantView: View {
     @ViewBuilder private var pinnedCard: some View {
         if let key = current, pending == nil {
             GeometryReader { g in
-                PinnedCardBar(conversation: key, page: g.size.height, room: $pinnedHeight)
+                PinnedCardBar(conversation: key, page: g.size.height, room: $pinnedHeight, open: $pinnedOpen)
             }
             .padding(.top, AssistantTopBar.room(railEdge) + (currentSpace == nil ? 0 : categoriesHeight))
         }
