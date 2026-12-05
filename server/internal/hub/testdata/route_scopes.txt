@@ -185,6 +185,7 @@ agents.read          GET /api/v1/agents/sessions/{id}
 agents.read          GET /api/v1/agents/sessions/{id}/avatar
 agents.read          GET /api/v1/agents/sessions/{id}/messages
 agents.read          GET /api/v1/agents/triage
+-                    GET /api/v1/agents/turn-changes/settings
 -                    GET /api/v1/agents/work/stats
 -                    GET /api/v1/app/android/apk
 -                    GET /api/v1/app/android/latest
@@ -318,11 +319,13 @@ machines.read        GET /api/v1/execution/topology
 -                    GET /api/v1/extensions/-/operations/{op}
 -                    GET /api/v1/extensions/-/prompts
 -                    GET /api/v1/extensions/-/shortcuts
+-                    GET /api/v1/extensions/-/theme-tokens
 -                    GET /api/v1/extensions/-/themes
 -                    GET /api/v1/extensions/-/triage-templates
 -                    GET /api/v1/extensions/-/ui
 -                    GET /api/v1/extensions/-/upgrades
 -                    GET /api/v1/extensions/-/web-shells
+-                    GET /api/v1/extensions/-/web-surfaces
 -                    GET /api/v1/extensions/-/widgets
 -                    GET /api/v1/extensions/{id}/-/assistant-data
 -                    GET /api/v1/extensions/{id}/-/auth
@@ -335,6 +338,7 @@ machines.read        GET /api/v1/execution/topology
 -                    GET /api/v1/extensions/{id}/-/offload/{cid}/jobs/{job}
 -                    GET /api/v1/extensions/{id}/-/storage/retained
 -                    GET /api/v1/extensions/{id}/-/web-bundles/{page}
+-                    GET /api/v1/extensions/{id}/-/web-surfaces/{surface}
 -                    GET /api/v1/extensions/{id}/-/{$}
 -                    GET /api/v1/extensions/{id}/web-bundles/{page}/payload
 -                    GET /api/v1/fleet
@@ -374,6 +378,7 @@ kb.read              GET /api/v1/kb/moments/{id}
 -                    GET /api/v1/kb/stats
 kb.read              GET /api/v1/kb/{kind}
 kb.read              GET /api/v1/kb/{kind}/{id}
+-                    GET /api/v1/lark/raw/documents/read
 launchers.read       GET /api/v1/launchers
 -                    GET /api/v1/launchers/health
 -                    GET /api/v1/launchers/import
@@ -652,6 +657,7 @@ agents.control       POST /api/v1/agents/sessions/{id}/messages
 agents.control       POST /api/v1/agents/sessions/{id}/read
 -                    POST /api/v1/agents/sessions/{id}/unhide
 -                    POST /api/v1/assistant/agents/{mid}/{sid}/supervisor
+-                    POST /api/v1/assistant/approvals/{id}/explanation
 -                    POST /api/v1/assistant/calls/{id}/state
 -                    POST /api/v1/assistant/captures
 -                    POST /api/v1/assistant/conversation-switches
@@ -1075,6 +1081,7 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    PUT /api/v1/agents/display-settings
 -                    PUT /api/v1/agents/prefs
 -                    PUT /api/v1/agents/triage
+-                    PUT /api/v1/agents/turn-changes/settings
 -                    PUT /api/v1/assistant
 -                    PUT /api/v1/assistant/attention
 spaces               PUT /api/v1/assistant/conversations/{id}/categories

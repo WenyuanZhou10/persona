@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -159,6 +160,40 @@ func TestCodexCardsListed(t *testing.T) {
 	f.reset()
 	if cards := n.codexCardsNow(context.Background(), ""); len(cards) != 1 || len(f.trace("pane.read")) != 0 {
 		t.Errorf("idle: cards %d, reads %v", len(cards), f.trace("pane.read"))
+	}
+}
+
+func TestOSC7501GatesPeriodicCodexApprovalReads(t *testing.T) {
+	n, f, _ := codexNode(t, proto.StatusBlocked, cxAsyncCall, cxAsyncOut)
+	f.setScreen(cxPane, screenFixture(t, "codex-0.163.0-exec-approval-120.txt"))
+	for _, tc := range []struct {
+		name    string
+		report  *dialogwire.OSC7501Status
+		approve bool
+	}{
+		{"working", &dialogwire.OSC7501Status{State: dialogwire.OSC7501Working, Authoritative: true}, false},
+		{"idle", &dialogwire.OSC7501Status{State: dialogwire.OSC7501Idle, Authoritative: true}, false},
+		{"permission", &dialogwire.OSC7501Status{State: dialogwire.OSC7501Blocked, Kind: dialogwire.OSC7501Permission, Authoritative: true}, true},
+		{"unverified", &dialogwire.OSC7501Status{State: dialogwire.OSC7501Idle}, true},
+		{"cleared", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := n.agents[cxID]
+			a.OSC7501 = tc.report
+			n.agents[cxID] = a
+			f.reset()
+			cards := n.codexCardsNow(t.Context(), "")
+			if len(cards) == 0 || len(cards[0].ix.Questions) != 1 {
+				t.Fatalf("lost rollout question: %+v", cards)
+			}
+			if tc.approve {
+				if len(cards) != 2 || cards[1].approval == nil || len(cards[1].approval.Options) < 2 {
+					t.Fatalf("missing screen approval options: %+v", cards)
+				}
+			} else if reads := f.trace("pane.read"); len(cards) != 1 || len(reads) != 0 {
+				t.Fatalf("non-blocked report: cards = %+v, reads = %v", cards, reads)
+			}
+		})
 	}
 }
 

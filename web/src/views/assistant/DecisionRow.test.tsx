@@ -148,8 +148,24 @@ afterEach(() => {
 
 const row = () => host.querySelector<HTMLElement>('[data-needs-row="task:decision-task"]')!;
 const optionButtons = () => [...row().querySelectorAll<HTMLElement>("[data-decision-option]")].map((s) => s.closest("button")!);
-const menuRows = () => [...document.querySelectorAll<HTMLElement>("[role=menuitem]")];
+const menuRows = () => [...document.querySelectorAll<HTMLButtonElement>("[role=menuitem]")];
 const openMenu = () => act(() => row().querySelector<HTMLButtonElement>(`button[aria-label="${t("assistant-decisionrow.more")}"]`)!.click());
+/** Opens the custom answer when it is still folded behind "Write another answer" (#23364). */
+const openWrite = () => {
+  const open = (row() ?? host).querySelector<HTMLButtonElement>("[data-decision-write]");
+  if (open) act(() => open.click());
+};
+/** A ⋯ menu row by its label (its detail follows it), opening the menu first when it is closed. */
+const menuRow = (label: string) => {
+  if (!menuRows().length) openMenu();
+  return menuRows().find((r) => r.textContent?.startsWith(label))!;
+};
+/** Later (0) or Don't handle (1): in the ⋯ menu of a decision with options (#23314), buttons under a review without. */
+const aside = (which: 0 | 1) => {
+  const buttons = row().querySelector("[data-decision-actions]")?.querySelectorAll<HTMLButtonElement>("button");
+  if (buttons?.length) return buttons[which];
+  return menuRow(t(which === 0 ? "assistant-task-actions.later" : "assistant-task-actions.dismiss_draft"));
+};
 const flush = () => act(async () => { await Promise.resolve(); await Promise.resolve(); });
 
 describe("a decision in the Needs you tray", () => {
@@ -159,7 +175,7 @@ describe("a decision in the Needs you tray", () => {
     const question = decision.recommend!; // even words equal to an option can be discussed there
     storeDraft(key, question);
     act(() => setRoute("main-chat", todo.id, at));
-    const open = [...row().querySelectorAll("button")].find((button) => button.textContent === t("assistant-decisionrow.ask_in_main_chat"));
+    let open = menuRow(t("assistant-decisionrow.ask_in_main_chat")); // in ⋯ (#23314)
     expect(open).toBeDefined();
     assistantStatus = 503;
     await act(async () => open!.click());
@@ -168,6 +184,7 @@ describe("a decision in the Needs you tray", () => {
     expect(getFeedState().routes["main-chat"]).toEqual({ todoId: todo.id, askedAt: at });
     expect(storedValue(`draft:${key}`)).toBe(question);
     assistantStatus = 200;
+    open = menuRow(t("assistant-decisionrow.ask_in_main_chat"));
     await act(async () => { open!.click(); open!.click(); });
     expect(posts).toHaveLength(0); // attaching a quote leaves the send to the owner
     expect(opened()).toBe("/persona/main-chat");
@@ -198,7 +215,7 @@ describe("a decision in the Needs you tray", () => {
   it("attaches the quote to the main starter when the current assistant has no main chat yet", async () => {
     assistantMain = "";
     await mount();
-    const open = [...row().querySelectorAll("button")].find((button) => button.textContent === t("assistant-decisionrow.ask_in_main_chat"))!;
+    const open = menuRow(t("assistant-decisionrow.ask_in_main_chat"));
     await act(async () => open.click());
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(opened()).toBe("/");
@@ -224,39 +241,113 @@ describe("a decision in the Needs you tray", () => {
     expect(posts).toHaveLength(0);
   });
 
-  it("shows the question, the background, what each option leads to and the default, with the recommended option first", async () => {
+  it("shows the question, each option as a row with what it leads to, the default, and the background under Details", async () => {
     await mount();
     expect(row().querySelector("[data-decision-row]")).not.toBeNull();
     expect(row().querySelector("[data-decision-question]")!.textContent).toBe(decision.question);
+    // the background is one Details press away, not on the card (#23243)
+    expect(row().querySelector("[data-decision-background]")).toBeNull();
+    const details = row().querySelector<HTMLButtonElement>('[data-testid="decision-expand"]')!;
+    expect(details.textContent).toBe(t("ui-disclosure.details"));
+    act(() => details.click());
     expect(row().querySelector("[data-decision-background]")!.textContent).toBe(decision.background);
-    const leads = [...row().querySelectorAll("[data-decision-leads]")].map((li) => li.textContent);
-    expect(leads[0]).toBe("10% first" + t("chat-interactions.recommended") + t("assistant-decisionrow.leads_to", { leads: "one more day, a bad build reaches few people" }));
-    expect(leads[1]).toBe(t("assistant-decisionrow.leads", { option: "Everyone now", leads: "ships today, a bad build reaches all" }));
+    act(() => details.click());
+    const buttons = optionButtons();
+    expect(buttons.map((b) => b.querySelector("[data-decision-option]")!.textContent)).toEqual(["10% first", "Everyone now", "Hold the release"]);
+    expect(buttons[0].textContent).toContain(t("chat-interactions.recommended"));
+    // what each option leads to is on its own row, beside its label
+    expect(buttons.map((b) => b.querySelector("[data-decision-leads]")?.textContent)).toEqual([
+      "one more day, a bad build reaches few people", "ships today, a bad build reaches all", "nothing ships this week",
+    ]);
     expect(row().querySelector('[data-decision-default="taken"]')!.textContent).toBe(t("assistant-decisionrow.default_at", { time: clock(deadline) }));
     expect(row().querySelector("[data-decision-cost]")!.textContent).toBe(t("assistant-decisionrow.cost", { cost: "the release slips a day" }));
-    const buttons = optionButtons();
-    expect(buttons.map((b) => b.textContent)).toEqual(["10% first", "Everyone now", "Hold the release"]);
-    expect(buttons[0].className).toContain("bg-ink"); // the one solid button
-    expect(buttons[1].className).not.toContain("bg-ink");
+    expect(buttons[0].className).toContain("ring-status-needs"); // the recommended one is ringed, not solid
+    // a press answers: no "›" on a row, which would read as "opens something"
+    for (const b of buttons) expect(b.querySelector("svg")).toBeNull();
+    for (const b of buttons) expect(b.className).not.toContain("bg-ink");
     for (const b of row().querySelectorAll("button")) expect(b.className).not.toMatch(/whitespace-normal|flex-wrap/);
     expect([...row().querySelectorAll("button")].some((b) => b.textContent === t("assistant-decisionrow.another"))).toBe(false);
+    // the custom answer is folded behind its own entry and takes the focus when it is opened (#23364)
+    expect(row().querySelector("[data-decision-reply]")).toBeNull();
+    openWrite();
     const replyInput = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     expect(replyInput).not.toBeNull();
     expect(replyInput.placeholder).toBe(t("assistant-decisionrow.reply_placeholder"));
     expect(replyInput.getAttribute("aria-label")).toBe(t("assistant-decisionrow.another_row", { title: todo.title }));
-    expect(document.activeElement).not.toBe(replyInput);
+    expect(document.activeElement).toBe(replyInput);
     const replySend = row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!;
     expect(replySend.textContent).toBe(t("assistant-decisionrow.reply_send"));
     expect(replySend.disabled).toBe(true);
     expect(replySend.className).not.toContain("bg-ink"); // recommended option remains the only solid button while draft is empty
     // the fixed answers are in the menu, not buttons on the row
     expect(row().textContent).not.toContain(t("assistant-decisionrow.decide_yourself"));
+    // ⋯: put it aside, then the other ways to answer (#23314)
     openMenu();
+    expect([...document.querySelectorAll('[role="presentation"]')].map((h) => h.textContent)).toEqual(
+      expect.arrayContaining([t("assistant-decisionrow.menu_aside"), t("assistant-decisionrow.menu_another")]),
+    );
     expect(menuRows().map((r) => r.textContent)).toEqual([
+      t("assistant-task-actions.later") + t("assistant-task-actions.later_detail"),
+      t("assistant-task-actions.dismiss_draft") + t("assistant-task-actions.dismiss_decision_detail"),
+      t("assistant-decisionrow.ask_in_main_chat") + t("assistant-decisionrow.ask_in_main_detail"),
       t("assistant-decisionrow.decide_yourself") + t("assistant-decisionrow.decide_yourself_detail"),
       t("assistant-decisionrow.not_what_i_asked") + t("assistant-decisionrow.not_what_i_asked_detail"),
       t("assistant-decisionrow.explain_first") + t("assistant-decisionrow.explain_first_detail"),
     ]);
+    // no row of Later / Don't handle buttons on the card itself
+    expect(row().querySelector("[data-decision-actions]")).toBeNull();
+  });
+
+  it("marks a decision others will see or that cannot be undone, in the decision queue's words (#23243)", async () => {
+    await mount();
+    expect(row().querySelector("[data-decision-mark]")).toBeNull(); // a plain priority call has no mark
+    act(() => root.unmount());
+    host.remove();
+    ask = { ...decision, why_owner: "visible_to_others" };
+    await mount();
+    expect(row().querySelector('[data-decision-mark="visible_to_others"]')!.textContent).toBe(t("assistant-decisionrow.visible_to_others"));
+    act(() => root.unmount());
+    host.remove();
+    ask = { ...decision, why_owner: "irreversible", default: "never", deadline: undefined };
+    await mount();
+    expect(row().querySelector('[data-decision-mark="irreversible"]')!.textContent).toBe(t("assistant-decisionrow.irreversible"));
+  });
+
+  it("shows four options as rows and puts any more in the menu (#23243)", async () => {
+    ask = { ...decision, options: ["A", "B", "C", "D", "E"].map((label) => ({ label, leads_to: `${label} happens` })), recommend: "A" };
+    await mount();
+    expect(optionButtons().map((b) => b.querySelector("[data-decision-option]")!.textContent)).toEqual(["A", "B", "C", "D"]);
+    const fifth = menuRow("E");
+    expect(fifth.textContent).toBe("E" + "E happens");
+    act(() => fifth.click());
+    await flush();
+    expect(posts).toEqual([{ path: expect.stringContaining("/todos/decision-task/accept"), body: { asked_at: at, option: "E" } }]);
+  });
+
+  it("opens the custom answer on request and keeps what was typed when Escape is pressed (#23364)", async () => {
+    await mount();
+    const entry = () => row().querySelector<HTMLButtonElement>("[data-decision-write]");
+    const field = () => row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea");
+    expect(entry()).not.toBeNull();
+    expect(field()).toBeNull();
+    openWrite();
+    expect(entry()).toBeNull();
+    expect(document.activeElement).toBe(field());
+    // empty: Escape puts it away again
+    act(() => field()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(field()).toBeNull();
+    expect(entry()).not.toBeNull();
+    // with words in it: Escape only takes the focus off, the words stay
+    openWrite();
+    const typed = field()!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(typed, "Roll out on Thursday instead.");
+      typed.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => typed.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(field()).not.toBeNull();
+    expect(field()!.value).toBe("Roll out on Thursday instead.");
+    expect(posts).toEqual([]);
   });
 
   it("says an irreversible decision is never taken by default", async () => {
@@ -273,6 +364,7 @@ describe("a decision in the Needs you tray", () => {
     await flush();
     expect(posts).toEqual([]);
     expect(row().querySelector("[data-decision-armed]")!.textContent).toBe(t("assistant-decisionrow.confirm", { option: "10% first" }));
+    expect(optionButtons()[0].querySelector("svg")).not.toBeNull(); // the armed press sends: it shows the send mark
     act(() => optionButtons()[0].click());
     await flush();
     expect(posts).toEqual([{ path: expect.stringContaining("/todos/decision-task/accept"), body: { asked_at: at, option: "10% first" } }]);
@@ -300,8 +392,8 @@ describe("a decision in the Needs you tray", () => {
 
   it("posts a fixed response from the menu", async () => {
     await mount();
-    openMenu();
-    act(() => menuRows()[1].click());
+    const response = menuRow(t("assistant-decisionrow.not_what_i_asked"));
+    act(() => response.click());
     await flush();
     expect(posts).toEqual([{ path: expect.stringContaining("/todos/decision-task/accept"), body: { asked_at: at, response: "not_what_i_asked" } }]);
     expect(row().querySelector("[data-decision-done]")!.textContent).toBe(t("assistant-decisionrow.responded"));
@@ -370,9 +462,10 @@ describe("a decision in the Needs you tray", () => {
     setRoute(conversation, "another-task");
     let release!: () => void;
     postGate = new Promise<void>((done) => { release = done; });
+    openWrite();
     const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     expect(input).not.toBeNull();
-    expect(document.activeElement).not.toBe(input);
+    expect(document.activeElement).toBe(input);
     expect(posts).toEqual([]);
     const send = row().querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!;
     expect(send.disabled).toBe(true);
@@ -413,6 +506,7 @@ describe("a decision in the Needs you tray", () => {
     refusal = { code: "node_unreachable", delivered: "none", error: "The computer is offline" };
     let release!: () => void;
     postGate = new Promise<void>((done) => { release = done; });
+    openWrite();
     const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     act(() => {
       input.focus();
@@ -443,6 +537,7 @@ describe("a decision in the Needs you tray", () => {
     await act(async () => putTodo({ ...todo, origin: undefined, view: { ...todo.view, asks: [own] } as Todo["view"] }));
     history.replaceState(null, "", "/todos");
     refusal = { outcome: "answered", ask: own.id, delivered: "none" };
+    openWrite();
     const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Try again tomorrow.");
@@ -461,6 +556,7 @@ describe("a decision in the Needs you tray", () => {
     await mount();
     let release!: () => void;
     postGate = new Promise<void>((done) => { release = done; });
+    openWrite();
     const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Custom instruction");
@@ -480,6 +576,7 @@ describe("a decision in the Needs you tray", () => {
     await mount();
     status = 502;
     refusal = { code: "send_in_doubt", delivered: "unknown", error: "Delivery uncertain" };
+    openWrite();
     const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Check staging first.");
@@ -499,6 +596,7 @@ describe("a decision in the Needs you tray", () => {
     await act(async () => putTodo({ ...todo, origin: undefined, view: { ...todo.view, asks: [own] } as Todo["view"] }));
     status = 409;
     refusal = { code: "ask_stale", error: "Already handled" };
+    openWrite();
     const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Skip this round.");
@@ -508,60 +606,6 @@ describe("a decision in the Needs you tray", () => {
     expect(row().querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-brief.handled"));
     expect(optionButtons()).toEqual([]);
     expect([...row().querySelectorAll<HTMLButtonElement>("[data-decision-actions] button")].every((button) => button.disabled)).toBe(true);
-  });
-
-  it("releases the sticky footer wrapper while the inline composer is active and holds sticky off across sibling button pointerdown", async () => {
-    const frames: FrameRequestCallback[] = [];
-    vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => {
-      frames.push(cb);
-      return frames.length;
-    }));
-    vi.stubGlobal("cancelAnimationFrame", vi.fn());
-
-    await mount();
-    const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
-    const wrapper = input.closest("[data-decision-reply]")!.parentElement!;
-    expect(wrapper.className).toContain("sticky");
-    act(() => {
-      input.focus();
-      input.dispatchEvent(new FocusEvent("focus", { bubbles: true }));
-    });
-    expect(wrapper.className).not.toContain("sticky");
-
-    // Plain blur outside the action area restores sticky immediately.
-    act(() => {
-      input.blur();
-      input.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
-    });
-    expect(wrapper.className).toContain("sticky");
-
-    // Refocus, then press a sibling button in the action area: textarea blurs before mouseup/click,
-    // and sticky must stay off so the button cannot jump away before the click completes.
-    act(() => {
-      input.focus();
-      input.dispatchEvent(new FocusEvent("focus", { bubbles: true }));
-    });
-    expect(wrapper.className).not.toContain("sticky");
-    const firstOption = optionButtons()[0];
-    act(() => {
-      firstOption.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
-      input.blur();
-      input.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
-    });
-    expect(wrapper.className).not.toContain("sticky");
-
-    // Releasing the mouse schedules sticky restoration on the next animation frame (after click).
-    act(() => {
-      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
-    });
-    expect(wrapper.className).not.toContain("sticky");
-
-    const pending = frames.splice(0);
-    expect(pending.length).toBeGreaterThan(0);
-    act(() => {
-      for (const cb of pending) cb(16);
-    });
-    expect(wrapper.className).toContain("sticky");
   });
 
   it("does not let an in-flight custom reply from an earlier round freeze the next round on the same DecisionRow", async () => {
@@ -585,6 +629,7 @@ describe("a decision in the Needs you tray", () => {
       <DecisionRow todo={todo} ask={decision} admission={admission} onBusyChange={onBusyChange} />,
     ));
 
+    openWrite();
     const input1 = host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input1, "Round 1 reply");
@@ -603,6 +648,7 @@ describe("a decision in the Needs you tray", () => {
     expect(onBusyChange).toHaveBeenLastCalledWith(false);
     const buttons2 = [...host.querySelectorAll<HTMLElement>("[data-decision-option]")].map((s) => s.closest("button")!);
     expect(buttons2.every((b) => !b.disabled)).toBe(true);
+    openWrite(); // a new round folds the custom answer again (#23364)
     const input2 = host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     expect(input2.disabled).toBe(false);
     expect(input2.readOnly).toBe(false);
@@ -619,6 +665,7 @@ describe("a decision in the Needs you tray", () => {
     await mount();
     Object.assign(getState() as unknown as Record<string, unknown>, { features: ["todo_asks"] });
     await act(async () => putTodo({ ...todo, origin: undefined, view: undefined }));
+    openWrite();
     const input = row().querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
     expect(input).not.toBeNull();
     act(() => {
@@ -643,11 +690,13 @@ describe("a decision in the Needs you tray", () => {
 
   it("defers only this decision round without writing or completing the task", async () => {
     await mount();
-    const actions = row().querySelector("[data-decision-actions]")!;
-    expect([...actions.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
-      t("assistant-task-actions.later"), t("assistant-task-actions.dismiss_draft"), t("assistant-decisionrow.ask_in_main_chat"),
+    openMenu();
+    expect(menuRows().slice(0, 3).map((r) => r.textContent)).toEqual([
+      t("assistant-task-actions.later") + t("assistant-task-actions.later_detail"),
+      t("assistant-task-actions.dismiss_draft") + t("assistant-task-actions.dismiss_decision_detail"),
+      t("assistant-decisionrow.ask_in_main_chat") + t("assistant-decisionrow.ask_in_main_detail"),
     ]);
-    act(() => actions.querySelector<HTMLButtonElement>("button")!.click());
+    { const press = aside(0); act(() => press.click()); }
     expect(row()).toBeNull();
     expect(posts).toEqual([]);
     const next = "2026-11-11T08:00:00Z";
@@ -657,9 +706,10 @@ describe("a decision in the Needs you tray", () => {
 
   it("dismisses the exact review, never accepts an option or completes the task", async () => {
     await mount();
-    const buttons = row().querySelector("[data-decision-actions]")!.querySelectorAll<HTMLButtonElement>("button");
     const firstOption = optionButtons()[0];
-    await act(async () => { buttons[1].click(); firstOption.click(); buttons[0].click(); });
+    const dismissRow = aside(1);
+    const laterRow = aside(0);
+    await act(async () => { dismissRow.click(); firstOption.click(); laterRow.click(); });
     expect(posts).toEqual([{ path: expect.stringContaining("/todos/decision-task/decision-dismiss"), body: { review_at: at } }]);
     expect(row()).toBeNull();
     expect(todo.done_at).toBeUndefined();
@@ -673,15 +723,14 @@ describe("a decision in the Needs you tray", () => {
     expect(row().querySelector("[data-decision-legacy]")?.textContent).toContain("release approval is still needed");
     expect(row().querySelector("[data-decision-option]")).toBeNull();
     expect(row().textContent).toContain(t("assistant-decisionrow.missing_options"));
-    const buttons = row().querySelector("[data-decision-actions]")!.querySelectorAll<HTMLButtonElement>("button");
-    await act(async () => buttons[1].click());
+    { const press = aside(1); await act(async () => press.click()); } // a review without options keeps its buttons
     expect(posts).toEqual([{ path: expect.stringContaining("/decision-dismiss"), body: { review_at: at } }]);
     expect(row()).toBeNull();
   });
 
   it("does not let a stale dismissal projection hide a newly pushed review", async () => {
     await mount();
-    await act(async () => row().querySelector("[data-decision-actions]")!.querySelectorAll<HTMLButtonElement>("button")[1].click());
+    { const press = aside(1); await act(async () => press.click()); }
     const next = "2026-11-11T09:00:00Z";
     await act(async () => putTodo({ ...todo, supervision: { ...todo.supervision!, reviews: [{ at: next, verdict: "needs_user" }] }, ask: { ...decision, asked_at: next } }));
     // a new round of the same task asks folded again (#5569)
@@ -694,11 +743,11 @@ describe("a decision in the Needs you tray", () => {
   it("allows retry after dismiss fails and blocks dismissal after option acceptance starts", async () => {
     status = 503;
     await mount();
-    const dismiss = row().querySelector("[data-decision-actions]")!.querySelectorAll<HTMLButtonElement>("button")[1];
-    await act(async () => dismiss.click());
+    { const press = aside(1); await act(async () => press.click()); }
     expect(row()).not.toBeNull();
-    expect(dismiss.disabled).toBe(false);
+    expect(aside(1).disabled).toBe(false);
     status = 200;
+    const dismiss = aside(1);
     await act(async () => { optionButtons()[0].click(); dismiss.click(); });
     expect(posts.map((p) => p.path.split("/").at(-1))).toEqual(["decision-dismiss", "accept"]);
   });
@@ -711,7 +760,7 @@ describe("a decision in the Needs you tray", () => {
     let finish!: () => void;
     postGate = new Promise<void>((resolve) => { finish = resolve; });
     const deferredKey = decisionLaterKey(todo);
-    act(() => row().querySelector("[data-decision-actions]")!.querySelectorAll<HTMLButtonElement>("button")[1].click());
+    { const press = aside(1); act(() => press.click()); }
     expect(row()).toBeNull();
     expect(getFeedState().later[deferredKey]).toBe(true);
     await act(async () => refreshTodos());
@@ -738,17 +787,16 @@ describe("a decision in the Needs you tray", () => {
     let finish!: () => void;
     postGate = new Promise<void>((resolve) => { finish = resolve; });
     const deferredKey = decisionLaterKey(todo);
-    act(() => row().querySelector("[data-decision-actions]")!.querySelectorAll<HTMLButtonElement>("button")[1].click());
+    { const press = aside(1); act(() => press.click()); }
     expect(row()).toBeNull();
     status = 503;
     await act(async () => { finish(); await Promise.resolve(); });
     expect(row()).not.toBeNull();
     expect(getFeedState().later[deferredKey]).toBeFalsy();
-    const dismiss = row().querySelector("[data-decision-actions]")!.querySelectorAll<HTMLButtonElement>("button")[1];
-    expect(dismiss.disabled).toBe(false);
+    expect(aside(1).disabled).toBe(false);
     expect(toast).toHaveBeenCalledWith(expect.stringContaining("The computer is offline"), "error");
     status = 200;
-    await act(async () => dismiss.click());
+    { const press = aside(1); await act(async () => press.click()); }
     expect(row()).toBeNull();
     expect(posts).toHaveLength(2);
     toast.mockRestore();
@@ -758,7 +806,7 @@ describe("a decision in the Needs you tray", () => {
     if (kind === "legacy") ask = undefined;
     turnError = true;
     await mount();
-    act(() => row().querySelector("[data-decision-actions]")!.querySelector<HTMLButtonElement>("button")!.click());
+    { const press = aside(0); act(() => press.click()); }
     expect(row()).toBeNull();
     await act(async () => refreshTodos());
     expect(row()).toBeNull();
@@ -772,7 +820,7 @@ describe("a decision in the Needs you tray", () => {
     turnError = true;
     await mount();
     listStatus = 503;
-    await act(async () => row().querySelector("[data-decision-actions]")!.querySelectorAll<HTMLButtonElement>("button")[1].click());
+    { const press = aside(1); await act(async () => press.click()); }
     expect(row()).toBeNull();
     expect(getFeedState().later[decisionLaterKey(todo)]).toBeFalsy();
   });
@@ -780,11 +828,11 @@ describe("a decision in the Needs you tray", () => {
   it("keeps real Agent input visible and finishes loading after dismissal succeeds", async () => {
     needsInput = true;
     await mount();
-    await act(async () => row().querySelector("[data-decision-actions]")!.querySelectorAll<HTMLButtonElement>("button")[1].click());
+    { const press = aside(1); await act(async () => press.click()); }
     expect(row()).not.toBeNull();
-    const dismiss = row().querySelector("[data-decision-actions]")!.querySelectorAll<HTMLButtonElement>("button")[1];
+    const dismiss = aside(1);
     expect(dismiss.disabled).toBe(false);
-    expect(dismiss.querySelector("[role=status]")).toBeNull();
+    expect(dismiss.querySelector("[role=status]")).toBeNull(); // no spinner left on Don't handle
   });
 
   it("leaves an ask without options as it was: one Take button, no decision row", async () => {
@@ -800,7 +848,7 @@ describe("a decision in the Needs you tray", () => {
     { name: "GitHub PR", url: "https://github.com/nwverse/persona/pull/14659", label: "PR #14659" },
     { name: "GitLab MR", url: "https://gitlab.example.com/team/app/-/merge_requests/1468", label: "MR !1468" },
     { name: "GitHub Issue", url: "https://github.com/nwverse/persona/issues/14659", label: "Issue #14659" },
-    { name: "generic external URL", url: "https://docs.example.com/specs/rollout", label: t("assistant-decisionrow.open_link_host", { host: "docs.example.com" }) },
+    { name: "generic external URL (never its host, #23243)", url: "https://docs.example.com/specs/rollout", label: t("assistant-decisionrow.open_link") },
   ])("renders a concise external evidence link for $name", async ({ url, label }) => {
     ask = { ...decision, link: url };
     await mount();
@@ -840,7 +888,7 @@ describe("a decision in the Needs you tray", () => {
     expect(row().querySelector("[data-decision-link]")).toBeNull();
   });
 
-  it("shows an expand/collapse toggle when question, background, or option text overflows and removes clamping when expanded", async () => {
+  it("shows Details when the question is cut or there is a background, and never cuts what an option leads to", async () => {
     const longQuestion = "Line 1: " + "a".repeat(160) + "\n\nLine 2: " + "b".repeat(160);
     ask = {
       ...decision,
@@ -868,26 +916,24 @@ describe("a decision in the Needs you tray", () => {
     try {
       await mount();
       const questionEl = row().querySelector<HTMLElement>("[data-decision-question]")!;
-      const bgEl = row().querySelector<HTMLElement>("[data-decision-background]")!;
       const leadsEl = row().querySelector<HTMLElement>("[data-decision-leads]")!;
-      const toggle = row().querySelector<HTMLButtonElement>("[data-decision-expand]")!;
+      const toggle = row().querySelector<HTMLButtonElement>('[data-testid="decision-expand"]')!;
       expect(toggle).not.toBeNull();
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
-      expect(toggle.textContent).toBe(t("assistant-decisionrow.show_more"));
-      expect(questionEl.className).toContain("line-clamp-5");
-      expect(bgEl.className).toContain("line-clamp-2");
-      expect(leadsEl.className).toContain("line-clamp-2");
+      expect(toggle.textContent).toBe(t("ui-disclosure.details"));
+      expect(questionEl.className).toContain("line-clamp-2");
+      expect(row().querySelector("[data-decision-background]")).toBeNull();
+      expect(leadsEl.className).not.toContain("line-clamp"); // an effect wraps whole, never with an ellipsis
 
       act(() => toggle.click());
       expect(toggle.getAttribute("aria-expanded")).toBe("true");
-      expect(toggle.textContent).toBe(t("assistant-decisionrow.show_less"));
-      expect(questionEl.className).not.toContain("line-clamp-5");
-      expect(bgEl.className).not.toContain("line-clamp-2");
-      expect(leadsEl.className).not.toContain("line-clamp-2");
+      expect(toggle.textContent).toBe(t("ui-disclosure.hide"));
+      expect(questionEl.className).not.toContain("line-clamp-2");
+      expect(row().querySelector("[data-decision-background]")!.className).not.toContain("line-clamp");
 
       act(() => toggle.click());
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
-      expect(questionEl.className).toContain("line-clamp-5");
+      expect(questionEl.className).toContain("line-clamp-2");
       expect(posts).toHaveLength(0);
     } finally {
       if (origScrollHeight) Object.defineProperty(HTMLElement.prototype, "scrollHeight", origScrollHeight);

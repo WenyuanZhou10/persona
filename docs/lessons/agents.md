@@ -174,6 +174,12 @@ Before continuing an approved plan, confirm that its completed turn is still the
   retain its matching snapshot and recheck competing task ownership before admission. Explicit source selection is
   a separate contract.
 
+## Rex status records can outlive their foreground process (#22900)
+
+Rex keeps a completed OSC 7501 record after the shell regains the foreground. Compare both the record owner's PID
+and process name to the current foreground before using a report. A status event can raise refresh priority while
+the new snapshot decides whether the record still belongs to the pane's Agent.
+
 ## Persona's own agy hooks: report only, own one key, prove the pane (#13729)
 
 - A herdr-core OSC 7501 blocked can outlive an AGY turn. Heal it only when matching hooks, an idle summary without
@@ -2164,6 +2170,17 @@ Reading another process's environment does work on macOS 26 for the same user (`
 read every agy started in Warp); an earlier note here said it did not. Still: do not make the agent hand its token over or
 read another process's memory. An agy started without the token stays view only (`agyexited.go`).
 `session.seen` drives nothing: leave it out of `agyDrives`, or every chat opened on such a row is refused.
+
+### The presence lock is not proof a terminal has nothing open (#23231)
+
+An agy that opens a conversation while another process holds its presence lock opens it anyway, without the lock, says
+nothing, and does not take the lock when the other process lets go; its own messages take none either. A Warp agy 1.5.24
+that resumed a conversation an older agy still had open ran it lockless for hours, the lock read free, and a phone
+message would have gone to the companion's `agy acp` and forked it. What every agy does keep is a descriptor on
+`brain/<id>` for each conversation it has opened (not `conversations/<id>.db`: that closes when idle and lags a switch).
+Count that as open, from agy processes outside the node's own tree only (the companion's `agy acp` opens brain
+directories too), and treat an unreadable process table as open: refuse rather than fork. Deliver into a terminal only
+when exactly one agy has the conversation open.
 
 ## First tool discovery can precede the session list (#14855)
 

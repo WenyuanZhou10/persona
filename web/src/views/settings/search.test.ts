@@ -9,7 +9,7 @@ const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf
 // The pages the search covers, by the files that draw their rows. Lists of things (connectors, channels, extensions,
 // assistants, purposes, profiles) are named by what is in them, not by fixed labels, and are left out.
 const PAGES = [
-  "../Settings.tsx",
+  "../SettingsLegacy.tsx",
   "./LookSettings.tsx",
   "./LanguageRow.tsx",
   "./AccountLanguageRow.tsx",
@@ -300,6 +300,14 @@ describe("the settings search's index", () => {
         expect.objectContaining({ tab: "persona", anchor }),
       ]);
     }
+  });
+
+  it.each(languages)("finds the follow-up behavior setting in $lang", ({ t, searchSettings }) => {
+    const groups = searchSettings(t("settings-assistantsettings.follow_up_behavior")).groups;
+    expect(groups).toContainEqual(expect.objectContaining({
+      tab: "persona",
+      anchor: "follow-up-behavior",
+    }));
   });
 
   it("lands every entry on something a page draws, and lists each once", { timeout: 20_000 }, () => {

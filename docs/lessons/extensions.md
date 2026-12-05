@@ -56,12 +56,21 @@
   first subject insertion so admissions and leases captured before enrollment fail once enrollment commits.
 - Send the Hub status's opaque revision and digest with every decision. The receipt stays bound to its page
   activation when owner revocation advances the revision. A client can still show the verified report after revoke.
+- Bind an explicit reviewer choice to the same one-use proof (#23259). Require the manager to echo it before
+  creating the job so an older manager cannot start the automatic reviewer for that request. An in-manager API
+  review has an empty machine ID in the ledger. A node receipt still has to match its original machine binding.
+- Check isolated CLI setup against the model request as well as the command line (#23259). Codex model metadata
+  can enable patching, clocks and delegation independently of feature flags. Antigravity's init event lists its
+  process inventory. Check the selected agent and permission mode there and reject tool and subagent steps in the turn.
 - Keep a custom page's declarative alias on the declarative renderer and action route. Dispatch its privileged
   actions only with the running instance's exact grant. A frame's browser-trusted click can authorize one
   synchronous worker callback. Startup, hover, timers and promise continuations cannot borrow it.
 - Use the manager's full discovery list to resolve a pushed Web bundle by extension and page ID. The sidebar
   projection only has `nav_page` places. Handle the push in both Web renderers so a custom subpage opens with the
   review and authorization gate.
+- A local surface directory can be a link even if every file under it is regular (#23336). Check the package root and
+  the declared directory's components before discovery. Open files without following links when reading the payload
+  because a development folder can change between discovery and opening.
 
 ## Settings recovery and connector identity
 
