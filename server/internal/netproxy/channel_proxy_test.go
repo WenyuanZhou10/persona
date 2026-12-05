@@ -165,17 +165,19 @@ func TestChannelProxyFuncRejectsMalformed(t *testing.T) {
 		"http://[::1", // unterminated IPv6 literal
 		"user:s3cret@",
 	} {
-		if pf, err := ChannelProxyFunc(bad, ""); err == nil || pf != nil {
-			t.Errorf("ChannelProxyFunc(%q) = %v, %v; want error", bad, pf, err)
+		pf, err := ChannelProxyFunc(bad, "")
+		if err == nil || pf != nil {
+			t.Errorf("ChannelProxyFunc(%q): want error and a nil proxy function, got proxyFunc=%t err=%v", bad, pf != nil, err)
 		}
-		if tr, err := ChannelTransport(bad, ""); err == nil || tr != nil {
-			t.Errorf("ChannelTransport(%q) = %v, %v; want error and nil transport", bad, tr, err)
-		}
-		if _, err := ChannelProxyFunc(bad, ""); err != nil && strings.Contains(err.Error(), "s3cret") {
+		if err != nil && strings.Contains(err.Error(), "s3cret") {
 			t.Errorf("error for %q leaks the proxy password: %v", bad, err)
+		}
+		tr, err := ChannelTransport(bad, "")
+		if err == nil || tr != nil {
+			t.Errorf("ChannelTransport(%q): want error and a nil transport, got transport=%t err=%v", bad, tr != nil, err)
 		}
 	}
 	if pf, err := ChannelProxyFunc("http://proxy.example", ""); err != nil || pf == nil {
-		t.Fatalf("port-less http proxy should be accepted: pf=%v err=%v", pf, err)
+		t.Fatalf("port-less http proxy should be accepted: proxyFunc=%t err=%v", pf != nil, err)
 	}
 }
