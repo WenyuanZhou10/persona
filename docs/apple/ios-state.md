@@ -123,8 +123,8 @@ Truthfulness: time updates on every push (`AgentTime` lands with `show()` and is
   Sessions in the list may therefore have old `updatedAt` values: the only row displaying this, an idle space (`QuietSpaceRow`, `QuietSpaceCardHead`, `CompactQuietSpaceRow`),
   gets the latest from per-row times (`AgentsFeed.time`, accessing feed through the environment);
 - badges computed in the model: `AppModel.badges` (`TabBadges`: Persona and Agents counts) recounts when pending items, sessions, or mutes change, publishing only when the numbers change;
-  `RootView`, `MacRootView`, and the new shell's `WaitingBadge` read only these two numbers. `LiveUpdateTests.testTheAgentsBadgeIsTheHubs` checks that the badge matches the hub,
-  adds one within 2 s of a question, and subtracts one when answered.
+  `RootView`, `MacRootView`, and the new shell's `WaitingBadge` read only these two numbers. `LiveUpdateTests.testTheAgentsBadgeIsTheHubs`
+  checks the number of Agents the hub says need the user (#22027). A question for a working Agent adds one within 2 s. Answering it subtracts one.
 - `AgentListOrder` stays a separate sorter that the projection calls; it is not part of `AgentsFeed`.
   Retained shell tabs can also re-evaluate the body on selection or environment changes without a structural revision;
   the projection below (#1231) separates its lifetime from those body evaluations.

@@ -7,7 +7,9 @@ import { t } from "../../i18n";
 import { useCloseOnBack } from "../../lib/back-close";
 import { conversationTitle, groupByDay } from "../../lib/conversations";
 import { shortTime } from "../../lib/format";
+import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../lib/mesh";
 import { href, navigate, type Route } from "../../lib/router";
+import { useStore } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -27,6 +29,7 @@ export function AllChatsPopover({ open, onClose, anchor, chats, activeKey, route
 }) {
   const panel = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
+  const machines = useStore((st) => st.machines);
   const [query, setQuery] = useState("");
   const [at, setAt] = useState(0);
   const [place, setPlace] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
@@ -131,6 +134,15 @@ export function AllChatsPopover({ open, onClose, anchor, chats, activeKey, route
                   className={cx("flex h-8 items-center gap-2 rounded-[7px] px-2 text-meta", current ? "bg-hover-2 font-medium text-ink" : i === at ? "bg-hover text-ink" : "text-ink")}
                 >
                   <span className="min-w-0 flex-1 truncate">{conversationTitle(s)}</span>
+                  {isSwitchedMachine(s) && (
+                    <span
+                      data-execution-machine={s.execution_machine_id}
+                      title={t("chat-chatview.running_on_computer", { computer: machineWithHub(executionMachineId(s), machines) })}
+                      className="max-w-24 shrink-0 truncate rounded-full bg-field px-1.5 py-0.5 text-label text-ink-3"
+                    >
+                      {machineWithHub(executionMachineId(s), machines)}
+                    </span>
+                  )}
                   <span className="shrink-0 text-submeta text-ink-3 tabular-nums">{shortTime(s.updated_at)}</span>
                 </a>
               );

@@ -64,6 +64,7 @@ func (n *Node) assistantInterrupt(id string) error {
 	n.cancelExternalStartups(id)
 	n.cancelAssistantRecovery(id)
 	if n.stopAwaited(id) { // a message waits for the round's turn, holding the lock: it goes in now (assistant_round.go)
+		n.rememberTasks(id, nil)
 		return nil
 	}
 	defer n.typing.lock(id)()
@@ -73,20 +74,48 @@ func (n *Node) assistantInterrupt(id string) error {
 	}
 	n.mu.Lock()
 	p := n.procs[id]
+	codexStop := p != nil && p.cx != nil
+	if codexStop {
+		p.mu.Lock()
+		p.taskStopPending = true
+		p.mu.Unlock()
+	}
 	n.mu.Unlock()
-	if p != nil && p.cx != nil && p.alive() {
+	if codexStop {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := p.cx.interrupt(ctx); err == nil {
-			p.mu.Lock()
-			p.turnInterrupted = true
-			p.mu.Unlock()
-			return nil
-		}
+		p.cx.finishInterrupt(p.cx.interrupt(ctx))
+		return nil
 	}
-	n.stopAssistantProcess(id)
-	n.rememberTasks(id, nil) // stopped on purpose, background tasks included
+	n.stopAssistantProcessAndForgetTasks(id)
 	return nil
+}
+
+func (c *codexConn) finishInterrupt(err error) {
+	p := c.p
+	c.updateTaskInventory(func(n *Node, current, kept bool) bool {
+		p.taskStopPending = false
+		if !current && !kept && (n.procs[p.id] != nil || n.recoveryClosed) {
+			return false
+		}
+		p.turnInterrupted = true
+		p.forgetTaskInventoryLocked()
+		if err != nil {
+			if kept {
+				delete(n.keeper.procs, p.id)
+				delete(n.keeper.recoveryOwners, p.id)
+			} else if current {
+				n.takeAssistantLocked(p.id)
+			}
+		}
+		if _, known := n.state.get(p.id); n.keeper != nil && (kept || !known) {
+			n.keeper.rememberTaskStopLocked(p)
+		}
+		return !kept || err != nil
+	})
+	if err != nil {
+		p.stop()
+	}
 }
 
 // stopAssistant cancels recovery before replacing a process. Explicit user stops additionally hold the session send
@@ -103,10 +132,29 @@ func (n *Node) stopAssistantProcess(id string) {
 	}
 }
 
+func (n *Node) stopAssistantProcessAndForgetTasks(id string) {
+	n.mu.Lock()
+	p := n.takeAssistantLocked(id)
+	n.mu.Unlock()
+	if p != nil {
+		p.forgetTaskInventory()
+		p.stop()
+	}
+	n.rememberTasks(id, nil)
+}
+
 // takeAssistant removes id's process from this Node's and returns it (nil for none).
 func (n *Node) takeAssistant(id string) *assistantProc {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	p := n.takeAssistantLocked(id)
+	if p != nil && p.cx != nil {
+		p.invalidateUpdateTasks()
+	}
+	return p
+}
+
+func (n *Node) takeAssistantLocked(id string) *assistantProc {
 	p := n.procs[id]
 	delete(n.procs, id)
 	if p != nil && p.cx != nil && n.akeys[p.cx.key] == p {
@@ -302,7 +350,7 @@ func (n *Node) compactIdle(p *assistantProc) {
 		return
 	}
 	if p.cacheWarmTripped() {
-		n.recycleTrippedCacheWarm(p, false)
+		n.recycleTrippedCacheWarm(p)
 		return
 	}
 	n.forgetCacheWarm(p.id)

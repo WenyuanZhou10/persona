@@ -37,6 +37,7 @@ func TestDeliverNotifyNoDevice(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newTestHub(t)
+			disablePushGradingForTest(t, h.push)
 			tc.setup(h)
 			got, err := h.deliverNotify(notifyRequest{Title: "Build finished", Level: levelActive}, "", "", "")
 			if err != nil || got["sent"] != false || got["reason"] != "no_device" {
@@ -59,6 +60,7 @@ func TestDeliverNotifyFiltered(t *testing.T) {
 		} {
 			t.Run(transport+"/"+tc.name, func(t *testing.T) {
 				h, f := testLive(t)
+				disablePushGradingForTest(t, h.push)
 				if transport == "websocket" {
 					h.push.direct = nil
 				}
@@ -102,6 +104,7 @@ func TestDeliverNotifyEitherChannel(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, f := testLive(t)
+			disablePushGradingForTest(t, h.push)
 			c := &client{device: "android", out: make(chan []byte, 1), meta: clientMeta{features: map[string]bool{"ws_notify": true}}}
 			addTestClient(h, c)
 			for id, input := range map[string]bool{"phone": tc.push, "android": tc.ws} {
@@ -125,6 +128,7 @@ func TestDeliverNotifyEitherChannel(t *testing.T) {
 
 func TestDeliverNotifyOpenDesktopFiltered(t *testing.T) {
 	h, f := testLive(t)
+	disablePushGradingForTest(t, h.push)
 	h.push.register(Device{DeviceID: "phone", Kind: kindMac, APNSToken: "devtok", Topic: "app.example"})
 	addTestClient(h, &client{desktop: true, pushDevice: "phone"})
 	h.push.desktopOpen = h.desktopOpen
@@ -161,6 +165,7 @@ func TestNotifyPushRecipientCounts(t *testing.T) {
 				h, f, _ = relayHub(t)
 				wait = func() { f.wait(t, 1) }
 			}
+			disablePushGradingForTest(t, h.push)
 			// Preferences alone do not make a device reachable on either push transport.
 			if err := h.push.setPrefs("unregistered", NotifyPrefs{Input: true}); err != nil {
 				t.Fatal(err)
@@ -217,6 +222,7 @@ func TestNotifyWSRecipientCounts(t *testing.T) {
 // id of its own, and no caller's own id can be the extension's. A user's id goes out as it came.
 func TestDeliverNotifyExtensionIDIsTheExtensions(t *testing.T) {
 	h, f := testLive(t)
+	disablePushGradingForTest(t, h.push)
 	c := &client{device: "android", out: make(chan []byte, 1), meta: clientMeta{features: map[string]bool{"ws_notify": true}}}
 	addTestClient(h, c)
 	for _, id := range []string{"phone", "android"} {

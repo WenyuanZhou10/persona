@@ -111,9 +111,10 @@ func (f *handoffSecretsFake) AddHandoffRules(_ context.Context, rules []extmgr.H
 type handoffDevs struct {
 	*fleetDevs
 	mu      sync.Mutex
-	without map[string]bool // nodes that did not announce secret_env
+	without map[string]bool // resident nodes that did not announce secret_env
 	foreign map[string]bool // computers another manager connects
 	older   map[string]bool // nodes from before secret_env_launchers_v1
+	stdio   map[string]bool // nodes the hub starts over ssh for each connection: no resident node
 }
 
 func (d *handoffDevs) Has(id string) bool {
@@ -124,12 +125,16 @@ func (d *handoffDevs) Has(id string) bool {
 }
 
 func (d *handoffDevs) NodeAnnounced(id, capability string) bool {
-	if capability != nodeproto.SecretEnv && capability != nodeproto.BrowserSecretFill && capability != nodeproto.SecretEnvLaunchers || !d.Has(id) {
+	if capability != nodeproto.SecretEnv && capability != nodeproto.BrowserSecretFill && capability != nodeproto.SecretEnvLaunchers &&
+		capability != nodeproto.NodeResume || !d.Has(id) {
 		return false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return !d.without[id] && !(capability == nodeproto.SecretEnvLaunchers && d.older[id])
+	if d.stdio[id] {
+		return false
+	}
+	return capability == nodeproto.NodeResume || !d.without[id] && !(capability == nodeproto.SecretEnvLaunchers && d.older[id])
 }
 
 // handoffRig is a manager whose Agent computer "box" has a node that stages sealed values with a key of its own.
@@ -154,7 +159,8 @@ func newHandoffRig(t *testing.T) *handoffRig {
 	r.f.devices = []Device{{ID: "server", Name: "Server", Online: true, Reachable: true}, {ID: "box", Name: "Box", Online: true, Reachable: true}}
 	r.f.settings = &Settings{Timezone: "Asia/Shanghai"}
 	r.f.hello.SecretHandoffGate = true
-	r.devs = &handoffDevs{fleetDevs: newFleetDevs(), without: map[string]bool{}, foreign: map[string]bool{}, older: map[string]bool{}}
+	r.devs = &handoffDevs{fleetDevs: newFleetDevs(), without: map[string]bool{}, foreign: map[string]bool{}, older: map[string]bool{},
+		stdio: map[string]bool{}}
 	r.devs.add("server", "Server")
 	box := r.devs.add("box", "Box")
 	var err error
@@ -502,7 +508,8 @@ func TestHandoffRefusedBeforeTheCard(t *testing.T) {
 		setup            func(r *handoffRig)
 	}{
 		{"an older hub", handoffArgs, "update the hub", func(r *handoffRig) { r.f.hello.SecretHandoffGate = false }},
-		{"a node without secret_env", handoffArgs, "cannot take secrets now", func(r *handoffRig) { r.devs.without["box"] = true }},
+		{"a node without secret_env", handoffArgs, "Persona Link older than this", func(r *handoffRig) { r.devs.without["box"] = true }},
+		{"no resident node", handoffArgs, "Box has no resident node, so no secret can be handed to an Agent there", func(r *handoffRig) { r.devs.stdio["box"] = true }},
 		{"a computer of another manager", handoffArgs, "not connected by this manager", func(r *handoffRig) { r.devs.foreign["box"] = true }},
 		{"a value instead of a reference", `{"machine":"box","cwd":"/code/app","prompt":"x","secret_env":{"GITHUB_TOKEN":"ghp_plain"}}`, "must be a reference", nil},
 		{"a reserved name", `{"machine":"box","cwd":"/code/app","prompt":"x","secret_env":{"PATH":"op://Dev/x/y1"}}`, "secret_env \"PATH\"", nil},

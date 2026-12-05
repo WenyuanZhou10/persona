@@ -953,7 +953,7 @@ func TestCacheWarmRecyclingRetainsFailureBeforeReplacement(t *testing.T) {
 	p := &assistantProc{id: newUUID(), agent: "claude", stdin: &stdinBuf{}, turnError: "502 upstream request failed"}
 	n.procs[p.id] = p
 	defer n.assistantLife.lock(p.id)()
-	if !n.recycleTrippedCacheWarm(p, false) || !p.stopped.Load() {
+	if !n.recycleTrippedCacheWarm(p) || !p.stopped.Load() {
 		t.Fatal("idle CLI was not stopped")
 	}
 	n.mu.Lock()

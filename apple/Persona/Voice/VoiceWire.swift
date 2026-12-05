@@ -571,7 +571,8 @@ nonisolated enum VoiceMessage {
 
 /// Where the call's socket goes: the extension's `/ws` under `/api/v1/extensions` (`/api/v1/plugins` on a hub from before
 /// the rename), through the app's current way to the group's hub (`APIClient.url`: its SSH tunnel when it uses one), with
-/// the device's token. As `RFBWebSocket` opens the Screen Sharing relay.
+/// the device's token and the manager the client names (`X-Persona-Manager`, `APIClient.voiceManager`: the extension's on
+/// another manager than the default, none for the default's). As `RFBWebSocket` opens the Screen Sharing relay.
 nonisolated enum VoiceEndpoint {
     static func url(_ api: APIClient, extensionID: String) -> URL {
         let http = api.url(api.extensionPath("/\(extensionID)/ws"))
@@ -583,6 +584,7 @@ nonisolated enum VoiceEndpoint {
     static func request(_ api: APIClient, extensionID: String) -> URLRequest {
         var req = URLRequest(url: url(api, extensionID: extensionID), timeoutInterval: 15)
         api.config.authorize(&req)
+        for (name, value) in api.routing(api.extensionPath("/\(extensionID)/ws"), [:]) { req.setValue(value, forHTTPHeaderField: name) }
         return req
     }
 }

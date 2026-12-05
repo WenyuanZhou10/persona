@@ -73,29 +73,45 @@ func isGlobalHookCommand(cmd string) bool {
 	return len(f) >= 3 && f[len(f)-2] == "hook" && f[len(f)-1] == globalHookFlag
 }
 
-// applyGlobalHooks makes the machine's default claude config directory match the hub's word: on installs the entries,
+// applyGlobalHooks makes the machine's user Claude config directories match the hub's word: on installs the entries,
 // off removes the ones Persona put there (and does nothing, not even a write, when there are none).
 func (n *Node) applyGlobalHooks(on bool) {
 	if n.sessionScope != nil {
 		return
 	}
-	dir := n.defaultClaudeDir()
-	if _, err := os.Stat(dir); err != nil {
-		return // no claude here
+	dirs := claudePluginDirs(n.home, n.dir, os.Getenv("CLAUDE_CONFIG_DIR"))
+	if !on {
+		if def := n.defaultClaudeDir(); def != "" {
+			seen := false
+			for _, d := range dirs {
+				if sameDir(d, def) {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				dirs = append(dirs, def)
+			}
+		}
 	}
-	path := settingsFile(dir)
-	var changed bool
-	var err error
-	if on {
-		changed, err = installGlobalHooks(path, globalHookCommand(n.bin))
-	} else {
-		changed, err = uninstallGlobalHooks(path)
-	}
-	switch {
-	case err != nil:
-		n.logf("claude global hooks (%s): %v", path, err)
-	case changed:
-		n.logf("claude global hooks %s in %s", map[bool]string{true: "installed", false: "removed"}[on], path)
+	for _, dir := range dirs {
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+			continue
+		}
+		path := settingsFile(dir)
+		var changed bool
+		var err error
+		if on {
+			changed, err = installGlobalHooks(path, globalHookCommand(n.bin))
+		} else {
+			changed, err = uninstallGlobalHooks(path)
+		}
+		switch {
+		case err != nil:
+			n.logf("claude global hooks (%s): %v", path, err)
+		case changed:
+			n.logf("claude global hooks %s in %s", map[bool]string{true: "installed", false: "removed"}[on], path)
+		}
 	}
 }
 

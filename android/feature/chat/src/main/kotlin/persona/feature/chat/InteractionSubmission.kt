@@ -56,6 +56,9 @@ data class InteractionReply(
     val endedStatus: String? = null,
     /** The hub's words, for [InteractionSubmission.Refused] (none when it gave only a status). */
     val reason: String? = null,
+    /** Optional hub error status/code so validation refusals map cleanly to localized messages. */
+    val status: Int? = null,
+    val code: String? = null,
 ) {
     val withdraw: Boolean get() = submission.withdraw
 
@@ -78,7 +81,10 @@ data class InteractionReply(
         submission == InteractionSubmission.Answered && sent != null ->
             AnswerReceipt(interaction, sent).text(res) ?: res.getString(submission.notice)
         effective != null -> res.getString(R.string.chat_interaction_already_with, AnsweredText.summary(res, interaction, effective))
-        submission == InteractionSubmission.Refused && reason != null -> res.getString(R.string.chat_interaction_refused_reason, reason)
+        submission == InteractionSubmission.Refused ->
+            localizedPermissionRefusal(res, status, code, reason)
+                ?: reason?.let { res.getString(R.string.chat_interaction_refused_reason, it) }
+                ?: res.getString(submission.notice)
         submission == InteractionSubmission.Unknown && reason != null -> res.getString(submission.notice) + " " + reason
         submission == InteractionSubmission.ResolvedElsewhere -> res.getString(when (endedStatus) {
             "expired" -> R.string.chat_interaction_ended_expired
@@ -113,7 +119,18 @@ fun classifyInteractionFailure(error: Exception, keepUnconfirmedReason: Boolean 
     error is InteractionPromptChangedException -> InteractionReply(InteractionSubmission.PromptChanged)
     keepUnconfirmedReason && hubCodedFailure(error)?.code == "command_input_unconfirmed" ->
         InteractionReply(InteractionSubmission.Unknown, reason = hubReason(error))
-    refusedByHub(error) -> InteractionReply(InteractionSubmission.Refused, reason = hubReason(error))
+    refusedByHub(error) -> {
+        val coded = hubCodedFailure(error)
+        val reason = hubReason(error)
+        val senderOrEdit = persona.core.domain.answer.OutboundSenderRules.isPermissionSenderError(coded?.status, coded?.code, reason) ||
+            persona.core.domain.answer.OutboundSenderRules.isPermissionEditedTextError(coded?.status, coded?.code, reason)
+        InteractionReply(
+            InteractionSubmission.Refused,
+            reason = reason,
+            status = if (senderOrEdit) coded?.status else null,
+            code = if (senderOrEdit) coded?.code else null,
+        )
+    }
     else -> InteractionReply(InteractionSubmission.Unknown, reason = hubReason(error).takeIf { keepUnconfirmedReason })
 }
 

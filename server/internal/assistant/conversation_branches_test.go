@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
@@ -1210,5 +1213,96 @@ func TestConversationBranchesPersonaContextDedupAndNodeSubtreeMetaPostgres(t *te
 	if resp2.GroupID != "bg_node_a10" || resp2.AnchorItemID != "a10#1" || resp2.ReplacedItemID != "u11_v2#1" ||
 		resp2.SupersededByItemID != "u11_v3#1" || resp2.VersionIndex != 2 {
 		t.Fatalf("unexpected pure node v2 response: %+v", resp2)
+	}
+}
+
+func TestOfflineAssistantConversationsStateProjectionRewindAndEdit(t *testing.T) {
+	s, _, bh, node := newBranchTestHarness(t, nil)
+	base := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
+
+	// Main, direction leader, and ordinary assistant conversations at rest all report StatusOffline
+	// with rewind/edit_in_place capabilities; verify hub projection -> StateOffline + view.reason.kind=not_running,
+	// and verify handleSessionRewind + follow-up edit send succeed while offline (#22457).
+	convs := []struct {
+		id     string
+		origin string
+	}{
+		{id: "main-chat", origin: ""},
+		{id: "leader-chat", origin: "direction"},
+		{id: "ordinary-chat", origin: ""},
+	}
+	list := make([]proto.Session, 0, len(convs))
+	for _, c := range convs {
+		sess := proto.Session{
+			MachineID: "server",
+			SessionID: c.id,
+			Assistant: true,
+			Origin:    c.origin,
+			Status:    proto.StatusOffline,
+			UpdatedAt: base,
+			Capabilities: &proto.SessionCapabilities{
+				Read:        true,
+				Send:        true,
+				Rewind:      proto.Bool(true),
+				RewindCode:  proto.Bool(false),
+				EditInPlace: true,
+			},
+		}
+		sess.State = agentState(sess, base)
+		if sess.State != proto.StateOffline {
+			t.Fatalf("%s: expected agentState(StatusOffline) = %q, got %q", c.id, proto.StateOffline, sess.State)
+		}
+		list = append(list, sess)
+		node.sessions["server/"+c.id] = sess
+		node.items[c.id] = []proto.Item{
+			{ID: "u1#0", Seq: 1, TS: base, Role: "user", Kind: proto.KindText, Text: "First ask"},
+			{ID: "a1#0", Seq: 2, TS: base.Add(time.Second), Role: "assistant", Kind: proto.KindText, Text: "First reply"},
+			{ID: "u2#0", Seq: 3, TS: base.Add(2 * time.Second), Role: "user", Kind: proto.KindText, Text: "Second ask"},
+			{ID: "a2#0", Seq: 4, TS: base.Add(3 * time.Second), Role: "assistant", Kind: proto.KindText, Text: "Second reply"},
+		}
+		node.history[c.id] = "h1"
+	}
+
+	fleetcountadapt.AttachViews(list, func(*proto.Session) bool { return false }, nil)
+	for _, sess := range list {
+		v := sess.View()
+		if v == nil || v.Phase != "idle" || v.Reason == nil || v.Reason.Kind != "not_running" {
+			t.Fatalf("%s: expected view {phase: idle, reason: not_running}, got %+v", sess.SessionID, v)
+		}
+	}
+
+	for _, c := range convs {
+		rewRaw, err := busNodeCall(t, bh, "server", assistantwire.DeviceSessionRewind, map[string]any{
+			"session_id":       c.id,
+			"target_item_id":   "u2#0",
+			"expected_history": "h1",
+			"restore":          "conversation",
+			"reason":           "edit",
+		})
+		if err != nil {
+			t.Fatalf("%s: handleSessionRewind while offline failed: %v", c.id, err)
+		}
+		var rew struct {
+			Prompt        string              `json:"prompt"`
+			BranchID      proto.BranchID      `json:"branch_id"`
+			BranchGroupID proto.BranchGroupID `json:"branch_group_id"`
+			History       string              `json:"history"`
+		}
+		if err := json.Unmarshal(rewRaw, &rew); err != nil {
+			t.Fatalf("%s: unmarshal rewind reply: %v", c.id, err)
+		}
+		if rew.Prompt != "Second ask" || rew.BranchID == "" || rew.BranchGroupID == "" || rew.History != "h1.r1" {
+			t.Fatalf("%s: unexpected offline rewind reply: %+v", c.id, rew)
+		}
+		if _, err := busNodeCall(t, bh, "server", DeviceSessionSend, map[string]any{
+			"session_id":    c.id,
+			"text":          "Edited second ask",
+			"edit_group_id": string(rew.BranchGroupID),
+		}); err != nil {
+			t.Fatalf("%s: follow-up edit send while offline failed: %v", c.id, err)
+		}
+		if got := s.peekEditGroup("server", c.id); got != rew.BranchGroupID {
+			t.Fatalf("%s: expected pending edit_group_id %q recorded for resend, got %q", c.id, rew.BranchGroupID, got)
+		}
 	}
 }

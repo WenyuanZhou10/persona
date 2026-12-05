@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -9,38 +11,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 )
-
-// projectEnv is todoEnv with a knowledge base that has two long-term projects, 社群运营 and 诊断能力, and a third one
-// merged into the first.
-func projectEnv(t *testing.T, database *db.DB) *todoEnv {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	var s *Service
-	if database == nil {
-		s = newKBService(t, f)
-	} else {
-		s = newKBServiceOn(t, f, database)
-	}
-	e := kbEng(t, s)
-	for _, name := range []string{"社群运营", "诊断能力", "社区运营"} {
-		if _, err := e.Apply(kb.KindProject, name, kb.Update{Name: name, Kind: "long"}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := e.Apply(kb.KindProject, "社区运营", kb.Update{MergeInto: "社群运营"}); err != nil {
-		t.Fatal(err)
-	}
-	return &todoEnv{t: t, s: s, f: f}
-}
-
-// projectStores runs body on projectEnv in memory and, when there is a test database, on it.
-func projectStores(t *testing.T, body func(t *testing.T, e *todoEnv)) {
-	t.Run("memory", func(t *testing.T) { body(t, projectEnv(t, nil)) })
-	t.Run("store", func(t *testing.T) { body(t, projectEnv(t, todoTestDB(t))) })
-}
 
 // The apps put a todo in a knowledge-base project and take it out (#2581): by slug or name (a merged project's name
 // leads to the one it went into), kept by other edits, cleared by "", refused when no project has that name; a todo
@@ -141,8 +115,8 @@ func taskPlanProject(t *testing.T) {
 	f.ownModels = true
 	f.hello.KB = &KBSettings{}
 	// no database (plans live in memory), a knowledge base of its own
-	s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), KB: &KBOptions{Dir: t.TempDir()}}))
-	t.Cleanup(s.kbEnd)
+	s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), KB: &knowledge.Options{Dir: t.TempDir()}}))
+	t.Cleanup(s.knowledge.End)
 	if _, err := kbEng(t, s).Apply(kb.KindProject, "诊断能力", kb.Update{Name: "诊断能力", Kind: "long"}); err != nil {
 		t.Fatal(err)
 	}

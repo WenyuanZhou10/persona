@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -42,6 +43,9 @@ type StartDefaults struct {
 	Effort string
 	// Ultracode: applied only to a Claude Code start whose caller did not say.
 	Ultracode *bool
+	// AgyMode: Antigravity execution mode ("boost", "goal", or "teamwork"), applied only to an Antigravity (agy)
+	// start whose caller did not specify agy_mode, subject to safety guardrails (origin:inbox, guest, read-only/light).
+	AgyMode string
 	// Goal: GoalFromDoneWhen turns the task's done_when into one checkable condition typed as /goal after the first
 	// message (docs/integrations/agent-goal.md "A goal set at the start"); GoalOff asks for none, not even the Codex
 	// default; "" leaves it to the default (startGoalSource). Only new Claude Code and Codex starts take a goal.
@@ -75,6 +79,16 @@ type StartFacts struct {
 	Supervisor string
 	// DoneWhen: how many acceptance criteria the task has (the criteria themselves stay in the task).
 	DoneWhen int
+	// Origin: restricted conversation origin (e.g. OriginInbox) when known or fail-closed on store failure.
+	Origin string
+	// Guest: true when the task originates from or is supervised by a guest conversation (or store failure).
+	Guest bool
+	// Workload: optional placement workload class ("light", "standard", "heavy", or "").
+	Workload string
+	// Permission: task permission mode (e.g. "plan") used by read-only safety guardrails.
+	Permission string
+	// WorkMode: optional task brief work mode ("execute", "research", "coordinate", or "").
+	WorkMode string
 }
 
 // Policy bounds.
@@ -212,6 +226,7 @@ type StartDefaultsThen struct {
 	Presets   []StartDefaultsPreset `json:"candidates,omitempty"`
 	Effort    string                `json:"effort,omitempty"`
 	Ultracode *bool                 `json:"ultracode,omitempty"`
+	AgyMode   string                `json:"agy_mode,omitempty"`
 	Goal      string                `json:"goal,omitempty"`
 	PlanFirst bool                  `json:"plan_first,omitempty"`
 }
@@ -224,13 +239,14 @@ func (t *StartDefaultsThen) UnmarshalJSON(data []byte) error {
 		Candidates json.RawMessage `json:"candidates"`
 		Effort     string          `json:"effort,omitempty"`
 		Ultracode  *bool           `json:"ultracode,omitempty"`
+		AgyMode    string          `json:"agy_mode,omitempty"`
 		Goal       string          `json:"goal,omitempty"`
 		PlanFirst  bool            `json:"plan_first,omitempty"`
 	}
 	if err := strictJSON(data, &raw); err != nil {
 		return err
 	}
-	*t = StartDefaultsThen{Effort: raw.Effort, Ultracode: raw.Ultracode, Goal: raw.Goal, PlanFirst: raw.PlanFirst}
+	*t = StartDefaultsThen{Effort: raw.Effort, Ultracode: raw.Ultracode, AgyMode: raw.AgyMode, Goal: raw.Goal, PlanFirst: raw.PlanFirst}
 	switch hasPresets, hasCandidates := len(raw.Presets) > 0, len(raw.Candidates) > 0; {
 	case hasPresets && hasCandidates:
 		if rawJSONNull(raw.Presets) != rawJSONNull(raw.Candidates) {
@@ -271,9 +287,10 @@ func (t StartDefaultsThen) MarshalJSON() ([]byte, error) {
 		Candidates []StartDefaultsPreset `json:"candidates,omitempty"`
 		Effort     string                `json:"effort,omitempty"`
 		Ultracode  *bool                 `json:"ultracode,omitempty"`
+		AgyMode    string                `json:"agy_mode,omitempty"`
 		Goal       string                `json:"goal,omitempty"`
 		PlanFirst  bool                  `json:"plan_first,omitempty"`
-	}{t.Presets, t.Presets, t.Effort, t.Ultracode, t.Goal, t.PlanFirst})
+	}{t.Presets, t.Presets, t.Effort, t.Ultracode, t.AgyMode, t.Goal, t.PlanFirst})
 }
 
 // rawJSONNull distinguishes an explicit JSON null from every non-null value before decoded equality is considered.
@@ -307,8 +324,8 @@ func (p *StartDefaultsPolicy) validate(allowNoExpiry bool, now time.Time) error 
 	}
 	for i, r := range p.Rules {
 		at := fmt.Sprintf("start_defaults.rules[%d]", i)
-		if len(r.Then.Presets) == 0 && r.Then.Effort == "" && r.Then.Ultracode == nil && r.Then.Goal == "" && !r.Then.PlanFirst {
-			return fmt.Errorf("%s.then must name at least one of candidates, effort, ultracode, goal or plan_first", at)
+		if len(r.Then.Presets) == 0 && r.Then.Effort == "" && r.Then.Ultracode == nil && r.Then.AgyMode == "" && r.Then.Goal == "" && !r.Then.PlanFirst {
+			return fmt.Errorf("%s.then must name at least one of candidates, effort, ultracode, agy_mode, goal or plan_first", at)
 		}
 		if len(r.When.Supervisor) > len(dispatchClasses) {
 			// UnmarshalJSON already dedupes, so this is a defensive bound on the distinct classes a rule may name.
@@ -324,6 +341,9 @@ func (p *StartDefaultsPolicy) validate(allowNoExpiry bool, now time.Time) error 
 		}
 		if r.Then.Effort != "" && !slices.Contains(proto.EffortLevels, r.Then.Effort) {
 			return fmt.Errorf("%s.then.effort must be one of %v", at, proto.EffortLevels)
+		}
+		if r.Then.AgyMode != "" && !agentprompt.ValidAgyMode(r.Then.AgyMode) {
+			return fmt.Errorf("%s.then.agy_mode must be one of %v", at, agentprompt.AgyModes)
 		}
 		if r.Then.Goal != "" && r.Then.Goal != GoalFromDoneWhen && r.Then.Goal != GoalOff {
 			return fmt.Errorf("%s.then.goal must be %q or %q", at, GoalFromDoneWhen, GoalOff)
@@ -398,7 +418,7 @@ func matchStartDefaults(p *StartDefaultsPolicy, facts StartFacts) (StartDefaults
 		}
 		if !fits {
 			fits = true
-			d = StartDefaults{By: p.By, Effort: r.Then.Effort, Ultracode: r.Then.Ultracode, PlanFirst: r.Then.PlanFirst}
+			d = StartDefaults{By: p.By, Effort: r.Then.Effort, Ultracode: r.Then.Ultracode, AgyMode: r.Then.AgyMode, PlanFirst: r.Then.PlanFirst}
 			for _, pr := range r.Then.Presets {
 				d.Presets = append(d.Presets, PresetChoice{Name: strings.TrimSpace(pr.Name), Priority: pr.Priority, Weight: pr.Weight})
 			}
@@ -508,18 +528,191 @@ func roleOf(t *PlanTask) string {
 	return "worker"
 }
 
-// taskStartDefaults is the policy's defaults for task t's start, false when none applies. It is asked once per start
-// try, before anything is resolved, with only the kind of work.
-func (s *Service) taskStartDefaults(ctx context.Context, t *PlanTask) (StartDefaults, bool) {
-	d, ok, err := s.startDefaults(ctx, StartFacts{
-		Machine: t.Machine, Role: roleOf(t), Readonly: t.Readonly,
-		Supervisor: s.taskSupervisorClass(ctx, t), DoneWhen: len(t.DoneWhen),
-	})
+// Reasons a matched start-defaults rule's agy_mode is not applied.
+const (
+	agyModeIgnoredInvalid      = "invalid_agy_mode"
+	agyModeIgnoredNonAgy       = "non_agy_agent"
+	agyModeIgnoredOriginInbox  = "origin_inbox_forbidden"
+	agyModeIgnoredGuestSession = "guest_session_forbidden"
+	agyModeIgnoredReadonly     = "teamwork_readonly_forbidden"
+	agyModeIgnoredLightweight  = "teamwork_lightweight_forbidden"
+)
+
+// resolveStartDefaultsAgyMode returns the effective agy_mode from a matched start-defaults rule
+// for the resolved agent and task facts, or ("", reason) when blocked by engine isolation or
+// fail-closed safety guardrails. Both startTaskAgent (applyStartExtras) and
+// POST /api/v1/assistant/start-defaults/preview use this function so previews and starts agree.
+func resolveStartDefaultsAgyMode(mode string, facts StartFacts, agent string) (effective, ignoredReason string) {
+	if mode == "" {
+		return "", ""
+	}
+	if !agentprompt.ValidAgyMode(mode) {
+		return "", agyModeIgnoredInvalid
+	}
+	if facts.Guest {
+		return "", agyModeIgnoredGuestSession
+	}
+	if facts.Origin == OriginInbox {
+		return "", agyModeIgnoredOriginInbox
+	}
+	if agent != agentprompt.Antigravity {
+		return "", agyModeIgnoredNonAgy
+	}
+	if mode == agentprompt.AgyModeTeamwork {
+		if facts.Readonly || strings.TrimSpace(facts.Permission) == "plan" || strings.TrimSpace(facts.WorkMode) == "research" {
+			return "", agyModeIgnoredReadonly
+		}
+		if strings.EqualFold(strings.TrimSpace(facts.Workload), "light") {
+			return "", agyModeIgnoredLightweight
+		}
+	}
+	return mode, ""
+}
+
+// conversationAgyRestriction reports whether session belongs to an origin:inbox or guest
+// conversation. Store read errors fail closed (unreadable guest book -> guest=true; unreadable
+// origin book -> origin=OriginInbox) so untrusted sessions never get agy_mode during an outage.
+func (s *Service) conversationAgyRestriction(ctx context.Context, session string) (origin string, guest bool) {
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return "", false
+	}
+	if session == OriginInbox || session == "origin:"+OriginInbox {
+		return OriginInbox, false
+	}
+	gb := &s.guests
+	gb.mu.Lock()
+	gErr := s.guestsLocked(ctx)
+	isGuest := gErr != nil || gb.m[session] != nil
+	gb.mu.Unlock()
+	if isGuest {
+		return "", true
+	}
+	ob := &s.origins
+	ob.mu.Lock()
+	oOK := s.originsLocked(ctx)
+	isInbox := !oOK
+	if oOK {
+		if o := ob.m[session]; o != nil && o.Origin == OriginInbox {
+			isInbox = true
+		}
+	}
+	ob.mu.Unlock()
+	if isInbox {
+		return OriginInbox, false
+	}
+	if hasInboxAgent, err := s.inboxHasAgentSession(ctx, session); err != nil || hasInboxAgent {
+		if err != nil {
+			s.logf("agy_mode restriction: inbox store unavailable for %q; failing closed: %v", session, err)
+		}
+		return OriginInbox, false
+	}
+	return "", false
+}
+
+// taskOriginAndGuestFor checks extraConvs plus every conversation associated with task t
+// (Supervisor, taskSupervisorOf, TodoID, ReuseTodo, Parent, Brief.Request.Conversation, and planID)
+// for origin:inbox or guest restrictions. Any restricted conversation or unreadable plan/origin/guest/inbox
+// store fails closed.
+func (s *Service) taskOriginAndGuestFor(ctx context.Context, t *PlanTask, extraConvs ...string) (origin string, guest bool) {
+	var convs []string
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || s.isLeaderRef(id) || slices.Contains(convs, id) {
+			return
+		}
+		convs = append(convs, id)
+	}
+	for _, id := range extraConvs {
+		add(id)
+	}
+	if t != nil {
+		add(t.Supervisor)
+		add(s.taskSupervisorOf(t))
+		for _, todoID := range []string{t.TodoID, t.ReuseTodo, t.Parent} {
+			if todoID == "" {
+				continue
+			}
+			if todo, ok := s.todoNow(todoID); ok {
+				add(todo.Origin)
+				if todo.Supervision != nil {
+					add(todo.Supervision.Supervisor)
+				}
+			}
+		}
+		if t.Brief != nil && t.Brief.Request != nil {
+			add(t.Brief.Request.Conversation)
+		}
+		if t.planID != "" {
+			p, err := s.loadPlan(ctx, t.planID)
+			if err != nil {
+				s.logf("task %s: agy_mode restriction: load plan %q failed; failing closed: %v", t.TodoID, t.planID, err)
+				return OriginInbox, false
+			}
+			add(p.Conversation)
+		}
+	}
+	for _, id := range convs {
+		orig, g := s.conversationAgyRestriction(ctx, id)
+		if g {
+			guest = true
+		}
+		if orig == OriginInbox {
+			origin = OriginInbox
+		}
+	}
+	return origin, guest
+}
+
+// taskOriginAndGuest checks every conversation associated with task t for origin:inbox or guest
+// restrictions. Any restricted conversation blocks agy_mode fail-closed.
+func (s *Service) taskOriginAndGuest(ctx context.Context, t *PlanTask) (origin string, guest bool) {
+	return s.taskOriginAndGuestFor(ctx, t)
+}
+
+// taskStartFacts collects the task's immutable work facts for start-defaults matching and safety guardrails.
+func (s *Service) taskStartFacts(ctx context.Context, t *PlanTask) StartFacts {
+	origin, guest := s.taskOriginAndGuest(ctx, t)
+	workload := ""
+	if t.PlacementConstraints != nil {
+		workload = strings.ToLower(strings.TrimSpace(t.PlacementConstraints.Workload))
+	}
+	perm := strings.TrimSpace(t.Permission)
+	if perm != "plan" && t.CallerPermission != nil && strings.TrimSpace(*t.CallerPermission) == "plan" {
+		perm = "plan"
+	}
+	workMode := ""
+	if t.Brief != nil && t.Brief.WorkModeNow != "" {
+		workMode = string(t.Brief.WorkModeNow)
+	} else if t.TodoID != "" {
+		if brief, ok := s.briefOfTodo(t.TodoID); ok && brief.WorkModeNow != "" {
+			workMode = string(brief.WorkModeNow)
+		}
+	}
+	return StartFacts{
+		Machine:    t.Machine,
+		Role:       roleOf(t),
+		Readonly:   t.Readonly,
+		Supervisor: s.taskSupervisorClass(ctx, t),
+		DoneWhen:   len(t.DoneWhen),
+		Origin:     origin,
+		Guest:      guest,
+		Workload:   workload,
+		Permission: perm,
+		WorkMode:   workMode,
+	}
+}
+
+// taskStartDefaults is the policy's defaults for task t's start, with the computed StartFacts, false when none applies.
+// It is asked once per start try, before anything is resolved, with only the kind of work.
+func (s *Service) taskStartDefaults(ctx context.Context, t *PlanTask) (StartDefaults, StartFacts, bool) {
+	facts := s.taskStartFacts(ctx, t)
+	d, ok, err := s.startDefaults(ctx, facts)
 	if err != nil {
 		s.logf("task %s: start defaults: %v", t.TodoID, err)
-		return StartDefaults{}, false
+		return StartDefaults{}, facts, false
 	}
-	return d, ok
+	return d, facts, ok
 }
 
 // applyStartPreset picks the defaults' preset for a task whose caller named no launcher, model or tier, before the
@@ -547,11 +740,11 @@ func (s *Service) applyStartPreset(ctx context.Context, t *PlanTask, caller star
 	return note
 }
 
-// applyStartExtras adds the defaults' effort, ultracode and self-planning prompt to a task's start, after the launcher
-// fit (agent: what runs, "claude" for Claude Code); the goal is applyStartGoal's. caller is what the task named before
-// any tier, Model Settings, the fit or a preset filled something in. Explicit caller values always win; why is the
-// preset's note, said with the rest.
-func (s *Service) applyStartExtras(ctx context.Context, t *PlanTask, caller startPick, d StartDefaults, agent string, params map[string]any, why string) {
+// applyStartExtras adds the defaults' effort, ultracode, agy_mode and self-planning prompt to a task's start, after the
+// launcher fit (agent: what runs, "claude" for Claude Code, "agy" for Antigravity); the goal is applyStartGoal's. caller
+// is what the task named before any tier, Model Settings, the fit or a preset filled something in. Explicit caller values
+// always win; why is the preset's note, said with the rest.
+func (s *Service) applyStartExtras(ctx context.Context, t *PlanTask, caller startPick, facts StartFacts, d StartDefaults, agent string, params map[string]any, why string) {
 	claude := agent == "claude"
 	// Effort, strongest first: the caller's own effort, then the effort of a tier the caller named; otherwise the
 	// policy's effort wins over a preset's and Model Settings' default (the policy says how this kind of task starts).
@@ -572,6 +765,24 @@ func (s *Service) applyStartExtras(ctx context.Context, t *PlanTask, caller star
 		on := true
 		t.Ultracode = &on
 		t.startFilled.ultracode = true
+	}
+	if d.AgyMode != "" && t.AgyMode == nil {
+		// Preserve any read-only plan permission settled before or after fitting.
+		if strings.TrimSpace(t.Permission) == "plan" || strings.TrimSpace(caller.permission) == "plan" {
+			facts.Permission = "plan"
+		}
+		if eff, ignored := resolveStartDefaultsAgyMode(d.AgyMode, facts, agent); eff != "" {
+			mode := eff
+			t.AgyMode = &mode
+			t.startFilled.agyMode = true
+			if why != "" {
+				why += "; agy_mode " + eff
+			} else {
+				why = "agy_mode " + eff
+			}
+		} else if ignored != "" && ignored != agyModeIgnoredNonAgy {
+			s.logf("task %s: start defaults agy_mode %q ignored: %s", t.TodoID, d.AgyMode, ignored)
+		}
 	}
 	t.planFirst = d.PlanFirst
 	if d.By != "" && why != "" {

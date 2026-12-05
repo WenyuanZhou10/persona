@@ -78,6 +78,7 @@ beforeEach(async () => {
     const address = new URL(url, "http://hub");
     const path = decodeURIComponent(address.pathname.replace(/^\/api\/v1/, ""));
     const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    if (path.endsWith("/handoff/queue")) return new Response(null, { status: 404 });
     if (init?.method === "POST") {
       posts.push({ path, body: JSON.parse(String(init.body ?? "{}")) });
       if (path.endsWith("/handoff")) {

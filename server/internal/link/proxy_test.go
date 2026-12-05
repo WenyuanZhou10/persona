@@ -28,6 +28,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // proxyEnv is every variable proxied reads; TestMain clears them for the package, tests set what they need.
@@ -500,9 +501,7 @@ func TestProxyFailuresNameNeitherTheProxyNorItsCredentials(t *testing.T) {
 // A proxy that opens the tunnel and then says nothing does not hold the hub's handshake forever: tlsClient gives up
 // after dialTimeout and closes the connection, also once the request itself was given up.
 func TestProxyStallingInsideTheTunnelIsClosed(t *testing.T) {
-	if testing.Short() {
-		t.Skip("waits out dialTimeout")
-	}
+	testkit.Slow(t, "waits out the 8 s dialTimeout")
 	t.Parallel() // waits out dialTimeout alongside the direct route's test
 	hub, closed := silentHub(t)
 	proxy := newConnectProxy(t, hub, nil)
@@ -514,9 +513,7 @@ func TestProxyStallingInsideTheTunnelIsClosed(t *testing.T) {
 // the handshake is tlsClient's own DialTLSContext, which the transport's TLSHandshakeTimeout does not cover, and the
 // transport dials under a context a given-up request does not end.
 func TestDirectStalledHandshakeIsClosed(t *testing.T) {
-	if testing.Short() {
-		t.Skip("waits out dialTimeout")
-	}
+	testkit.Slow(t, "waits out the 8 s dialTimeout")
 	t.Parallel()
 	hub, closed := silentHub(t)
 	c := &Config{Machine: "laptop", FP: "any", Token: "jd_x", Endpoints: []Endpoint{{URL: "https://" + hub, Kind: "lan"}}}

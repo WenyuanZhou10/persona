@@ -23,6 +23,11 @@ const (
 	privacyModel       = "model_only"
 )
 
+// outboundPrivacyTimeout bounds the outbound privacy model check. It reuses
+// infoTagTurnTimeout because this check fails closed on timeout; a var so tests
+// can compress the timeout without sleeping.
+var outboundPrivacyTimeout = infoTagTurnTimeout
+
 // High-confidence privacy and credential signals (long 13-19 digit candidates are validated separately
 // by hasLongNumericPIISignal so plain Snowflake/platform/chat/task IDs do not false-positive).
 var outboundPrivacySignals = lazyre.New("(?i)" + strings.Join([]string{
@@ -380,7 +385,7 @@ func (s *Service) outboundPrivacyNeedsOwner(ctx context.Context, text string) (c
 	if len(text) > maxOutboundMessageBytes || s.noInfoTag {
 		return true
 	}
-	modelCtx, cancel := context.WithTimeout(ctx, infoTagExitTimeout)
+	modelCtx, cancel := context.WithTimeout(ctx, outboundPrivacyTimeout)
 	defer cancel()
 	var out struct {
 		Categories []string `json:"categories"`

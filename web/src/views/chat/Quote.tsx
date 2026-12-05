@@ -1,39 +1,25 @@
 // A sent message's leading `> ` block becomes a compact card that opens to the whole passage. A task quote
 // includes its title and what the Agent said last. Pending quotes in the input use ComposerQuoteBars.
-import { useLayoutEffect, useRef, useState } from "react";
-import { openSpot } from "../../lib/comments";
+import { Suspense, useLayoutEffect, useRef, useState } from "react";
 import { parseQuote, parseQuotes } from "../../lib/drafts";
-import { getSession } from "../../lib/store";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
-import { fileCommentPanel, goToComment, SentCommentsChip, type SentComment } from "./CommentCard";
+import { lazyPage } from "../../lib/lazy-page";
 import { t } from "../../i18n";
+
+const SentQuoteComments = lazyPage(() => import("./SentQuoteComments").then((m) => m.SentQuoteComments));
 
 /** A sent message's leading quote blocks (splitQuotes): the quote card, and one "N comments" chip where its comments
  *  begin, whose card shows each in full (SentCommentsChip). `mid`/`sid` let a file or code comment open its source again. */
 export function QuoteStack({ blocks, mid, sid }: { blocks: readonly string[]; mid?: string; sid?: string }) {
   const quotes = parseQuotes(blocks);
-  const comments: SentComment[] = [];
-  let chipAt = -1;
-  quotes.forEach((q, i) => {
-    if (!q.comment) return;
-    if (chipAt < 0) chipAt = i;
-    const spot = q.comment.spot;
-    const cwd = mid && sid ? getSession(mid, sid)?.cwd : undefined;
-    // the path the agent read is relative to the session's folder; with the folder known it opens again
-    let open = spot && mid && cwd ? () => openSpot({ ...spot, mid, sid, cwd, path: spot.diff || spot.file.startsWith("/") ? spot.path : `${cwd.replace(/\/+$/, "")}/${spot.file}` }) : undefined;
-    if ((q.comment.image && mid && sid) || fileCommentPanel(q.comment.file, mid, sid)) open = () => goToComment(q, { mid, sid });
-    // an element of a preview: that session's preview, at the page it was on (the port is the page's)
-    const el = q.comment.element;
-    const port = el ? Number(new URL(el.url, "http://localhost").port) : 0;
-    if (el && mid && sid && cwd && port) open = () => goToComment({ ...q, comment: { ...q.comment!, element: { ...el, mid, sid, cwd, port } } });
-    comments.push({ quote: q, n: comments.length + 1, open });
-  });
+  const commentQuotes = quotes.filter((q) => q.comment);
+  const chipAt = quotes.findIndex((q) => q.comment);
   return (
     <>
-      {quotes.map((q, i) => (q.comment ? i === chipAt && <SentCommentsChip key={i} comments={comments} /> : <QuoteBlock key={i} text={blocks[i]} />))}
+      {quotes.map((q, i) => (q.comment ? i === chipAt && <Suspense key={i} fallback={null}><SentQuoteComments quotes={commentQuotes} mid={mid} sid={sid} /></Suspense> : <QuoteBlock key={i} text={blocks[i]} />))}
     </>
   );
 }

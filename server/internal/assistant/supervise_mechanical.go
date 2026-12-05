@@ -259,7 +259,7 @@ func (s *Service) mechanicalAgents(ctx context.Context, t Todo, agents []proto.S
 			if !exists || !sameTurn(c, e.TurnAt) || e.Work.Phase != proto.WorkBlocked ||
 				(e.Work.On != proto.WaitExternal && e.Work.On != proto.WaitAgent) ||
 				(e.Work.On == proto.WaitAgent && e.Work.Agent == nil) ||
-				e.WakeAt == nil || !e.WakeAt.After(now) || e.InteractionID != "" || e.Work.RetiredAt != nil {
+				e.WakeAt == nil || !e.WakeAt.After(now) || e.InteractionID != "" || !e.Work.RetiredAt.IsZero() {
 				wake = time.Time{}
 				break
 			}

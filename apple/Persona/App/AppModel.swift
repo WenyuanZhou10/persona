@@ -189,6 +189,10 @@ final class AppModel {
         #if os(iOS)
         if let replySpeech { replySpeech.sessionChanged(index[replySpeech.key]) }
         #endif
+        // A row leaves the batch when seen or when the outbox finds new work (#22027).
+        if !batchSeenPending.isEmpty {
+            batchSeenPending = batchSeenPending.filter { seenOutbox.marks[$0] != nil && index[$0]?.needsSeen() == true }
+        }
         // A row the Agents list showed unseen and seen since, here or elsewhere, keeps its place (#12514).
         if !shownThisVisit.isEmpty { holdNotedSeen(Array(shownThisVisit.keys)) }
         for (key, cell) in sideCells {
@@ -599,6 +603,19 @@ final class AppModel {
     }
     /// An Inbox item a link asked to open (`HubPage.inboxItem`): the Inbox pushes it and clears this.
     var inboxToOpen: InboxOpenRequest?
+    /// The Inbox's History tab asked for (`openInboxHistory`): the Inbox shows it and clears this.
+    var inboxHistory: InboxHistoryRequest?
+
+    /// The Inbox's History tab (#22964), at `focus`'s record when one is named: what Persona told you, which had a
+    /// page of its own (Notifications) before. A link to that page, or `-openShellPage notifications`, lands here.
+    func openInboxHistory(focus: String? = nil) {
+        inboxHistory = InboxHistoryRequest(focus: focus)
+        #if os(iOS)
+        showShellPage(.inbox)
+        #else
+        selectedTab = .mail
+        #endif
+    }
     #if os(iOS)
     let pageVisibility = HubPageVisibility()
     @ObservationIgnored var deferredNavigationEntry: (page: HubPage, group: String)?
@@ -689,6 +706,8 @@ final class AppModel {
     /// (`noteShownUnseen`). Not watched: a row that finishes changes nothing the list derives until it is seen, when it
     /// moves into `seenThisVisit` (`markSeen`, `holdNotedSeen`).
     @ObservationIgnored private(set) var shownThisVisit: [SessionKey: AgentListOrder.Held] = [:]
+    /// Mark All as Seen lets these rows go. The list can still show them unseen while the hub's replies arrive (#22027).
+    @ObservationIgnored private(set) var batchSeenPending: Set<SessionKey> = []
     /// Tests: a choice of their own, whatever this device's setting.
     @ObservationIgnored var seenRowsForTests: SeenRows?
     @ObservationIgnored private let seenRowsChoice = SeenRowsChoice()
@@ -717,6 +736,9 @@ final class AppModel {
     private(set) var agentsHighlightsEnabled = false
     /// Bumped when `assistant_settings` arrives for the shown assistant so open settings pages (such as Labs) reload.
     private(set) var assistantSettingsRevision = 0
+    /// Moves on each `assistant_watches` push from the hub-level group's hub (#21594), naming the assistant whose watches
+    /// changed: an open Watching for You reads them again when they are the ones it shows.
+    private(set) var assistantWatchesEvent = AssistantWatchesEvent()
     /// Bumped on hub changes relevant to `GET /api/v1/agents/highlights` while Highlights is enabled.
     private(set) var highlightsInvalidationRevision = 0
     /// GET /api/v1/assistant failed while no settings are held: the new-conversation page shows Couldn't Load Settings with a retry
@@ -1613,6 +1635,8 @@ final class AppModel {
         TodoStore.shared.forget()
         TasksStore.shared.forget()
         ConversationTopicsStore.shared.forget()
+        OutboundSendersCache.shared.reset()
+        cancelAllItemsAutoRetries()
         forgetDemoChats()
         chats = [:]
         assistantCurrent = DemoHub.shared.mainConversation // Persona opens on a conversation, not a blank new one
@@ -1661,6 +1685,8 @@ final class AppModel {
         TodoStore.shared.forget()
         TasksStore.shared.forget()
         ConversationTopicsStore.shared.forget()
+        OutboundSendersCache.shared.reset()
+        cancelAllItemsAutoRetries()
         forgetDemoChats()
         chats = [:]
         subscribers = [:]
@@ -1747,6 +1773,8 @@ final class AppModel {
         interactions = [:]
         muteWhileDesktop = false
         for chat in chats.values { chat.stopCaching() }
+        cancelAllItemsAutoRetries()
+        OutboundSendersCache.shared.reset()
         chats = [:]
         subscribers = [:]
         shown = []
@@ -2924,13 +2952,22 @@ final class AppModel {
         forgetAgentLive(key) // a delta that crossed the last unsubscribe
         Task { await refreshSessionDetail(key) }
         socket(key.group)?.send(subscribeMessage(key))
-        if socket(key.group)?.state != .connected && !store.loadedOnce { Task { await loadInitial(key) } }
+        if (socket(key.group)?.state != .connected && (!store.loadedOnce || !store.anchored))
+            || (!store.anchored && store.pageErrorKind != nil) {
+            let generation = itemsLoadGenerations[key, default: 0]
+            Task {
+                // Unsubscribe invalidates this queued load before it can start a fresh retry cycle.
+                guard itemsLoadGenerations[key, default: 0] == generation else { return }
+                await loadInitial(key)
+            }
+        }
     }
 
     func unsubscribe(_ key: SessionKey, by owner: UUID) {
         guard var owners = subscribers[key], owners.remove(owner) != nil else { return }
         guard owners.isEmpty else { subscribers[key] = owners; return }
         subscribers[key] = nil
+        cancelItemsAutoRetry(key, invalidateGeneration: true)
         chats[key]?.flushCache()
         #if os(iOS)
         pendingSpeechBacklog.remove(key)
@@ -3199,14 +3236,14 @@ final class AppModel {
     /// Native continuity through its adapter. DEBUG instrumentation is isolated here; Release executes the same
     /// ChatStore methods directly and never carries the shadow's types or launch switches.
     private func applyBatch(_ store: ChatStore, kind: NativeContinuityInput.Kind, items: [Item], span: ItemSpan,
-                            backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false) -> ChatStore.Gap {
+                            backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false, fallback: Bool = false) -> ChatStore.Gap {
         guard store.acceptsClearBoundary(span) else { return .none }
         applyClearBoundary(span, to: store)
         #if DEBUG
         let gap = store.apply(.batch(kind, items: items, span: span, backlog: backlog,
-                                     hasMore: hasMore, moreAfter: moreAfter)) ?? .none
+                                     hasMore: hasMore, moreAfter: moreAfter, fallback: fallback)) ?? .none
         #else
-        let gap = store.apply(items, span: span, backlog: backlog, hasMore: hasMore, moreAfter: moreAfter)
+        let gap = store.apply(items, span: span, backlog: backlog, hasMore: hasMore, moreAfter: moreAfter, fallback: fallback)
         #endif
         #if os(iOS)
         if kind == .after, !moreAfter, case .none = gap { pendingSpeechBacklog.remove(store.key) }
@@ -3214,13 +3251,13 @@ final class AppModel {
         return gap
     }
 
-    private func replaceBatch(_ store: ChatStore, items: [Item], hasMore: Bool, span: ItemSpan) {
+    private func replaceBatch(_ store: ChatStore, items: [Item], hasMore: Bool, span: ItemSpan, fallback: Bool = false) {
         applyClearBoundary(span, to: store)
         #if DEBUG
         // Rust's reload retains strictly newer pushes of the same history, matching ChatStore.replace.
-        _ = store.apply(.batch(.reloaded, items: items, span: span, hasMore: hasMore))
+        _ = store.apply(.batch(.reloaded, items: items, span: span, hasMore: hasMore, fallback: fallback))
         #else
-        store.replace(with: items, hasMore: hasMore, span: span)
+        store.replace(with: items, hasMore: hasMore, span: span, fallback: fallback)
         #endif
     }
 
@@ -3246,19 +3283,149 @@ final class AppModel {
         applyBatch(store, kind: .after, items: items, span: span, moreAfter: moreAfter)
     }
 
-    func loadInitial(_ key: SessionKey) async {
-        guard let api = api(key.group) else { return }
+    /// Per-session generation and bounded retry tracking for `GET /items` recovery (#22336).
+    @ObservationIgnored private var itemsLoadGenerations: [SessionKey: Int] = [:]
+    @ObservationIgnored private var itemsAutoRetryTasks: [SessionKey: (id: UUID, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var itemsRetryAttempts: [SessionKey: Int] = [:]
+    /// Test override for retry backoff durations (`ItemsAutoRetryPolicy.delaysSeconds` in production).
+    @ObservationIgnored var itemsRetryDelaysForTests: [TimeInterval]? = nil
+
+    func cancelAllItemsAutoRetries() {
+        for entry in itemsAutoRetryTasks.values { entry.task.cancel() }
+        itemsAutoRetryTasks.removeAll()
+        itemsRetryAttempts.removeAll()
+        for key in Array(itemsLoadGenerations.keys) {
+            itemsLoadGenerations[key, default: 0] &+= 1
+        }
+        for chat in chats.values { chat.setAutoRetryPending(false) }
+    }
+
+    func cancelItemsAutoRetry(_ key: SessionKey, invalidateGeneration: Bool = true) {
+        itemsAutoRetryTasks[key]?.task.cancel()
+        itemsAutoRetryTasks[key] = nil
+        itemsRetryAttempts[key] = nil
+        if invalidateGeneration {
+            itemsLoadGenerations[key, default: 0] &+= 1
+        }
+        existingChat(key)?.setAutoRetryPending(false)
+    }
+
+    private func itemsRetryDelay(forAttempt attempt: Int) -> TimeInterval? {
+        let delays = itemsRetryDelaysForTests ?? ItemsAutoRetryPolicy.delaysSeconds
+        guard attempt >= 0, attempt < delays.count else { return nil }
+        return delays[attempt]
+    }
+
+    private func scheduleItemsAutoRetry(_ key: SessionKey, generation: Int, replacing activeTaskID: UUID? = nil) {
+        guard itemsLoadGenerations[key] == generation else { return }
+        let attempt = itemsRetryAttempts[key] ?? 0
+        guard let delay = itemsRetryDelay(forAttempt: attempt) else {
+            if itemsAutoRetryTasks[key]?.id != activeTaskID {
+                itemsAutoRetryTasks[key]?.task.cancel()
+            }
+            itemsAutoRetryTasks[key] = nil
+            existingChat(key)?.setAutoRetryPending(false)
+            return
+        }
+        itemsRetryAttempts[key] = attempt + 1
+        existingChat(key)?.setAutoRetryPending(true)
+        if itemsAutoRetryTasks[key]?.id != activeTaskID {
+            itemsAutoRetryTasks[key]?.task.cancel()
+        }
+        let taskID = UUID()
+        let task = Task { [weak self] in
+            defer {
+                if let self, self.itemsAutoRetryTasks[key]?.id == taskID {
+                    self.itemsAutoRetryTasks[key] = nil
+                }
+            }
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard !Task.isCancelled, let self else { return }
+            guard self.itemsLoadGenerations[key] == generation else { return }
+            let store = self.chat(key)
+            guard !store.anchored || store.pageErrorKind != nil else {
+                self.cancelItemsAutoRetry(key, invalidateGeneration: false)
+                return
+            }
+            await self.loadInitial(key, isAutoRetry: true, expectedGeneration: generation, retryTaskID: taskID)
+        }
+        itemsAutoRetryTasks[key] = (id: taskID, task: task)
+    }
+
+    /// Explicit user retry from `ItemsLoadErrorBanner`: cancels pending auto-retries, prevents duplicate taps,
+    /// and re-fetches `GET /items` (re-subscribing when connected).
+    func retryLoadItems(_ key: SessionKey) {
+        let store = chat(key)
+        guard !store.retryingItems else { return }
+        cancelItemsAutoRetry(key, invalidateGeneration: true)
+        store.setRetryingItems(true)
+        if isSubscribed(key), socket(key.group)?.state == .connected {
+            socket(key.group)?.send(subscribeMessage(key))
+        }
+        Task { await loadInitial(key) }
+    }
+
+    func loadInitial(_ key: SessionKey, isAutoRetry: Bool = false, expectedGeneration: Int? = nil, retryTaskID: UUID? = nil) async {
+        guard let api = api(key.group) else {
+            existingChat(key)?.setRetryingItems(false)
+            return
+        }
+        let generation: Int
+        if isAutoRetry {
+            guard let expectedGeneration, itemsLoadGenerations[key] == expectedGeneration else { return }
+            generation = expectedGeneration
+        } else {
+            itemsAutoRetryTasks[key]?.task.cancel()
+            itemsAutoRetryTasks[key] = nil
+            itemsRetryAttempts[key] = 0
+            itemsLoadGenerations[key, default: 0] &+= 1
+            generation = itemsLoadGenerations[key, default: 0]
+        }
         do {
             let res = try await api.items(key, beforeSeq: nil)
+            guard !Task.isCancelled, itemsLoadGenerations[key] == generation else { return }
             let store = chat(key)
             guard store.acceptsClearBoundary(res.span) else { return }
-            let gap = applyBatch(store, kind: .latest, items: res.items, span: res.span, backlog: true, hasMore: res.hasMore)
+            let isFallback = res.fallback == true
+            let gap = applyBatch(store, kind: .latest, items: res.items, span: res.span, backlog: true, hasMore: res.hasMore, fallback: isFallback)
             store.applyBranchOverlay(items: res.items, tailBranches: res.tailBranches)
+            store.setRetryingItems(false)
+            if !isFallback {
+                if itemsAutoRetryTasks[key]?.id == retryTaskID {
+                    itemsAutoRetryTasks[key] = nil
+                }
+                cancelItemsAutoRetry(key, invalidateGeneration: false)
+            } else if store.pageErrorKind != nil {
+                scheduleItemsAutoRetry(key, generation: generation, replacing: retryTaskID)
+            } else {
+                store.setAutoRetryPending(false)
+                if itemsLoadGenerations[key] == generation {
+                    if itemsAutoRetryTasks[key]?.id != retryTaskID {
+                        itemsAutoRetryTasks[key]?.task.cancel()
+                    }
+                    itemsAutoRetryTasks[key] = nil
+                }
+            }
             settle(key, gap)
         } catch {
+            guard !Task.isCancelled, itemsLoadGenerations[key] == generation else { return }
             let store = chat(key)
-            store.error = error.shown
-            store.historyNotFound = error.isHistoryNotFound
+            store.setRetryingItems(false)
+            guard let failure = ItemsLoadErrorClassifier.classify(error) else { return }
+            store.recordItemsLoadError(failure, historyNotFound: error.isHistoryNotFound)
+            if !error.isHistoryNotFound && failure.retryable && (store.items.isEmpty || !store.anchored) {
+                scheduleItemsAutoRetry(key, generation: generation, replacing: retryTaskID)
+            } else {
+                store.setAutoRetryPending(false)
+                if itemsLoadGenerations[key] == generation {
+                    if itemsAutoRetryTasks[key]?.id != retryTaskID {
+                        itemsAutoRetryTasks[key]?.task.cancel()
+                    }
+                    itemsAutoRetryTasks[key] = nil
+                }
+            }
         }
     }
 
@@ -3269,7 +3436,7 @@ final class AppModel {
         do {
             let page = try await api.items(key, beforeSeq: nil)
             guard store.acceptsClearBoundary(page.span) else { return }
-            let gap = applyBatch(store, kind: .latest, items: page.items, span: page.span, backlog: true, hasMore: page.hasMore)
+            let gap = applyBatch(store, kind: .latest, items: page.items, span: page.span, backlog: true, hasMore: page.hasMore, fallback: page.fallback == true)
             store.applyBranchOverlay(items: page.items, tailBranches: page.tailBranches)
             settle(key, gap)
         } catch {
@@ -3310,7 +3477,7 @@ final class AppModel {
             let response = try? await api.items(key, afterSeq: store.covered)
             guard shouldApply?() ?? true else { return }
             guard let r = response, store.acceptsClearBoundary(r.span) else { return }
-            let gap = applyBatch(store, kind: .after, items: r.items, span: r.span, moreAfter: r.moreAfter == true)
+            let gap = applyBatch(store, kind: .after, items: r.items, span: r.span, moreAfter: r.moreAfter == true, fallback: r.fallback == true)
             store.applyTailBranches(r.tailBranches, authoritative: false)
             switch gap {
             case .none: completed = true; return
@@ -3344,9 +3511,13 @@ final class AppModel {
             guard shouldApply?() ?? true else { return }
             let targetStore = chat(key)
             guard targetStore.acceptsClearBoundary(page.span) else { return }
-            replaceBatch(targetStore, items: page.items, hasMore: page.hasMore, span: page.span)
+            let isFallback = page.fallback == true
+            replaceBatch(targetStore, items: page.items, hasMore: page.hasMore, span: page.span, fallback: isFallback)
             applied = true
             targetStore.applyBranchOverlay(items: page.items, tailBranches: page.tailBranches)
+            if !isFallback {
+                cancelItemsAutoRetry(key, invalidateGeneration: false)
+            }
             #if os(iOS)
             pendingSpeechBacklog.remove(key)
             #endif
@@ -3356,10 +3527,20 @@ final class AppModel {
             ChatTrace.shared.note(key, "reload n=\(page.items.count) to=\(page.span.to.map(String.init) ?? "?") kept=\(chat(key).items.count - page.items.count)")
         } catch {
             // The defer reports one failed completion for both transport errors and fence cancellation.
-            if error.isHistoryNotFound, shouldApply?() ?? true {
+            if shouldApply?() ?? true {
                 let store = chat(key)
-                store.error = error.shown
-                store.historyNotFound = true
+                if error.isHistoryNotFound {
+                    store.error = error.shown
+                    store.historyNotFound = true
+                } else if (store.items.isEmpty || !store.anchored), let failure = ItemsLoadErrorClassifier.classify(error) {
+                    store.recordItemsLoadError(failure, historyNotFound: false)
+                    if failure.retryable && isSubscribed(key) {
+                        itemsLoadGenerations[key, default: 0] &+= 1
+                        let generation = itemsLoadGenerations[key, default: 0]
+                        itemsRetryAttempts[key] = 0
+                        scheduleItemsAutoRetry(key, generation: generation)
+                    }
+                }
             }
         }
     }
@@ -4146,6 +4327,8 @@ final class AppModel {
             #if os(iOS)
             if isHub { AssistantNotificationsStore.shared.invalidate(manager: manager) }
             #endif
+        case .assistantWatches(let manager):
+            if isHub { assistantWatchesEvent = assistantWatchesEvent.next(manager: manager) }
         case .pushGrading(let enabled):
             #if os(iOS)
             if isHub { AssistantNotificationsStore.shared.handlePushGradingChanged(enabled: enabled) }
@@ -4250,7 +4433,7 @@ final class AppModel {
                 existingChat(SessionKey(group: receipt.key.group, machineID: machineID, sessionID: sessionID))?
                     .receiveSendReceipt(id, state: state)
             }
-        case .items(let key, let items, let backlog, let hasMore, let span, let moreAfter, let tailBranches):
+        case .items(let key, let items, let backlog, let hasMore, let span, let moreAfter, let tailBranches, let fallback):
             if backlog { connection.caughtUp(Self.catchUpPart(key)) }
             let store = chat(key)
             guard store.acceptsClearBoundary(span) else { break }
@@ -4265,7 +4448,10 @@ final class AppModel {
             #endif
             let hadTailBranches = !store.tailBranches.isEmpty
             let gap = applyBatch(store, kind: backlog && span.from == nil ? .latest : .pushed, items: items, span: span,
-                                 backlog: backlog, hasMore: hasMore, moreAfter: moreAfter)
+                                 backlog: backlog, hasMore: hasMore, moreAfter: moreAfter, fallback: fallback)
+            if backlog && !fallback && !moreAfter {
+                cancelItemsAutoRetry(key, invalidateGeneration: false)
+            }
             if let tailBranches { store.applyTailBranches(tailBranches, authoritative: true) }
             ChatTrace.shared.note(key, ChatTrace.batch(items, span: span, backlog: backlog, gap: gap, resets: store.resets, covered: store.covered))
             settle(key, gap)
@@ -4348,9 +4534,24 @@ final class AppModel {
         case .hookEvent:
             break
         case .error(let key, let message):
-            if let key { connection.caughtUp(Self.catchUpPart(key)) }
-            if APIError.isTimeoutText(message) { break } // retried by the next poll / push; not shown
-            if let key { chat(key).error = message } else { toast = Toast(message, style: .error) }
+            if let key {
+                connection.caughtUp(Self.catchUpPart(key))
+                let store = chat(key)
+                if store.items.isEmpty || !store.anchored {
+                    let failure = ItemsLoadErrorClassifier.classifyAPIError(status: 0, code: nil, message: message, rawMessage: message)
+                    store.recordItemsLoadError(failure, historyNotFound: false)
+                    if failure.retryable && isSubscribed(key) && itemsAutoRetryTasks[key] == nil {
+                        itemsLoadGenerations[key, default: 0] &+= 1
+                        let generation = itemsLoadGenerations[key, default: 0]
+                        itemsRetryAttempts[key] = 0
+                        scheduleItemsAutoRetry(key, generation: generation)
+                    }
+                } else if !APIError.isTimeoutText(message) {
+                    store.error = message
+                }
+            } else if !APIError.isTimeoutText(message) {
+                toast = Toast(message, style: .error)
+            }
         }
     }
 
@@ -4392,6 +4593,7 @@ final class AppModel {
         case .savedPrompts: "assistant_saved_prompts"
         case .starredMessages: "assistant_starred"
         case .assistantNotifications: "assistant_notifications"
+        case .assistantWatches: "assistant_watches"
         case .pushGrading: "push_grading"
         case .conversationTopics: "conversation_topics"
         case .assistantSettings: "assistant_settings"
@@ -4515,7 +4717,7 @@ final class AppModel {
         guard !hasLaterOccurrence(ix) else { return }
         // A question's card stays where it is, greyed and marked "Sending…", until the hub has the answer: its picks and
         // text stay for a retry (#6279). Every other card goes at once and comes back if its answer fails.
-        let keepsCard = ix.kind == .question || r.ownerApprovalPhrase != nil
+        let keepsCard = ix.kind == .question || r.ownerApprovalPhrase != nil || ix.requiresInteractiveApproval
         let attemptOccurrence = ix.createdAtWire
         let startedAt = Date.now
         guard let op = answerAttempts.begin(ix.uid, r, occurrence: attemptOccurrence) else { return } // its answer is on the way: a second tap sends nothing
@@ -4615,7 +4817,8 @@ final class AppModel {
                 answerAttempts.finish(ix.uid, op: op)
             } else if keepsCard, answering.putsBack(ix.uid, occurrence: attemptOccurrence), interactions[ix.uid] != nil, !error.isOffline, !error.isQuiet {
                 // The card shows the error and Retry itself.
-                answerAttempts.fail(ix.uid, error.localizedDescription, occurrence: attemptOccurrence)
+                let message = OutboundSenderError.localizedMessage(for: error) ?? error.localizedDescription
+                answerAttempts.fail(ix.uid, message, occurrence: attemptOccurrence)
                 Haptics.error()
             } else {
                 answerAttempts.finish(ix.uid, op: op)
@@ -5085,7 +5288,7 @@ final class AppModel {
     /// watch (`shownThisVisit`), so a row that finishes derives the list once, not again for being noted.
     func noteShownUnseen(_ rows: [SessionKey: AgentListOrder.Held]) {
         guard seenRows == .stay, !rows.isEmpty else { return }
-        shownThisVisit.merge(rows) { _, shown in shown }
+        shownThisVisit.merge(rows.lazy.filter { !self.batchSeenPending.contains($0.key) }) { _, shown in shown }
         // Seen in the meantime (the list was derived before a push said so), or a held row shown in another section again.
         holdNotedSeen(rows.keys)
     }
@@ -5124,6 +5327,7 @@ final class AppModel {
     /// changed): every row seen during the visit goes where its state puts it. `shown`: the rows the list shows as unseen
     /// now (`AgentListProjection.needsSeen`), which start the next visit.
     func releaseAllSeen(keeping shown: [SessionKey: AgentListOrder.Held] = [:]) {
+        batchSeenPending.removeAll()
         shownThisVisit = seenRows == .stay ? shown : [:]
         if !seenThisVisit.isEmpty { seenThisVisit = [:] }
     }
@@ -5131,6 +5335,7 @@ final class AppModel {
     /// Retire marks and their held row when their pairing is forgotten. Reconnecting keeps both.
     func forgetSeen(in groups: Set<String>? = nil) {
         seenOutbox.forget(groups: groups)
+        batchSeenPending = batchSeenPending.filter { !(groups?.contains($0.group) ?? true) }
         seenRevision &+= 1
         if let heldInList, groups?.contains(heldInList.group) ?? true {
             self.heldInList = nil
@@ -5184,6 +5389,7 @@ final class AppModel {
         releaseSeen(keys)
         let unread = keys.filter { key in sessionIndex[key].map { $0.needsSeen(muted: isMuted($0)) } == true }
         guard !unread.isEmpty else { return }
+        batchSeenPending.formUnion(unread)
         for key in unread { sendSeen(key) }
         seenRevision &+= 1
         Haptics.success()
@@ -5610,8 +5816,39 @@ final class AppModel {
         return try await routed.conversationBranch(key, branchID: branchID)
     }
 
+    /// A Stop and Close the computer refused because the stopped Agent's terminal holds something else now (#22965): the
+    /// hub's words for what it holds, and the token that closes exactly that once the user confirms (the close sheet's
+    /// Close This Terminal Anyway). Cleared by the next close of that Agent, and when its sheet goes.
+    struct TerminalCloseOffer: Equatable {
+        let message: String
+        let token: String
+        /// What the terminal holds, as the computer says it (`agent`, `command`, `shell`), and the program it runs.
+        let occupant: String
+        let program: String
+
+        /// What Close This Terminal Anyway ends, and whether that conversation's history stays.
+        var consequence: String {
+            switch occupant {
+            case "agent":
+                String(localized: "Closing it anyway quits that conversation and closes its terminal. Its chat history stays on the computer.")
+            case "command" where !program.isEmpty:
+                String(localized: "Closing it anyway stops \(program) and closes its terminal. Anything it hasn't saved is lost.")
+            case "shell":
+                String(localized: "Closing it anyway closes that idle command line. Nothing runs in it.")
+            default:
+                String(localized: "Closing it anyway ends what runs in that terminal now.")
+            }
+        }
+    }
+    private(set) var terminalCloseOffers: [SessionKey: TerminalCloseOffer] = [:]
+
+    func dropTerminalCloseOffer(_ key: SessionKey) {
+        if terminalCloseOffers[key] != nil { terminalCloseOffers[key] = nil }
+    }
+
     @discardableResult
-    func close(_ key: SessionKey) async -> Bool {
+    func close(_ key: SessionKey, terminalToken: String? = nil) async -> Bool {
+        dropTerminalCloseOffer(key)
         guard let session = latest(key), session.canClose else {
             toast = Toast(String(localized: "This agent can't be stopped and closed from the phone"), style: .error)
             return false
@@ -5621,7 +5858,7 @@ final class AppModel {
             return false
         }
         do {
-            try await api.close(key)
+            try await api.close(key, terminalToken: terminalToken)
             updateLiveStatus(key, nil, working: false, subscribed: isSubscribed(key))
             func ended(_ list: [Session]) -> [Session] {
                 list.map { item in
@@ -5641,6 +5878,12 @@ final class AppModel {
             Haptics.success()
             return true
         } catch {
+            if let refusal = error as? APIError, refusal.code == "agent_busy",
+               let token = refusal.fields["close_token"], !token.isEmpty {
+                terminalCloseOffers[key] = TerminalCloseOffer(message: error.localizedDescription, token: token,
+                                                              occupant: refusal.fields["occupant"] ?? "",
+                                                              program: refusal.fields["program"] ?? "")
+            }
             toast = Toast(error.isCancellation
                 ? String(localized: "Couldn't confirm the agent stopped. The tab was kept; check and try again.")
                 : String(localized: "Couldn't stop and close: \(error.localizedDescription)"), style: .error)

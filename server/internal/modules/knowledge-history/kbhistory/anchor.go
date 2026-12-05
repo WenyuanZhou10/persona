@@ -160,15 +160,15 @@ func (d *historyDriver) gatherAnchors(ctx context.Context) error {
 	}
 	sel, ret := Selection(e)
 	days, need := 0, false
-	if u := Need(sel, ret, d.source, PlanChat{Kind: Unlisted}); u.Read {
+	if u := unlistedNeed(sel, ret, d.source); u.Read {
 		days, need = u.Days, !cache.covers(e.CutoffFor(u.Days))
 	}
-	for _, r := range p.reading(sel, ret) {
+	for _, r := range planReading(*p, sel, ret) {
 		if r.need.Whole {
 			continue
 		}
 		days = max(days, r.need.Days)
-		if !historyChatDone(d.data, kb.ChatID(r.chat.Filing(d.source), r.chat.ID), r.need) {
+		if !historyChatDone(d.data, kb.ChatID(r.chat.FiledAs, r.chat.ID), r.need) {
 			need = true
 		}
 	}
@@ -271,15 +271,11 @@ func (d *historyDriver) addUnlisted(ctx context.Context, cache *historyAnchorsCa
 	if err != nil || !ok {
 		return halt(false, "plan_gone")
 	}
-	changed := false
-	for _, a := range cache.Anchors {
-		filed := a.Source
-		if filed == d.source {
-			filed = ""
-		}
-		changed = p.addUnlisted(a.Chat, filed) || changed
+	added, err := addUnlistedChats(p, cache.Anchors)
+	if err != nil {
+		return failed(ctx, "plan_save_failed", err)
 	}
-	if !changed {
+	if len(added) == 0 {
 		return nil
 	}
 	if err := SavePlan(d.data, p); err != nil {

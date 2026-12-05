@@ -300,11 +300,12 @@ func TestAgyDesktopBridgeDisabledOnNonMacOSAndWhenDesktopAbsent(t *testing.T) {
 }
 
 func TestAgyDesktopBridgeEnableAutoCompanionsSwitch(t *testing.T) {
-	oldPlat, oldFind, oldCmd, oldAgyFind, oldOpenFind := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, findAgyExecutable, findOpencodeExecutable
+	oldPlat, oldFind, oldCmd, oldAgyFind, oldOpenFind, oldSettle := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, findAgyExecutable, findOpencodeExecutable, agyDesktopBridgeStartSettle
 	t.Cleanup(func() {
-		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand = oldPlat, oldFind, oldCmd
+		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeStartSettle = oldPlat, oldFind, oldCmd, oldSettle
 		findAgyExecutable, findOpencodeExecutable = oldAgyFind, oldOpenFind
 	})
+	agyDesktopBridgeStartSettle = 0
 	findAgyExecutable = func() string { return "" }
 	findOpencodeExecutable = func() string { return "" }
 	findAgyDesktopHub = func() (agyDesktopHub, bool) {
@@ -479,12 +480,13 @@ func TestAgyDesktopBridgeSupervisesExitAndRestart(t *testing.T) {
 	}
 	dir := t.TempDir()
 	marks := filepath.Join(dir, "starts")
-	oldPlat, oldFind, oldCmd, oldMin, oldProbe := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeRestartMin, agyDesktopBridgeProbeEvery
+	oldPlat, oldFind, oldCmd, oldMin, oldProbe, oldSettle := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeRestartMin, agyDesktopBridgeProbeEvery, agyDesktopBridgeStartSettle
 	t.Cleanup(func() {
-		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand = oldPlat, oldFind, oldCmd
+		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeStartSettle = oldPlat, oldFind, oldCmd, oldSettle
 		agyDesktopBridgeRestartMin, agyDesktopBridgeProbeEvery = oldMin, oldProbe
 	})
 	agyDesktopBridgePlatform = "darwin"
+	agyDesktopBridgeStartSettle = 0
 	agyDesktopBridgeRestartMin, agyDesktopBridgeProbeEvery = 10*time.Millisecond, 15*time.Millisecond
 
 	var hubMu sync.Mutex
@@ -606,12 +608,13 @@ func TestAgyDesktopBridgeYieldsToExternalAndCustomRuntime(t *testing.T) {
 	}
 	dir := t.TempDir()
 	marks := filepath.Join(dir, "starts")
-	oldPlat, oldFind, oldCmd, oldMin, oldProbe := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeRestartMin, agyDesktopBridgeProbeEvery
+	oldPlat, oldFind, oldCmd, oldMin, oldProbe, oldSettle := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeRestartMin, agyDesktopBridgeProbeEvery, agyDesktopBridgeStartSettle
 	t.Cleanup(func() {
-		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand = oldPlat, oldFind, oldCmd
+		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeStartSettle = oldPlat, oldFind, oldCmd, oldSettle
 		agyDesktopBridgeRestartMin, agyDesktopBridgeProbeEvery = oldMin, oldProbe
 	})
 	agyDesktopBridgePlatform = "darwin"
+	agyDesktopBridgeStartSettle = 0
 	agyDesktopBridgeRestartMin, agyDesktopBridgeProbeEvery = 10*time.Millisecond, 10*time.Millisecond
 
 	var probes atomic.Int32
@@ -757,6 +760,10 @@ func (c *fakeAgyDesktopClock) recorded() []time.Duration {
 }
 
 func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
+	oldSettle := agyDesktopBridgeStartSettle
+	t.Cleanup(func() { agyDesktopBridgeStartSettle = oldSettle })
+	agyDesktopBridgeStartSettle = 0
+
 	t.Run("never_connects_caps_at_hour", func(t *testing.T) {
 		oldPlat, oldFind, oldCmd := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand
 		t.Cleanup(func() {
@@ -908,11 +915,12 @@ func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
 }
 
 func TestAgyDesktopBridgeBackoffResetsAfterOffline(t *testing.T) {
-	oldPlat, oldFind, oldCmd, oldProbe := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery
+	oldPlat, oldFind, oldCmd, oldProbe, oldSettle := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery, agyDesktopBridgeStartSettle
 	t.Cleanup(func() {
-		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery = oldPlat, oldFind, oldCmd, oldProbe
+		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery, agyDesktopBridgeStartSettle = oldPlat, oldFind, oldCmd, oldProbe, oldSettle
 	})
 	agyDesktopBridgePlatform = "darwin"
+	agyDesktopBridgeStartSettle = 0
 	agyDesktopBridgeProbeEvery = 10 * time.Millisecond
 	clock := useFakeAgyDesktopClock(t)
 
@@ -972,4 +980,105 @@ func TestAgyDesktopBridgeBackoffResetsAfterOffline(t *testing.T) {
 	if waits[3] != time.Second {
 		t.Fatalf("backoff after desktop relaunch = %s, want 1s (all waits: %v)", waits[3], waits)
 	}
+}
+
+func TestAgyDesktopBridgeStartSettleWindow(t *testing.T) {
+	oldPlat, oldFind, oldCmd, oldProbe, oldSettle := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery, agyDesktopBridgeStartSettle
+	t.Cleanup(func() {
+		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery, agyDesktopBridgeStartSettle = oldPlat, oldFind, oldCmd, oldProbe, oldSettle
+	})
+	agyDesktopBridgePlatform = "darwin"
+	agyDesktopBridgeProbeEvery = 30 * time.Second
+	agyDesktopBridgeStartSettle = 2 * time.Second
+	findAgyDesktopHub = func() (agyDesktopHub, bool) {
+		return agyDesktopHub{Dir: "/tmp/desktop", PID: 5001, HTTPPort: 55001}, true
+	}
+
+	t.Run("external_connects_before_settle_avoids_spawn", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
+				started <- struct{}{}
+				return nil, errors.New("should not spawn")
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			host := NewRuntimeHost("test", "runtime.sock")
+			host.setAgyDesktopBridge(true)
+			defer host.setAgyDesktopBridge(false)
+			synctest.Wait()
+
+			<-time.After(500 * time.Millisecond)
+			synctest.Wait()
+			select {
+			case <-started:
+				t.Fatal("built-in spawned before startup settle window elapsed")
+			default:
+			}
+
+			_, hello := startAgyDesktopHello(t, ctx, host, agyDesktopRuntimeID, "external-launchagent")
+			if err := <-hello; err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+
+			<-time.After(5 * time.Second)
+			synctest.Wait()
+			select {
+			case <-started:
+				t.Fatal("built-in spawned despite external connecting during settle window")
+			default:
+			}
+		})
+	})
+
+	t.Run("spawns_after_settle_when_no_external_connects", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				return nil, errors.New("test stop")
+			}
+			host := NewRuntimeHost("test", "runtime.sock")
+			host.setAgyDesktopBridge(true)
+			defer host.setAgyDesktopBridge(false)
+			synctest.Wait()
+
+			<-time.After(time.Second)
+			synctest.Wait()
+			select {
+			case <-started:
+				t.Fatal("built-in spawned before settle window elapsed")
+			default:
+			}
+
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("built-in did not spawn after settle window elapsed")
+			}
+		})
+	})
+
+	t.Run("cancelled_during_settle_stops_without_spawn", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
+				started <- struct{}{}
+				return nil, errors.New("should not spawn")
+			}
+			host := NewRuntimeHost("test", "runtime.sock")
+			host.setAgyDesktopBridge(true)
+			synctest.Wait()
+			host.setAgyDesktopBridge(false)
+			select {
+			case <-started:
+				t.Fatal("built-in spawned despite cancellation during settle window")
+			default:
+			}
+		})
+	})
 }

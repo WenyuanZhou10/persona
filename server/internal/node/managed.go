@@ -553,6 +553,12 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		// Prefer the probe's on-disk CLI before agentExecutable would look in the user's shell.
 		exe = managedProbeExecutable(agent)
 	}
+	if exe == "" && os.Getenv("PERSONA_HERDR_NATIVE") == "1" {
+		exe = herdrCoreNativeExecutable(agent)
+		if exe == "" {
+			return fmt.Errorf("personad launch: %s native executable not found", agent)
+		}
+	}
 	if exe == "" {
 		exe, err = agentExecutable(agent)
 		if err != nil {
@@ -560,7 +566,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		}
 	}
 	var argv, env []string
-	nodeDir := filepath.Dir(nodeclient.SocketPath())
+	nodeDir := nodeclient.DataDir()
 	if agent == "claude" {
 		if len(resp.Clear) == 0 {
 			resp.Clear = legacyEnvClear
@@ -658,7 +664,16 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 // shell, which personad starts the way the launchers are listed (loginShellProgram, shellFlag) to run it
 // (secretLaunchArgv). The values are fetched only once the command is known to be one of these.
 func LaunchWithSecrets(ctx context.Context, ticket string, shell bool, argv []string) error {
-	exe, argv, err := secretLaunchArgv(shell, argv, loginShellProgram)
+	var exe string
+	var err error
+	if os.Getenv("PERSONA_HERDR_NATIVE") == "1" && len(argv) > 0 {
+		argv, err = herdrCoreFallbackArgv(herdrCoreNativeExecutable(argv[0]), argv)
+		if err == nil {
+			exe = argv[0]
+		}
+	} else {
+		exe, argv, err = secretLaunchArgv(shell, argv, loginShellProgram)
+	}
 	if err != nil {
 		return err
 	}
@@ -667,7 +682,7 @@ func LaunchWithSecrets(ctx context.Context, ticket string, shell bool, argv []st
 		return errors.New("personad launch " + argv[0] + ": " + err.Error())
 	}
 	env := append(withoutEnv(os.Environ(), envNames(secrets)), secrets...)
-	env = withOpGuardEnv(env, filepath.Dir(nodeclient.SocketPath()))
+	env = withOpGuardEnv(env, nodeclient.DataDir())
 	return osproc.Exec(exe, argv, env)
 }
 

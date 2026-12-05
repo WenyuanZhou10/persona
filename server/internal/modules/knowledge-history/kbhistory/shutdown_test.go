@@ -310,13 +310,13 @@ func TestHistoryShutdownCutsASaveShort(t *testing.T) {
 			t.Fatal(err)
 		}
 		endedWithoutStop(t, ht, err)
-		if p, _, _ := LoadPlan(ht.data, testSource); p == nil || p.chat("u") != nil {
+		if p, _, _ := LoadPlan(ht.data, testSource); p == nil || chatOf(p, "u") != nil {
 			t.Fatalf("plan %+v", p)
 		}
 		// The next start adds it, without a stop.
 		ht.d.instance = "test-3"
 		ht.run()
-		if p, _, _ := LoadPlan(ht.data, testSource); p == nil || p.chat("u") == nil {
+		if p, _, _ := LoadPlan(ht.data, testSource); p == nil || chatOf(p, "u") == nil {
 			t.Fatalf("plan %+v", p)
 		}
 		if _, stopped := ReadStop(ht.data); stopped {

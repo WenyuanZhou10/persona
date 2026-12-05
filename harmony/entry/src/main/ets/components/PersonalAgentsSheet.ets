@@ -376,6 +376,7 @@ export struct PersonalAgentsSheet {
           .width(Tokens.controlBar)
           .height(Tokens.controlBar)
           .backgroundColor(Colors.action)
+          .accessibilityText(tr('send'))
           .enabled(!!this.replyDraft.trim() && !this.sending)
           .onClick(() => {
             Haptics.tap();

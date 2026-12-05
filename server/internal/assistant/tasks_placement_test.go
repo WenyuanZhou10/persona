@@ -1,10 +1,11 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"regexp"
 	"strings"
@@ -74,18 +75,6 @@ func TestFixedTaskPreviewKeepsTheRequestedMachine(t *testing.T) {
 	if restored.Tasks[0].MachinePolicy != machineFixed || restored.Tasks[0].Machine != "l4" {
 		t.Fatalf("stored routing changed: %+v", restored)
 	}
-}
-
-func taskStartMachines(f *fakeHub) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var machines []string
-	for _, call := range f.calls {
-		if call.Method == DeviceSessionStart {
-			machines = append(machines, call.Device)
-		}
-	}
-	return machines
 }
 
 func TestFixedTaskHealthChangesBetweenPreviewDispatchAndRetry(t *testing.T) {
@@ -397,33 +386,6 @@ func TestTaskPlanKeepsTheExplicitBypassWhateverTheDefaultsSay(t *testing.T) {
 				t.Fatalf("started permissions = %v, want %q", got, tc.want)
 			}
 		})
-	}
-}
-
-// A saved writable plan starts without a permission, with another mode, or with a card edit that took it away: no
-// permission is required. A read-only task still starts in plan mode.
-func TestStartTakesASavedWritablePlanWithoutPermission(t *testing.T) {
-	s, f := newTaskService(t)
-	ctx := context.Background()
-	for i, saved := range []string{"", "default", "acceptEdits"} {
-		// Each round is its own task: one title for all of them would be one task planned again (#20861).
-		res, err := s.toolTaskPlan(ctx, "conv1", json.RawMessage(fmt.Sprintf(`{"tasks":[{"title":"Fix %d","permission":"bypassPermissions","prompt":"Fix it","machine":"box","cwd":"/code/app"}]}`, i)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		plan, err := s.loadPlan(ctx, regexp.MustCompile(`plan_[0-9a-f]+`).FindString(res))
-		if err != nil {
-			t.Fatal(err)
-		}
-		plan.Tasks[0].Permission = saved
-		if err := s.savePlan(ctx, plan); err != nil {
-			t.Fatal(err)
-		}
-		want := len(f.started()) + 1
-		if _, err := s.startPlan(ctx, plan.ID, []PlanTask{{Permission: ""}}, false); err != nil {
-			t.Fatalf("saved permission %q: %v", saved, err)
-		}
-		waitFor(t, "the start with permission "+saved, func() bool { return len(f.started()) == want })
 	}
 }
 

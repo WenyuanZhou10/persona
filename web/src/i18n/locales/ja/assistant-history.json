@@ -41,5 +41,9 @@
   "tags_remove": "タグ {tag} を削除",
   "tags_hint": "Enter キーでタグを追加します。1 つのチャットに付けられるタグは最大 {max} 個、各タグは最大 {length} 文字です。",
   "tag_too_long": "タグは最大 {max} 文字です。",
-  "tag_count_limit": "1 つのチャットに付けられるタグは最大 {max} 個です。"
+  "tag_count_limit": "1 つのチャットに付けられるタグは最大 {max} 個です。",
+  "topics_filter": "議題で絞り込む",
+  "topics_needs_action_filter": "対応が必要",
+  "topics_needs_action_empty": "対応が必要な議題のあるチャットはありません",
+  "topics_needs_action_clear": "絞り込みをクリア"
 }

@@ -51,8 +51,8 @@ uses Persona. Registered app identities (bundle IDs, App Groups, keychain groups
 - **TestFlight feedback**: issues from crash reports or testers' feedback get the `testflight` label (or a `[TestFlight]` title prefix),
   with a scrubbed body and a dedupe marker (`docs/operations/collaboration.md`, "TestFlight feedback").
 - **Write lessons down as you go**: pitfalls into `docs/lessons/<topic>.md` (index `docs/lessons/README.md`), design trade-offs into the
-  module doc. The cross-module shortlist is `docs/lessons/common.md`. One-off plans, acceptance reports and audits go to `docs/archive/`
-  when done. New maintained docs go into the Docs index (`scripts/test/test_doc_paths.py` checks the index and every quoted path).
+  module doc; the cross-module shortlist is `docs/lessons/common.md`. Plans, reports and audits go to `docs/archive/` when done. New docs
+  go into the Docs index (`scripts/test/test_doc_paths.py`). This file only shrinks (`scripts/ci/claude_md_size_ratchet.py`).
 - **Quality bar**: a top App Store app. Check every changed screen (watch included) in a simulator screenshot, dark and light, through
   DEBUG launch arguments + `xcrun simctl io <udid> screenshot`, and actually look at it; compiling is not enough (`docs/operations/testing.md`).
 - **Screenshots go in the PR, never in the repository**: review evidence (light / dark, before / after, UI test captures) is shown in the
@@ -80,8 +80,8 @@ This is a public open-source repository; everyone and every Agent maintains it t
 
 ### Language
 
-- **English for everything people read in the repository**: code comments, docs, commits, PR titles and bodies (a squash merge makes them
-  the commit on `main`), issues and comments. Natural, concise English, not word-for-word translation. `docs/` is English only.
+- **English for everything people read in the repository**: code comments, docs (`scripts/ci/docs_english_ratchet.py`), commits, PR
+  titles and bodies (a squash merge makes them the commit on `main`), issues and comments. Natural English, not word-for-word translation.
 - **The README is bilingual**: `README.md` and `README.zh-CN.md` carry the same content and change in the same PR; their images come from
   `scripts/assets/make_readme_assets.py` in both languages.
 - **User-facing text always goes through localization resources** (`docs/protocol/i18n.md`): Apple `apple/Shared/Localization/Localizable.xcstrings`,
@@ -96,7 +96,7 @@ This is a public open-source repository; everyone and every Agent maintains it t
 - **Read `docs/architecture/evolution-guide.md` before changing code on any platform**: it states the design goals and the
   constraints every change keeps (the core never references a module, a switched-off module keeps the user's data, typed core
   values clients never derive themselves, constraints in the strongest layer, baselines only go down, rolling upgrades).
-- A rule goes into a type or a check where one can hold it, and a new breach is never added to a baseline.
+- A rule goes into a type or a check where one can hold it; `scripts/hooks/merge-pr.sh` refuses a raised baseline.
 
 ### Domain code
 

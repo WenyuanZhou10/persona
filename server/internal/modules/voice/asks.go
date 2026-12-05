@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -84,10 +85,11 @@ type asker struct {
 
 // askState is the card being asked, with its answers so far.
 type askState struct {
-	ix    proto.Interaction
-	a     *channel.Ask
-	at    time.Time // it began to be asked
-	again int       // answers in a row not heard
+	ix       proto.Interaction
+	a        *channel.Ask
+	at       time.Time // it began to be asked
+	again    int       // answers in a row not heard
+	lastText string    // latest spoken answer sent to hub.resolve (used if released on screen-only refusal)
 	// resolving: its answers are with the hub; answers handed over meanwhile wait in held for how that went.
 	resolving bool
 	held      []func()
@@ -192,11 +194,15 @@ func (k *asker) look(ctx context.Context) {
 	slices.SortStableFunc(fresh, func(a, b proto.Interaction) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	var screen []prompts.VoiceCard
 	var ids []string
+	outboundConfirm := false
 	for _, ix := range fresh {
 		k.seen[ix.ID] = true
 		if voiceAnswerable(ix) {
 			k.queue = append(k.queue, ix)
 			continue
+		}
+		if requiresScreenConfirm(ix) {
+			outboundConfirm = true
 		}
 		card := cardOf(ix)
 		card.Text = "" // its kind only
@@ -206,17 +212,21 @@ func (k *asker) look(ctx context.Context) {
 	if len(screen) > 0 {
 		c := k.t.c
 		c.logf("cards %s: to be done on the screen, said by their kind", strings.Join(ids, ","))
-		c.deliver(&sentWords{words: plainWords(prompts.RenderVoiceNeedsYou(prompts.VoiceNeedsYou{Lang: string(c.language()), To: k.to(),
-			Cards: screen, Here: k.v2})), cards: ids, prio: prioCard})
+		text := prompts.RenderVoiceNeedsYou(prompts.VoiceNeedsYou{Lang: string(c.language()), To: k.to(),
+			Cards: screen, Here: k.v2})
+		if outboundConfirm {
+			text += "\n" + i18n.T(c.language(), "voice-session.outbound_approval_on_screen")
+		}
+		c.deliver(&sentWords{words: plainWords(text), cards: ids, prio: prioCard})
 	}
 	k.next()
 }
 
 // voiceAnswerable: ix is a question voice can answer (docs/assistant/voice.md "Questions and cards"): not one with fields to fill in or a
-// secret to type, nor two questions alike (an answer goes by its question).
+// secret to type, not one requiring sender-identity or outbound-text confirmation, nor two questions alike (an answer goes by its question).
 func voiceAnswerable(ix proto.Interaction) bool {
 	return ix.Kind == proto.IxQuestion && len(ix.Questions) > 0 && len(ix.Fields) == 0 && !ix.Secret &&
-		!proto.HasDuplicateQuestionText(ix.Questions)
+		!requiresScreenConfirm(ix) && !proto.HasDuplicateQuestionText(ix.Questions)
 }
 
 // next asks the next question waiting, when none is being asked.
@@ -287,6 +297,23 @@ func (k *asker) answer(card, text, delegation string, gen int) {
 		reply(k.answered(saidLate), false, "") // it was answered elsewhere meanwhile
 		return
 	}
+	if cur.ix.Kind == proto.IxPermission || requiresScreenConfirm(cur.ix) {
+		k.end(askReleased, "", false)
+		ref := prompts.VoiceRefused{
+			Lang: string(c.language()),
+			Task: clipRunes(strings.TrimSpace(text), taskMost),
+			To:   k.to(),
+		}
+		if requiresScreenConfirm(cur.ix) {
+			ref.Code = "failed"
+			ref.Reason = i18n.T(c.language(), "voice-session.outbound_approval_on_screen")
+		} else {
+			ref.Code = "on_screen"
+		}
+		reply(plainWords(prompts.RenderVoiceRefused(ref)), false, "")
+		k.next()
+		return
+	}
 	if cur.resolving { // what the last answer did decides what this one is
 		cur.held = append(cur.held, func() { k.answer(card, text, delegation, gen) })
 		return
@@ -314,8 +341,9 @@ func (k *asker) answer(card, text, delegation string, gen int) {
 		return
 	}
 	cur.resolving = true
+	cur.lastText = clipRunes(text, taskMost)
 	go func() {
-		out := resolveCard(c.ctx, c.pl.hub, card, res)
+		out := resolveCard(c.ctx, c.pl.hub, c.language(), card, res)
 		select {
 		case k.t.ops <- func() { k.resolved(cur, out, delegation, gen) }:
 		case <-c.ctx.Done():
@@ -349,14 +377,26 @@ func (k *asker) resolved(cur *askState, out resolveOutcome, delegation string, g
 	default:
 		c.logf("card %s: resolve: %s", card, out.log)
 		d.Code, d.Reason = out.code, out.reason
-		if mine {
+		if mine && !out.release {
 			unanswer(cur.a) // asked on: the user says it again
 		}
 	}
-	if mine && out.said != saidFailed {
+	if mine && (out.said != saidFailed || out.release) {
 		k.end(state, by, false)
 	}
-	c.answerOn(delegation, gen, &sentWords{words: k.answeredWith(d), prio: prioCard})
+	var w words
+	if out.said == saidFailed && out.release {
+		w = plainWords(prompts.RenderVoiceRefused(prompts.VoiceRefused{
+			Lang:   string(c.language()),
+			Code:   "failed",
+			Task:   cur.lastText,
+			Reason: out.reason,
+			To:     k.to(),
+		}))
+	} else {
+		w = k.answeredWith(d)
+	}
+	c.answerOn(delegation, gen, &sentWords{words: w, prio: prioCard})
 	k.next()
 	for _, f := range held {
 		f()
@@ -366,14 +406,17 @@ func (k *asker) resolved(cur *askState, out resolveOutcome, delegation string, g
 // resolveOutcome is how a resolve went, as voice/answered says it: said (voice, late, unknown, failed), and for
 // failed the hub's code (said in words of its own: a node's refusal holds the box's draft or a dialog's text) or its
 // own reason; log is for the log.
-type resolveOutcome struct{ said, code, reason, log string }
+type resolveOutcome struct {
+	said, code, reason, log string
+	release                 bool
+}
 
 // resolveCard resolves card id with res (docs/assistant/voice.md "Questions and cards"). The hub refuses one no longer waiting with 410
 // (404: one it never had), says already of one answered before, and passes on a node's refusal of a Codex card as 409
 // with its code: prompt_changed (Codex no longer asks it) is over; another (a draft in the box, another dialog open)
 // leaves the card open again, so the card is looked for. With no answer from the hub (the connection, the deadline)
 // the answer may have got there: gone, it is not known who answered; still waiting, it did not.
-func resolveCard(ctx context.Context, hub *hubClient, id string, res proto.Resolution) resolveOutcome {
+func resolveCard(ctx context.Context, hub *hubClient, l i18n.Lang, id string, res proto.Resolution) resolveOutcome {
 	rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
 	already, err := hub.resolve(rctx, id, res)
 	cancel()
@@ -397,7 +440,8 @@ func resolveCard(ctx context.Context, hub *hubClient, id string, res proto.Resol
 		}
 		return failed
 	case isHub:
-		return resolveOutcome{said: saidFailed, reason: he.Message, log: hubOutcome(err)}
+		reason, release := localizeVoiceHubError(l, he.Message)
+		return resolveOutcome{said: saidFailed, reason: reason, log: hubOutcome(err), release: release}
 	}
 	if waiting, ok := cardWaiting(ctx, hub, id); ok && !waiting {
 		return resolveOutcome{said: saidUnknown, log: hubOutcome(err)}

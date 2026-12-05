@@ -1,5 +1,6 @@
 import { ClientModel } from '../models/ClientModel';
 import { SessionRelations } from '../models/SessionRelations';
+import { SideSessionsState } from '../models/SideSessions';
 import { ResourceRow } from '../models/Wire';
 import { Colors } from '../design/Colors';
 import { Tokens } from '../design/Tokens';
@@ -7,12 +8,15 @@ import { Symbols } from '../design/Symbols';
 import { ToolGlyph } from '../design/ToolGlyph';
 import { tr } from '../design/Strings';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
+import { SideSessionsChip } from './SideSessionsViews';
 
 @ComponentV2
 export struct SessionLinks {
   @Require @Param model: ClientModel;
   @Param active: boolean = true;
+  @Param sides: SideSessionsState = new SideSessionsState();
   @Event navigate: (row: ResourceRow) => void = () => {};
+  @Event onOpenSides: () => void = () => {};
   @Local sheet: boolean = false;
   private sheetOwner: string = '';
 
@@ -66,8 +70,8 @@ export struct SessionLinks {
     }.width('100%').align(Alignment.Top)
   }
   build() {
-    if (this.parent || this.children.length) {
-      Row() {
+    if (this.parent || this.children.length || !this.sides.isEmpty) {
+      Row({ space: Tokens.gap }) {
         if (this.parent) {
           Button({type:ButtonType.Normal,buttonStyle:ButtonStyleMode.TEXTUAL}) {
             Row({space:Tokens.gap}) {
@@ -75,9 +79,9 @@ export struct SessionLinks {
               Text(tr('relation_root') + ' · ' + (this.parent!.title || this.parent!.id)).fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).lineHeight(Tokens.typeLineHeightVp('secondary', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab)).fontColor(Colors.reference)
                 .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
             }.width('100%')
-          }.width('100%').backgroundColor(Color.Transparent).padding(0)
+          }.layoutWeight(1).backgroundColor(Color.Transparent).padding(0).constraintSize({minHeight:Tokens.touch})
             .onClick(() => { if (this.active && this.parent) this.navigate(this.parent!); }).id('chat.related.parent')
-        } else {
+        } else if (this.children.length) {
           Button({type:ButtonType.Normal,buttonStyle:ButtonStyleMode.TEXTUAL}) {
             Row({space:Tokens.gap}) {
               if (this.children.every(row => this.graph.kind(row) === 'subtask')) {
@@ -89,7 +93,10 @@ export struct SessionLinks {
               if (this.needs) Text(tr('relation_needs_count').replace('{n}',String(this.needs))).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.needs)
               SymbolGlyph(Symbols.down).fontSize('13vp').fontColor([Colors.secondary])
             }
-          }.backgroundColor(Color.Transparent).padding(0).onClick(() => { this.sheetOwner = this.owner(); this.sheet = this.active; }).id('chat.related.open')
+          }.backgroundColor(Color.Transparent).padding(0).constraintSize({minHeight:Tokens.touch}).onClick(() => { this.sheetOwner = this.owner(); this.sheet = this.active; }).id('chat.related.open')
+        }
+        if (!this.sides.isEmpty) {
+          SideSessionsChip({ sides: this.sides, onOpen: () => this.onOpenSides() })
         }
       }.width('100%').padding({left:Tokens.page,right:Tokens.page}).alignItems(VerticalAlign.Center)
         .bindSheet($$this.sheet,this.list(),{title:{title:tr('relation_chats')},height:SheetSize.MEDIUM,showClose:true})

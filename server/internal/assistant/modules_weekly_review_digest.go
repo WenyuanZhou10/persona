@@ -3,14 +3,15 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -21,9 +22,6 @@ import (
 // in a track are left out; and although health information does not go into the knowledge base
 // (docs/assistant/health.md), whatever in it is marked as health is left out too (weeklyReviewKBHealth).
 
-// weeklyReviewWordsMax is the most of one message a digest reads.
-const weeklyReviewWordsMax = 1500
-
 // weeklyReviewWordsStore is the chat search index's reading of the owner's own messages (db/assistant_search.go).
 type weeklyReviewWordsStore interface {
 	SearchUserItemsBetween(ctx context.Context, from, to time.Time, limit int) ([]db.SearchHitRow, error)
@@ -31,8 +29,9 @@ type weeklyReviewWordsStore interface {
 
 var _ weeklyReviewWordsStore = (*db.DB)(nil)
 
-// OwnerWords reads the search index, which holds the conversations of the assistant's own space; the conversations an
-// extension may not see (those hidden for health, ownConversations) are left out too.
+// OwnerWords reads the search index, which holds the conversations of the assistant's own space and of their user turns
+// only the owner's words, never what Persona delivered there for someone else (chatsearch.IndexText, #22046); the
+// conversations an extension may not see (those hidden for health, ownConversations) are left out too.
 func (p weeklyReviewPort) OwnerWords(ctx context.Context, from, to time.Time, limit int) ([]modapi.WeeklyReviewWords, error) {
 	st, ok := p.s.store().(weeklyReviewWordsStore)
 	if !ok || st == nil {
@@ -50,22 +49,10 @@ func (p weeklyReviewPort) OwnerWords(ctx context.Context, from, to time.Time, li
 		titles[[2]string{c.MachineID, c.SessionID}] = conversationName(c, main)
 	}
 	rows, err := st.SearchUserItemsBetween(ctx, from, to, 2*limit)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]modapi.WeeklyReviewWords, 0, min(len(rows), limit))
-	for _, r := range rows {
-		title, ok := titles[[2]string{r.MachineID, r.SessionID}]
-		text := strings.TrimSpace(r.Body)
-		if !ok || text == "" || strings.HasPrefix(text, "/") || prompts.ParseInjected(text) != nil {
-			continue
-		}
-		out = append(out, modapi.WeeklyReviewWords{At: r.TS, Conversation: title, Text: textfmt.Clip(text, weeklyReviewWordsMax)})
-		if len(out) == limit {
-			break
-		}
-	}
-	return out, nil
+	return source.OwnerWords(rows, func(machine, session string) (string, bool) {
+		title, ok := titles[[2]string{machine, session}]
+		return title, ok
+	}, limit), err
 }
 
 // AgentLines reads the triage's turn events (session_work_events, kept 30 days): one line each, the Agent named as its
@@ -88,15 +75,9 @@ func (p weeklyReviewPort) AgentLines(ctx context.Context, from, to time.Time, li
 		if line = strings.TrimSpace(line); line == "" {
 			continue
 		}
-		c, ok := p.s.nodeSession(e.MachineID, e.SessionID)
-		if !ok || c.Assistant || runSpace(c) != "" {
-			continue
+		if title, dir, ok := p.agent(e.MachineID, e.SessionID); ok {
+			out = append(out, modapi.WeeklyReviewAgentLine{At: e.At, Agent: title, Dir: dir, Line: textfmt.Clip(line, source.WordsMax)})
 		}
-		// The devices' rows do not mark the assistant's conversations: its machine knows them by their directory.
-		if m, found := p.s.fleetMachine(e.MachineID); found && m.isAssistant(c) {
-			continue
-		}
-		out = append(out, modapi.WeeklyReviewAgentLine{At: e.At, Agent: ownTitle(c), Dir: c.Cwd, Line: textfmt.Clip(line, weeklyReviewWordsMax)})
 	}
 	slices.SortStableFunc(out, func(a, b modapi.WeeklyReviewAgentLine) int { return a.At.Compare(b.At) })
 	if len(out) > limit {
@@ -105,10 +86,32 @@ func (p weeklyReviewPort) AgentLines(ctx context.Context, from, to time.Time, li
 	return out, nil
 }
 
+// OwnerAgentWords reads the owner's own messages to their Agents off the work events (source.OwnerInputEvent, kept 30
+// days), each Agent named as its session is now; assistant conversations and every space's sessions are left out.
+func (p weeklyReviewPort) OwnerAgentWords(ctx context.Context, from, to time.Time, limit int) ([]modapi.WeeklyReviewAgentWords, error) {
+	st := p.s.workDB()
+	if st == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	events, err := st.WorkEvents(ctx, from)
+	return source.OwnerAgentWords(events, from, to, p.agent, limit), err
+}
+
+// agent is the Agent of a session, as the weekly review names it: its title and directory now; false for one its node
+// does not list, an assistant conversation or a space's session (Health among them).
+func (p weeklyReviewPort) agent(machine, session string) (title, dir string, ok bool) {
+	c, listed := p.s.nodeSession(machine, session)
+	fm, known := p.s.fleetMachine(machine)
+	if !listed || runSpace(c) != "" || assistantRow(c, fm, known) {
+		return "", "", false
+	}
+	return ownTitle(c), c.Cwd, true
+}
+
 // ChatDays reads each knowledge-base chat that had a message since from, day by day over the local dates the window
 // touches, until maxBytes of lines.
 func (p weeklyReviewPort) ChatDays(ctx context.Context, from, to time.Time, maxBytes int) ([]modapi.WeeklyReviewChatDay, error) {
-	e, err := p.s.kbGet(ctx)
+	e, err := p.s.knowledge.Get(ctx)
 	if err != nil {
 		return nil, weeklyReviewKBErr(err)
 	}
@@ -152,7 +155,7 @@ func (p weeklyReviewPort) ChatDays(ctx context.Context, from, to time.Time, maxB
 
 // ProjectLines reads the live projects' timelines, keeping the lines dated on the window's local dates.
 func (p weeklyReviewPort) ProjectLines(ctx context.Context, from, to time.Time, limit int) ([]modapi.WeeklyReviewLogLine, error) {
-	e, err := p.s.kbGet(ctx)
+	e, err := p.s.knowledge.Get(ctx)
 	if err != nil {
 		return nil, weeklyReviewKBErr(err)
 	}
@@ -165,7 +168,7 @@ func (p weeklyReviewPort) ProjectLines(ctx context.Context, from, to time.Time, 
 		}
 		for _, line := range e.Store.Log(proj.Slug, 200) {
 			if date, ok := strings.CutPrefix(line, "- "); ok && len(date) >= 10 && slices.Contains(dates, date[:10]) {
-				out = append(out, modapi.WeeklyReviewLogLine{Project: proj.Name, Line: textfmt.Clip(line, weeklyReviewWordsMax)})
+				out = append(out, modapi.WeeklyReviewLogLine{Project: proj.Name, Line: textfmt.Clip(line, source.WordsMax)})
 			}
 		}
 	}
@@ -179,7 +182,7 @@ func (p weeklyReviewPort) ProjectLines(ctx context.Context, from, to time.Time, 
 // Meetings reads the knowledge base's recorded meetings that started in the window and have minutes; a recording kept
 // in a track (a space's, Health's among them) is never in the knowledge base's list.
 func (p weeklyReviewPort) Meetings(ctx context.Context, from, to time.Time, limit int) ([]modapi.WeeklyReviewMeetingDigest, error) {
-	e, err := p.s.kbGet(ctx)
+	e, err := p.s.knowledge.Get(ctx)
 	if err != nil {
 		return nil, weeklyReviewKBErr(err)
 	}
@@ -215,7 +218,7 @@ func (p weeklyReviewPort) Meetings(ctx context.Context, from, to time.Time, limi
 
 // weeklyReviewKBErr: a knowledge base switched off has nothing to read (no error); one not open yet is read later.
 func weeklyReviewKBErr(err error) error {
-	if errors.Is(err, errKBOff) {
+	if errors.Is(err, knowledge.ErrKBOff) {
 		return nil
 	}
 	return err

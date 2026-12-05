@@ -562,3 +562,113 @@ func withoutSeq(b []byte) json.RawMessage {
 	out, _ := json.Marshal(m)
 	return out
 }
+
+// A client that cancels a forwarded bus request before an answer arrives gets 499 (client closed)
+// instead of a server 502, while forwardSend keeps its 502 write-in-doubt semantics intact (#22224).
+func TestBusForwardClientCancelIs499AndSendStays502(t *testing.T) {
+	h := newTestHub(t)
+	hubIn, assistantOut := io.Pipe()
+	assistantIn, hubOut := io.Pipe()
+	hp, ap := rpc.New("h", hubOut), rpc.New("a", assistantOut)
+	reached := make(chan struct{}, 2)
+	release := make(chan struct{})
+	ap.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		reached <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return assistantwire.HTTPResponse{Status: http.StatusOK, Body: []byte(`{"ok":true}`)}, nil
+		}
+	}
+	busCtx, cancelBus := context.WithCancel(context.Background())
+	go hp.Serve(busCtx, hubIn)
+	go ap.Serve(busCtx, assistantIn)
+	t.Cleanup(func() {
+		close(release)
+		cancelBus()
+		hp.Close(io.EOF)
+		ap.Close(io.EOF)
+		_ = hubIn.Close()
+		_ = assistantIn.Close()
+		_ = hubOut.Close()
+		_ = assistantOut.Close()
+	})
+	h.bus.current = map[string]*busConn{busAssistant: {peer: hp}}
+
+	// 1. Non-send forwardHTTP: client cancel -> bare 499.
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/runs", nil).WithContext(reqCtx)
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.forwardHTTP(w, r, busAssistant)
+	}()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not reach assistant")
+	}
+	cancelReq()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("forwardHTTP did not finish after client cancel")
+	}
+	if w.Code != statusClientClosedRequest || w.Body.Len() != 0 {
+		t.Fatalf("client-cancelled forwardHTTP: code=%d body=%q, want bare 499", w.Code, w.Body.String())
+	}
+
+	// 2. forwardSend: client cancel keeps 502 (never silently mapped to 499).
+	sendCtx, cancelSend := context.WithCancel(context.Background())
+	sr := httptest.NewRequest(http.MethodPost, "/api/v1/inbox/m1/reply", strings.NewReader(`{"text":"hi"}`)).WithContext(sendCtx)
+	sw := httptest.NewRecorder()
+	sendDone := make(chan struct{})
+	go func() {
+		defer close(sendDone)
+		h.forwardSend(sw, sr, busAssistant)
+	}()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("send request did not reach assistant")
+	}
+	cancelSend()
+	select {
+	case <-sendDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("forwardSend did not finish after client cancel")
+	}
+	if sw.Code != http.StatusBadGateway {
+		t.Fatalf("client-cancelled forwardSend: code=%d body=%q, want 502", sw.Code, sw.Body.String())
+	}
+
+	// 3. forwardSend on bus drop still returns 502 assistant_in_doubt with delivered=unknown.
+	dropCtx := context.Background()
+	dr := httptest.NewRequest(http.MethodPost, "/api/v1/inbox/m1/reply", strings.NewReader(`{"text":"hi"}`)).WithContext(dropCtx)
+	dw := httptest.NewRecorder()
+	dropDone := make(chan struct{})
+	go func() {
+		defer close(dropDone)
+		h.forwardSend(dw, dr, busAssistant)
+	}()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("drop send request did not reach assistant")
+	}
+	hp.Close(io.EOF)
+	select {
+	case <-dropDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("forwardSend did not finish after bus drop")
+	}
+	var body map[string]any
+	if err := json.Unmarshal(dw.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v (%q)", err, dw.Body.String())
+	}
+	if dw.Code != http.StatusBadGateway || body["code"] != assistantwire.CodeAssistantInDoubt || body["delivered"] != "unknown" {
+		t.Fatalf("bus-dropped forwardSend: code=%d body=%v", dw.Code, body)
+	}
+}

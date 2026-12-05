@@ -324,7 +324,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       if (injected) {
         // The line stands for the input; the complete original remains available in the supervision trace.
         cur = open(`seg:${it.id}`);
-        cur.user = { id: it.id, text: injected.line, images: [], ts: it.ts, contexts: [], injected, source: sourceOf(it, injected), rawInput: [it] };
+        cur.user = { id: it.id, text: injected.line, images: [], ts: it.ts, contexts: [], injected, source: turnSource(it, injected), rawInput: [it] };
         cur.start = it.ts;
         lastUserEntry = entry;
         continue;
@@ -417,6 +417,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
   }
 
   // the answer: the last thing the agent said in the segment
+  let previous: string | undefined;
   for (const s of out) {
     for (let i = s.steps.length - 1; i >= 0; i--) {
       const st = s.steps[i];
@@ -427,23 +428,18 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       }
     }
     s.replies = s.steps.filter((x) => x.kind === "text").length;
+    previous = continueSourceLabel(s, previous);
   }
-  return groupSourceLabels(out);
+  return out;
 }
 
 /** Keep consecutive provenance labels quiet without hiding any individual message. */
-function groupSourceLabels(segs: Segment[]): Segment[] {
-  let previous: string | undefined;
-  for (const seg of segs) {
-    const source = seg.user?.source;
-    if (source && seg.user) {
-      const key = sourceKey(source);
-      seg.user.continuedSource = previous === key;
-      previous = key;
-    } else previous = undefined;
-    if (seg.steps.length || seg.answer) previous = undefined;
-  }
-  return segs;
+function continueSourceLabel(seg: Segment, previous: string | undefined): string | undefined {
+  const user = seg.user;
+  if (!user?.source) return;
+  const key = sourceKey(user.source);
+  user.continuedSource = previous === key;
+  return seg.steps.length || seg.answer ? undefined : key;
 }
 
 /** The agent's words in a pushed batch that the chat did not have yet: they just came in (their words fade in once). */
@@ -807,53 +803,38 @@ export function supervisionTool(rawName?: string): "notify_user" | "ask_user" | 
 }
 
 /** Visibility is round-wide and derived again after every page merge. Arguments alone never prove success. */
-function supervisionVisibility(ordered: Item[], results: ReadonlyMap<string, Item> | undefined, live: boolean, routineMainRelay = false, attentionReply?: string): { visible: boolean; completedSilent: boolean; promoted: boolean } {
-  if (ordered.some((i) => i.supervisionUser || i.fold?.supervision_user || (injectedOf(i)?.state === "supervise" && injectedOf(i)?.level === "user"))) return { visible: true, completedSilent: false, promoted: true };
+function supervisionDisposition(ordered: Item[], results: ReadonlyMap<string, Item> | undefined, active: boolean): "user" | "silent" | undefined {
   let silent = false;
   for (const use of ordered) {
+    if (use.supervisionUser || use.fold?.supervision_user || injectedOf(use)?.level === "user") return "user";
     if (use.kind !== "tool_use") continue;
     const name = supervisionTool(use.tool_name);
     if (!name) continue;
     const result = use.tool_use_id ? results?.get(use.tool_use_id) : undefined;
-    // ask_user waits for a person before it has a result; never bury its pending answer card.
-    if (!result) {
-      if (name === "ask_user" && live) return { visible: true, completedSilent: false, promoted: true };
-      continue;
-    }
-    if (result.is_error) continue;
+    if (result?.is_error) continue;
+    // A waiting question is user-facing before its receipt arrives.
+    if (name === "ask_user" && (active || result) || name === "notify_user" && result) return "user";
+    if (!result) continue;
+    let receipt: { background?: boolean; visibility?: string } | undefined;
+    try { receipt = JSON.parse(stripToolResultTimestampHeaders(result.text ?? "")); } catch { /* Legacy receipts carry no flags. */ }
     if (name === "task_review") {
       const verdict = use.tool_input?.verdict;
-      let internalAccepted = false;
-      if (verdict === "accepted" && use.tool_input?.user_check !== true) {
-        try {
-          const { background } = JSON.parse(stripToolResultTimestampHeaders(result.text ?? ""));
-          internalAccepted = background === true;
-        } catch {
-          // Legacy and malformed receipts keep the accepted review visible.
-        }
-      }
-      if ((verdict === "accepted" || verdict === "needs_user") && !internalAccepted) return { visible: true, completedSilent: false, promoted: true };
-      continue;
-    }
-    if (name !== "supervision_finish") return { visible: true, completedSilent: false, promoted: true };
-    try {
-      const { visibility } = JSON.parse(stripToolResultTimestampHeaders(result.text ?? ""));
-      if (visibility === "user") return { visible: true, completedSilent: false, promoted: true };
-      if (visibility === "silent") silent = true;
-    } catch {
-      // A failed or malformed receipt does not decide visibility.
+      if (verdict === "needs_user" || verdict === "accepted" && (use.tool_input?.user_check === true || receipt?.background !== true)) return "user";
+    } else {
+      if (receipt?.visibility === "user") return "user";
+      silent ||= receipt?.visibility === "silent";
     }
   }
-  const visible = !live && hasBackgroundReply(ordered, routineMainRelay, attentionReply, silent);
-  return { visible, completedSilent: !live && silent && !visible, promoted: false };
+  return silent ? "silent" : undefined;
 }
 
 export function supervisionVisible(ordered: Item[], results: ReadonlyMap<string, Item>, live: boolean, routineMainRelay = false, attentionReply?: string): boolean {
-  return supervisionVisibility(ordered, results, live, routineMainRelay, attentionReply).visible;
+  const disposition = supervisionDisposition(ordered, results, live);
+  return disposition === "user" || !live && hasBackgroundReply(ordered, routineMainRelay || disposition === "silent", attentionReply);
 }
 
 /** An answer ends the round's work. Older runtimes also emit plain intermediate text before their next call. */
-function hasBackgroundReply(items: Item[], routineMainRelay: boolean, attentionReply: string | undefined, silent: boolean): boolean {
+function hasBackgroundReply(items: Item[], quiet: boolean, attentionReply?: string): boolean {
   let last: Item | undefined;
   for (const item of items) {
     const relevant = isAnswerText(item) || item.kind === "tool_use" || item.kind === "thinking" || item.kind === "fold" ||
@@ -861,24 +842,26 @@ function hasBackgroundReply(items: Item[], routineMainRelay: boolean, attentionR
     if (relevant && (!last || blockOrder(last, item) < 0)) last = item;
   }
   if (!last || !isAnswerText(last) || last.narration || last.codex_heartbeat_quiet) return false;
-  const needsAttention = last.id === attentionReply || parseAPIError(last.text) !== null;
-  return (!routineMainRelay || needsAttention) && (!silent || needsAttention);
+  return !quiet || last.id === attentionReply || parseAPIError(last.text) !== null;
 }
 
-/** Message sources whose rounds fold in the main conversation while `assistant.main_background_folded` is on
- *  (docs/assistant/assistant.md "Background rounds"). */
-const BACKGROUND_SOURCES: ReadonlySet<string> = new Set(["conversation", "followup", "patrol", "notice"]);
+/** Injected task notices keep their dedicated row. Raw input retains its wire provenance. */
+function turnSource(item: Item, injected: Injected | null): MessageSource | undefined {
+  return injected?.kind === "task_notice" ? undefined : sourceOf(item, injected);
+}
 
-/** The input's source when it starts a background round. A `followup` is one only as a scheduled follow-up (the hub
- *  titles those): Persona continuing the user's own work after a usage limit reset (`limit_continue`) or waking the chat
- *  for what it said it waits on (`wake`) carries the same source, and folding it would hide the answer to the user. */
+/** The input's source when its round folds in the main conversation. Only scheduled follow-ups start such a round. */
 export function backgroundSource(it: Item): MessageSource | undefined {
   if (!isUserInput(it) || it.kind !== "text") return undefined;
   const injected = injectedOf(it);
-  const source = sourceOf(it, injected);
-  if (!source || !BACKGROUND_SOURCES.has(source.kind)) return undefined;
-  if (source.kind === "followup" && (injected?.state === "limit_continue" || injected?.state === "wake" || !source.title?.trim())) return undefined;
-  return source;
+  const source = turnSource(it, injected);
+  const kind = source?.kind;
+  if (kind === "followup" && (!source?.title?.trim() || injected?.state === "limit_continue" || injected?.state === "wake")) return undefined;
+  if (kind === "conversation" || kind === "patrol" || kind === "notice" || kind === "followup") return source;
+}
+
+function isSupervisionInput(item: Item): boolean {
+  return item.source?.kind === "supervision" || injectedOf(item)?.state === "supervise";
 }
 
 /** `background`: background rounds are separate rounds like supervision ones (a queued real message never joins them). */
@@ -907,7 +890,7 @@ export function buildBlocks(items: readonly Item[], background = false): Block[]
       const prev: Item | undefined = cur ? cur.ordered[cur.ordered.length - 1] : undefined;
       // Supervision is a separate round even when queued. A later real message must never join its fold.
       const sameMessage = prev && isUserInput(prev) && entry === lastUserEntry;
-      const supervision = injectedOf(it)?.state === "supervise" || (background && !!backgroundSource(it));
+      const supervision = isSupervisionInput(it) || (background && !!backgroundSource(it));
       const supervising = supervisionRound;
       if (cur && (sameMessage || (it.queued && !supervision && !supervising))) {
         cur.users.push(it);
@@ -996,8 +979,8 @@ export type ChatLine =
   /** A quiet supervision round, including all its segments and notices, never the next real input. `source`: a
    *  background round's (another conversation, a scheduled task, a follow-up); absent for supervision. */
   | { kind: "supervision"; id: string; lines: ChatLine[]; live: boolean; source?: MessageSource;
-    /** Main only: a successful silent receipt ended this unpromoted round. Its full trace belongs in Background activity. */
-    completedSilent?: boolean; start?: string; until?: string }
+    /** Main only: this round and its feed interval belong in Background activity. */
+    activity?: true; start?: string; until?: string }
   /** A message (or none), one work row for what the agent did after it, the agent's last words. */
   | { kind: "segment"; id: string; seg: Segment; live: boolean }
   /** A notice of its own line, such as a wake, an interruption or a /compact command. */
@@ -1015,7 +998,7 @@ export interface ChatLinesOptions {
   /** Fold quiet background rounds in the main and leader conversations. A scheduled task's prompt stays hidden
    *  (docs/assistant/assistant.md "Background rounds"). */
   background?: boolean;
-  /** This is the main conversation: completed canonical silent rounds belong in Background activity. */
+  /** This is the main conversation: unpromoted supervision belongs in Background activity. */
   main?: boolean;
   /** The main conversation opted in to folding ordinary nonempty relay replies. Explicit promotions stay visible. */
   foldRoutineRelayReplies?: boolean;
@@ -1074,7 +1057,7 @@ function turnLines(t: Turn, live: boolean, results?: ReadonlyMap<string, Item>, 
       !isLocalCommandTurn(user, end.steps) &&
       !end.steps.some((step) => step.kind === "visualization" || (step.kind === "image" && step.item.role === "assistant") ||
         (step.kind === "tool" && !step.result && supervisionTool(step.use.tool_name) === "supervision_finish" && step.use.tool_input?.visibility === "silent")) &&
-      !supervisionVisibility(ordered, results, false).completedSilent) {
+      !(supervisionDisposition(ordered, results, false) === "silent" && !hasBackgroundReply(ordered, true))) {
     end.emptyResponse = true;
   }
   // what a stopped turn's notice carries (a Codex turn's total) is its last exchange's
@@ -1112,9 +1095,11 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
   let round: { lines: ChatLine[]; ordered: Item[]; live: boolean; source?: MessageSource } | undefined;
   const flush = (until?: string) => {
     if (!round) return;
-    const visibility = supervisionVisibility(round.ordered, results, round.live, opts.foldRoutineRelayReplies === true && round.source?.kind === "conversation", attentionReply);
-    if (visibility.visible) {
-      if (opts.main === true && visibility.promoted && round.source?.kind === "conversation") {
+    const disposition = supervisionDisposition(round.ordered, results, round.live || opts.needsYou === true && round.ordered.at(-1) === source);
+    const triage = opts.main && !round.source;
+    const relay = round.source?.kind === "conversation";
+    if (disposition === "user" || !triage && !round.live && hasBackgroundReply(round.ordered, disposition === "silent" || opts.foldRoutineRelayReplies === true && relay, attentionReply)) {
+      if (opts.main && disposition === "user" && relay) {
         for (const line of round.lines) {
           if (line.kind === "segment" && line.seg.user?.source?.kind === "conversation") line.seg.user.promotedRelay = true;
         }
@@ -1122,8 +1107,8 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
       out.push(...round.lines);
     } else out.push({
       kind: "supervision", id: round.lines[0].id, lines: round.lines, live: round.live,
-      ...(round.source ? { source: round.source } : {}),
-      ...(opts.main && visibility.completedSilent ? { completedSilent: true, start: round.ordered.find((i) => i.ts)?.ts, until } : {}),
+      source: round.source,
+      ...(triage || opts.main && !round.live && disposition === "silent" ? { activity: true, start: round.ordered.find((i) => i.ts)?.ts, until } : {}),
     });
     round = undefined;
   };
@@ -1140,9 +1125,9 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
   for (const b of blocks) {
     if (b.kind === "turn" && b.turn.users.length) {
       flush(b.turn.users[0]?.ts);
-      const source = background && b.turn.users[0] ? backgroundSource(b.turn.users[0]) : undefined;
-      if (b.turn.users.some((i) => injectedOf(i)?.state === "supervise")) round = { lines: [], ordered: [], live: false };
-      else if (source) round = { lines: [], ordered: [], live: false, source };
+      const supervision = b.turn.users.some(isSupervisionInput);
+      const source = !supervision && background ? backgroundSource(b.turn.users[0]) : undefined;
+      if (supervision || source) round = { lines: [], ordered: [], live: false, source };
     }
     if (b.kind === "row") {
       const item = b.item;
@@ -1168,12 +1153,14 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
   let previous: string | undefined;
   for (const line of lines) {
     if (line.kind === "supervision") {
-      groupSourceLabels(line.lines.filter((child): child is Extract<ChatLine, { kind: "segment" }> => child.kind === "segment").map((child) => child.seg));
+      let traceSource: string | undefined;
+      for (const child of line.lines) {
+        if (child.kind === "segment") traceSource = continueSourceLabel(child.seg, traceSource);
+      }
     }
-    if (line.kind !== "segment" || !line.seg.user?.source || line.seg.user.injected?.kind === "extension_event") { previous = undefined; continue; }
-    const key = sourceKey(line.seg.user.source);
-    line.seg.user.continuedSource = previous === key;
-    previous = line.seg.steps.length || line.seg.answer ? undefined : key;
+    previous = line.kind === "segment" && line.seg.user?.injected?.kind !== "extension_event"
+      ? continueSourceLabel(line.seg, previous)
+      : undefined;
   }
   return lines;
 }

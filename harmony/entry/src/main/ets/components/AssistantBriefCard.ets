@@ -1,4 +1,6 @@
 import { i18n } from '@kit.LocalizationKit';
+import { LengthMetrics } from '@kit.ArkUI';
+import { interactionIsDelegated } from '../models/InteractionDecision';
 import { briefWaitDuration } from '../core/PhoneBrief';
 import {
   NeedsYouTimePart,
@@ -15,8 +17,18 @@ import { tr } from '../design/Strings';
 import { AssistantFeedModel } from '../models/AssistantFeed';
 import { BriefOpenButton, BriefRowActions } from './BriefRowActions';
 import { ClientModel } from '../models/ClientModel';
+import { toastCenter } from '../models/ToastCenter';
 import { ResourceRow, Wire } from '../models/Wire';
+import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import {
+  AcceptVerificationItem,
+  acceptAllItems,
+  acceptVerificationErrorKey,
+  isAcceptAllEligibleCount,
+  summarizeAcceptVerificationCounts,
+  VerificationCandidate
+} from '../core/AcceptVerifications';
 
 const STAGES: string[] = ['plan', 'develop', 'review', 'merge', 'deploy', 'verify'];
 
@@ -192,6 +204,116 @@ export struct AssistantBriefCard {
       .replace('{step}', String(index + 1)).replace('{total}', String(STAGES.length));
   }
 
+  private briefTodoAsks(row: Record<string, Object>, rawTodo: Record<string, Object>): number {
+    let asks = Array.isArray(row['asks'])
+      ? (row['asks'] as Object[]).length
+      : Wire.number(row, 'asks', 0);
+    asks += Array.isArray(rawTodo['asks'])
+      ? (rawTodo['asks'] as Object[]).length
+      : Wire.number(rawTodo, 'asks', 0);
+    const id = Wire.text(rawTodo, 'id');
+    const agents = Wire.rows(rawTodo, 'agents').filter((a: Record<string, Object>) =>
+      !Wire.text(a, 'released_at') && !Wire.text(a, 'dismissed_at')
+    );
+    const decisions = this.model.pendingDecisions.length
+      ? this.model.pendingDecisions
+      : this.model.decision ? [this.model.decision] : [];
+    for (const d of decisions) {
+      if (interactionIsDelegated(d)) continue;
+      const parsed = Wire.parse(d.raw);
+      const matchesId = id && (Wire.text(Wire.object(parsed, 'todo'), 'id') === id || Wire.text(parsed, 'todo_id') === id);
+      const matchesAgent = agents.some((a: Record<string, Object>) =>
+        Wire.text(a, 'machine_id') === d.machine && Wire.text(a, 'session_id') === d.session
+      );
+      if (matchesId || matchesAgent) asks++;
+    }
+    if (asks === 0 && agents.length > 0) {
+      const hasAskingSession = this.model.sessions.some((s: ResourceRow) =>
+        s.manager === this.feed.owner &&
+        s.state === 'needs_you' &&
+        agents.some((a: Record<string, Object>) =>
+          Wire.text(a, 'machine_id') === s.machine && Wire.text(a, 'session_id') === (s.session || s.id)
+        )
+      );
+      if (hasAskingSession) asks++;
+    }
+    return asks;
+  }
+
+  private briefScope(): string {
+    return JSON.stringify([this.model.scope(), this.model.connectionGeneration(), this.feed.conversationId]);
+  }
+
+  private briefAcceptAllCandidates(): AcceptVerificationItem[] {
+    if (!this.owned() || !this.model.mainId || this.feed.conversationId !== this.model.mainId) return [];
+    const candidates: VerificationCandidate[] = [];
+    for (const row of this.rows('accept')) {
+      if (this.feed.briefOutcome('accept', row) === 'completed') continue;
+      const id = Wire.text(row, 'id');
+      const rawTodo = this.feed.directoryTodos.find((t: Record<string, Object>) => Wire.text(t, 'id') === id);
+      if (rawTodo) {
+        candidates.push({ todo: rawTodo, asks: this.briefTodoAsks(row, rawTodo) });
+      }
+    }
+    return acceptAllItems(candidates);
+  }
+
+  private promptBriefAcceptAll(items: AcceptVerificationItem[]): void {
+    if (!this.owned() || !items.length || this.feed.acceptingVerifications) return;
+    Haptics.tap();
+    const count = items.length;
+    const scope = this.briefScope();
+    const titleKey = count === 1 ? 'accept_all_title_one' : 'accept_all_title_other';
+    this.getUIContext().showAlertDialog({
+      title: tr(titleKey).replace('{count}', String(count)),
+      message: tr('accept_all_message'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('accept_all_confirm'),
+        action: () => {
+          if (!this.owned() || this.briefScope() !== scope) return;
+          void this.executeBriefAcceptAll(items);
+        }
+      }
+    });
+  }
+
+  private async executeBriefAcceptAll(items: AcceptVerificationItem[]): Promise<void> {
+    const scope = this.briefScope();
+    try {
+      const reply = await this.feed.acceptVerifications(items);
+      if (!reply || !this.owned() || this.briefScope() !== scope) return;
+      const summary = summarizeAcceptVerificationCounts(
+        reply.accepted,
+        reply.handled,
+        reply.skipped,
+        reply.failed,
+        reply.detailCode || ''
+      );
+      if (summary.kind === 'success') {
+        Haptics.success();
+        toastCenter.success(tr(summary.messageKey).replace('{count}', String(summary.acceptedCount)));
+      } else if (summary.kind === 'partial') {
+        Haptics.warning();
+        toastCenter.info(
+          tr(summary.messageKey)
+            .replace('{count}', String(summary.acceptedCount))
+            .replace('{left}', String(summary.leftCount))
+        );
+      } else {
+        Haptics.error();
+        toastCenter.error(tr(summary.messageKey));
+      }
+    } catch (error) {
+      if (!this.owned() || this.briefScope() !== scope) return;
+      Haptics.error();
+      const rec = error as Object as Record<string, Object>;
+      const status = typeof rec['status'] === 'number' ? rec['status'] as number : 0;
+      const code = typeof rec['code'] === 'string' ? rec['code'] as string : '';
+      toastCenter.error(tr(acceptVerificationErrorKey(status, code)));
+    }
+  }
+
   @Builder note(value: string) {
     Text(value)
       .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -345,7 +467,33 @@ export struct AssistantBriefCard {
 
   @Builder section(section: string, icon: Resource, tint: ResourceColor) {
     Column({ space: 4 }) {
-      this.heading(tr('session_brief_' + section + '_count').replace('{count}', String(this.count(section))), icon, tint)
+      Flex({
+        wrap: FlexWrap.Wrap,
+        alignItems: ItemAlign.Center,
+        alignContent: FlexAlign.Center,
+        justifyContent: FlexAlign.SpaceBetween,
+        space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) }
+      }) {
+        Row() {
+          this.heading(tr('session_brief_' + section + '_count').replace('{count}', String(this.count(section))), icon, tint)
+        }
+        .flexShrink(1)
+        if (section === 'accept' && isAcceptAllEligibleCount(this.briefAcceptAllCandidates().length)) {
+          Button(tr('accept_all_button').replace('{count}', String(this.briefAcceptAllCandidates().length)), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 32 })
+            .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
+            .padding({ left: 10, right: 10 })
+            .backgroundColor(Colors.action)
+            .fontColor(Colors.onAction)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .enabled(!this.feed.acceptingVerifications && this.model.connected)
+            .onClick(() => { this.promptBriefAcceptAll(this.briefAcceptAllCandidates()); })
+            .id('assistant.brief.accept_all')
+        }
+      }
+      .width('100%')
       if (!this.rows(section).length && (section === 'waiting' || section === 'accept')) this.note(tr('session_brief_empty'))
       ForEach(this.rows(section), (row: Record<string, Object>) => {
         if (section !== 'accept' || this.feed.briefOutcome(section, row) !== 'completed') this.itemRow(section, row)

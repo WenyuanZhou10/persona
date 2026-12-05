@@ -385,3 +385,13 @@ type AgentWaitUnscheduled struct {
 func RenderAgentWaitUnscheduled(w AgentWaitUnscheduled) string {
 	return render("agents/wait_unscheduled", w)
 }
+
+// RenderPlaceholderReplyResume is what the manager sends a supervised task's agent whose turn ended with only a
+// runtime's whole-reply placeholder ("No response requested.") while its task is still open
+// (agents/placeholder_reply_resume, #18675): attempt of most bounded resumes before its supervisor is told.
+func RenderPlaceholderReplyResume(language string, attempt, most int) string {
+	return render("agents/placeholder_reply_resume", struct {
+		Language      string
+		Attempt, Most int
+	}{language, attempt, most})
+}

@@ -88,6 +88,22 @@ background's change count is left as it is (a request neither spends nor resets 
 cooldown are cleared by a successful request, and a failed request records nothing. Requests for one session
 share one model call. Persona's own conversations are refused.
 
+**Named after a start in Claude's desktop app (#13728).** A session the `claude-desktop` launcher starts is seeded
+under its folder's name, never its first message (`docs/integrations/claude-integration.md`, "New sessions in the
+desktop app"). When the hub's `session.start_ended` carries it (`started`, an app's start), or the manager's own
+`session.start` made it (`agent_start`, `dispatch_start` and its other starts: `desktopStartCalled`), the manager names
+it in the background from the start's first message or name hint (at most 2,000 characters), with the same prompt,
+model and validity check as the background pass
+(`agentNameFromDialogue`, `desktop_start_naming.go`); the dialogue is not read, so the seed's `/rename` line cannot
+name it. The start has already been answered, and it has no tab, so no tab name is asked for it
+(`agentTabNameStart`). The result is recorded as a requested name over the placeholder:
+it is published with `title_source: "auto"`, holds until the native title changes or the user renames the session,
+and nothing is typed into the session. It respects the automatic-naming switch. Reports of one start, and an
+**Auto Rename** request meanwhile, share one model call; a session already named or renamed by hand is not asked
+about again, and a rename in Claude during the call wins. When the model is not set up, fails, times out or returns
+an unusable name, the placeholder stays, the static reason is logged and kept as `last_failure`, and nothing retries
+on its own: **Auto Rename** names it from the dialogue later.
+
 The assistant-only `agent_autoname` tool is a narrow second entry to that same request, for an explicitly requested
 name in a Persona conversation. It accepts only an exact machine and full session id, never a URL, credential or
 arbitrary request. The usual assistant-source check applies, so a task Agent cannot call it. Every invocation asks
@@ -266,7 +282,8 @@ Apply in order; on a match, do not call the model:
    (`taskAgentSettled`), so its receipt, judgment and supervision signal go out as for any stop. A closeout that waits
    on the agent's own work (`unblock: agent`, no `unblock`, or none at all) keeps rules 3 and 4.
 5. Structured closeout → settle the turn from the report ("Closeout" below).
-6. Plain-text terminal reply → fall back to the model.
+6. Plain-text terminal reply → fall back to the model. The model only classifies the stop: it opens no card
+   ("User decisions: cards").
 
 ### Model
 
@@ -278,7 +295,6 @@ Apply in order; on a match, do not call the model:
   ```json
   {"phase":"done|blocked|unsure", "on":"user|agent|external",
    "line":"At most 30 characters: conclusion or what it is waiting for",
-   "questions":[{"question":"…","header":"…","options":[{"label":"…","description":"…"}],"multi_select":false}],
    "link":{"url":"https://…","minutes":10},
    "wait":{"what":"What it is waiting for","then":"What to do afterward","check_minutes":10,"agent":"<short id>","risky":false},
    "artifacts":[{"kind":"pr|commit|doc|build|url|file","ref":"…"}]}
@@ -286,7 +302,7 @@ Apply in order; on a match, do not call the model:
 
 - Decision principles in the prompt:
   - An optional offer at the end such as "Would you also like me to…?" does not mean blocked. If the task is complete, it is `done`; include the offer in the conclusion.
-  - The model identifies unanswered requests for a user decision, information, or action. Arrangements, status reports, and acknowledgments are not questions. The hub keeps a non-empty `questions[].question` verbatim from the final reply, including requests without question punctuation. An authorization or login link can require user action on its own.
+  - The model may say a reply asks the user for a decision, information or action (`on: user`), but it copies no question: a reply's prose never becomes a card. The manager keeps no wait on the user from the model's verdict (`unsupportedUserWait`; the turn reads as unfinished) and drops any `questions` an older prompt's answer still carries. An authorization or login link is copied for the auth relay only.
   - **Pushing code, deploying / releasing, sending messages / comments to others, or merging / modifying someone else's MR / PR** still receives no automatic wake unless it is approved (see "Safety boundary"). Blocking automation does not invent a request for permission.
   - If uncertain whether the task is complete, use `unsure`, not `done`.
 
@@ -448,6 +464,27 @@ later without sending.
   server restart). Besides deferring `agy models` refreshes while a turn runs, the companion never cold-starts a worker just to
   read quota while any conversation is natively running or a turn is busy; it reads quota from a live worker or waits.
 
+### Placeholder-only turns of a supervised task (#18675)
+
+- A runtime can end a turn with nothing but a whole-reply stand-in (`transcript.ReplyPlaceholder`: "No response requested.",
+  "[no content]", "(no content)" and the like), typically after an interrupted tool call or session process interruption.
+  On a supervised to-do that is still open, judging such a turn left the task `unjudged` with its Agent idle.
+- `settleTurnReporting` (`server/internal/assistant/tasks_follow.go`) recognises it before the receipt and the judgment
+  (`placeholderTurn`, `server/internal/assistant/supervise_placeholder_resume.go`): the to-do is supervised and open, not
+  waiting for review, the owner, `user_check`, a declared wait or a park, not cut off or carrying a model error, its Agent
+  did not report done, blocked or a question, at least one criterion is not met, the turn is neither a native schedule nor a
+  side conversation, and its final written reply is a whole-reply placeholder (not clipped and not prose mentioning the
+  phrase). All non-superseded sibling Agents must be settled and the target must not be `working`, `needs_you` or queued.
+- Up to `placeholderResumeMost` (2) automatic resumes per streak of consecutive placeholder turns send
+  `agents/placeholder_reply_resume` once per turn (`session.send_once`, marked `auto-continue`) for live targets, or go
+  through the guarded `resumeAllowed` + `resumeAndSend` path for stopped targets. Transient delivery failures defer without
+  consuming the resume budget (and still escalate after bounded retries); refused stopped-session resumes advance the count
+  and escalate immediately so the task never stalls.
+- Once the budget is spent or recovery cannot proceed, the turn is recorded as exhausted on the turn ledger (`placeholder`)
+  and the supervisor is woken once with `interrupted` and the cause (`assistant-tasks.placeholder_reply_stall` /
+  `assistant-tasks.placeholder_reply_unresumable`). Any substantive turn in between, another session, closing, cancelling,
+  accepting or reopening the to-do clears/invalidates the streak, and `pruneTurns` removes closed tasks' entries.
+
 ### Usage limits: continue at the reset
 
 A subscription's usage limit gets no backoff "Continue" (each would be refused at once): Persona continues the work about a minute after the limit resets, unless the CLI goes on by itself ("Usage limits" below).
@@ -464,15 +501,52 @@ A GitHub extension may opt into machine-readable polling with the read tool `git
 
 ### User decisions: cards
 
-- Persona creates a `question` interaction (`tool_name: persona_triage`, `summary` is `line`; the manager reports it in snapshot `interactions`, and the hub displays, pushes, and expires it accordingly), using the model's questions and options. The App, web, Android, Watch, Lark cards, Inbox's "Agents waiting for you", and main-chat task dock already render and answer them; no client changes needed.
+- A card that asks the user comes only from a structured ask ([assistant.md](assistant.md) "Cards come only from structured asks"). Here that is the manager's own rules about a stop it can name (`by: rule`): a model API error ("Fixed, continue"), a usage limit it cannot continue, a wait whose wakes ran out, and an Agent's structured closeout that stops on the user. The model's reading of a plain-text reply (`by: model`) never opens one, and neither does a sign-in link the model copied: the auth relay may use it ([auth-relay.md](../operations/auth-relay.md)), and the reply itself still shows the link. Until #22121 a model's `questions`, copied verbatim off the reply, became a card; such cards left by an older manager are retired when work loads (`retiredInferredCard`).
+- Persona creates a `question` interaction (`tool_name: persona_triage`, `summary` is `line`; the manager reports it in snapshot `interactions`, and the hub displays, pushes, and expires it accordingly). The App, web, Android, Watch, Lark cards, Inbox's "Agents waiting for you", and main-chat task dock already render and answer them; no client changes needed.
   Its push is `active`, like other questions: only blocking approvals are `time-sensitive` (#18008, `docs/server/server.md` "Push policy").
 - Normal selections (or typing an "Other answer") reach the manager through `manager.action`, which formats them as a message (`prompts/agents/answer.md`: `关于你上面的问题：Q → A`, "Regarding your question above: Q → A"), and sends it to that Agent with `session.send`.
-- Triage cards advertise `can_cancel:true`. Closing one commits its turn as deferred and clears its scheduled wakeup without sending an Agent message or interrupting the task. A model-generated single-choice option with `action:"defer"` has the same effect when selected; its label remains the answer stored in interaction history. Only options actually offered on the card carry this intent, not arbitrary free text. Legacy persisted pause labels have a narrow compatibility path.
+- Triage cards advertise `can_cancel:true`. Closing one commits its turn as deferred and clears its scheduled wakeup without sending an Agent message or interrupting the task. A single-choice option with `action:"defer"` has the same effect when selected; its label remains the answer stored in interaction history. Only options actually offered on the card carry this intent, not arbitrary free text. Legacy persisted pause labels have a narrow compatibility path.
 - A deferred turn stays quiet after refresh, reconnect, and manager restart; a genuinely new turn can ask a new question. Repeated owner snapshots replay the original terminal outcome instead of registering the same question again. Persistence failures remain retryable rather than acknowledging a durable close.
-- For authorization links (`link`), the auth relay goes first ([auth-relay.md](../operations/auth-relay.md)): when an extension's `auth_relay` contribution names the link and it was printed by the Agent's own command on one of your computers, the extension completes it with the account it is signed in with, the Agent is told to go on and no card goes up. Otherwise the card's first question contains the link and validity period (plus one line on why Persona didn't do it, when it tried), with options "Authorized, continue" / "Not now". Push as soon as triage finishes (15 seconds after the turn stops plus a second or two for the model), not after the 60-second "Completed" push delay.
 - Remove a card (without sending anything) when the Agent resumes work (you replied directly on the computer or in the App), a new turn starts, the session disappears, or 24 hours pass without an answer.
   - *A new turn* includes a later turn whose start Persona did not hear of: its triage replaces the session's earlier card, so a session has one card at a time.
   - *The session disappears* means it has been missing from its computer's list for 10 minutes while the computer is online and listing, or its computer refused an answer because it no longer has the session (#6709). The wait covers a node, an engine's bridge or the engine itself coming back and listing the session again. An engine away for longer takes its sessions' cards with it, and the turn's work line stays on the session for when it is back. Before #6709 a Paseo Agent's id moved with each fork Paseo made of its Claude session, and every API error left a card under an id nothing listed any more ([paseo.md](../integrations/paseo.md) "Session IDs").
+
+### Unanswered questions: go on with best judgment
+
+An Agent's question nobody answers keeps the Agent blocked: a supervised task's question parks with its supervisor
+(`docs/assistant/unified-entry.md` "Asks go to the supervisor first"), a Claude Code hook card goes back to the terminal
+after its 30 minutes, and the task is eventually stopped as stalled. For an ordinary question (which approach, which
+default, what to call something) the Agent can go on with its own judgment instead (#20507).
+
+- **Switch**: `assistant.question_timeout_minutes` (`persona_settings`, approved on the phone; `question_timeout_minutes`
+  in `GET/PUT /api/v1/assistant`), a whole number from 0 to 1440. **0, off, is the default**: going on without an answer
+  changes what the Agent does and costs its tokens. 30 is a reasonable value.
+- **What it does**: an Agent's question still unanswered that many minutes after it was asked is answered by the manager,
+  each question with `prompts/agents/question_timed_out.md` in the owner's language: nobody answered within N minutes, do
+  not wait, go on with your best judgment and state the assumption you made. The card closes with `answered_by:
+  "timeout"` and a `reason` (history `ended_by` `timeout`), so it is never the user's answer, allow or decision; a closed
+  channel card says nobody answered in time. An `ask_timed_out` work event records it (`GET /api/v1/agents/work/stats`
+  `actions`). The Agent's transcript shows the answer, and its next reply states the assumption.
+- **Only Agents' ordinary questions**: Claude Code's `AskUserQuestion` and Codex's `request_user_input`, whose answer
+  may be any text, waited on by their hook or runtime. Never: tool approvals, plans, terminal dialogs (a Codex TUI's
+  included), forms, passwords and MCP elicitations, the assistant's own `ask_user` and the manager's own cards, other
+  runtimes' questions, private cards, cards with a decision class (the six kinds, `card_layers.go`), questions a
+  supervisor escalated to the owner (`ask_escalate`) or the assistant left to the owner with context, ones the asker
+  said cannot be undone, and a question in a turn the owner started with no open task supervising its session
+  (`owner_turn_question`). A question whose turn cannot be read (a message typed in the terminal, a transcript not
+  read) is not known to be anyone else's: it waits, and is read again five minutes later. An ordinary question the
+  owner gets straight because of `assistant.agent_card_supervision` (`agent_cards_to_owner`,
+  `docs/assistant/unified-entry.md` "Agents' cards to the owner") is not one of their decisions by what it asks, and
+  goes on like the others.
+- **When**: the manager's card check (every 30 seconds) answers a question once `created_at` plus the setting has
+  passed, or one minute before the card's own deadline when that comes first, so a hook card is answered before it goes
+  back to the terminal; the message names the minutes it actually waited. Both times are kept with the card, and a
+  restart restores pending resumable cards with them, so the first check after a restart answers what came due
+  meanwhile. Turning the setting on applies to questions already waiting too.
+- **Answers first win**: the timeout claims the card the way any answer does (`resolve`, under the fleet lock). An
+  answer from the owner, a supervisor or the assistant that came first stays, and a later one finds the card answered.
+
+Code: `server/internal/assistant/ask_timeout.go`; tests `ask_timeout_test.go`.
 
 ## Repeated tool calls
 
@@ -690,6 +764,28 @@ Agent progress or a genuinely new source message can produce a new pending card 
 the same Inbox ref. The periodic handling sweep does not itself create draft cards;
 creation remains at `inbox_suggest` / `inbox_draft` submission.
 
+## Feed windows (#23048)
+
+A feed read without `since`, without `cursor` and without `before_clear=1` used to return the conversation's whole
+feed. A client that draws every card it receives, without clipping the feed to the history it has loaded, then stacks
+months of cards above its first page. The manager therefore bounds such a read unless the client declares that it
+clips the feed itself (`server/internal/assistant/feedwindow`):
+
+- A client that clips declares the feature `feed_full` in `X-Persona-Features`, the header every other client
+  capability uses. Its reads keep their meaning: without `since`, the whole feed. The web app (`CLIENT_FEATURES`),
+  the Apple apps (`APIClient.feed`) and the Android app (`HttpTasksApi.readFeed`) declare it.
+- An explicit `since`, a `cursor` or `before_clear=1` is honored as before, with or without the feature.
+- Any other read is bounded: it starts 24 hours before the request (`since` is set to that time, so `paginate=1`
+  pages and its `next_cursor` keep that window), and the first page adds every older card after the clear floor that
+  still asks something of the owner: a plan card whose plan is open (to approve or to start), a `task` or
+  `start_remedy` card whose to-do is not done, and a message card that has not been sent, dismissed or filed
+  (`db.FeedOpen`, `feedwindow.Open`). At most the newest 500 of them are added, in `(at, id)` order with the rest of
+  the page and never twice. `pending_plan_ids` and the views snapshot do not depend on the window, so Needs you keeps
+  every open plan and pending card; `plans` and `task_cards` follow the items returned.
+
+The rule is the same for every caller: there is no exception by client build or user agent. A client that has
+already loaded the whole feed keeps it in memory until the app restarts; the bound applies from its next cold read.
+
 ## Switches (requested 2026-11-05: all off by default)
 
 Triage calls a model after every stopped turn; continuation and wakeups also make the Agent run another turn on its own model. All consume the user's tokens. Therefore **everything defaults to off**,
@@ -699,7 +795,7 @@ Users enable them under **Settings › Session Triage**. The switches are stored
 | Switch | Controls | Whose tokens it uses |
 | --- | --- | --- |
 | `enabled` Session Triage | Main switch: triage after a turn stops, show what it is waiting for, and stop counting completed work as Unread | Triage model (**Settings › Model Settings › Session Triage**, `agent.triage`, defaults to the Inbox triage model) |
-| `decide` Create decision cards | Turn user decisions into "Needs you" cards | No extra tokens |
+| `decide` Create decision cards | Turn the manager's rule-based stops (model errors, usage limits, ended wakes, closeouts on the user) into "Needs you" cards; never a reply's prose | No extra tokens |
 | `auto_continue` Continue automatically on errors | Automatically send continuation once a subscription's usage limit resets | Agent's model (resumes the interrupted turn) |
 | `transient_retry` Continue after transient errors (#3208) | Automatically send continuation after transient model API errors ("Transient errors: automatic continuation") | Agent's model. **On by default**, independent of the main switch |
 | `wake` Scheduled wakeups | Wake Agents waiting for deployment / CI / another Agent so they check for themselves | Agent's model (one turn per wakeup) |
@@ -713,6 +809,21 @@ Users enable them under **Settings › Session Triage**. The switches are stored
 - A `GET` whose first read of the database fails answers `503` with an `error` in the request's language (Chinese, English or Japanese) saying why, instead of returning the defaults as if they were the saved switches (#4553). Failures are not cached: the next request reads again. Switches once read or saved stay cached in memory; `manager.json`'s initial values apply only when the database really has no setting. Triage itself still falls back to the defaults when its own read fails, and `PUT` saves as before.
 - `agents.triage` in the manager's `manager.json` (`docs/operations/config.md` ("manager.json"); in hub.json before 2026-11-06) retains limits: `max_retries` (consecutive automatic continuations, default 4), `retry_base_seconds` (default 15), `account_exhaustion_max_retries` (default 0; the all-conversation account-pool policy in "Transient errors: automatic continuation"), `max_wakes` (default 6), `settle_seconds` (default 15), and `just_finished_hours` (default 3).
   Hand edits take effect on manager restart (a hub restart for the built-in manager) or the next hello (a reconnect or `manager.updated`), as described by "Edits" in the configuration manual. Its triage switches are initial values only when settings have never been saved in the App (omitted means off). The manager reads this section itself and lays it over the hub's handshake reply (`assistantwire.Hello.Agents`); the hub no longer reads or sends it.
+
+## Custody: who answers for an Agent
+
+Every launch records the party that started an Agent in one table, `assistant_custody` (one row per Agent session: the
+parent, a conversation or another Agent, and how it was started), beside the records each launch path already kept: the
+subagent index (A2A, dispatch and `task_spawn` links) and a to-do's supervision. The domain package
+`server/internal/assistant/custody` turns those records into the chain an Agent's cards climb, nearest first: the Agents
+that started it, the conversation that dispatched it, the lead of that conversation's space, and the main conversation.
+The owner is never a level of the chain. A conversation covers only the Agents it started (and theirs); a space's lead
+covers every Agent of every conversation in its space; main covers all of them.
+
+The manager reads custody through one layer (`server/internal/assistant/custody_ledger.go`): an Agent an open to-do holds
+answers to the to-do's current supervisor (a supervisor moves without a custody write), then the stored row, then the
+subagent index, so Agents started before the table existed resolve the same way. An Agent no record names has no chain,
+and its cards stay where they go today. The table is additive: an older manager never reads it.
 
 ## Storage
 

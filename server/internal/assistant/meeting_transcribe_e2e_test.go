@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modules/voice/voicetest"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // Hub transcription end to end (docs/assistant/meeting-minutes.md "Phase 5: hub transcription"): the phone's audio
@@ -334,7 +335,7 @@ func TestHubTranscriptionEndToEnd(t *testing.T) {
 	if !slices.Equal(got, wantFinal) {
 		t.Fatalf("detail.segments:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(wantFinal, "\n"))
 	}
-	md, err := os.ReadFile(filepath.Join(e.s.kb.dir, kb.KindRecording, id, "transcript.md"))
+	md, err := os.ReadFile(filepath.Join(e.s.knowledge.Dir(), kb.KindRecording, id, "transcript.md"))
 	if err != nil || !strings.Contains(string(md), e.sentence[2]) || !strings.Contains(string(md), "[Persona 回声] "+e.sentence[4]) {
 		t.Fatalf("transcript.md %s %v", md, err)
 	}
@@ -359,7 +360,7 @@ func TestHubTranscriptionEndToEnd(t *testing.T) {
 			t.Errorf("the minutes' input has %q: %v", s, in)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(e.s.kb.dir, kb.KindRecording, id, "attachments", "audio")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(e.s.knowledge.Dir(), kb.KindRecording, id, "attachments", "audio")); !os.IsNotExist(err) {
 		t.Fatalf("the audio after the minutes: %v", err)
 	}
 	logs := e.manager.String() + e.adapter.String()
@@ -395,6 +396,7 @@ func TestHubTranscriptionEndToEndWithoutCaptions(t *testing.T) {
 
 // An upstream that fails for good: upstream_failed, and the phone's uploads fill the live log (source device).
 func TestHubTranscriptionEndToEndUpstreamFails(t *testing.T) {
+	testkit.Slow(t, "waits out the transcription's reconnect waits in real time")
 	script := voicetest.Script{Sentences: e2eScript[:3], FailAfter: 300 * time.Millisecond}
 	e := newE2EFixture(t, script)
 	e.upload(meetingRec, 1, map[string]any{"transcription": "hub", "attendance": "listener", "language": "zh-CN"})

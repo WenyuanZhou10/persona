@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"slices"
 	"testing"
 	"time"
@@ -60,6 +61,9 @@ func TestWeeklyReviewDigestReading(t *testing.T) {
 	triaged := func(machine, session string, when time.Time, line string) db.WorkEvent {
 		return db.WorkEvent{At: when, MachineID: machine, SessionID: session, Kind: "triaged", Detail: map[string]any{"line": line}}
 	}
+	told := func(machine, session string, when time.Time, text string) db.WorkEvent {
+		return db.WorkEvent{At: when, MachineID: machine, SessionID: session, Kind: source.OwnerInputEvent, Detail: map[string]any{"text": text}}
+	}
 	st := &weeklyReviewDigestStore{memStore: &memStore{},
 		hits: []db.SearchHitRow{
 			user("c-trip", 9, "Book the train to the coast"),
@@ -76,6 +80,12 @@ func TestWeeklyReviewDigestReading(t *testing.T) {
 			triaged("mbp", "a-app", at(-1), "Yesterday's turn."),
 			{At: at(14), MachineID: "mbp", SessionID: "a-app", Kind: replyWaitEvent},
 			triaged("mbp", "a-app", at(13), "Started the sign-in redesign."),
+			told("mbp", "a-app", at(12), "Make the sign-in button obvious."),
+			told("mbp", "a-health", at(12), "Log today's run."),
+			told("server", "c-trip", at(12), "A message to an Assistant conversation."),
+			told("mbp", "a-app", at(-2), "Yesterday's message."),
+			told("mbp", "a-app", at(19), "   "),
+			told("mbp", "a-app", at(20), "And another thing: check the dark mode."),
 		},
 	}
 	// The owner's words come from the assistant's computer as the hub lists it; the Agents' turns name their sessions
@@ -112,6 +122,20 @@ func TestWeeklyReviewDigestReading(t *testing.T) {
 		t.Fatalf("agent lines %+v %v", lines, err)
 	}
 	if one, _ := agentPort.AgentLines(ctx, day, day.AddDate(0, 0, 1), 1); len(one) != 1 || one[0].Line != "Started the sign-in redesign." {
+		t.Fatalf("limit 1: %+v", one)
+	}
+
+	// What the owner told their Agents: the Health space, the assistant's own conversations (marked or known by their
+	// directory) and other days are left out, and a blank message is not one (#22076).
+	told2, err := agentPort.OwnerAgentWords(ctx, day, day.AddDate(0, 0, 1), 10)
+	if err != nil || len(told2) != 2 || told2[0].Text != "Make the sign-in button obvious." ||
+		told2[0].Agent != "app sign-in" || told2[0].Dir != "/home/u/src/app" ||
+		told2[1].Text != "And another thing: check the dark mode." {
+		t.Fatalf("owner words to Agents %+v %v", told2, err)
+	}
+	// The limit keeps the newest, as AgentLines' does.
+	if one, _ := agentPort.OwnerAgentWords(ctx, day, day.AddDate(0, 0, 1), 1); len(one) != 1 ||
+		one[0].Text != "And another thing: check the dark mode." {
 		t.Fatalf("limit 1: %+v", one)
 	}
 

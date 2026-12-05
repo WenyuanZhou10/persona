@@ -859,3 +859,74 @@ func TestRelayedPostDoesNotRetryOnFreshStreamFailure(t *testing.T) {
 		t.Fatalf("accepted %d streams, want 1", got)
 	}
 }
+
+// Client-cancelled extension relay requests map to 499, whereas hub-side credential revocation (cancelling
+// trackRelayed's child context while the caller's original request context is still live) stays 502 (#22224).
+func TestExtensionRelayClientCancelIs499AndRevocationStays502(t *testing.T) {
+	inHandler := make(chan struct{}, 2)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/extensions/callee/wait", func(w http.ResponseWriter, r *http.Request) {
+		inHandler <- struct{}{}
+		<-r.Context().Done()
+	})
+
+	h, _, _ := relayTestHubVia(t, mux, nil)
+	const phoneTok = "relay-phone-cancel-tok"
+	h.store = &tokenStore{memStore: *newMemStore(), rows: map[string]db.DeviceToken{
+		hashToken(phoneTok): {ID: "dev-relay-1", Name: "Phone", Role: roleFull},
+	}, rev: map[string]bool{}}
+	routes := h.routes()
+
+	// 1. Client cancels its own request context -> 499.
+	clientCtx, cancelClient := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/extensions/callee/wait", nil).WithContext(clientCtx)
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", "Bearer "+phoneTok)
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		routes.ServeHTTP(rec, req)
+	}()
+	select {
+	case <-inHandler:
+	case <-time.After(5 * time.Second):
+		t.Fatal("client-cancel request did not reach extension handler")
+	}
+	cancelClient()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("relayed request did not finish after client cancel")
+	}
+	if rec.Code != statusClientClosedRequest || rec.Body.Len() != 0 {
+		t.Fatalf("client-cancelled extension relay: code=%d body=%q, want bare 499", rec.Code, rec.Body.String())
+	}
+
+	// 2. Hub revokes the device credential while the caller's request context is still live -> 502, not 499.
+	liveReq := httptest.NewRequest(http.MethodGet, "/api/v1/extensions/callee/wait", nil)
+	liveReq.RemoteAddr = "127.0.0.1:12345"
+	liveReq.Header.Set("Authorization", "Bearer "+phoneTok)
+	liveRec := httptest.NewRecorder()
+	revDone := make(chan struct{})
+	go func() {
+		defer close(revDone)
+		routes.ServeHTTP(liveRec, liveReq)
+	}()
+	select {
+	case <-inHandler:
+	case <-time.After(5 * time.Second):
+		t.Fatal("revocation request did not reach extension handler")
+	}
+	if code, out := call(t, routes, "DELETE", "/api/v1/auth/tokens/dev-relay-1", h.cfg.Token, ""); code != http.StatusOK {
+		t.Fatalf("revoke token: %d %v", code, out)
+	}
+	select {
+	case <-revDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("relayed request did not finish after credential revocation")
+	}
+	if liveRec.Code != http.StatusBadGateway {
+		t.Fatalf("revoked extension relay: code=%d body=%q, want 502", liveRec.Code, liveRec.Body.String())
+	}
+}

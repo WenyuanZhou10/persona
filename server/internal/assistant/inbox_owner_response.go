@@ -15,9 +15,9 @@ import (
 // #21483). A connector used to say only "replied", and the item was filed whatever the reply said: "I'll send the
 // draft tomorrow" left nothing open to remind the user. A reaction it did not report at all.
 //
-// Now, for an open "Needs you" item that no conversation handles and no suggestion waits on, the evidence is kept on
-// the item (OwnerResponse) instead of filing it, and the settle pass (settleInbox) asks the triage model what it means
-// (prompts/inbox/settled.md):
+// Now, for an open "Needs you" item that no conversation actively handles, not waiting on Persona's own send, and with
+// no suggestion other than a replaceable reply draft, the evidence is kept on the item (OwnerResponse) instead of
+// filing it, and the settle pass (settleInbox) asks the triage model what it means (prompts/inbox/settled.md):
 //
 //   - replied: the response settles the request (an answer, the result, or for a reaction, an acknowledgment of a
 //     request that asks for nothing more): filed done_by replied with a self_replied entry ("you replied" or "you
@@ -40,17 +40,35 @@ func (b *inboxBook) deferOwnerReply(open *InboxItem, t connector.InboxThing) (de
 		!open.open() {
 		return false, false
 	}
-	if held := open.OwnerResponse; held != nil && held.Position == r.Position && open.Tier == TierAction &&
-		!conversationHandles(open) {
-		// Once it is held, the settle pass owns it: a committed verdict leaves a to-do suggestion on the item, and
-		// the repeat must not file it past that.
+	if ownSend(open, t.Last) || (t.Last != "" && t.Last == r.Position && ownSend(open, "")) {
+		// Persona's own confirmed send already answered open.Last: keep open without storing evidence or falling
+		// through to settleThing (including connectors whose t.Last is the reply position r.Position).
 		return true, false
+	}
+	if settledAtOrAfter(open.SettledOf, r.Position) {
+		return true, false // filed on this reply once and reopened by hand: the same reply never files it again
+	}
+	if open.Tier == TierAction &&
+		(open.OwnerResponse != nil && open.OwnerResponse.Position == r.Position ||
+			b.settleSeen[open.ID] == r.Position ||
+			blocksOwnerReplyFiling(open)) {
+		// Once it is held, already judged at this position, or holding a non-replaceable suggestion/tombstone/attempt,
+		// the settle pass or user/conversation workflow owns it — even while a rejection or rewrite turn runs — and a
+		// repeated DoneReplied report must not file past that.
+		return true, false
+	}
+	if open.Tier == TierAction && !open.VisibilityExcluded && !open.externallyRouted() &&
+		!ownSend(open, "") && conversationHandles(open) {
+		// An active processing/retry turn owns this item: never file past it via settleThing. During savingRetry,
+		// avoid mutating open under inbox_retry's write; otherwise keep the new evidence so settleInbox judges it
+		// once handling settles back to HandlingDone/HandlingFailed.
+		if open.Agent != nil && open.Agent.savingRetry {
+			return true, false
+		}
+		return true, b.keepOwnerResponse(open, r)
 	}
 	if !ownerResponseJudged(open) {
 		return false, false
-	}
-	if r.Position == open.SettledOf {
-		return true, false // filed on this reply once and reopened by hand: the same reply never files it again
 	}
 	return true, b.keepOwnerResponse(open, r)
 }
@@ -71,29 +89,116 @@ func (b *inboxBook) takeOwnerResponse(open *InboxItem, t connector.InboxThing) b
 	return b.keepOwnerResponse(open, r)
 }
 
-// keepOwnerResponse puts r on it when it is new. Under b.mu.
+// keepOwnerResponse puts r on it when it is new and makes the next settle pass look at it. Under b.mu.
 func (b *inboxBook) keepOwnerResponse(it *InboxItem, r *connectorwire.OwnerResponse) bool {
-	if it.OwnerResponse != nil && *it.OwnerResponse == *r {
+	keep := *r
+	keep.Text = clip(strings.TrimSpace(keep.Text), 1000)
+	if it.OwnerResponse != nil && *it.OwnerResponse == keep {
 		return false
 	}
 	b.roundWrite(it)
-	keep := *r
-	keep.Text = clip(strings.TrimSpace(keep.Text), 1000)
 	it.OwnerResponse = &keep
+	b.settleAgain(it)
 	return true
 }
 
-// ownerResponseJudged: an item whose evidence the settle pass judges rather than filing it on the report: open, "Needs
-// you", not handled by a conversation, no suggestion waiting. Under b.mu.
-func ownerResponseJudged(it *InboxItem) bool {
-	return it.open() && it.Tier == TierAction && !it.handled() && currentSuggestion(it) == nil
+// initOwnerResponse records a reaction on a newly admitted item so the settle pass judges it once triage makes it
+// Needs you. Under b.mu.
+func initOwnerResponse(it *InboxItem, r *connectorwire.OwnerResponse) {
+	if r == nil || r.Kind != connectorwire.OwnerResponseReaction || r.Position == "" {
+		return
+	}
+	keep := *r
+	keep.Text = clip(strings.TrimSpace(keep.Text), 1000)
+	it.OwnerResponse = &keep
 }
 
-// conversationHandles: a processing conversation (the AI twin) works on it; a suggestion alone does not count.
+// suggestionVersion returns the item's current suggestion version, or 0 when none is present. Under b.mu.
+func suggestionVersion(it *InboxItem) int {
+	if g := currentSuggestion(it); g != nil {
+		return g.Version
+	}
+	return 0
+}
+
+// replaceableReplyDraft reports whether g is a waiting reply draft that an owner's own response in the source may
+// supersede: a published, non-handback SuggestReply whose version has no active, uncertain, or completed delivery
+// attempt. Fail-closed on-demand publication tombstones (pending or failed) are never superseded. Under b.mu.
+func replaceableReplyDraft(it *InboxItem, g *InboxSuggestion) bool {
+	if g == nil || g.Kind != SuggestReply || g.Handback || g.ReplyPublicationPending || g.ReplyPublicationFailed {
+		return false
+	}
+	if a := suggestionAttempt(it, g.Version); a != nil && a.Status != suggestionFailed {
+		return false
+	}
+	return true
+}
+
+// settleSuggestionAllowed reports whether the item has no suggestion blocking owner-response settlement (none, or only
+// a replaceable reply draft). To-do, Agent, handoff, conclusion, handback, publication tombstones, and active/uncertain
+// reply attempts are never superseded. Under b.mu.
+func settleSuggestionAllowed(it *InboxItem) bool {
+	g := currentSuggestion(it)
+	return g == nil || replaceableReplyDraft(it, g)
+}
+
+// blocksOwnerReplyFiling reports whether the item holds any non-replaceable suggestion (to-do, Agent, handoff,
+// conclusion, handback, publication tombstone, or active/uncertain/sent reply attempt) that a DoneReplied report
+// must not file past. Under b.mu.
+func blocksOwnerReplyFiling(it *InboxItem) bool {
+	return !settleSuggestionAllowed(it)
+}
+
+// settledAtOrAfter reports whether pos is the same evidence (or an older conversation position) that already settled
+// the item before a hand reopen.
+func settledAtOrAfter(settledOf, pos string) bool {
+	return pos != "" && settledOf != "" && (pos == settledOf || positionAfter(settledOf, pos))
+}
+
+// clearSupersededReplyDraft removes a waiting reply draft superseded by the owner's own response or settlement
+// (including an old-app Agent draft mirror), recording any superseded on-demand text in RejectedReplyDrafts so reply
+// policy cannot treat it as an owner-authored direct send, and leaving durable suggestion attempts untouched. When
+// close is true, any bound processing conversation is closed with closeWhy and closed reports whether a stop notice was
+// queued for delivery. Under b.mu.
+func (b *inboxBook) clearSupersededReplyDraft(it *InboxItem, closeWhy string, close bool, now time.Time) bool {
+	if it.Suggestion != nil && it.Suggestion.OnDemand {
+		rememberRejectedReplyDraft(it, it.Suggestion.Text)
+	}
+	closed := false
+	if close {
+		closed = b.closeHandling(it, closeWhy, now)
+	}
+	it.Suggestion = nil
+	it.ReplyInstruction = nil
+	clearDraft(it)
+	if !close && it.Agent != nil && it.Handling != nil {
+		b.setHandling(it, HandlingDone, "", now)
+	}
+	return closed
+}
+
+// ownerResponseJudged: an item whose evidence the settle pass judges rather than filing it on the report: open,
+// visible, not externally routed, "Needs you", not actively handled by a conversation, not waiting on Persona's own
+// send, with no suggestion other than a replaceable reply draft. Under b.mu.
+func ownerResponseJudged(it *InboxItem) bool {
+	return it.open() && !it.VisibilityExcluded && !it.externallyRouted() &&
+		it.Tier == TierAction && !conversationHandles(it) && !ownSend(it, "") && settleSuggestionAllowed(it)
+}
+
+// conversationHandles: a processing conversation (the AI twin) actively works on, waits on, or is queued to wake for
+// it; a settled waiting suggestion alone does not count. Under b.mu.
 func conversationHandles(it *InboxItem) bool {
 	if h := it.Handling; h != nil {
 		switch h.State {
 		case HandlingLooking, HandlingAgent, HandlingWaiting:
+			return true
+		}
+	}
+	if a := it.Agent; a != nil {
+		if it.Handling == nil && (a.State == AgentQueued || a.State == AgentRunning) {
+			return true
+		}
+		if a.Wake || a.DeferredAt != nil || a.WakeSlot || a.savingRetry {
 			return true
 		}
 	}
@@ -103,13 +208,12 @@ func conversationHandles(it *InboxItem) bool {
 // ownerResponseCandidate: an item the settle pass should judge now. Under b.mu.
 func ownerResponseCandidate(it *InboxItem) bool {
 	r := it.OwnerResponse
-	return r != nil && r.Position != "" && r.Position != it.SettledOf && !it.VisibilityExcluded && !it.externallyRouted() &&
-		ownerResponseJudged(it)
+	return r != nil && r.Position != "" && !settledAtOrAfter(it.SettledOf, r.Position) && ownerResponseJudged(it)
 }
 
 // judgeOwnerResponse asks the triage model what the user's response means for one item: the write when it moved
-// the item (filed, or a to-do offered), else nil.
-func (s *Service) judgeOwnerResponse(ctx context.Context, it *InboxItem) *inboxWrite {
+// the item (filed, or a to-do offered) and whether closeHandling queued a stop notice, else nil.
+func (s *Service) judgeOwnerResponse(ctx context.Context, it *InboxItem) (*inboxWrite, bool) {
 	ctx, cancel := context.WithTimeout(ctx, settleTimeout)
 	defer cancel()
 	b := &s.inbox
@@ -119,17 +223,18 @@ func (s *Service) judgeOwnerResponse(ctx context.Context, it *InboxItem) *inboxW
 		b.mu.Lock()
 		b.settleAgain(it)
 		b.mu.Unlock()
-		return nil
+		return nil, false
 	}
 	if !allowed {
-		return nil
+		return nil, false
 	}
 	b.mu.Lock()
 	if !ownerResponseCandidate(it) || b.settleSeen[it.ID] == it.OwnerResponse.Position {
 		b.mu.Unlock()
-		return nil
+		return nil, false
 	}
 	r := *it.OwnerResponse
+	sugVer := suggestionVersion(it)
 	title, summary, context := it.Title, it.Summary, it.Context
 	b.mu.Unlock()
 
@@ -142,36 +247,37 @@ func (s *Service) judgeOwnerResponse(ctx context.Context, it *InboxItem) *inboxW
 	}
 	verdict, ok := s.askSettledVerdict(ctx, title, summary, context, []prompts.InboxSettledLine{line})
 	if !ok {
-		return nil // a failed call is asked again once settleEvery has passed
+		return nil, false // a failed call is asked again once settleEvery has passed
 	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !ownerResponseCandidate(it) || *it.OwnerResponse != r {
-		// Moved while the model was asked: the answer is for what it held then. The next pass looks again rather
-		// than settleEvery later, which would leave a new reply unjudged for that long.
+	if !ownerResponseCandidate(it) || *it.OwnerResponse != r || suggestionVersion(it) != sugVer {
+		// Moved (or a fresh draft replaced the card) while the model was asked: the answer is for what it held then.
+		// The next pass looks again rather than settleEvery later, which would leave a new reply unjudged for that long.
 		s.logf("inbox: %s moved while its owner's response was judged; again on the next pass", it.ID)
 		b.settleAgain(it)
-		return nil
+		return nil, false
 	}
 	now := time.Now()
 	w := beginWrite(it)
+	tell := false
 	switch verdict.state {
 	case SettledReplied:
-		b.settleOwnerResponse(it, r, verdict.why, now)
+		tell = b.settleOwnerResponse(it, r, verdict.why, now)
 	case SettledOver:
-		b.settleItem(it, SettledOver, verdict.why, "", r.Position, now)
-		it.OwnerResponse = nil
+		tell = b.settleItem(it, SettledOver, verdict.why, "", r.Position, now)
 	case settledCommitted:
 		b.settleSeen[it.ID] = r.Position
-		b.offerFollowUpTodo(it, cmpText(verdict.todo, r.Text, it.Summary), now)
+		if !b.offerFollowUpTodo(it, cmpText(verdict.todo, r.Text, it.Summary), now) {
+			return nil, false
+		}
 	default:
 		b.settleSeen[it.ID] = r.Position
-		b.settle(w)
-		return nil
+		return nil, false
 	}
 	b.settle(w)
-	return w
+	return w, tell
 }
 
 // settleAgain lets the next settle pass take it again instead of after settleEvery. Under b.mu.
@@ -179,32 +285,41 @@ func (b *inboxBook) settleAgain(it *InboxItem) {
 	delete(b.settleAsked, it.ID)
 }
 
-// settleOwnerResponse files it on the user's own reply or reaction. Under b.mu.
-func (b *inboxBook) settleOwnerResponse(it *InboxItem, r connectorwire.OwnerResponse, why string, now time.Time) {
+// settleOwnerResponse files it on the user's own reply or reaction and reports whether closeHandling queued a stop
+// notice for a processing conversation. Under b.mu.
+func (b *inboxBook) settleOwnerResponse(it *InboxItem, r connectorwire.OwnerResponse, why string, now time.Time) bool {
 	if r.Kind != connectorwire.OwnerResponseReaction {
-		b.settleItem(it, SettledReplied, why, r.Position, r.Position, now)
-		it.OwnerResponse = nil
-		return
+		return b.settleItem(it, SettledReplied, why, r.Position, r.Position, now)
 	}
+	closed := b.clearSupersededReplyDraft(it, "self_replied", true, now)
 	l := b.userLang()
 	b.chainAdd(it, InboxChainEntry{Kind: ChainSelfReplied, At: now.UTC(), Via: it.Source, Detail: why,
 		Text: i18n.T(l, "assistant-inbox_chain.self_reacted", i18n.Args{"source": b.sourceName(it.Source)})})
 	it.done(now, "replied")
 	it.SettledOf = r.Position
 	it.OwnerResponse = nil
+	return closed
 }
 
-// offerFollowUpTodo puts a to-do suggestion on it for the follow-up the user took on; nothing is created until they
-// confirm it. Under b.mu.
-func (b *inboxBook) offerFollowUpTodo(it *InboxItem, text string, now time.Time) {
+// offerFollowUpTodo puts a to-do suggestion on it for the follow-up the user took on, cleanly replacing any waiting
+// reply draft; nothing is created until they confirm it. Returns false when nothing was offered. Under b.mu.
+func (b *inboxBook) offerFollowUpTodo(it *InboxItem, text string, now time.Time) bool {
 	text = clip(oneLine(text), 200)
-	if text == "" || currentSuggestion(it) != nil {
-		return
+	if text == "" || !settleSuggestionAllowed(it) {
+		return false
 	}
+	if legacySuggestion(it) != nil {
+		it.SuggestSeq = max(it.SuggestSeq, 1)
+	}
+	if g := currentSuggestion(it); g != nil {
+		it.SuggestSeq = max(it.SuggestSeq, g.Version)
+	}
+	b.clearSupersededReplyDraft(it, "", false, now)
 	it.SuggestSeq++
 	it.Suggestion = &InboxSuggestion{Version: it.SuggestSeq, Kind: SuggestTodo, Text: text, At: now.UTC()}
 	b.chainAdd(it, InboxChainEntry{Kind: ChainHandling, At: now.UTC(), Detail: text,
 		Text: i18n.T(b.userLang(), "assistant-inbox_chain.suggested_todo")})
+	return true
 }
 
 // cmpText is the first non-blank of texts.

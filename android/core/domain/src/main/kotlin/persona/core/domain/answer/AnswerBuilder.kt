@@ -45,6 +45,10 @@ data class AnswerDraft(
      * written to the draft journal (some are secrets).
      */
     val values: Map<String, String> = emptyMap(),
+    /** Selected outbound identity key for permission cards with [Interaction.senderOptions]. */
+    val selectedSender: String? = null,
+    /** Edited outbound text for permission cards with [Interaction.editableText]; null means unchanged. */
+    val editedText: String? = null,
 )
 
 data class AnswerResult(
@@ -131,8 +135,18 @@ internal object KotlinAnswerBuilder {
         }
         if (action == AnswerAction.OwnerReply) {
             val phrase = interaction.ownerApprovalPhrase
+            val textEdited = interaction.hasEditableText && draft.editedText != null && draft.editedText != interaction.editableText
             if (context.entry != AnswerEntry.Conversation || context.locked || phrase == null ||
-                draft.feedback.isNotEmpty() || draft.message.isNotEmpty() || draft.password.isNotEmpty() || draft.values.isNotEmpty()) return blocked()
+                draft.feedback.isNotEmpty() || draft.message.isNotEmpty() || draft.password.isNotEmpty() || draft.values.isNotEmpty() ||
+                textEdited || (!interaction.hasEditableText && draft.editedText != null)) return blocked()
+            if (interaction.hasSenderOptions) {
+                val options = interaction.senderOptions.orEmpty()
+                val candidateKey = draft.selectedSender ?: interaction.defaultSender
+                val match = candidateKey?.takeIf(String::isNotBlank)?.let { key -> options.firstOrNull { it.key == key } }
+                if (match == null || match.disabled || match.key != interaction.defaultSender) return blocked()
+            } else if (!draft.selectedSender.isNullOrBlank()) {
+                return blocked()
+            }
             return resolved(Resolution(allow = true, ownerApprovalPhrase = phrase))
         }
         if (action == AnswerAction.CancelQuestion) {
@@ -176,6 +190,43 @@ internal object KotlinAnswerBuilder {
                 (interaction.isSecretRun && draft.password.isEmpty()) ||
                 (interaction.isCommandInput && (action == AnswerAction.Always || draft.values["input"].isNullOrEmpty())) ||
                 (interaction.hasFieldsForm && (action == AnswerAction.Always || !fieldsFilled(interaction, draft))))) return blocked()
+        // Cards with sender_options never allow blind quick-allow outside the conversation, never allow Always, and
+        // enforce strict Non-Auto-Promotion (default_sender empty/disabled requires an explicit enabled pick).
+        val textEdited = interaction.hasEditableText && draft.editedText != null && draft.editedText != interaction.editableText
+        if (action == AnswerAction.Always) {
+            if (interaction.hasSenderOptions || textEdited || !draft.selectedSender.isNullOrBlank() ||
+                (!interaction.hasEditableText && draft.editedText != null)) return blocked()
+        }
+        val resolvedSelectedSender: String? = if (action == AnswerAction.Allow) {
+            if (interaction.hasSenderOptions) {
+                if (context.entry != AnswerEntry.Conversation) return blocked()
+                val options = interaction.senderOptions.orEmpty()
+                val candidateKey = if (draft.selectedSender != null) {
+                    draft.selectedSender.takeIf { it.isNotBlank() } ?: return blocked()
+                } else {
+                    interaction.defaultSender?.takeIf { it.isNotBlank() } ?: return blocked()
+                }
+                val match = options.firstOrNull { it.key == candidateKey } ?: return blocked()
+                if (match.disabled) return blocked()
+                match.key
+            } else {
+                if (!draft.selectedSender.isNullOrBlank()) return blocked()
+                null
+            }
+        } else null
+        val resolvedEditedText: String? = if (action == AnswerAction.Allow) {
+            if (interaction.hasEditableText) {
+                if (textEdited) {
+                    if (!interaction.fields.isNullOrEmpty()) return blocked()
+                    val candidate = draft.editedText ?: return blocked()
+                    if (candidate.isBlank()) return blocked()
+                    candidate
+                } else null
+            } else {
+                if (draft.editedText != null) return blocked()
+                null
+            }
+        } else null
         if (action == AnswerAction.Deny && draft.message.length > 4000) return blocked()
         if (context.entry == AnswerEntry.Notification && policyId == ApprovalAction.ChooseOption) {
             val validOption = when (action) {
@@ -193,12 +244,17 @@ internal object KotlinAnswerBuilder {
                 approve = true, mode = interaction.recordedPlanThen ?: policy.mode))
             AnswerAction.Reject -> resolved(Resolution(approve = false, feedback =
                 if (context.entry == AnswerEntry.Notification) draft.feedback.trim() else draft.feedback))
-            AnswerAction.Allow -> resolved(Resolution(allow = true,
+            AnswerAction.Allow -> resolved(Resolution(
+                allow = true,
                 values = draft.password.takeIf { it.isNotEmpty() }?.let { mapOf(SecretRunRequest.PASSWORD to it) }
-                    ?: draft.values.filterValues(String::isNotEmpty).takeIf { it.isNotEmpty() }))
+                    ?: draft.values.filterValues(String::isNotEmpty).takeIf { it.isNotEmpty() },
+                selectedSender = resolvedSelectedSender,
+                editedText = resolvedEditedText,
+            ))
             AnswerAction.Always -> resolved(Resolution(allow = true, always = true))
             AnswerAction.Deny -> {
                 if (policy.input == "none" && draft.message.isNotEmpty()) return blocked()
+                // Deny MUST NEVER transmit selected_sender or edited_text even if the UI draft retained them.
                 resolved(Resolution(allow = false, message = draft.message.takeIf { it.isNotEmpty() }))
             }
             AnswerAction.CancelQuestion, AnswerAction.OwnerReply -> blocked() // handled before the answer policy

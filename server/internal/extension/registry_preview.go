@@ -60,6 +60,8 @@ type Preview struct {
 	root                  string       // the staged package
 	l10n                  Translations // its translations, for the name and description shown (In)
 	staging               string
+	webBundles            webBundleSnapshots
+	previousWebBundles    webBundleSnapshots
 	// config is the upgraded extension's saved settings at preview after any declared fixed-slot migration: the
 	// addresses its "config:" lines name. migrationBase and migrating make installation reject configuration drift.
 	config        json.RawMessage
@@ -69,6 +71,14 @@ type Preview struct {
 
 // MarketTrust is the market address and trusted public key pinned at preview time; it adds no protocol field.
 func (pv *Preview) MarketTrust() (string, string) { return pv.marketSpec, pv.marketKey }
+
+// WebBundleSnapshot returns the server-verified page from this preview, when present.
+func (pv *Preview) WebBundleSnapshot(pageID string) *WebBundleSnapshot { return pv.webBundles[pageID] }
+
+// webBundleChanges compares the verified pages available when the upgrade preview was staged.
+func (pv *Preview) webBundleChanges(pageID string) webBundleDiff {
+	return diffWebBundles(pv.previousWebBundles[pageID], pv.webBundles[pageID])
+}
 
 // previewIDPattern is what newID makes: a preview's staging directory is named so (staging/<id>).
 var previewIDPattern = lazyre.New(`^[0-9a-f]{24}$`)
@@ -207,6 +217,8 @@ func MorePermissions(cur *Extension, m *Manifest) bool {
 		slices.ContainsFunc(m.Surfaces(), func(t string) bool { return !slices.Contains(was.Surfaces(), t) }) ||
 		len(newChannels(was, m)) > 0 || len(newSendsAsUser(was, m)) > 0 || len(newOutboundSenders(was, m)) > 0 || len(newRepositoryHosts(was, m)) > 0 ||
 		len(newWebShells(was, m)) > 0 || len(newAgentSkills(was, m)) > 0 ||
+		len(newMCPTools(was, m)) > 0 || len(newAgentMCPTools(was, m)) > 0 ||
+		len(newSchedules(was, m)) > 0 ||
 		slices.ContainsFunc(m.ContributesTo(), func(t string) bool { return !slices.Contains(was.ContributesTo(), t) })
 }
 
@@ -289,6 +301,9 @@ func (r *Registry) previewIdentity(ctx context.Context, src Source, upgrade, ren
 		if err := m.Validate(); err != nil {
 			return nil, err
 		}
+		if len(m.WebBundleItems()) > 0 {
+			return nil, i18n.Err("extension-web.package_required")
+		}
 		if err := CheckTriageRules(m); err != nil {
 			return nil, err
 		}
@@ -308,6 +323,9 @@ func (r *Registry) previewIdentity(ctx context.Context, src Source, upgrade, ren
 		}
 		if err == nil {
 			err = r.checkPackageContext(ctx, m, root)
+		}
+		if err == nil {
+			pv.webBundles, err = verifyWebPackage(ctx, m, root, r.platform)
 		}
 		if err == nil {
 			err = CheckTriageRules(m)
@@ -339,7 +357,7 @@ func (r *Registry) previewIdentity(ctx context.Context, src Source, upgrade, ren
 		pv.Warnings = append(pv.Warnings, w)
 	}
 	if src.Kind != "remote" {
-		pv.fingerprint, err = packageFingerprint(pv.root)
+		pv.fingerprint, err = packageFingerprint(pv.root, pv.webBundles)
 		if err != nil {
 			return fail(err)
 		}
@@ -403,6 +421,7 @@ func (r *Registry) previewIdentity(ctx context.Context, src Source, upgrade, ren
 		pv.Upgrade, pv.From = true, cur.Record.Version
 		pv.MorePermissions = MorePermissions(cur, m)
 		pv.previous = cur.Full
+		pv.previousWebBundles = cur.webBundles
 		pv.migrationBase = compactConfig(cur.Record.Config)
 		sealed, err := r.store.ExtensionSecrets(ctx, cur.Record.StorageKey())
 		if err != nil {
@@ -453,13 +472,11 @@ func (r *Registry) checkPackageFiles(ctx context.Context, m *Manifest, root stri
 			}
 		}
 	}
+	if err := checkPromptSectionFiles(m, root); err != nil {
+		return err
+	}
 	for _, l := range m.Looks() {
 		if err := CheckLookFiles(l, root); err != nil {
-			return err
-		}
-	}
-	for _, ws := range m.WebShells() {
-		if err := CheckWebShellFiles(ws, root); err != nil {
 			return err
 		}
 	}
@@ -549,6 +566,7 @@ func (r *Registry) conflictsCandidates(m *Manifest, candidates []*Manifest) erro
 		}
 	}
 	errs = append(errs, claimClashes(m, owners)...)
+	errs = append(errs, r.mcpToolFamilyClashes(m)...)
 	return errors.Join(errs...)
 }
 

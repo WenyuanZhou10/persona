@@ -56,7 +56,7 @@ data class DeviceSettingsUiState(
 )
 
 /** All mutations are serialized on the UI dispatcher; the host owns scoped unpair cleanup. */
-class DeviceSettingsState(private val api: DeviceSettings?, private val unpair: suspend () -> Unit) {
+class DeviceSettingsState(internal val api: DeviceSettings?, private val unpair: suspend () -> Unit) {
     private val mutable = MutableStateFlow(DeviceSettingsUiState())
     val state = mutable.asStateFlow()
 

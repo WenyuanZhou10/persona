@@ -1,0 +1,207 @@
+import { LengthMetrics } from '@kit.ArkUI';
+import { Colors } from '../design/Colors';
+import { Tokens } from '../design/Tokens';
+import { tr } from '../design/Strings';
+import { Haptics } from '../platform/Haptics';
+import { nativeEnvironment } from '../platform/NativeEnvironment';
+import type { EngineSwitchContext } from '../core/EngineSwitch';
+import { replyModelName } from '../core/EngineSwitch';
+import { otherEngineName } from '../core/AssistantModelSwitchLogic';
+
+@ComponentV2
+export struct ModelChangeDivider {
+  @Require @Param rawFrom: string;
+  @Require @Param rawTo: string;
+  @Param identity: string = '';
+
+  private fromLabel(): string {
+    return replyModelName(this.rawFrom) || this.rawFrom;
+  }
+
+  private toLabel(): string {
+    return replyModelName(this.rawTo) || this.rawTo;
+  }
+
+  private compactLabel(): string {
+    return tr('model_change_divider')
+      .replace('{from}', this.fromLabel())
+      .replace('{to}', this.toLabel());
+  }
+
+  private spokenLabel(): string {
+    return tr('chat_model_change')
+      .replace('{from}', this.fromLabel())
+      .replace('{to}', this.toLabel());
+  }
+
+  build() {
+    Row({ space: Tokens.gap }) {
+      Row().layoutWeight(1).constraintSize({ minWidth: Tokens.spaceL }).height(Tokens.divider).backgroundColor(Colors.divider)
+      Row() {
+        Text(this.compactLabel())
+          .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .textAlign(TextAlign.Center)
+      }
+      .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+      .backgroundColor(Colors.subtle)
+      .border({ width: Tokens.divider, color: Colors.divider, radius: Tokens.radiusCapsule })
+      .constraintSize({ maxWidth: '82%' })
+      Row().layoutWeight(1).constraintSize({ minWidth: Tokens.spaceL }).height(Tokens.divider).backgroundColor(Colors.divider)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+    .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap })
+    .accessibilityGroup(true)
+    .accessibilityText(this.spokenLabel())
+    .id(this.identity ? 'chat.model_change.' + this.identity : 'chat.model_change')
+  }
+}
+
+@ComponentV2
+export struct EngineSwitchDivider {
+  @Require @Param engineSwitch: EngineSwitchContext;
+  @Param identity: string = '';
+  @Local private expanded: boolean = false;
+
+  private fromName(): string {
+    return otherEngineName(this.engineSwitch.from);
+  }
+
+  private toName(): string {
+    return otherEngineName(this.engineSwitch.to);
+  }
+
+  private titleText(): string {
+    return tr('engine_switched_divider')
+      .replace('{from}', this.fromName())
+      .replace('{to}', this.toName());
+  }
+
+  private modelLabel(): string {
+    return this.engineSwitch.model ? replyModelName(this.engineSwitch.model) : '';
+  }
+
+  private badgeText(): string {
+    return tr(this.engineSwitch.resumed ? 'engine_switched_resumed' : 'engine_switched_continued');
+  }
+
+  private hasHandoff(): boolean {
+    return this.engineSwitch.text.trim().length > 0;
+  }
+
+  @Builder pillContent() {
+    Flex({
+      wrap: FlexWrap.Wrap,
+      alignItems: ItemAlign.Center,
+      alignContent: FlexAlign.Center,
+      justifyContent: FlexAlign.Center,
+      space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXxs) }
+    }) {
+      SymbolGlyph($r('sys.symbol.arrow_left_arrow_right'))
+        .fontSize('12vp')
+        .fontColor([Colors.secondary])
+        .accessibilityLevel('no')
+      Text(this.titleText())
+        .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Colors.ink)
+        .maxLines(2)
+      if (this.modelLabel()) {
+        Text('·')
+          .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.tertiary)
+        Text(this.modelLabel())
+          .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .maxLines(1)
+      }
+      Text('·')
+        .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontColor(Colors.tertiary)
+      Text(this.badgeText())
+        .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('label'))
+        .maxFontScale(Tokens.typeMaxScale('label'))
+        .fontColor(Colors.link)
+        .maxLines(1)
+      if (this.hasHandoff()) {
+        SymbolGlyph(this.expanded ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
+          .fontSize('11vp')
+          .fontColor([Colors.secondary])
+          .accessibilityLevel('no')
+      }
+    }
+    .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+    .backgroundColor(Colors.sheetCard)
+    .border({ width: Tokens.divider, color: Colors.divider, radius: Tokens.radiusCapsule })
+    .constraintSize({ maxWidth: '88%' })
+  }
+
+  build() {
+    Column({ space: Tokens.gap }) {
+      Row({ space: Tokens.gap }) {
+        Row().layoutWeight(1).constraintSize({ minWidth: Tokens.spaceS }).height(Tokens.divider).backgroundColor(Colors.divider)
+        if (this.hasHandoff()) {
+          Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+            this.pillContent()
+          }
+          .backgroundColor(Color.Transparent)
+          .padding(0)
+          .constraintSize({ minHeight: Tokens.touch })
+          .accessibilityText(this.titleText() + ' · ' + tr('engine_handoff_view'))
+          .onClick(() => {
+            Haptics.selection();
+            this.expanded = !this.expanded;
+          })
+          .id(this.identity ? 'chat.engine_switch.' + this.identity : 'chat.engine_switch')
+        } else {
+          this.pillContent()
+        }
+        Row().layoutWeight(1).constraintSize({ minWidth: Tokens.spaceS }).height(Tokens.divider).backgroundColor(Colors.divider)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      if (this.expanded && this.hasHandoff()) {
+        Column({ space: Tokens.spaceXs }) {
+          Text(tr('engine_handoff_title').replace('{engine}', this.toName()))
+            .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.secondary)
+            .width('100%')
+          Text(this.engineSwitch.text)
+            .fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.ink)
+            .copyOption(CopyOptions.LocalDevice)
+            .wordBreak(WordBreak.BREAK_WORD)
+            .width('100%')
+        }
+        .width('100%')
+        .padding(Tokens.inset)
+        .backgroundColor(Colors.subtle)
+        .border({ width: Tokens.divider, color: Colors.divider, radius: Tokens.radiusControl })
+        .alignItems(HorizontalAlign.Start)
+        .id(this.identity ? 'chat.engine_handoff.' + this.identity : 'chat.engine_handoff')
+      }
+    }
+    .width('100%')
+    .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap })
+  }
+}

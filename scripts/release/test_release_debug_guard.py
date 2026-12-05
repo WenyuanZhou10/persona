@@ -94,6 +94,7 @@ class ReleaseTempCleanupTest(unittest.TestCase):
         self.tmpdir = self.root / "tmp"
         self.home = self.root / "home"
         self.record = self.root / "export-record.json"
+        self.archive_record = self.root / "archive-record.json"
         for directory in (
             self.staged / "apple",
             self.staged / "native/app-core/scripts",
@@ -113,6 +114,7 @@ class ReleaseTempCleanupTest(unittest.TestCase):
 
         for rel in (
             "scripts/privacy_check.py",
+            "scripts/release/asc_signing.py",
             "scripts/release/check_bundle_strings.py",
             "scripts/release/check_bundle_privacy.py",
             "scripts/release/debug_switches.py",
@@ -167,6 +169,7 @@ class ReleaseTempCleanupTest(unittest.TestCase):
             "        data = plistlib.load(handle)\n"
             "    tmpdir = Path(os.environ['TMPDIR'])\n"
             "    record = {\n"
+            "        'args': args,\n"
             "        'opts': str(opts),\n"
             "        'file_mode': stat.S_IMODE(opts.stat().st_mode),\n"
             "        'parent': str(opts.parent),\n"
@@ -183,6 +186,7 @@ class ReleaseTempCleanupTest(unittest.TestCase):
             "    print('EXPORT SUCCEEDED')\n"
             "    sys.exit(0)\n"
             "if 'archive' in args:\n"
+            "    Path(os.environ['FAKE_ARCHIVE_RECORD']).write_text(json.dumps({'args': args}), encoding='utf-8')\n"
             "    archive = Path(args[args.index('-archivePath') + 1])\n"
             "    app = archive / 'Products/Applications/Persona.app'\n"
             "    (app / 'Metadata.appintents').mkdir(parents=True, exist_ok=True)\n"
@@ -210,6 +214,7 @@ class ReleaseTempCleanupTest(unittest.TestCase):
             "NO_UPLOAD": "1",
             "NO_PUBLISH": "1",
             "FAKE_EXPORT_RECORD": str(self.record),
+            "FAKE_ARCHIVE_RECORD": str(self.archive_record),
         }
         if extra_env:
             env.update(extra_env)
@@ -261,6 +266,48 @@ class ReleaseTempCleanupTest(unittest.TestCase):
                          "export-options plist must live inside a private subdirectory of TMPDIR")
         self.assertEqual(record["parent_mode"], 0o700)
         self.assertEqual(record["file_mode"] & 0o077, 0, f"export-options plist mode too permissive: {oct(record['file_mode'])}")
+
+    def test_empty_or_missing_asc_key_omits_xcodebuild_auth_flags(self):
+        auth_flags = (
+            "-allowProvisioningUpdates",
+            "-authenticationKeyPath",
+            "-authenticationKeyID",
+            "-authenticationKeyIssuerID",
+        )
+        for label, key_path in (("empty", ""), ("missing", str(self.root / "missing.p8"))):
+            with self.subTest(case=label):
+                self.config.write_text(json.dumps({
+                    "app": {"bundle_id": "com.example.persona", "team_id": "TEAM123456"},
+                    "app_store": {"key_id": "", "issuer_id": "", "key_path": key_path},
+                }), encoding="utf-8")
+                result = self.run_release()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                export_record = self._assert_export_temp_cleaned()
+                archive_record = json.loads(self.archive_record.read_text(encoding="utf-8"))
+                for phase, args in (("archive", archive_record["args"]), ("export", export_record["args"])):
+                    for flag in auth_flags:
+                        self.assertNotIn(flag, args, f"{phase} must not pass {flag} when ASC_KEY_PATH is {label}")
+
+    def test_existing_asc_key_passes_xcodebuild_auth_flags(self):
+        key_file = self.root / "AuthKey_TEST.p8"
+        key_file.write_text("-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----\n", encoding="utf-8")
+        self.config.write_text(json.dumps({
+            "app": {"bundle_id": "com.example.persona", "team_id": "TEAM123456"},
+            "app_store": {"key_id": "KEYID", "issuer_id": "ISSUERID", "key_path": str(key_file)},
+        }), encoding="utf-8")
+        result = self.run_release()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        export_record = self._assert_export_temp_cleaned()
+        archive_record = json.loads(self.archive_record.read_text(encoding="utf-8"))
+        expected = [
+            "-allowProvisioningUpdates",
+            "-authenticationKeyPath", str(key_file),
+            "-authenticationKeyID", "KEYID",
+            "-authenticationKeyIssuerID", "ISSUERID",
+        ]
+        for phase, args in (("archive", archive_record["args"]), ("export", export_record["args"])):
+            start = args.index("-allowProvisioningUpdates")
+            self.assertEqual(args[start:start + len(expected)], expected, phase)
 
 
 if __name__ == "__main__":

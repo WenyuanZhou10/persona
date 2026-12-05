@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -110,7 +112,7 @@ func TestPlanTaskSupervisorUsesSideEligibility(t *testing.T) {
 		{name: "reporting conversation keeps its topology", prepare: func(_ *testing.T, ctx context.Context, s *Service, _ *fakeHub, _ *proto.Session) {
 			s.markReporter(ctx, "server", "side1")
 		}},
-		{name: "space conversation", want: "conv1", prepare: func(_ *testing.T, _ context.Context, _ *Service, _ *fakeHub, c *proto.Session) {
+		{name: "space conversation supervises its own (G9)", want: "side1", prepare: func(_ *testing.T, _ context.Context, _ *Service, _ *fakeHub, c *proto.Session) {
 			c.Space = "health"
 		}},
 		{name: "Lark Agent origin", want: "side1", prepare: func(_ *testing.T, ctx context.Context, s *Service, _ *fakeHub, _ *proto.Session) {

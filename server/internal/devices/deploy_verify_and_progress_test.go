@@ -951,20 +951,21 @@ func TestDeploySSHUploadProgressBoundedByInactivity(t *testing.T) {
 	}
 
 	t.Run("slow steady upload exceeding idle timeout succeeds", func(t *testing.T) {
-		withDeployTimers(t, 200*time.Millisecond, 10*time.Millisecond, 250*time.Millisecond, time.Millisecond)
+		const idle = time.Second
+		withDeployTimers(t, 200*time.Millisecond, 10*time.Millisecond, idle, time.Millisecond)
 		dir := t.TempDir()
 		bin := filepath.Join(dir, "personad")
 		if err := os.WriteFile(bin, raw, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		// Fake ssh reads 16 KiB every 20ms (~800ms total > 250ms idle limit; 64 KiB pipe tail drains in ~80ms) then exits 0.
+		// Fake ssh reads 16 KiB every 40ms (~1.6s total > 1s idle limit), leaving room for runner scheduling delays.
 		sshScript := fmt.Sprintf(`#!%s
 import sys, time
 while True:
     chunk = sys.stdin.buffer.read(16384)
     if not chunk:
         break
-    time.sleep(0.020)
+    time.sleep(0.040)
 `, pythonPath)
 		if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(sshScript), 0o755); err != nil {
 			t.Fatal(err)
@@ -1002,8 +1003,12 @@ while True:
 			}
 		}()
 
+		started := time.Now()
 		if err := m.deploy(t.Context(), bin, "v2"); err != nil {
 			t.Fatalf("slow SSH upload failed: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed <= idle {
+			t.Fatalf("paced deploy took %v, want more than its %v idle limit", elapsed, idle)
 		}
 	})
 
@@ -1190,6 +1195,9 @@ func TestDownloadPackageUsesInactivityTimeout(t *testing.T) {
 
 	cacheDir := filepath.Join(identity.NodePackageCacheDir(), "v2")
 	err := d.downloadPackage(t.Context(), pkg, filepath.Join(cacheDir, "personad-linux-amd64"), filepath.Join(cacheDir, "entry.json"))
+	// The client can read the last byte before the handler marks the stream served: Close waits for the handler to
+	// return, so served then says whether every chunk went out (a download cut short ends the handler without it).
+	srv.Close()
 	// The download itself must finish (failing only later at Go build-info validation, never with DeadlineExceeded).
 	if !served.Load() {
 		t.Fatalf("download did not finish slow stream: err = %v", err)

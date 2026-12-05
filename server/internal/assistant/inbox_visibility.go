@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -182,6 +183,41 @@ func (s *Service) inboxVisibilityModelAllowed(ctx context.Context, it *InboxItem
 	return true, nil
 }
 
+// inboxVisibilityTool classifies built-in Lark tools and resolves extension tools to their source. Result filtering
+// uses the same classification as the pre-dispatch veto so no connector-specific spelling bypasses either boundary.
+func (s *Service) inboxVisibilityTool(name string) (source, kind string, generic, known bool) {
+	switch name {
+	case "lark_messages":
+		return "lark", "messages", false, true
+	case "lark_search":
+		return "lark", "search", false, true
+	case "lark_chats":
+		return "lark", "chats", false, true
+	case "larkcli_messages":
+		return "larkcli", "messages", false, true
+	case "larkcli_search":
+		return "larkcli", "search", false, true
+	case "larkcli_chats":
+		return "larkcli", "chats", false, true
+	default:
+		resolve, ok := s.ext.(interface{ InboxVisibilitySource(string) (string, bool) })
+		if !ok {
+			return "", "", false, false
+		}
+		source, ok = resolve.InboxVisibilitySource(name)
+		if !ok || source == "" {
+			return "", "", false, false
+		}
+		switch {
+		case strings.HasSuffix(name, "_search"):
+			kind = "search"
+		case strings.HasSuffix(name, "_chats"):
+			kind = "chats"
+		}
+		return source, kind, true, true
+	}
+}
+
 // inboxVisibilityToolRefusal is the manager-side veto for an explicitly listed target or a read an older provider
 // cannot authorize. A provider declaring CapInboxVisibility performs the positive group-type preflight itself; without
 // that declaration the all-direct-chats switch fails closed instead of guessing from an unverifiable chat id.
@@ -189,31 +225,9 @@ func (s *Service) inboxVisibilityToolRefusal(ctx context.Context, machine, sessi
 	if !s.isInboxModelCall(ctx, machine, session, origin) {
 		return proto.ToolResult{}, false
 	}
-	source, kind := "", ""
-	generic := false
-	switch name {
-	case "lark_messages":
-		source, kind = "lark", "messages"
-	case "lark_search":
-		source, kind = "lark", "search"
-	case "lark_chats":
-		source, kind = "lark", "chats"
-	case "larkcli_messages":
-		source, kind = "larkcli", "messages"
-	case "larkcli_search":
-		source, kind = "larkcli", "search"
-	case "larkcli_chats":
-		source, kind = "larkcli", "chats"
-	default:
-		resolve, ok := s.ext.(interface{ InboxVisibilitySource(string) (string, bool) })
-		if !ok {
-			return proto.ToolResult{}, false
-		}
-		source, ok = resolve.InboxVisibilitySource(name)
-		if !ok || source == "" {
-			return proto.ToolResult{}, false
-		}
-		generic = true
+	source, kind, generic, known := s.inboxVisibilityTool(name)
+	if !known {
+		return proto.ToolResult{}, false
 	}
 	denied := func() (proto.ToolResult, bool) {
 		return proto.TextResult("This chat is excluded from AI and knowledge-base reads.", true), true
@@ -232,25 +246,34 @@ func (s *Service) inboxVisibilityToolRefusal(ctx context.Context, machine, sessi
 	}
 	preflight, ok := s.ext.(interface{ InboxVisibilityPreflight(string) bool })
 	providerChecks := ok && preflight.InboxVisibilityPreflight(name)
-	if generic {
-		// Arbitrary connector ids are supported by visibility.sources. A provider without the positive preflight
-		// capability cannot prove that its response omitted an excluded body, whatever its tool is named. A capable
-		// provider owns its source-specific argument schema; global search remains unavailable in either case.
-		if strings.HasSuffix(name, "_search") || !providerChecks {
-			return denied()
-		}
-		return proto.ToolResult{}, false
-	}
-	if kind == "search" {
-		// Result-level filtering cannot prove that a global search omitted an excluded body.
-		return denied()
-	}
 	var target struct {
 		ChatID string `json:"chat_id"`
 		Chat   string `json:"chat"`
 		FeedID string `json:"feed_id"`
 		Thread string `json:"thread"`
 		Filter string `json:"filter"`
+		Kind   string `json:"kind"`
+	}
+	if kind == "search" {
+		// The provider's existing capability declares source-side enforcement. The returned rows still pass through the
+		// manager's result filter; non-chat search kinds retain their previous conservative refusal.
+		if !providerChecks || len(args) == 0 || json.Unmarshal(args, &target) != nil {
+			return denied()
+		}
+		switch strings.TrimSpace(target.Kind) {
+		case "", "messages", "chats":
+			return proto.ToolResult{}, false
+		default:
+			return denied()
+		}
+	}
+	if generic {
+		// Arbitrary connector ids are supported by visibility.sources. A provider without the positive capability
+		// cannot prove that its response omitted an excluded body, whatever its tool is named.
+		if !providerChecks {
+			return denied()
+		}
+		return proto.ToolResult{}, false
 	}
 	if len(args) == 0 || json.Unmarshal(args, &target) != nil {
 		return denied()
@@ -265,9 +288,11 @@ func (s *Service) inboxVisibilityToolRefusal(ctx context.Context, machine, sessi
 			}
 			return proto.ToolResult{}, false
 		case "at_me":
-			// This mode is implemented by a body-returning message search on older providers. The current provider
-			// contract disables it whenever either visibility control is on.
-			return denied()
+			// Body-returning search is safe only with the provider declaration and the manager's post-result filter.
+			if !providerChecks {
+				return denied()
+			}
+			return proto.ToolResult{}, false
 		default:
 			if !providerChecks {
 				return denied()
@@ -406,6 +431,30 @@ func (s *Service) lookupInboxReplyPreview(channel, target, replyTo string, visCf
 	return bestPreview
 }
 
+func unambiguousConnectorSender(tags []connector.Tag) string {
+	senderID := ""
+	ambiguous := false
+	for _, tag := range tags {
+		if tag.Key != connector.TagSender {
+			continue
+		}
+		v := strings.TrimSpace(tag.Value)
+		if v == "" {
+			ambiguous = true
+			continue
+		}
+		if senderID == "" {
+			senderID = v
+		} else if senderID != v {
+			ambiguous = true
+		}
+	}
+	if ambiguous {
+		return ""
+	}
+	return senderID
+}
+
 // ownerStyleTargetLocked captures the conversation coordinates for an inbox item
 // while the caller holds b.mu (takes b.srcMu inside kbChatOf, never disk or DB).
 func (b *inboxBook) ownerStyleTargetLocked(it *InboxItem) ownerStyleTarget {
@@ -424,10 +473,19 @@ func (b *inboxBook) ownerStyleTargetLocked(it *InboxItem) ownerStyleTarget {
 		if src == "" {
 			src = "lark"
 		}
-		return ownerStyleTarget{source: src, conversation: strings.TrimSpace(it.Lark.FeedID), kbChat: kbChat, itemID: itemID, todoID: todoID}
+		target := ownerStyleTarget{source: src, conversation: strings.TrimSpace(it.Lark.FeedID), kbChat: kbChat, itemID: itemID, todoID: todoID}
+		if it.Kind == KindBot {
+			target.isDirect = true
+			target.isBot = true
+		} else if !it.Lark.IsGroup {
+			target.isDirect = true
+			target.contactID = strings.TrimSpace(it.Lark.SenderID)
+		}
+		return target
 	case it.Mail != nil && strings.TrimSpace(it.Mail.AccountID) != "" && strings.TrimSpace(it.Mail.From.Email) != "":
-		conv := strings.TrimSpace(it.Mail.AccountID) + "-" + strings.ToLower(strings.TrimSpace(it.Mail.From.Email))
-		return ownerStyleTarget{source: "mail", conversation: conv, kbChat: kbChat, itemID: itemID, todoID: todoID}
+		email := strings.ToLower(strings.TrimSpace(it.Mail.From.Email))
+		conv := strings.TrimSpace(it.Mail.AccountID) + "-" + email
+		return ownerStyleTarget{source: "mail", conversation: conv, kbChat: kbChat, itemID: itemID, todoID: todoID, contactID: email, isDirect: true}
 	case it.Connector != nil:
 		src := strings.TrimSpace(it.Source)
 		conv := ""
@@ -449,7 +507,15 @@ func (b *inboxBook) ownerStyleTargetLocked(it *InboxItem) ownerStyleTarget {
 		if conv == "" {
 			conv = strings.TrimSpace(it.Connector.Thread)
 		}
-		return ownerStyleTarget{source: src, conversation: conv, kbChat: kbChat, itemID: itemID, todoID: todoID}
+		target := ownerStyleTarget{source: src, conversation: conv, kbChat: kbChat, itemID: itemID, todoID: todoID}
+		if it.Kind == KindBot {
+			target.isDirect = true
+			target.isBot = true
+		} else if it.Kind == KindDM {
+			target.isDirect = true
+			target.contactID = unambiguousConnectorSender(it.Connector.Tags)
+		}
+		return target
 	default:
 		return ownerStyleTarget{kbChat: kbChat, itemID: itemID, todoID: todoID}
 	}
@@ -493,7 +559,7 @@ func (s *Service) inboxConversationVisibilityExcluded(ctx context.Context, targe
 		if it == nil {
 			continue
 		}
-		if !ownerStyleItemMatchesConversation(it, wantFamily, chats, targetIDs) {
+		if !ownerStyleItemMatchesConversation(it, wantFamily, chats, targetIDs, target.contactID) {
 			continue
 		}
 		seeds = append(seeds, it)
@@ -668,7 +734,7 @@ func (s *Service) ownerStyleTodoBlocked(ctx context.Context, t Todo) bool {
 	return false
 }
 
-func ownerStyleItemMatchesConversation(it *InboxItem, wantFamily string, chats []*kb.Chat, targetIDs map[string]bool) bool {
+func ownerStyleItemMatchesConversation(it *InboxItem, wantFamily string, chats []*kb.Chat, targetIDs map[string]bool, contactID string) bool {
 	itemFamily := outboundChannelFamily(it.Source)
 	if isLarkFamilySource(it.Source) {
 		itemFamily = "lark"
@@ -676,13 +742,44 @@ func ownerStyleItemMatchesConversation(it *InboxItem, wantFamily string, chats [
 	if wantFamily != "" && itemFamily != "" && itemFamily != wantFamily {
 		return false
 	}
-	if it.Lark != nil && targetIDs[strings.TrimSpace(it.Lark.FeedID)] {
-		return true
+	contactID = strings.TrimSpace(contactID)
+	matchesDirectID := func(id string, foldCase bool) bool {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return false
+		}
+		if foldCase {
+			low := strings.ToLower(id)
+			if targetIDs[low] || targetIDs[id] {
+				return true
+			}
+			return contactID != "" && strings.EqualFold(contactID, id)
+		}
+		return targetIDs[id] || (contactID != "" && contactID == id)
 	}
-	if it.Mail != nil && it.Mail.AccountID != "" && it.Mail.From.Email != "" {
-		mailID := strings.TrimSpace(it.Mail.AccountID) + "-" + strings.ToLower(strings.TrimSpace(it.Mail.From.Email))
-		if targetIDs[mailID] {
+	if it.Lark != nil {
+		if targetIDs[strings.TrimSpace(it.Lark.FeedID)] {
 			return true
+		}
+		// Match unarchived direct Lark items by SenderID so bare ou_* cold-start and
+		// snapshot_entity_memory checks cannot bypass DM quarantine, Just me, or health Todos.
+		if !it.Lark.IsGroup && it.Kind != KindBot && matchesDirectID(it.Lark.SenderID, false) {
+			return true
+		}
+	}
+	if it.Mail != nil {
+		email := strings.ToLower(strings.TrimSpace(it.Mail.From.Email))
+		if email != "" {
+			if it.Mail.AccountID != "" {
+				mailID := strings.TrimSpace(it.Mail.AccountID) + "-" + email
+				if targetIDs[mailID] {
+					return true
+				}
+			}
+			// Match bare normalized sender email for unarchived mail cold-start and person lookups.
+			if matchesDirectID(email, true) {
+				return true
+			}
 		}
 	}
 	if it.Connector != nil {
@@ -700,9 +797,93 @@ func ownerStyleItemMatchesConversation(it *InboxItem, wantFamily string, chats [
 				return true
 			}
 		}
+		if it.Kind == KindDM {
+			if sender := unambiguousConnectorSender(it.Connector.Tags); sender != "" && matchesDirectID(sender, itemFamily == "mail") {
+				return true
+			}
+		}
 	}
 	for _, c := range chats {
-		if it.Connector != nil && it.Connector.Thread != "" && it.Connector.Thread == c.SourceID && it.Source == kbChatConnector(c) {
+		if it.Connector != nil && it.Connector.Thread != "" && it.Connector.Thread == c.SourceID && it.Source == knowledge.ChatConnector(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownerStyleHasBotInboxItem reports whether any InboxItem matching the target conversation
+// or contact is classified as KindBot. Fails closed if the inbox store cannot be loaded.
+func (s *Service) ownerStyleHasBotInboxItem(ctx context.Context, target ownerStyleTarget, chats []*kb.Chat, targetIDs map[string]bool) bool {
+	if err := s.inboxReady(ctx); err != nil {
+		return true
+	}
+	wantFamily := outboundChannelFamily(target.source)
+	if isLarkFamilySource(target.source) {
+		wantFamily = "lark"
+	}
+	b := &s.inbox
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, it := range b.items {
+		if it == nil || it.Kind != KindBot {
+			continue
+		}
+		if ownerStyleItemMatchesConversation(it, wantFamily, chats, targetIDs, target.contactID) {
+			return true
+		}
+		if wantFamily == "lark" && it.Lark != nil && !it.Lark.IsGroup {
+			if sender := strings.TrimSpace(it.Lark.SenderID); sender != "" && (targetIDs[sender] || (target.contactID != "" && sender == target.contactID)) {
+				return true
+			}
+		}
+		if it.Connector != nil {
+			itemFamily := outboundChannelFamily(it.Source)
+			if isLarkFamilySource(it.Source) {
+				itemFamily = "lark"
+			}
+			if wantFamily == "" || itemFamily == wantFamily {
+				if sender := unambiguousConnectorSender(it.Connector.Tags); sender != "" && (targetIDs[sender] || (target.contactID != "" && sender == target.contactID)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// ownerStyleInboxItemIDExcluded reports whether a specific inbox item (e.g. an OriginInbox
+// session's Ref) or any member of its merge component is visibility-excluded or linked to a
+// blocked session/todo. Fails closed if the inbox store cannot be loaded.
+func (s *Service) ownerStyleInboxItemIDExcluded(ctx context.Context, itemID string, visCfg *assistantwire.InboxVisibilityConfig) bool {
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return false
+	}
+	if err := s.inboxReady(ctx); err != nil {
+		return true
+	}
+	todoIDs := map[string]bool{}
+	sessions := map[ownerStyleSessionRef]bool{}
+	visited := map[string]bool{}
+	b := &s.inbox
+	b.mu.Lock()
+	seed := b.items[itemID]
+	excluded := seed != nil && collectOwnerStyleComponentLocked(b, seed, nil, visCfg, visited, todoIDs, sessions)
+	b.mu.Unlock()
+	if excluded {
+		return true
+	}
+	for ref := range sessions {
+		if s.ownerStyleSessionBlocked(ctx, ref.machine, ref.session) {
+			return true
+		}
+	}
+	for todoID := range todoIDs {
+		t, ok, err := s.todo(ctx, todoID)
+		if err != nil {
+			return true
+		}
+		if ok && s.ownerStyleTodoBlocked(ctx, t) {
 			return true
 		}
 	}

@@ -1290,3 +1290,241 @@ test('desktop history changes when transcript_full.jsonl replaces compact fallba
   assert.equal(second.items[1].text, mediumReply)
   assert.equal(second.items[1].full_size, undefined)
 })
+
+test('desktop pre-filters before reading transcripts, uses compact list reads, invalidates itemsCache on client_msg_id, and stops idle watch list spam', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-perf-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const makeUuid = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+  const now = Date.now()
+  const oldTime = new Date(now - 20 * 86400_000)
+  const settledTime = new Date(now - 5_000)
+  const trajs = {}
+  const hotId = makeUuid(1)
+  const oldActiveId = makeUuid(200)
+  const oldInactiveId = makeUuid(201)
+
+  const writeTranscript = (id, file, steps, mtime) => {
+    const folder = join(dir, 'brain', id, '.system_generated', 'logs')
+    mkdirSync(folder, { recursive: true })
+    const p = join(folder, file)
+    writeFileSync(p, steps.map(s => JSON.stringify(s)).join('\n') + '\n')
+    utimesSync(p, mtime, mtime)
+    return p
+  }
+
+  // 85 recent idle sessions; hotId has distinct compact vs full transcripts.
+  for (let i = 1; i <= 85; i++) {
+    const id = makeUuid(i)
+    trajs[id] = { summary: `Recent ${i}`, lastModifiedTime: new Date(now - i * 1000).toISOString(), stepCount: 2 }
+    writeTranscript(id, 'transcript.jsonl', [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `Prompt ${i}` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: i === 1 ? 'model-recent-1' : undefined, content: i === 1 ? 'compact-list-reply' : `Reply ${i}` },
+    ], settledTime)
+  }
+  writeTranscript(hotId, 'transcript_full.jsonl', [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Prompt 1' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'model-recent-1', content: 'full-only-reply' },
+  ], settledTime)
+
+  // Old (>14 days) active session must stay pinned; old inactive session must be pre-filtered without reading its transcript.
+  trajs[oldActiveId] = { summary: 'Old Active', status: 'CASCADE_RUN_STATUS_RUNNING', lastModifiedTime: oldTime.toISOString(), stepCount: 1 }
+  trajs[oldInactiveId] = { summary: 'Old Inactive', lastModifiedTime: oldTime.toISOString(), stepCount: 1 }
+  writeTranscript(oldInactiveId, 'transcript.jsonl', [
+    { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'should-never-be-read-old-model', content: 'old' },
+  ], oldTime)
+
+  let listCalls = 0
+  const node = await startFakeNode(t)
+  const runtime = createDesktopRuntime({
+    dir,
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    pollMs: 25,
+    watchIdleMaxMs: 60,
+    discover: async () => ({}),
+    call: async (_, method) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        listCalls++
+        return { trajectorySummaries: trajs }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        return { steps: [{ userInput: { userConfig: { plannerConfig: { planModel: 'model-recent-1' } } } }] }
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await node.ready
+
+  await waitUntil('initial desktop inventory pushed', () => node.last('runtime.sessions')?.sessions?.length > 0)
+  const sessions = node.last('runtime.sessions').sessions
+  assert.equal(sessions.length, 80, 'recent cap keeps total listed sessions bounded to 80')
+  assert.ok(sessions.some(s => s.session_id === 'desktop-agy-' + oldActiveId), 'old active session stays pinned')
+  assert.equal(sessions.some(s => s.session_id === 'desktop-agy-' + oldInactiveId), false, 'old inactive session excluded')
+
+  // listSessions uses compact transcript.jsonl, never reading transcript_full.jsonl or old inactive transcripts.
+  const hotRow = sessions.find(s => s.session_id === 'desktop-agy-' + hotId)
+  assert.equal(hotRow.last_text, 'compact-list-reply')
+  const catalog = await node.peer.call('launchers.models', { launcher: 'antigravity-desktop', refresh: true })
+  assert.equal(catalog.models.some(m => m.id === 'should-never-be-read-old-model'), false, 'pre-filtered old transcript was never read')
+
+  // On-demand session.items reads transcript_full.jsonl and invalidates cache when recordClientMsgId bumps clientMsgKey.
+  const hotSid = 'desktop-agy-' + hotId
+  const firstItems = await node.peer.call('session.items', { session_id: hotSid })
+  assert.equal(firstItems.items[1].text, 'full-only-reply')
+  const secondItems = await node.peer.call('session.items', { session_id: hotSid })
+  assert.deepEqual(secondItems, firstItems)
+
+  // Watching an idle session does not spam GetAllCascadeTrajectories every pollMs.
+  await node.peer.call('session.watch', { session_id: hotSid })
+  await waitUntil('watch triggered initial refresh', () => listCalls >= 2)
+  const stableCount = listCalls
+  await delay(140)
+  assert.equal(listCalls, stableCount, 'idle watch does not keep calling sessionsChanged/listSessions')
+
+  // Sending with a client_msg_id bumps clientMsgKey and appending transcript pushes via watch.
+  await node.peer.call('session.send', { session_id: hotSid, text: 'Follow up', client_msg_id: 'cid-cache-1' })
+  appendFileSync(
+    join(dir, 'brain', hotId, '.system_generated', 'logs', 'transcript_full.jsonl'),
+    JSON.stringify({ step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Follow up' }) + '\n',
+  )
+  await waitUntil('watch pushed appended step with client_msg_id', () =>
+    node.last('session.items')?.items?.some(it => it.client_msg_id === 'cid-cache-1'))
+  const afterSendItems = await node.peer.call('session.items', { session_id: hotSid })
+  assert.equal(afterSendItems.items.at(-1).client_msg_id, 'cid-cache-1')
+})
+
+test('desktop refreshWaiting tails large trajectories with PROD_UI verbosity and send falls back on >16 MiB RPC responses', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-large-rpc-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const waitId = '11111111-bbbb-4ccc-8ddd-111111111111'
+  const fallbackId = '22222222-bbbb-4ccc-8ddd-222222222222'
+  const trajectoryId = 'large-traj-1'
+  const logsB = join(dir, 'brain', fallbackId, '.system_generated', 'logs')
+  mkdirSync(logsB, { recursive: true })
+  writeFileSync(join(logsB, 'transcript.jsonl'), JSON.stringify({
+    step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'claude-opus-5-5-high', content: 'Done',
+  }) + '\n')
+
+  const stepCalls = []
+  const handled = []
+  const sent = []
+  let failSendSteps = false
+  const cachedConfig = { plannerConfig: { planModel: 'gemini-4-neon-high' } }
+  const cachedAgentSpec = { name: 'custom-spec' }
+  const node = await startFakeNode(t, { strict: true })
+  node.resolve = () => ({ allow: true })
+
+  const runtime = createDesktopRuntime({
+    dir,
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    discover: async () => ({}),
+    call: async (_, method, params) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: {
+            [waitId]: {
+              trajectoryId,
+              status: 'CASCADE_RUN_STATUS_RUNNING',
+              stepCount: 2000,
+              lastUserInputStepIndex: 1950,
+              lastModifiedTime: new Date().toISOString(),
+            },
+            [fallbackId]: {
+              trajectoryId: fallbackId,
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              stepCount: 3000,
+              lastUserInputStepIndex: 2900,
+              lastModifiedTime: new Date().toISOString(),
+            },
+          },
+        }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        stepCalls.push(params)
+        if (params.cascadeId === waitId && params.stepOffset === 1984) {
+          const tail = Array.from({ length: 16 }, () => ({ status: 'CORTEX_STEP_STATUS_DONE' }))
+          tail[14] = {
+            status: 'CORTEX_STEP_STATUS_WAITING',
+            requestedInteraction: { runCommand: {} },
+            runCommand: { commandLine: 'echo tail' },
+          }
+          return { steps: tail }
+        }
+        if (params.cascadeId === waitId && params.stepOffset === 1950) {
+          if (failSendSteps) throw new Error('Desktop RPC response is too large')
+          return { steps: [{ userInput: { userConfig: cachedConfig, userAgentSpec: cachedAgentSpec } }] }
+        }
+        if (params.cascadeId === fallbackId) {
+          throw new Error('Desktop RPC response is too large')
+        }
+        return { steps: [] }
+      }
+      if (method === 'HandleCascadeUserInteraction') {
+        handled.push(params)
+        return {}
+      }
+      if (method === 'SendUserCascadeMessage') {
+        sent.push(params)
+        return {}
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await node.ready
+
+  await waitUntil('tail waiting interaction handled with offset-adjusted stepIndex', () => handled.length === 1)
+  const waitStepCall = stepCalls.find(c => c.cascadeId === waitId && c.stepOffset === 1984)
+  assert.deepEqual(waitStepCall, {
+    cascadeId: waitId,
+    stepOffset: 1984,
+    trajectoryVerbosity: 'CLIENT_TRAJECTORY_VERBOSITY_PROD_UI',
+  })
+  assert.equal(stepCalls.some(c => c.stepOffset === 0), false, 'refreshWaiting never requests stepOffset 0 on a 2000-step trajectory')
+  assert.deepEqual(handled[0], {
+    cascadeId: waitId,
+    interaction: {
+      trajectoryId,
+      stepIndex: 1998,
+      runCommand: { confirm: true, proposedCommandLine: 'echo tail', submittedCommandLine: 'echo tail' },
+    },
+  })
+
+  // First send succeeds with PROD_UI verbosity and caches userConfig + customAgentSpec.
+  await node.peer.call('session.send', { session_id: 'desktop-agy-' + waitId, text: 'first' })
+  assert.deepEqual(stepCalls.at(-1), {
+    cascadeId: waitId,
+    stepOffset: 1950,
+    trajectoryVerbosity: 'CLIENT_TRAJECTORY_VERBOSITY_PROD_UI',
+  })
+  assert.deepEqual(sent[0], {
+    cascadeId: waitId,
+    items: [{ text: 'first' }],
+    cascadeConfig: cachedConfig,
+    customAgentSpec: cachedAgentSpec,
+  })
+
+  // Second send hits >16 MiB response error and reuses cached userConfig + customAgentSpec.
+  failSendSteps = true
+  await node.peer.call('session.send', { session_id: 'desktop-agy-' + waitId, text: 'second' })
+  assert.deepEqual(sent[1], {
+    cascadeId: waitId,
+    items: [{ text: 'second' }],
+    cascadeConfig: cachedConfig,
+    customAgentSpec: cachedAgentSpec,
+  })
+
+  // Uncached session hitting >16 MiB falls back to transcript model config rather than failing or omitting cascadeConfig.
+  await node.peer.call('session.send', { session_id: 'desktop-agy-' + fallbackId, text: 'fallback' })
+  assert.deepEqual(sent[2], {
+    cascadeId: fallbackId,
+    items: [{ text: 'fallback' }],
+    cascadeConfig: { plannerConfig: { requestedModel: { model: 'claude-opus-5-5-high' } } },
+  })
+})

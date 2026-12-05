@@ -25,7 +25,8 @@ func TestAgentSendTellsManagerTheOwnerSpoke(t *testing.T) {
 		terminal bool
 	}{
 		{"owner app", &principal{ID: "device-1", Role: roleFull}, "B", assistantwire.OwnerInputApp, false},
-		{"owner terminal", &principal{ID: "device-2", Role: roleFull}, "B", assistantwire.OwnerInputTerminal, true},
+		// Any full device opens the Agent-message route, so its send names the route, never the owner (#22055).
+		{"agent-message route", &principal{ID: "device-2", Role: roleFull}, "B", assistantwire.InputAgentMessage, true},
 		{"hub token", &principal{Role: roleFull}, "", "", false},
 		{"extension", &principal{ID: "extension-1", Role: roleExtension, Extension: "helper"}, "", "", false},
 		{"link", &principal{ID: "link-1", Role: roleLink, Machine: "box"}, "", "", false},

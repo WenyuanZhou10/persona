@@ -14,6 +14,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -960,5 +961,30 @@ class ChatQueueStripTest {
                 assertTrue("$s / $label checked", true)
             }
         }
+    }
+
+    @Test fun summaryMergedRelayedBacklogNeverShowsSendNowAndClearsAfterCompleteRow() {
+        val relays = (1..4).map { "来自「早报」（不唤醒）：备忘 $it" }
+        val held = persona.copy(status = "idle", queued = relays, queuedRelayed = 4)
+        val summary = persona.copy(status = "working", state = "working", waiting = false, queued = null, queuedRelayed = null)
+        var session by mutableStateOf(sessionWithDetail(summary, held, null))
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                ChatQueueStrip(session, Queue(), ChatComposerState(), {}, {}, initiallyExpanded = true)
+            }
+        }
+
+        // Before completeRow arrives: all 4 stay collapsed as relayed items, with zero own items and no Send Now button.
+        rule.onNodeWithContentDescription("排队中 4 条，已展开").assertExists()
+        rule.onNodeWithContentDescription("还有 4 条别的对话在排队").assertExists()
+        rule.onAllNodesWithText("立即发送").assertCountEquals(0)
+        rule.onAllNodesWithContentDescription("第 1 条", substring = true).assertCountEquals(0)
+
+        // Once completeRow clears the queue, the strip disappears completely with no ghost rows left behind.
+        val clearedComplete = persona.copy(status = "working", state = "working", queued = null, queuedRelayed = null)
+        rule.runOnIdle { session = sessionWithDetail(summary, session, null, clearedComplete) }
+        rule.waitForIdle()
+        rule.onAllNodesWithText("排队中", substring = true).assertCountEquals(0)
+        rule.onAllNodesWithText("立即发送").assertCountEquals(0)
     }
 }

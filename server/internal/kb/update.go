@@ -314,6 +314,9 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 	if err != nil {
 		return nil, ErrNotFound
 	}
+	if kind == KindChat || kind == KindPerson {
+		raw = sanitizeMetaCommunicationStyle(raw)
+	}
 	d.Meta = raw
 	if kind == KindDoc {
 		var docMeta struct {
@@ -705,6 +708,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			if u.Name != "" {
 				c.Name = u.Name
 			}
+			if u.CommunicationStyle != nil {
+				c.CommunicationStyle = SanitizeCommunicationStyle(*u.CommunicationStyle)
+			}
 			for _, pr := range linked {
 				c.Projects = addUnique(c.Projects, pr.Slug)
 				le.linked(&c.Tagging, "projects", pr.Slug)
@@ -775,6 +781,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			protectUpdate(u, &p.Tagging, le)
 			if u.Note != "" {
 				p.Note = oneLine(u.Note)
+			}
+			if u.CommunicationStyle != nil {
+				p.CommunicationStyle = SanitizeCommunicationStyle(*u.CommunicationStyle)
 			}
 			if u.Status != "" {
 				p.Status = u.Status

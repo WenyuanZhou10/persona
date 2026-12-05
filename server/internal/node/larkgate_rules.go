@@ -316,17 +316,11 @@ func larkBypassSafe(c larkCall) bool {
 	return httpMethod.MatchString(c.Method) && !strings.Contains(c.Path, "$")
 }
 
-// larkCallCanBypass honors specific extension write confirmation rules even in bypass mode.
+// larkCallCanBypass reports whether assistant bypass may run c without the owner's card: a classified read only.
+// Every Lark write asks the owner first whatever the permission mode (#22539): ordinary writes, `--as bot` sends and
+// the hard boundaries alike. A configured allow rule is decided before this and still runs without a card.
 func larkCallCanBypass(gates []proto.CommandGate, c larkCall) bool {
-	if !larkBypassSafe(c) {
-		return false
-	}
-	if c.CLI || c.Gate < 0 || c.Gate >= len(gates) || larkCallRead(gates, c) {
-		return true
-	}
-	rule, ok := firstLark(gates[c.Gate].Rules, c)
-	return !ok || rule.Action != "confirm" ||
-		(rule.Method == "*" && strings.Trim(rule.Path, "/") == "**" && len(rule.Body) == 0)
+	return larkBypassSafe(c) && larkCallRead(gates, c)
 }
 
 // larkCallOutwardWrite reports whether c is a gated connector write acting as the owner

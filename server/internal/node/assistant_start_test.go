@@ -22,6 +22,13 @@ func fakeClaudeHome(t *testing.T, script string) {
 	fakeClaudeHomeFiles(t, script)
 }
 
+// fakeClaudeSignedIn, put before a fake claude's script, answers the sign-in check (`claude auth status --json`,
+// claudeauth.go) as a signed-in Claude Code. A cold start in a new private profile and the launcher check ask it
+// first; a script that does not answer it keeps the check waiting out claudeAuthTimeout (20 s), after which the start
+// or the check goes on just as it does for a signed-in profile.
+const fakeClaudeSignedIn = `case " $* " in *" auth status "*) echo '{"loggedIn":true}'; exit 0 ;; esac
+`
+
 // fakeClaudeHomeBash uses the assistant's production bash fallback for a regression that must execute without zsh.
 func fakeClaudeHomeBash(t *testing.T, script string) {
 	t.Helper()

@@ -94,7 +94,7 @@ export struct ExtensionPage {
         .width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap })
       if (this.extensionUI.loading && !Array.isArray(this.extensionUI.view['sections'])) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
       Scroll() {
-        ExtensionView({ model: this.extensionUI, active: this.active && this.model.connected, showTitle: false, onLink: (address: string) => this.onLink(address), compact: this.compact })
+        ExtensionView({ model: this.extensionUI, active: this.active && this.model.connected, showTitle: false, onLink: (address: string) => this.extensionUI.handleLink(address), compact: this.compact })
       }.layoutWeight(1).width('100%').scrollBar(BarState.Auto)
     }.width('100%').height('100%').backgroundColor($r('app.color.persona_canvas'))
       .onAreaChange((_old: Area, area: Area) => {

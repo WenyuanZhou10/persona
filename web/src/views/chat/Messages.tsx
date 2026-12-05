@@ -12,7 +12,7 @@ import type { Injected, Item } from "../../lib/types";
 import { parseUserText, type UserMessage } from "../../lib/turns";
 import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
-import { AttachedPhotos } from "./AttachedPhotos";
+import { AttachedPhotos } from "./LazyPhotos";
 import { MessagePictures } from "./Steps";
 import { LazyFileCards } from "./LazyFileCards";
 import { MessageActions } from "./MessageActions";

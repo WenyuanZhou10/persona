@@ -49,7 +49,7 @@ func TestHistoryWidenBackDaysSearchesOlderUnlistedAnchors(t *testing.T) {
 		ht.plan(true, nil)
 		ht.run()
 		// Initial 30-day import completes without discovering the 70-day-old unlisted chat.
-		if p, _, _ := LoadPlan(ht.data, testSource); p == nil || p.chat("gone") != nil {
+		if p, _, _ := LoadPlan(ht.data, testSource); p == nil || chatOf(p, "gone") != nil {
 			t.Fatalf("unexpected unlisted chat in 30-day pass: %+v", p)
 		}
 		return ht, src, anchorMsg
@@ -73,7 +73,7 @@ func TestHistoryWidenBackDaysSearchesOlderUnlistedAnchors(t *testing.T) {
 		ht.run()
 
 		p, _, _ := LoadPlan(ht.data, testSource)
-		if p == nil || p.chat("gone") == nil || p.chat("gone").Kind != Unlisted {
+		if p == nil || chatOf(p, "gone") == nil || chatOf(p, "gone").Kind != Unlisted {
 			t.Fatalf("widening back_days did not discover older unlisted chat: %+v", p)
 		}
 		// Approving the plan with the newly discovered unlisted chat imports its window.
@@ -101,7 +101,7 @@ func TestHistoryWidenBackDaysSearchesOlderUnlistedAnchors(t *testing.T) {
 		ht.run()
 
 		p, _, _ := LoadPlan(ht.data, testSource)
-		if p == nil || p.chat("gone") == nil || p.chat("gone").Kind != Unlisted {
+		if p == nil || chatOf(p, "gone") == nil || chatOf(p, "gone").Kind != Unlisted {
 			t.Fatalf("finished() skipped anchor search after widening unlisted window: %+v", p)
 		}
 		ht.approve(p)

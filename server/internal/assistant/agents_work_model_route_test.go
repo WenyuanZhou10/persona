@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -11,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const testBrokenModelRouteError = "There's an issue with the selected model (provider/missing-model). It may not exist or you may not have access to it. Run /model to pick a different model."
@@ -54,7 +57,7 @@ func brokenModelCardFixture(t *testing.T, supervised bool) (*Service, *fakeHub, 
 		}},
 	}
 	ix := workCard("mac", row, w, "work_broken_model")
-	w.InteractionID = ix.ID
+	w.InteractionID = wireids.InteractionID(ix.ID)
 	entry := db.SessionWork{MachineID: "mac", SessionID: row.SessionID, TurnAt: turn, InteractionID: ix.ID, Work: w}
 	s.work.mu.Lock()
 	s.work.init()
@@ -222,7 +225,7 @@ func TestModelRouteFallbackUnavailableRefusesTypedContinue(t *testing.T) {
 		}},
 	}
 	ix := workCard("mac", row, w, "work_fallback_unavailable")
-	w.InteractionID = ix.ID
+	w.InteractionID = wireids.InteractionID(ix.ID)
 	s.work.mu.Lock()
 	s.work.init()
 	s.work.entries[[2]string{"mac", row.SessionID}] = &db.SessionWork{MachineID: "mac", SessionID: row.SessionID, TurnAt: turn, InteractionID: ix.ID, Work: w}

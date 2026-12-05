@@ -10,8 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/sdk/go/wire"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -72,13 +70,17 @@ func (l *Layer) RunOnce(ctx context.Context, data string) error {
 // Chats are the source's chats for the selection page. The import's calls are paced: the list is not asked for
 // between them, nor while it is stopped; then they are the chats its plan listed.
 func (l *Layer) Chats(ctx context.Context, data, source string) ([]connectorwire.HistoryChat, time.Time, bool, error) {
-	var chats []kbhistory.PlanChat
+	var chats []connectorwire.HistoryChat
 	var listedAt time.Time
 	cached := false
 	t := l.tools()
 	if _, stopped := kbhistory.ReadStop(data); stopped || t.BusyElsewhere(data) {
 		if p, ok, err := kbhistory.LoadPlan(data, source); err == nil && ok {
-			chats, listedAt = p.Chats, p.GeneratedAt
+			for _, c := range p.Chats {
+				chats = append(chats, connectorwire.HistoryChat{ID: c.ID, Name: c.Name, Kind: c.Kind, Muted: c.Muted, Collapsed: c.Collapsed,
+					Done: c.Done, Bot: c.Bot, Estimate: c.Estimate, Source: c.FiledAs})
+			}
+			listedAt = p.GeneratedAt
 		}
 		cached = true
 	} else {
@@ -87,16 +89,10 @@ func (l *Layer) Chats(ctx context.Context, data, source string) ([]connectorwire
 			return nil, time.Time{}, false, err
 		}
 		l.h.RefreshNames(ctx, source, list)
-		p := &kbhistory.Plan{Source: source}
-		p.Regenerate(list, time.Now())
-		chats, listedAt = p.Chats, p.GeneratedAt
+		chats = kbhistory.ListedChats(list)
+		listedAt = time.Now()
 	}
-	out := make([]connectorwire.HistoryChat, 0, len(chats))
-	for _, c := range chats {
-		out = append(out, connectorwire.HistoryChat{ID: c.ID, Name: c.Name, Kind: c.Kind, Muted: c.Muted, Collapsed: c.Collapsed,
-			Done: c.Done, Bot: c.Bot, Estimate: c.Estimate, Source: c.FiledAs})
-	}
-	return out, listedAt, cached, nil
+	return chats, listedAt, cached, nil
 }
 
 // ChatsProblem says why Chats failed.
@@ -111,15 +107,9 @@ func (l *Layer) ChatsProblem(err error, lang i18n.Lang) (string, string) {
 	return "failed", kbhistory.ErrCode(err)
 }
 
-// Need is what the import reads of chat c now (kbhistory.Need).
+// Need is what the import reads of chat c now (kbhistory.NeedHistoryChat).
 func (l *Layer) Need(sel *kb.Selection, ret kb.Retention, connector string, c connectorwire.HistoryChat) kb.ReadPlan {
-	return kbhistory.Need(sel, ret, connector, kbhistory.PlanChat{ID: c.ID, Name: c.Name, Kind: c.Kind, Muted: c.Muted,
-		Collapsed: c.Collapsed, Done: c.Done, Bot: c.Bot, Estimate: c.Estimate, FiledAs: c.Source})
-}
-
-// ProviderCheckpoint resolves the owner's exact connector identity before exposing any progress.
-func (l *Layer) ProviderCheckpoint(e *kb.Engine, cfg *assistantwire.KBHistory, binding assistantwire.KBImportProvider, day string, now time.Time) (wire.KBImportCheckpointResult, bool) {
-	return kbhistory.ProviderCheckpoint(e, cfg, binding, day, now)
+	return kbhistory.NeedHistoryChat(sel, ret, connector, c)
 }
 
 // tools are the assistant's history import tools.

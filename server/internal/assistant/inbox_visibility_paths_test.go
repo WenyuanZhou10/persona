@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -10,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type visibilitySourceExtensions struct {
@@ -79,7 +82,12 @@ func TestInboxVisibilityGenericConnectorSourceFailsClosed(t *testing.T) {
 	for _, capable := range []bool{false, true} {
 		t.Run(map[bool]string{false: "older provider", true: "declared provider preflight"}[capable], func(t *testing.T) {
 			h, _, it := handledHub(t)
-			base := &policyExtensions{read: map[string]bool{"acme_messages": true, "acme_search": true, "other_messages": true}}
+			base := &policyExtensions{
+				read: map[string]bool{"acme_messages": true, "acme_search": true, "other_messages": true},
+				results: map[string]proto.ToolResult{
+					"acme_search": proto.TextResult(`{"messages":[],"total":0}`, false),
+				},
+			}
 			ext := &visibilitySourceExtensions{policyExtensions: base,
 				sources:   map[string]string{"acme_messages": "acme", "acme_search": "acme", "other_messages": "other"},
 				preflight: map[string]bool{"acme_messages": capable, "acme_search": capable}}
@@ -103,8 +111,16 @@ func TestInboxVisibilityGenericConnectorSourceFailsClosed(t *testing.T) {
 				t.Fatalf("capable=%v: generic provider calls=%v, want %d", capable, base.calls, wantCalls)
 			}
 			res = h.mcpCallWithOrigin(t.Context(), "server", "s1", "acme_search", json.RawMessage(`{"query":"ordinary"}`), true, OriginInbox)
-			if !res.IsError || len(base.calls) != wantCalls {
-				t.Fatalf("capable=%v: global search bypassed the veto: %+v, calls=%v", capable, res, base.calls)
+			if capable {
+				wantCalls++
+				if res.IsError {
+					t.Fatalf("declared provider's filtered search was refused: %+v", res)
+				}
+			} else if !res.IsError {
+				t.Fatalf("older provider bypassed the global-search veto: %+v", res)
+			}
+			if len(base.calls) != wantCalls {
+				t.Fatalf("capable=%v: global search calls=%v, want %d", capable, base.calls, wantCalls)
 			}
 			res = h.mcpCallWithOrigin(t.Context(), "server", "s1", "other_messages", json.RawMessage(`{"chat_id":"synthetic-other"}`), true, OriginInbox)
 			if res.IsError || len(base.calls) != wantCalls+1 {

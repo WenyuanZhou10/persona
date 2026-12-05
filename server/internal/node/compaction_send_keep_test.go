@@ -43,7 +43,7 @@ func TestAssistantSendKeepsCompactingProcessForRestart(t *testing.T) {
 	p.compacting, p.manual = true, true
 	p.lastActive = time.Now()
 	p.mu.Unlock()
-	f.n.setCompaction(id, &proto.Compaction{State: proto.CompactionRunning, StartedAt: startedAt})
+	f.n.setCompaction(id, "", &proto.Compaction{State: proto.CompactionRunning, StartedAt: startedAt})
 
 	// The instructions file the process started without now exists with content: instructionsStale() would force a
 	// fresh process on the next send in the ordinary idle path.

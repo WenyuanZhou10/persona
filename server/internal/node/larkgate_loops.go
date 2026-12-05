@@ -27,8 +27,8 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 	resolved := false
 	loops, steps, size := 0, 0, 0
 	hasControl, onlyReadsAndFilters := false, true
-	var visit func(*syntax.Stmt, bool) bool
-	visit = func(stmt *syntax.Stmt, top bool) bool {
+	var visit func(*syntax.Stmt, bool, bool) bool
+	visit = func(stmt *syntax.Stmt, top, first bool) bool {
 		steps++
 		// Bound Cartesian products of nested lists and duplicated command text.
 		if steps > 256 || stmt.Background || stmt.Coprocess || stmt.Negated {
@@ -59,7 +59,7 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 			for _, value := range values {
 				vars[name] = value
 				for _, body := range n.Do {
-					if !visit(body, false) {
+					if !visit(body, false, false) {
 						return false
 					}
 				}
@@ -68,14 +68,15 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 			return true
 		case *syntax.BinaryCmd:
 			if n.Op == syntax.AndStmt || n.Op == syntax.OrStmt {
-				// The right arm may be skipped. An assignment there must not replace a binding used by a later loop:
-				// the old value (or no value) remains reachable, so the expansion stays conservative.
-				return visit(n.X, top) && visit(n.Y, false)
+				// The right arm may be skipped. Only a leading `cd /tmp &&` always runs the right arm
+				// (consistent with larkLiteralConstants and walkNormStmt); all other conditional assignments stay conservative.
+				rightTop := top && first && n.Op == syntax.AndStmt && larkAlwaysSucceeds(n.X, true)
+				return visit(n.X, top, first) && visit(n.Y, rightTop, false)
 			}
-			return visit(n.X, false) && visit(n.Y, false) // a pipe's assignments do not reach the parent shell
+			return visit(n.X, false, false) && visit(n.Y, false, false) // a pipe's assignments do not reach the parent shell
 		case *syntax.Block:
 			for _, body := range n.Stmts {
-				if !visit(body, false) {
+				if !visit(body, false, false) {
 					return false
 				}
 			}
@@ -83,9 +84,21 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 		case *syntax.IfClause:
 			for clause := n; clause != nil; clause = clause.Else {
 				for _, body := range append(append([]*syntax.Stmt{}, clause.Cond...), clause.Then...) {
-					if !visit(body, false) {
+					if !visit(body, false, false) {
 						return false
 					}
+				}
+			}
+			return true
+		case *syntax.DeclClause:
+			onlyReadsAndFilters = false
+			if !top || len(stmt.Redirs) != 0 || !larkSafeExportDecl(n, cmd, gates) {
+				return false
+			}
+			for _, a := range n.Args {
+				delete(vars, a.Name.Value)
+				if value, ok := larkLiteralAssignValue(a.Value, cmd); ok && safeLiteralCommand(value) {
+					vars[a.Name.Value] = value
 				}
 			}
 			return true
@@ -97,17 +110,17 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 				}
 				return true
 			}
+			if top {
+				if unsetNames, ok := larkSafeUnsetCall(n, stmt.Redirs, 1, gates); ok {
+					onlyReadsAndFilters = false
+					for _, u := range unsetNames {
+						delete(vars, u)
+					}
+					return true
+				}
+			}
 			if !literalLoopEnvAssignments(n.Assigns) {
 				return false
-			}
-			words := make([]string, len(n.Args))
-			bound := make([]bool, len(n.Args))
-			for i, word := range n.Args {
-				var ok bool
-				words[i], bound[i], ok = literalLoopWord(word, vars)
-				if !ok || isAssignment(words[i]) {
-					return false
-				}
 			}
 			// Locate the executable before resolving it: a variable must never
 			// become a wrapper, shell, CLI or gate, even if its arguments look safe.
@@ -120,6 +133,21 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 				return false
 			}
 			index := len(original) - len(rest)
+			words := make([]string, len(n.Args))
+			bound := make([]bool, len(n.Args))
+			for i, word := range n.Args {
+				var ok bool
+				words[i], bound[i], ok = literalLoopWord(word, vars)
+				if !ok {
+					return false
+				}
+				if isAssignment(words[i]) {
+					k, _, _ := strings.Cut(words[i], "=")
+					if i <= index || bound[i] || k == "IFS" || larkExecutableEnv[k] {
+						return false
+					}
+				}
+			}
 			name := words[index]
 			base := filepath.Base(name)
 			gate := gateOf(gates, name)
@@ -150,7 +178,15 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 			// These commands cannot mutate a binding in the parent shell. Unknown
 			// builtins/functions and all assignment/declaration forms fall back.
 			filter := isLarkFilter(words[index:]) && name != "printf" && name != "cd"
-			ordinary := map[string]bool{"[": true, ":": true, "false": true, "cd": true, "ls": true, "git": true, "go": true, "pwd": true, "sleep": true, "cat": true, "tee": true, "python": true, "python3": true, "sha256sum": true}[name] ||
+			plainTest := false
+			if name == "[" && len(n.Args) > index+2 && words[len(words)-1] == "]" {
+				checkArgs := n.Args[index+1 : len(n.Args)-1]
+				plainTest = larkPlainTest(checkArgs) && !slices.ContainsFunc(checkArgs, func(w *syntax.Word) bool { return !larkPlainTestWordSafe(w) })
+			} else if name == "test" && len(n.Args) > index+1 {
+				checkArgs := n.Args[index+1:]
+				plainTest = larkPlainTest(checkArgs) && !slices.ContainsFunc(checkArgs, func(w *syntax.Word) bool { return !larkPlainTestWordSafe(w) })
+			}
+			ordinary := plainTest || map[string]bool{":": true, "false": true, "cd": true, "ls": true, "stat": true, "rm": true, "mkdir": true, "git": true, "go": true, "pwd": true, "sleep": true, "cat": true, "tee": true, "python": true, "python3": true, "sha256sum": true}[name] ||
 				filter
 			external := (filepath.IsAbs(name) || strings.HasPrefix(name, "~/")) && !commandShells[base] && !indirectLarkCommand(base) && isSafeFilterInvocation(base, words[index+1:])
 			control := index == 0 && len(n.Assigns) == 0 && len(stmt.Redirs) == 0 && literalLoopControl(n.Args)
@@ -220,8 +256,8 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 			return false
 		}
 	}
-	for _, stmt := range tree.Stmts {
-		if !visit(stmt, true) {
+	for si, stmt := range tree.Stmts {
+		if !visit(stmt, true, si == 0) {
 			return nil, false
 		}
 	}

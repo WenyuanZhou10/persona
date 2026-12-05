@@ -64,7 +64,8 @@ type extLink struct {
 	// calls are the requests being relayed, by caller, so a revoked device's end (extension_calls.go).
 	calls relayedCalls
 	// relays are the relay streams kept open to each manager between requests (extensions_relays.go).
-	relays relayPools
+	relays               relayPools
+	webBundleOwnerProofs sync.Map // proof -> webBundleOwnerAdmission
 }
 
 type keptAnswer struct {
@@ -282,6 +283,7 @@ func (h *Hub) features() []string {
 		out = append(out, assistantwire.CapabilityEntityLinks)
 	}
 	out = append(out, h.directionSessionsFeatures()...)
+	out = append(out, h.quietExternalMessagesFeatures()...)
 	if h.defaultManagerNames(assistantwire.CapabilityTaskInput) {
 		out = append(out, assistantwire.CapabilityTaskInput)
 	}
@@ -308,7 +310,7 @@ func (h *Hub) features() []string {
 		case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks,
 			assistantwire.CapabilityHealthTell, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantDirectionClear, featureAgentSessionArchives, featureAgentSessionArchiveClose, featureAgentSessionIdleArchive, featureAgentAutoname, featureMeetingAttendance, featureMeetingConversation,
 			featureMeetingPhotos, featureMeetingLiveView, featureMeetingHighlights, featureMeetingNotes, featureMeetingEcho, featureMeetingTranscription, featureMeetingSpeakers, featureRecordingDay,
-			assistantwire.CapabilityTaskInput, featureAssistantSearch, featureConversationTopics, featureAssistantPages, featureDirectionSessions, featureAssistantStartServiceTier, featureSessionsSideFold, featureSessionsSpaceOrder, featureRemoteImages, featureTodoView, featureTodoRevision, featureTodoPlaces, featureTodoAsks, assistantwire.CapabilityCriterionReview, featureTodoTimeline, featurePreviewOrigin:
+			assistantwire.CapabilityTaskInput, featureAssistantSearch, featureConversationTopics, featureAssistantPages, featureDirectionSessions, featureQuietExternalMessages, featureAssistantStartServiceTier, featureSessionsSideFold, featureSessionsSpaceOrder, featureRemoteImages, featureTodoView, featureTodoRevision, featureTodoPlaces, featureTodoAsks, assistantwire.CapabilityCriterionReview, featureTodoTimeline, featurePreviewOrigin:
 			continue // only manager hello can promise fleet archives, requested names, meetings, all-day recordings, chat search, dashboards, direction sessions, start speed, the side-session fold, the space order, remote images, the To-dos view, its answers and its history
 		}
 		if !slices.Contains(out, f) {
@@ -470,6 +472,9 @@ func (h *Hub) emitToExtensionsContext(ctx context.Context, owner, event string, 
 func (h *Hub) extensionRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range extwire.Routes {
 		relay := func(w http.ResponseWriter, r *http.Request) { h.relayToManager(w, r, false) }
+		if op := extwire.WebBundleRoute(pattern); op != "" {
+			relay = func(w http.ResponseWriter, r *http.Request) { h.relayWebBundleOwner(w, r, op) }
+		}
 		if strings.HasPrefix(pattern, "/api/v1/agents/") || strings.Contains(pattern, " /api/v1/agents/") {
 			// Messages to the personal Agents (terminal_controls.go), on both broad and concrete relay patterns.
 			relay = h.withoutTerminalControls(relay)
@@ -596,12 +601,14 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		return
 	}
 	keep := r.Method == http.MethodGet && slices.Contains(extwire.KeptRoutes, r.URL.Path)
-	key := r.URL.Path + "?" + r.URL.RawQuery
-	if id != devicesOwner {
-		key = id + " " + key // each manager's own (the carrier's keys as before)
-	}
+	platform := relayedUIPlatform(r)
+	key := keptAnswerKey(r, id, platform)
 	if h.busConnOf(id) == nil && (id != devicesOwner || !h.awaitManager(r.Context(), linkManagerWait)) {
 		if keep && h.writeKept(w, key) {
+			return
+		}
+		if errors.Is(r.Context().Err(), context.Canceled) {
+			w.WriteHeader(statusClientClosedRequest)
 			return
 		}
 		writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
@@ -617,6 +624,8 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		}
 	}
 	set(extwire.HeaderHub, h.hubID())
+	set(extwire.HeaderUIPlatform, platform)
+	set(extwire.HeaderWebBundleOwnerProof, webBundleOwnerProofOf(r.Context()))
 	if rc := requestClientOf(r.Context()); rc.Platform != "" {
 		v := rc.Platform
 		if rc.Version != "" {
@@ -647,6 +656,9 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	if admin {
 		set(extwire.HeaderAdmin, "1")
 	}
+	// Capture the caller's original context before trackRelayed swaps in a child context that credential
+	// revocation can cancel: a revoked relay is a server-side failure (502), not a client 499 (ports.go, preview.go).
+	origCtx := r.Context()
 	// Kept under its caller's credential: revoking a device ends its WebSockets and streams (extension_calls.go).
 	r, done := h.trackRelayed(r)
 	defer done()
@@ -707,6 +719,10 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 			if changes {
 				h.inboxAnswers.changed(id)
 			}
+			if errors.Is(origCtx.Err(), context.Canceled) {
+				w.WriteHeader(statusClientClosedRequest)
+				return
+			}
 			if errors.Is(err, errBusOffline) || h.busConnOf(id) == nil {
 				writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
 				return
@@ -722,6 +738,28 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		}
 		h.ext.kept[key] = keptAnswer{header: rec.Header().Clone(), body: rec.body}
 		h.ext.keptMu.Unlock()
+	}
+}
+
+func keptAnswerKey(r *http.Request, manager, platform string) string {
+	key := r.URL.Path + "?" + r.URL.RawQuery
+	if manager != devicesOwner {
+		key = manager + " " + key
+	}
+	if platform != "" {
+		key = platform + " " + key
+	}
+	return key
+}
+
+// The kept key and the relay must name the same renderer. Older hubs forward
+// the diagnostic client header but cannot keep different answers by platform.
+func relayedUIPlatform(r *http.Request) string {
+	switch r.URL.Path {
+	case "/api/v1/extensions/-/ui", "/api/v1/extensions/-/widgets", "/api/v1/plugins/-/ui", "/api/v1/plugins/-/widgets":
+		return requestClientOf(r.Context()).uiPlatform(r.URL.Query().Get("platform"))
+	default:
+		return ""
 	}
 }
 

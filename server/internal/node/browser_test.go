@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -728,5 +729,68 @@ func TestKeptOutput(t *testing.T) {
 	_, _ = small.Write([]byte("abcdefgh"))
 	if got := small.String(); got != "abcdefgh" {
 		t.Fatalf("nothing to leave out: %q", got)
+	}
+}
+
+// ego-browser that cannot reach ego lite's browser service: the node says why and what to do, never ego's note about
+// an agent sandbox, both for a call and for the status probe; any other failure is passed on as it was.
+func TestEgoUnreachableSaysWhatFixesIt(t *testing.T) {
+	const unreachable = "#!/bin/sh\necho 'Failed to connect to ego_cli bootstrap'\n" +
+		"echo 'Agent note: ego-browser cannot connect to the ego_cli bootstrap from the default agent sandbox. Retry with Full Access.'\nexit 5\n"
+	stuck := false
+	old := touchIDStuck
+	touchIDStuck = func(context.Context) bool { return stuck }
+	t.Cleanup(func() { touchIDStuck = old })
+	egoProbe.mu.Lock()
+	at, ok, note := egoProbe.at, egoProbe.ok, egoProbe.note
+	egoProbe.mu.Unlock()
+	t.Cleanup(func() {
+		egoProbe.mu.Lock()
+		egoProbe.at, egoProbe.ok, egoProbe.note = at, ok, note
+		egoProbe.mu.Unlock()
+	})
+	probe := func() string {
+		egoProbe.mu.Lock()
+		egoProbe.at = time.Time{}
+		egoProbe.mu.Unlock()
+		_, why := probeEgo(t.Context())
+		return why
+	}
+	call := func() error {
+		_, err := browserCall(t.Context(), json.RawMessage(`{"session": "persona-1", "script": "return 1;"}`))
+		return err
+	}
+
+	fakeEgoHome(t, true, false, false, unreachable)
+	for _, tc := range []struct {
+		stuck bool
+		want  string
+	}{{true, egoTouchIDMessage}, {false, egoNotAnsweringMessage}} {
+		stuck = tc.stuck
+		if err := call(); err == nil || err.Error() != tc.want {
+			t.Fatalf("Touch ID stuck %v: the call answered %v", tc.stuck, err)
+		}
+		if why := probe(); why != tc.want {
+			t.Fatalf("Touch ID stuck %v: the probe's note is %q", tc.stuck, why)
+		}
+	}
+	if why := egoUnreachable(t.Context(), "", true); why != egoNotAnsweringMessage {
+		t.Fatalf("a probe that got nothing before its deadline: %q", why)
+	}
+	// The hub words both in the user's language (hub-browser.rpc_ego_*).
+	for msg, want := range map[string]string{egoTouchIDMessage: "Touch ID service (biometrickitd) isn't responding",
+		egoNotAnsweringMessage: "ego lite isn't answering"} {
+		if got := i18n.ComputerText(i18n.Lang("en"), msg); !strings.Contains(got, want) {
+			t.Fatalf("in English %q is %q", msg, got)
+		}
+	}
+
+	fakeEgoHome(t, true, false, false, "#!/bin/sh\necho 'Error: boom'\nexit 1\n")
+	stuck = true
+	if err := call(); err == nil || err.Error() != "ego-browser：Error: boom" {
+		t.Fatalf("another failure: %v", err)
+	}
+	if why := probe(); why != "ego-browser 没跑通：Error: boom" {
+		t.Fatalf("another failure's probe note: %q", why)
 	}
 }

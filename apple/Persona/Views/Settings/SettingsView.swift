@@ -63,7 +63,7 @@ struct SettingsView: View {
             }
             .accessibilityIdentifier("settings-list")
             .themedPage()
-            .pageSearchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: String(localized: "Search Settings"))
+            .modifier(SettingsSearchable(text: $search, prompt: String(localized: "Search Settings")))
             .onChange(of: search) { searchResults = SettingsCatalog.search(search, for: model) }
             .onChange(of: model.assistantManagerID) {
                 model.settingsPath = NavigationPath()
@@ -107,6 +107,15 @@ struct SettingsView: View {
                 .navigationBarTitleDisplayMode(.large)
                 #endif
         }
+    }
+
+    /// Under vertical side bars (iPhone Duo outer display / open landscape, including `PadRoutes` compact cover), use
+    /// automatic placement instead of forcing `.navigationBarDrawer(displayMode: .always)`: forcing an always-pinned
+    /// drawer search bar inside vertical side bars makes UIKit's `_UISearchBarVisualProviderIOS` re-enter safe-area
+    /// layout during interactive back-swipe parallax transitions (#12777). Horizontal bars keep `.always` so Settings
+    /// search stays immediately visible on standard iPhones and iPads.
+    static func searchPlacement(verticalBars: Bool) -> SearchFieldPlacement? {
+        verticalBars ? nil : .navigationBarDrawer(displayMode: .always)
     }
 
     // MARK: Settings home's rows: the registry's core entries only (#13395, `SettingsRegistryTests`)
@@ -531,7 +540,7 @@ private struct SettingsDestinations: ViewModifier {
         case .phoneData: PhoneDataView()
         case .iphoneSetup:
             #if os(iOS)
-            IPhoneSetupView()
+            IPhoneSetupGate { IPhoneSetupView() }
             #else
             EmptyView()
             #endif
@@ -603,8 +612,8 @@ struct PhoneDataView: View {
         List {
             #if os(iOS)
             // Being operated by the assistant through a computer (docs/extensions/iphone.md): the guided setup, first,
-            // always offered on an iPhone (#8199).
-            IPhoneSetupEntry()
+            // offered on an iPhone (#8199) while the hub's phone-extra module is on (#13431).
+            if PhoneExtraModule.controlEntry.isOffered { IPhoneSetupEntry() }
             #endif
             Section {
                 ForEach(PhoneDataSource.onThisDevice) { s in
@@ -1660,4 +1669,40 @@ struct SettingsButtonLook: ViewModifier {
 extension EnvironmentValues {
     /// Settings is a sheet of its own (the iPad's, docs/apple/ios.md「iPad」): its × closes it, as over the shell.
     @Entry var settingsSheet = false
+}
+
+/// Applies Settings' `.pageSearchable` with `.automatic` placement under vertical side bars (iPhone Duo) to prevent
+/// UIKit's collapsible drawer search bar from entering a safe-area layout loop during interactive back-swipes (#12777).
+private struct SettingsSearchable: ViewModifier {
+    @Binding var text: String
+    let prompt: String
+
+    #if compiler(>=6.4) && os(iOS)
+    @available(iOS 27.1, *)
+    private struct VerticalEdgeAware: ViewModifier {
+        @Environment(\.toolbarVerticalEdge) private var edge
+        @Binding var text: String
+        let prompt: String
+
+        func body(content: Content) -> some View {
+            content.pageSearchable(
+                text: $text,
+                placement: SettingsView.searchPlacement(verticalBars: edge != nil),
+                prompt: prompt
+            )
+        }
+    }
+    #endif
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.4) && os(iOS)
+        if #available(iOS 27.1, *) {
+            content.modifier(VerticalEdgeAware(text: $text, prompt: prompt))
+        } else {
+            content.pageSearchable(text: $text, placement: SettingsView.searchPlacement(verticalBars: false), prompt: prompt)
+        }
+        #else
+        content.pageSearchable(text: $text, placement: SettingsView.searchPlacement(verticalBars: false), prompt: prompt)
+        #endif
+    }
 }

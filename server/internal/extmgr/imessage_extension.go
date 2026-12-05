@@ -68,13 +68,28 @@ func (h *Manager) imessageExtensionMachines() ([]string, bool) {
 	return cfg.Machines, p.Record.Enabled
 }
 
-// imessageMachine is the Mac the connector should read now ("" none): the extension's, else hub.json's.
+// imessageRow is the registry row that owns the id imessage now (the compiled-in built-in or an installed package),
+// nil when the extensions or registry are not up yet.
+func (h *Manager) imessageRow() *extension.Extension {
+	if h.extensions == nil || h.extensions.reg == nil {
+		return nil
+	}
+	return h.extensions.reg.Get(imessageExtensionID)
+}
+
+// imessageMachine is the Mac the built-in Messages connector should read now ("" none): the built-in extension's
+// picked Mac, else manager.json's imessage.machine. The manager.json fallback applies only while the imessage row is
+// the built-in or absent: an installed row (the approved official package) owns its Mac through its own configuration
+// and its connector is registered by the generic extension path, so manager.json must never revive the module Remote
+// beside it (#16271, T16271-5).
 func (h *Manager) imessageMachine() string {
 	if machines, on := h.imessageExtensionMachines(); on && len(machines) > 0 {
 		return machines[0]
 	}
-	if im := h.cfg.IMessage; im.Configured() {
-		return im.Machine
+	if row := h.imessageRow(); row == nil || row.Record.Source == extension.SourceBuiltin {
+		if im := h.cfg.IMessage; im.Configured() {
+			return im.Machine
+		}
 	}
 	return ""
 }
@@ -121,34 +136,89 @@ func (h *Manager) migrateIMessage(ctx context.Context) {
 	h.logf("imessage: manager.json's imessage.machine moved to 设置 › 扩展 › 信息 (manager.json's is read-only now)")
 }
 
-// applyIMessage makes the connector read the Mac it should (imessageMachine): registered with it, taken out when
-// there is none, made again when the Mac changed.
+// applyIMessage reconciles the one Messages connector of id imessage with the registry row that owns the id
+// (#16271, T16271-5). The module's Remote is built only while the imessage row is the built-in (or the row is absent
+// on a build that includes the module): when an installed row of the same id exists — the approved official package,
+// or any other row of that id — the generic extension path registers that row's proc.Conn as the connector. The
+// provider branch does not remove a module Remote itself: addExtensionConnector keeps the Remote until the package
+// connector is validated and then swaps the two atomically in the registry (Registry.Replace), so exactly one
+// imessage connector is observable at every step and a failed package registration leaves the Remote serving.
+//
+// The reverse hand-off (the package proc.Conn -> the built-in module Remote, on package removal or Registry.Rollback
+// to the built-in) is atomic in the same primitive: removeExtensionConnector keeps the package connector registered
+// for the restorable rollback and calls applyIMessage after releasing the per-id connector lock; the built-in path
+// below builds the Remote and replaces the incumbent through replaceConnector -> Registry.Replace under one registry
+// lock, so concurrent All/Get readers never observe zero or two. When no Mac is wanted the incumbent is removed
+// outright (the steady state is then no Messages connector).
 func (h *Manager) applyIMessage() {
 	_ = h.imessageSettingsMu.lock(context.Background())
 	defer h.imessageSettingsMu.unlock()
+	if row := h.imessageRow(); row != nil && row.Record.Source != extension.SourceBuiltin {
+		// The installed row owns the id; its *proc.Conn is registered by the generic extension path and atomically
+		// replaces any module Remote there. Retaining the Remote here is what keeps the exactly-one invariant while
+		// the package connector is not registered yet (the both-orders test drives this ordering explicitly).
+		h.applyIMessageProvider(row) // builds/refreshes the providerReader route surface for the approved row
+		return
+	}
+	// The row is the compiled-in built-in (or absent on a build with the module): any providerReader bridge from a
+	// previous installed package (rollback, removal or a non-approved row) is stopped; the module Remote serves.
+	h.replaceIMessageProviderLocked(nil)
 	want := h.imessageMachine()
-	cur := h.imessage()
-	if cur != nil && want != "" && cur.Machine() == want {
-		return
-	}
-	if cur != nil {
-		h.connectors.Remove(imessagewire.ID)
-	}
 	if want == "" {
+		// No Mac to read (the built-in row is off or has no picked Mac and manager.json has no fallback): the
+		// built-in must not hold a Messages connector. Remove any incumbent (for example a Remote for a Mac that was
+		// just cleared); the id's steady state is empty.
+		if h.connectors.Get(imessagewire.ID) != nil {
+			h.connectors.Remove(imessagewire.ID)
+		}
 		return
 	}
-	if err := h.addIMessage(imessagewire.Config{Machine: want}); err != nil {
+	if cur := h.imessage(); cur != nil && cur.Machine() == want {
+		return // the module Remote already serves the wanted Mac
+	}
+	remote, err := h.newIMessageRemote(imessagewire.Config{Machine: want})
+	if err != nil {
+		h.logf("imessage connector: %v", err)
+		return
+	}
+	// Atomic proc.Conn -> Remote (or a stale Remote -> a fresh Remote for a changed Mac) hand-off. The hub-tool
+	// shadow check and Registry.Replace's validation run before the incumbent is dropped; the swap itself is one
+	// registry lock, so readers never see the id missing or duplicated, and a rejected replacement leaves the
+	// incumbent serving.
+	if err := h.replaceConnector(remote); err != nil {
 		h.logf("imessage connector: %v", err)
 	}
 }
 
+// imessageRollbackRestoresBuiltin reports whether removing the current imessage package connector is the
+// package -> built-in rollback whose replacement is the module Remote: this build includes the iMessage module, the
+// registry's imessage row is the compiled-in built-in (or absent), and a Mac is configured for the built-in path.
+// removeExtensionConnector uses it to skip the ordinary Registry.Remove for that one transition, leaving the package
+// connector in place until applyIMessage atomically Replace's it with the Remote. Every other imessage removal (an
+// installed row still owns the id during a package restart, a build without the module, or no Mac configured) takes
+// the normal remove path.
+func (h *Manager) imessageRollbackRestoresBuiltin() bool {
+	if imessageport.Factory(h.modules()) == nil {
+		return false
+	}
+	if row := h.imessageRow(); row != nil && row.Record.Source != extension.SourceBuiltin {
+		return false
+	}
+	return h.imessageMachine() != ""
+}
+
 // An enabled extension without a Mac is not running yet: its form is the next step, and the connector appears once
-// one is picked. Do not turn hub.json's configured fallback into a setup failure.
+// one is picked. Do not turn hub.json's configured fallback into a setup failure. For an installed provider row the
+// manager.json fallback does not count (imessageMachine gates it on the built-in row): the package's own settings
+// own its Mac.
 func (ps *extensions) imessageView(ctx context.Context, p *extension.Extension, v *ExtensionView) {
 	if p.Record.ID != imessageExtensionID || !p.Record.Enabled || v.Status == extensionIncompatible || v.Status == host.StateError {
 		return
 	}
-	if machines, _ := ps.h.imessageExtensionMachines(); len(machines) > 0 || ps.h.cfg.IMessage.Configured() {
+	if machines, _ := ps.h.imessageExtensionMachines(); len(machines) > 0 {
+		return
+	}
+	if p.Record.Source == extension.SourceBuiltin && ps.h.cfg.IMessage.Configured() {
 		return
 	}
 	v.Status, v.NeedsSetup = extensionNeedsSetup, append(v.NeedsSetup, i18n.T(ps.h.contextLang(ctx), "hub-imessage_extension.no_mac"))

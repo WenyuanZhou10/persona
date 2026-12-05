@@ -2,8 +2,9 @@ package proto
 
 import "testing"
 
-// A run's whole answer that is the CLI's error line is no answer (#18444): the kind says what went wrong and the
-// words are the service's. Text that only mentions such a line, or holds one among other lines, is an answer.
+// A run's whole answer that is the CLI's error output is no answer (#18444, #22224): the kind says what went wrong and
+// the words are the service's. Text that only mentions such a line after other content, or holds one inside JSON, is
+// still an answer.
 func TestCLIErrorKind(t *testing.T) {
 	for _, c := range []struct{ text, kind, words string }{
 		{"⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 118h.", CLIErrorQuota, "Individual quota reached. Resets in 118h."},
@@ -12,12 +13,32 @@ func TestCLIErrorKind(t *testing.T) {
 		{"⚠ UNAVAILABLE (code 429): Slow down.", CLIErrorQuota, "Slow down."},
 		{"⚠ UNAUTHENTICATED (code 401): Please sign in.", CLIErrorSignedOut, "Please sign in."},
 		{"⚠ INTERNAL (code 500): Something went wrong.", CLIErrorOther, "Something went wrong."},
+		// Multi-line ⚠ errors and ⚠ errors without (code NNN).
+		{"⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached.\nResets in 118h.", CLIErrorQuota, "Individual quota reached.\nResets in 118h."},
+		{"⚠ RESOURCE_EXHAUSTED: Individual quota reached.", CLIErrorQuota, "Individual quota reached."},
+		{"⚠ UNAUTHENTICATED: Session expired.\nPlease sign in again.", CLIErrorSignedOut, "Session expired.\nPlease sign in again."},
+		{"⚠ INTERNAL: Service temporarily unavailable.\nPlease retry.", CLIErrorOther, "Service temporarily unavailable.\nPlease retry."},
+		{"⚠ Error: upstream connection reset", CLIErrorOther, "upstream connection reset"},
+		{"⚠ API error: quota exceeded for this model", CLIErrorQuota, "quota exceeded for this model"},
+		{"⚠ API error: unauthenticated (401)", CLIErrorSignedOut, "unauthenticated (401)"},
+		// Known agy stream-interrupted and execution-terminated sentinel strings.
+		{"API error: The stream was interrupted", CLIErrorOther, "API error: The stream was interrupted"},
+		{"API error: The stream was interrupted. Please continue.", CLIErrorOther, "API error: The stream was interrupted. Please continue."},
+		{"⚠ API error: The stream was interrupted.\nPlease continue from where you left off.", CLIErrorOther, "API error: The stream was interrupted.\nPlease continue from where you left off."},
+		{"The stream was interrupted. Please continue.", CLIErrorOther, "The stream was interrupted. Please continue."},
+		{"Agent execution terminated due to error", CLIErrorOther, "Agent execution terminated due to error"},
+		{"Agent execution terminated due to error.", CLIErrorOther, "Agent execution terminated due to error."},
+		{"⚠ Agent execution terminated due to error: backend closed", CLIErrorOther, "Agent execution terminated due to error: backend closed"},
+		// Normal answers and prose that must not match.
 		{"", "", ""},
 		{"OK", "", ""},
 		{"Here is the answer about quota planning.", "", ""},
 		{`{"texts":["⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached."]}`, "", ""},
 		{"Done.\n⚠ RESOURCE_EXHAUSTED (code 429): Slow down.", "", ""},
-		{"⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached.\nMore text.", "", ""},
+		{"⚠ Careful: this deletes files.", "", ""},
+		{"⚠ failed (code 400): x", "", ""},
+		{"The stream was interrupted while reading disk, so I retried.", "", ""},
+		{"The log says Agent execution terminated due to error yesterday.", "", ""},
 	} {
 		if kind, words := CLIErrorKind(c.text); kind != c.kind || words != c.words {
 			t.Errorf("%q: %q %q, want %q %q", c.text, kind, words, c.kind, c.words)

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -109,23 +110,28 @@ func (s *Service) reachBounds() (int, time.Duration, time.Duration) {
 }
 
 func (s *Service) sessionsReached(ctx context.Context, machine string) ([]proto.Session, bool) {
+	list, reached, _ := s.sessionsReachedState(ctx, machine)
+	return list, reached
+}
+
+func (s *Service) sessionsReachedState(ctx context.Context, machine string) (list []proto.Session, reached, gone bool) {
 	attempts, backoff, _ := s.reachBounds()
 	for attempt := 0; ; attempt++ {
 		list, err := s.sessions(ctx, machine)
 		if err == nil {
-			return list, true
+			return list, true, false
 		}
 		if errors.Is(err, ErrNoDevice) {
-			return nil, true // definite: the hub no longer knows this machine
+			return nil, true, true // definite: the hub no longer knows this machine
 		}
 		if attempt+1 >= attempts || ctx.Err() != nil {
-			return nil, false
+			return nil, false, false
 		}
 		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, false
+			return nil, false, false
 		case <-timer.C:
 		}
 		backoff *= 2
@@ -134,21 +140,26 @@ func (s *Service) sessionsReached(ctx context.Context, machine string) ([]proto.
 
 // taskAgentsReached is taskAgents plus reachability. Each distinct machine of t's active agents is asked once
 // within one agentReachMax deadline so retries across machines cannot stack; reached is false when one stayed
-// unreachable, so callers keep "still waits" rather than read an unreachable node as an answer (ErrNoDevice: none).
+// unreachable or when an active agent is absent from a lagging/unlisted cache without confirmed node absence,
+// so callers keep "still waits" rather than read uncertainty as absence (ErrNoDevice: none).
 func (s *Service) taskAgentsReached(ctx context.Context, t Todo) (agents []proto.Session, reached bool) {
 	_, _, maxWait := s.reachBounds()
 	ctx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
 	reached = true
-	lists, asked := map[string][]proto.Session{}, map[string]bool{}
+	lists, asked, gone := map[string][]proto.Session{}, map[string]bool{}, map[string]bool{}
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil || a.DismissedAt != nil || asked[a.MachineID] {
 			continue
 		}
 		asked[a.MachineID] = true
-		list, ok := s.sessionsReached(ctx, a.MachineID)
+		list, ok, noDev := s.sessionsReachedState(ctx, a.MachineID)
 		if !ok {
 			reached = false
+			continue
+		}
+		if noDev {
+			gone[a.MachineID] = true
 			continue
 		}
 		lists[a.MachineID] = list
@@ -159,6 +170,10 @@ func (s *Service) taskAgentsReached(ctx context.Context, t Todo) (agents []proto
 		}
 		if c, ok := findListedSession(lists[a.MachineID], a.SessionID); ok {
 			agents = append(agents, c)
+			continue
+		}
+		if !gone[a.MachineID] && reached && s.probeUnlistedSession(ctx, a.MachineID, a.SessionID, false) != sessionPresenceMissing {
+			reached = false
 		}
 	}
 	return s.withPersonWait(agents), reached
@@ -667,10 +682,10 @@ func (s *Service) sessionReadyForFastDoneSettle(c proto.Session, reportAt, now t
 		return false
 	}
 	if w := c.Work; w != nil && w.Phase == proto.WorkBlocked &&
-		((w.On == proto.WaitUser && !w.Deferred) || (w.On == proto.WaitTransient && w.WakeAt != nil)) {
+		((w.On == proto.WaitUser && !w.Deferred) || (w.On == proto.WaitTransient && !w.WakeAt.IsZero())) {
 		return false
 	}
-	if aliveBackgroundWork(c, now) {
+	if taskprojection.AliveBackgroundWork(c, now) {
 		return false
 	}
 	return taskAgentSettledReported(c, true, reportAt, false)
@@ -880,6 +895,10 @@ func (s *Service) settleTurn(ctx context.Context, machine, sid, unheard string) 
 	return result
 }
 
+func taskReportedDoneProgress(t Todo) bool {
+	return t.Supervision != nil && t.Supervision.Progress != nil && t.Supervision.Progress.Kind == upReportDone
+}
+
 // settleTurnReporting additionally reports an unreachable agent read, the one settleLater reason that has no other
 // wake guaranteed. Existing callers keep the turnSettle-only wrapper above.
 func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard string, unreachable *bool) turnSettle {
@@ -899,6 +918,10 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			// spam logs on every subsequent unrelated turn (#16421).
 			if s.shouldLogClosedTurn(closed, machine, sid, true) {
 				s.logf(droppedClosedEnd, closed.ID, machine, short(sid))
+			}
+		} else if unheard == "" {
+			if open, found := s.openTodoOfAgent(machine, sid); found && open.Origin == "" && taskReportedDoneProgress(open) {
+				s.logf("task %s: settle skipped for %s/%s: origin empty", open.ID, machine, short(sid))
 			}
 		}
 		return settleRefused
@@ -933,6 +956,9 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 				return settleTaken
 			}
 		}
+		if unheard == "" && taskReportedDoneProgress(t) {
+			s.logf("task %s: settle deferred for %s/%s: reached=%t agents=%d", t.ID, machine, short(sid), reached, len(agents))
+		}
 		return settleLater
 	}
 	agents = currentTaskAgents(agents, supersededAgents(t, agents)) // not an agent it was handed over from (#6483)
@@ -951,7 +977,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 				return settleLater
 			}
 		}
-		if w := c.Work; w != nil && w.Phase == proto.WorkBlocked && w.On == proto.WaitTransient && w.WakeAt != nil {
+		if w := c.Work; w != nil && w.Phase == proto.WorkBlocked && w.On == proto.WaitTransient && !w.WakeAt.IsZero() {
 			return settleLater // "Continue" goes by itself (agents_work.go): the receipt waits for how that ends
 		}
 		if now := time.Now(); limitTakenUp(c, now) {
@@ -1109,6 +1135,9 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		return settleTaken
 	}
 	if read && taskTurnAwaitingAnswer(items) && quiet == "" {
+		if unheard == "" && taskReportedDoneProgress(t) {
+			s.logf("task %s: settle deferred for %s/%s: awaiting answer", t.ID, machine, short(sid))
+		}
 		// Do not consume this stretch's receipt while the runtime is between tools and its answer.
 		s.tasks.mu.Lock()
 		if !s.tasks.working[t.ID].After(since) {
@@ -1131,10 +1160,11 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	if quiet != "" {
 		// The verdict is the turn's that was read: the row must not have moved while its transcript was (the row was
 		// taken before the read). Moved, it is looked at again, the row and the transcript read together.
-		if now, ok := s.session(cctx, last.MachineID, last.SessionID); !ok || !sameTurnRow(now, last) {
+		now, presence, _ := s.sessionState(cctx, last.MachineID, last.SessionID)
+		if presence != sessionPresencePresent || !sameTurnRow(now, last) {
 			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
-			if !ok && quiet == proto.TurnErrorNoOutput {
-				// A vanished recipient still owes its recorded source a failure notice.
+			if presence == sessionPresenceMissing && quiet == proto.TurnErrorNoOutput {
+				// Only a confirmed-missing recipient owes its recorded source a failure notice.
 				s.taskInboxTurnEnded(cctx, t, last, items, true)
 			}
 			return settleLater
@@ -1205,6 +1235,17 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		s.takeTurnAs(cctx, t, last, items, end, true, since, turnLoopNoop, "", evidence)
 		s.signalNativeLoopNoop(cctx, t)
 		return settleTaken
+	}
+	if read && named && !stopped && placeholderTurn(current, last, items, text) {
+		switch s.placeholderTurnEnded(cctx, current, last, items, end, since) {
+		case placeholderTaken:
+			// Only a placeholder while the work is open: no answer to judge, resumed or handed to its supervisor (#18675).
+			s.forgetStop(last.MachineID, last.SessionID, stop)
+			return settleTaken
+		case placeholderDefer:
+			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
+			return settleLater
+		}
 	}
 	if read && text != "" && !stopped && current.Supervision.state(current) == reviewParked &&
 		(last.Loop != nil || fire.NativeLoopID != "") {

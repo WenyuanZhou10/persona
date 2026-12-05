@@ -24,3 +24,73 @@ export function settingsHref(tab: Tab, id: string | null, phone: boolean, manage
   const query = `/settings?tab=${tab}${item && param ? `&${param}=${encodeURIComponent(item)}` : ""}${manager ? `&manager=${encodeURIComponent(manager)}` : ""}`;
   return `${tab === "general" && !phone ? "/settings" : query}${section ? `#settings-${section}` : ""}`;
 }
+
+export type IntegrationFilter = "all" | import("./integrations-projection-wire").IntegrationFilterCapability;
+export type DataFlowTab = "overview" | "rules" | "sources";
+export type IntegrationScope = { kind: "current" } | { kind: "owned"; manager: string };
+
+export type IntegrationView =
+  (
+    | { kind: "list" | "catalog" | "markets" | "sent" | "unavailable" }
+    | { kind: "data-flow"; tab?: DataFlowTab }
+    | { kind: "builtin" | "extension" | "channel" | "connector"; id: string }
+    | { kind: "page"; id: string; ui: string }
+    | { kind: "source"; state: string }
+    | { kind: "item"; market: string; id: string }
+  ) & { prefill?: string };
+
+export interface IntegrationsRoute {
+  scope: IntegrationScope;
+  view: IntegrationView;
+  filter: IntegrationFilter;
+}
+
+export function integrationScope(manager?: string | null): IntegrationScope {
+  return manager ? { kind: "owned", manager } : { kind: "current" };
+}
+
+export function integrationManager(scope: IntegrationScope): string | undefined {
+  return scope.kind === "owned" ? scope.manager : undefined;
+}
+
+export const withOwner = (id: string, owner?: string) => owner ? `${id}@${owner}` : id;
+
+export function unifiedSub(view: IntegrationView, owner?: string): string | null {
+  switch (view.kind) {
+    case "list":
+    case "unavailable": return null;
+    case "sent": return withOwner("-sent", owner);
+    case "catalog": return "-market";
+    case "markets": return "-markets";
+    case "item": return `-market/${view.market}/${withOwner(view.id, owner)}`;
+    case "page": return `ext:${withOwner(view.id, owner)}/ui/${view.ui}`;
+    case "data-flow": return withOwner("-sources", owner);
+    case "source": return `${withOwner("-sources", owner)}/${encodeURIComponent(view.state)}`;
+    case "extension": return `ext:${withOwner(view.id, owner)}`;
+    case "builtin":
+    case "channel":
+    case "connector": return `${view.kind}:${withOwner(view.id, owner)}`;
+  }
+}
+
+export function integrationQuery({ scope, view, filter }: IntegrationsRoute): URLSearchParams {
+  const owner = integrationManager(scope);
+  const sub = unifiedSub(view, owner);
+  const query = new URLSearchParams({ tab: "integrations" });
+  if (owner) query.set("manager", owner);
+  if (sub) query.set("integration", sub);
+  if (filter !== "all") query.set("filter", filter);
+  if (view.kind === "data-flow" && view.tab) query.set("flow", view.tab);
+  if (view.prefill !== undefined) query.set("set", view.prefill);
+  return query;
+}
+
+/** Shareable integration links retain the owner syntax understood by older Web clients. */
+export function integrationHref(view: IntegrationView, manager?: string | null, filter: IntegrationFilter = "all"): string {
+  return `/settings?${integrationQuery({ scope: integrationScope(manager), view, filter })}`;
+}
+
+export function isIntegrationDetailRoute(view: IntegrationView): boolean {
+  return view.kind === "builtin" || view.kind === "extension" || view.kind === "channel" ||
+    view.kind === "connector" || view.kind === "source";
+}

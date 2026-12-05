@@ -217,7 +217,9 @@ fun InboxEventScreen(
         }
         if (suggestion != null && !record.item.isDone) item("event-suggestion:${suggestion.version}") {
             SuggestionCard(repository, record.item.id, suggestion, Modifier.padding(bottom = Tokens.Space.s),
-                needsYou = record.item.needsYou, onStale = { stale = it })
+                needsYou = record.item.needsYou,
+                eligibleForSenders = record.isEligibleForInboxSenders && suggestion.kind == "reply",
+                onStale = { stale = it })
         }
         error?.let { message -> item("event-error") { StatusText(message, isError = true) } }
         record.event.recap?.let { recap ->
@@ -382,6 +384,8 @@ internal fun EventRowMark(mark: EventMark) {
 internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggestion: InboxSuggestion, modifier: Modifier = Modifier,
     /** In Needs you the card is marked as the user's to decide; a conclusion in FYI is just read. */
     needsYou: Boolean = true,
+    /** True for open IM reply suggestions eligible for `GET /api/v1/inbox/{id}/senders`. */
+    eligibleForSenders: Boolean = false,
     /** True when the answer found a newer suggestion (the page says "Suggestion updated"), false when the user answers again. */
     onStale: (Boolean) -> Unit = {},
 ) {
@@ -390,13 +394,18 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
     val res = LocalResources.current
     val scope = rememberCoroutineScope()
     val buttons = suggestionButtons(suggestion)
+    val senders = rememberInboxSenders(repository, itemId, suggestion.version, enabled = eligibleForSenders)
+    val senderSelection = senders.selection
     var busy by remember(suggestion.version) { mutableStateOf<SuggestionAction?>(null) }
     var editing by rememberSaveable(suggestion.version) { mutableStateOf(false) }
     var notice by remember(suggestion.version) { mutableStateOf<String?>(null) }
     var last by remember(suggestion.version) { mutableStateOf<SuggestionRequest?>(null) }
     fun act(action: SuggestionAction, text: String?) {
         if (busy != null) return
-        val request = last?.takeIf { it.action == action && it.text == text } ?: SuggestionRequest(itemId, suggestion.version, action, text)
+        if (action == SuggestionAction.Confirm && !senderSelection.canSend) return
+        val chosenSender = if (action == SuggestionAction.Confirm && senderSelection.hasOptions) senderSelection.effectiveKey else null
+        val request = last?.takeIf { it.action == action && it.text == text && it.selectedSender == chosenSender }
+            ?: SuggestionRequest(itemId, suggestion.version, action, text, selectedSender = chosenSender)
         last = request
         busy = action
         onStale(false)
@@ -407,7 +416,15 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
                 notice = null
                 onStale(outcome == SuggestionOutcome.Stale)
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { if (feedback?.failure(e, operation = true) != true) notice = res.getString(R.string.inbox_failed_retry) }
+            catch (e: Exception) {
+                if (action == SuggestionAction.Confirm && isInboxSenderInvalidation(e, chosenSender != null)) {
+                    last = null
+                    senders.refreshAfterInvalidation()
+                    notice = res.getString(R.string.inbox_sender_refreshed_notice)
+                } else if (feedback?.failure(e, operation = true) != true) {
+                    notice = res.getString(R.string.inbox_failed_retry)
+                }
+            }
             finally { busy = null }
         }
     }
@@ -422,18 +439,22 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
             Spacer(Modifier.padding(top = Tokens.Space.xs))
             Text(stringResource(R.string.inbox_suggestion_note, it), style = PersonaTheme.type.caption, color = palette.ink3)
         }
+        if (senderSelection.hasOptions || senderSelection.loading) {
+            Spacer(Modifier.padding(top = Tokens.Space.s))
+            OutboundSenderPicker(senders, enabled = busy == null)
+        }
         notice?.let { JNotice(it, Modifier.padding(top = Tokens.Space.s), status = Status.NeedsYou) }
         Spacer(Modifier.padding(top = Tokens.Space.s))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
             JButton(stringResource(buttons.confirm), { act(SuggestionAction.Confirm, null) }, Modifier.weight(1f), size = JButtonSize.Small,
-                enabled = busy == null, loading = busy == SuggestionAction.Confirm)
+                enabled = busy == null && senderSelection.canSend, loading = busy == SuggestionAction.Confirm)
             if (buttons.editable) JButton(stringResource(R.string.inbox_suggestion_edit), { editing = true }, Modifier.weight(1f),
                 kind = JButtonKind.Secondary, size = JButtonSize.Small, enabled = busy == null)
             JButton(stringResource(R.string.inbox_suggestion_reject), { act(SuggestionAction.Reject, null) }, Modifier.weight(1f),
                 kind = JButtonKind.Quiet, size = JButtonSize.Small, enabled = busy == null, loading = busy == SuggestionAction.Reject)
         }
     }
-    if (editing) SuggestionEditor(suggestion, buttons, busy,
+    if (editing) SuggestionEditor(suggestion, buttons, senders, busy,
         onConfirm = { text -> act(SuggestionAction.Confirm, confirmText(suggestion, text)) },
         onInstruct = { words -> act(SuggestionAction.Instruct, words.trim()) },
         onDismiss = { if (busy == null) editing = false })
@@ -444,6 +465,7 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
 private fun SuggestionEditor(
     suggestion: InboxSuggestion,
     buttons: SuggestionButtons,
+    senders: OutboundSenderPickerState,
     busy: SuggestionAction?,
     onConfirm: (String) -> Unit,
     onInstruct: (String) -> Unit,
@@ -451,11 +473,13 @@ private fun SuggestionEditor(
 ) {
     var text by rememberSaveable(suggestion.version) { mutableStateOf(suggestion.text) }
     var words by rememberSaveable(suggestion.version) { mutableStateOf("") }
+    val senderSelection = senders.selection
     JSheet(onDismiss = onDismiss, title = stringResource(R.string.inbox_suggestion_editor_title), dismissible = busy == null, scrollable = true) {
         Column(Modifier.fillMaxWidth().imePadding(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
+            if (senderSelection.hasOptions || senderSelection.loading) OutboundSenderPicker(senders, enabled = busy == null)
             JTextField(text, { text = it }, Modifier.fillMaxWidth(), label = stringResource(suggestionKindLabel(suggestion)), minLines = 3, maxLines = 10)
             JButton(stringResource(buttons.confirm), { onConfirm(text) }, Modifier.fillMaxWidth(), size = JButtonSize.Medium,
-                enabled = busy == null && text.isNotBlank(), loading = busy == SuggestionAction.Confirm)
+                enabled = busy == null && text.isNotBlank() && senderSelection.canSend, loading = busy == SuggestionAction.Confirm)
             JDivider()
             JTextField(words, { words = it }, Modifier.fillMaxWidth(), label = stringResource(R.string.inbox_suggestion_say),
                 placeholder = stringResource(R.string.inbox_suggestion_say_hint), minLines = 2)

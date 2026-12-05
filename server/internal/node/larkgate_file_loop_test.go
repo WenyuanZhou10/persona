@@ -138,6 +138,7 @@ func TestLarkFileLoopAndVariableNoteOtherModes(t *testing.T) {
 		{"note, bypass", proto.ModeBypass, note, true, false, "", 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			needsLarkGate(t) // the Lark card and the known reads come from the lark module's gate rules
 			n := codexTestNode(t)
 			fh := withFakeHub(t, n)
 			const sid = "11111111-1111-4111-8111-111111111111"

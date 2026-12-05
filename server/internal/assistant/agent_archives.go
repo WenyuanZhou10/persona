@@ -253,6 +253,10 @@ func archiveSnapshot(s proto.Session) proto.Session {
 		caps.StopCause = s.Capabilities.StopCause
 		caps.Terminal = s.Capabilities.Terminal
 	}
+	reason := s.ReadOnlyReason
+	if reason == proto.ReadOnlyAgyTerminal || reason == proto.ReadOnlyAgyTerminalBefore22853 {
+		reason = "" // true only while a terminal's agy holds the conversation (node/agyexited.go, #22517)
+	}
 	return proto.Session{
 		MachineID: s.MachineID, SessionID: s.SessionID, Title: transcript.ListTitle(s.Title),
 		Cwd: s.Cwd, WorkspaceCwd: s.WorkspaceCwd, RepoRoot: s.RepoRoot, Worktree: s.Worktree, Branch: s.Branch,
@@ -261,7 +265,7 @@ func archiveSnapshot(s proto.Session) proto.Session {
 		SourceKind: s.SourceKind, SourceThreadID: s.SourceThreadID, SourceInstanceID: s.SourceInstanceID,
 		ParentThreadID: s.ParentThreadID, ParentSessionID: s.ParentSessionID, RootSessionID: s.RootSessionID, IsSubagent: s.IsSubagent,
 		UpdatedAt: s.UpdatedAt, LastText: string(preview),
-		ReadOnlyReason: s.ReadOnlyReason,
+		ReadOnlyReason: reason,
 		Status:         proto.StatusOffline, State: proto.StateOffline,
 		Capabilities: caps,
 	}

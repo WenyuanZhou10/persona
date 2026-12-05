@@ -181,3 +181,28 @@ func TestProgramSkillDigestHasNoBoundaryAmbiguity(t *testing.T) {
 		t.Fatalf("program here: %q, want the trusted one", b)
 	}
 }
+
+func TestWriteFileModeEnforcesExplicitPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix mode bits")
+	}
+	dir := t.TempDir()
+	execPath := filepath.Join(dir, "tool")
+	dataPath := filepath.Join(dir, "SKILL.md")
+	// Pre-create with restrictive 0600 to verify writeFileMode updates existing modes as well as new files.
+	if err := os.WriteFile(execPath, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileMode(execPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileMode(dataPath, []byte("# skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(execPath); err != nil || st.Mode().Perm() != 0o755 {
+		t.Fatalf("execPath mode = %v (err %v), want 0755", st, err)
+	}
+	if st, err := os.Stat(dataPath); err != nil || st.Mode().Perm() != 0o644 {
+		t.Fatalf("dataPath mode = %v (err %v), want 0644", st, err)
+	}
+}

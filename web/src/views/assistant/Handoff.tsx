@@ -143,7 +143,8 @@ export function lastActive(session: Pick<Session, "activity_at" | "updated_at"> 
   return when ? t("assistant-tasks.handoff_last_active", { when }) : undefined;
 }
 
-export function HandoffCard({ handoff }: { handoff: Handoff }) {
+/** `row`: one row of a hand-off group's card (HandoffGroup.tsx), no card of its own, its open arrow on hover. */
+export function HandoffCard({ handoff, row }: { handoff: Handoff; row?: boolean }) {
   const { mid, sid, todo, failure, wake } = handoff;
   const agent = mid && sid ? { mid, sid } : undefined;
   const session = useStore((s) => (agent ? sessionIn(s, agent.mid, agent.sid) : undefined));
@@ -212,21 +213,16 @@ export function HandoffCard({ handoff }: { handoff: Handoff }) {
   );
   const body = (
     <>
-      <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-field sm:size-9 transition-colors duration-150 group-hover:bg-ink">
-        <Icon name="cornerDownRight" size={18} stroke={2} className="text-ink transition-colors duration-150 group-hover:text-surface" />
+      {/* the hand-off's mark: a tile as the design system draws a row's icon (a row in a group: the mark alone) */}
+      <span className={cx("flex size-7 shrink-0 items-center justify-center text-ink-2", !row && "rounded-control bg-field")}>
+        <Icon name="cornerDownRight" size={row ? 14 : 15} stroke={2} />
       </span>
       <span className="flex min-w-0 flex-1 flex-col gap-1">
         <span className="flex min-w-0 items-center gap-2">
           <span className="min-w-0 truncate text-sm leading-5 font-semibold text-ink">{title}</span>
           {badge && (
-            <span
-              data-handoff-wake={wake}
-              className={cx(
-                "shrink-0 rounded-full px-2 py-[2px] text-[10px] leading-4 font-medium tracking-[0.4px] whitespace-nowrap uppercase",
-                // Only Already active is outlined.
-                wake === "active" ? "border border-ink bg-surface text-ink" : "bg-ink text-surface",
-              )}
-            >
+            // the design system's quiet chip (an outlined, upper-case black pill read as an alarm, the owner 2026-12-04)
+            <span data-handoff-wake={wake} className="shrink-0 rounded-chip bg-field px-1.5 py-px text-submeta font-medium whitespace-nowrap text-ink-2">
               {badge}
             </span>
           )}
@@ -235,14 +231,17 @@ export function HandoffCard({ handoff }: { handoff: Handoff }) {
         {handoff.quotaNote && <span className="break-words text-label text-ink-2">{handoff.quotaNote}</span>}
       </span>
       {interactive && (
-        <span className="flex size-6 shrink-0 items-center justify-center">
+        <span className={cx("flex size-6 shrink-0 items-center justify-center", row && "opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100")}>
           <Icon name="arrowUpRight" size={16} stroke={2} className="text-ink-2 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-ink" />
         </span>
       )}
     </>
   );
-  // cindy's 16 px padding and 14 px gap; a phone's narrower card gives them back to the words
-  const look = "flex w-full min-w-0 items-center gap-3 rounded-card bg-surface p-3 text-left shadow-card sm:gap-3.5 sm:p-4";
+  // a card of its own: cindy's 16 px padding and 14 px gap, a phone's narrower card giving them back to the words; a
+  // group's row: the group card's rows, a hairline between them (HandoffGroup.tsx)
+  const look = row
+    ? "flex w-full min-w-0 items-center gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-hover"
+    : "flex w-full min-w-0 items-center gap-3 rounded-card bg-surface p-3 text-left shadow-card sm:gap-3.5 sm:p-4";
   const data = { "data-handoff-card": agent ? `${agent.mid}/${agent.sid}` : todo ? `todo:${todo}` : handoff.key };
   if (!interactive) return <div {...data} className={look}>{body}</div>;
   const card = (
@@ -251,16 +250,16 @@ export function HandoffCard({ handoff }: { handoff: Handoff }) {
       {...data}
       title={agent ? `${title} · ${shortSessionId(agent.sid)}` : title}
       onClick={open}
-      className={cx(look, result && "shadow-none", "group card-interactive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 focus-visible:ring-offset-canvas")}
+      className={cx(look, result && "shadow-none", row ? "group focus-visible:outline-none focus-visible:bg-hover" : "group card-interactive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 focus-visible:ring-offset-canvas")}
     >
       {body}
     </button>
   );
   if (!result || !todoItem) return card;
   return (
-    <div data-task-result-surface="card" className="min-w-0 rounded-card bg-surface shadow-card">
+    <div data-task-result-surface="card" className={row ? "min-w-0" : "min-w-0 rounded-card bg-surface shadow-card"}>
       {card}
-      <div className="px-3 pb-3 pl-14 sm:pl-16">
+      <div className={row ? "px-3.5 pb-2.5 pl-[52px]" : "px-3 pb-3 pl-14 sm:pl-16"}>
         <Suspense fallback={result.reason && <span className="text-label text-ink-2">{result.reason}</span>}>
           <LazyTaskResultStatus todo={todoItem} />
         </Suspense>

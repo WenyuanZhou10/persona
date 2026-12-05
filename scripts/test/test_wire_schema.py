@@ -268,6 +268,21 @@ def map_tiles():
         yield "MapTiles", f"map-tiles/descriptors.json {c['name']}.expected.map_tiles", c["expected"]["map_tiles"]
 
 
+def extension_schedules():
+    """(definition, sample) of every owner-facing schedule view extension-schedules/views.json pins (#13402)."""
+    for c in cases("extension-schedules/views.json"):
+        yield ("ExtensionScheduleView",
+               f"extension-schedules/views.json {c['name']}.expected.view", c["expected"]["view"])
+
+
+def extension_notifications():
+    """(definition, sample) of the ExtensionAlertCategories list extension-notifications/categories.json pins (#13402)."""
+    for c in cases("extension-notifications/categories.json"):
+        categories = c["expected"]["categories"]
+        yield ("ExtensionAlertCategories",
+               f"extension-notifications/categories.json {c['name']}.expected.categories", categories)
+
+
 def hub_upgrade_statuses():
     for where, c in domain_cases("hub-upgrade"):
         if status := c["event"]["update"].get("upgrade"):
@@ -279,7 +294,10 @@ def criterion_evidence():
         yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
 
 
-SAMPLES = {"criterion-evidence.schema.json": criterion_evidence, "agent-view.schema.json": agent_views, "collab.schema.json": collab_values, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
+SAMPLES = {"criterion-evidence.schema.json": criterion_evidence,
+           "extension-notifications.schema.json": extension_notifications,
+           "extension-schedules.schema.json": extension_schedules,
+           "agent-view.schema.json": agent_views, "collab.schema.json": collab_values, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
            "hub-upgrade.schema.json": hub_upgrade_statuses,
            "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
            "integrations-projection.schema.json": integrations_projections, "live-calls.schema.json": live_calls_values,
@@ -391,6 +409,7 @@ def declared(text, declaration, go_spec):
 OPAQUE_COUNTERPARTS = (
     ("go", "/internal/agentref/", {"MachineID", "SessionID", "InteractionID"}),
     ("go", "/internal/assistant/conversationtopics/", {"ConversationID", "MachineID", "TodoID"}),
+    ("go", "/internal/assistant/custody/", {"ConversationID"}),
 )
 
 

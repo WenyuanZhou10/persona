@@ -116,7 +116,7 @@
   },
   {
     "name": "ask_user_withdraw",
-    "description": "Withdraw a pending `ask_user` card of this conversation. Other chats' cards and user-owned approvals/plans/dialogs are rejected; already-ended own cards are idempotent.",
+    "description": "Withdraw this conversation's pending `ask_user` or watch approval card. Other chats' and user-owned cards are rejected; ended own cards are idempotent.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -135,7 +135,7 @@
   },
   {
     "name": "notify_user",
-    "description": "Send a push notification (tapping opens this chat). By default only owner decisions, owner-subscribed scheduled/watch tasks, one-time owner-requested notices (with `owner_quote`), and P0 ring the phone; other notices stay silent in the App notification list. Under push grading or attention modes, non-main non-P0 notices are held without re-pushing or adding to briefings; when held, treat the user as not alerted.",
+    "description": "Send a push notification (tapping opens this chat). By default only owner decisions, owner-subscribed scheduled/watch tasks, one-time owner-requested notices (with `owner_quote`), and P0 ring the phone; other notices stay silent in the App notification list. Under push grading or attention modes, non-P0 notices are held without re-pushing or adding to briefings; when held, treat the user as not alerted.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -155,7 +155,7 @@
             "P0",
             "P1"
           ],
-          "description": "P1 (default): progress/results (silent in the App notification list unless subscribed). P0: urgent item needing the user now."
+          "description": "Omit for default (rings if subscribed/quoted; else held). P1: hold under grading. P0: urgent item needing the user now."
         },
         "owner_quote": {
           "type": "string",
@@ -576,10 +576,20 @@
   },
   {
     "name": "machines_list",
-    "description": "List computers' connection, system, resources, agents, launcher failures and node builds. Samples over 30 seconds old are stale. Nulls have reasons; do not infer or rank.",
+    "description": "List computers' status, resources, agents, launcher failures and builds (over 30s stale; nulls have reasons, do not infer/rank). With detail=\"launch\", returns each online computer's runnable runtimes, channels and models (optional machine_id).",
     "input_schema": {
       "type": "object",
-      "properties": {}
+      "properties": {
+        "detail": {
+          "type": "string",
+          "enum": [
+            "launch"
+          ]
+        },
+        "machine_id": {
+          "type": "string"
+        }
+      }
     },
     "work_guide_tool": true
   },
@@ -991,7 +1001,7 @@
         },
         "skip_project_memory": {
           "type": "boolean",
-          "description": "default false; true skips project/direction memory; prompt unchanged"
+          "description": "default false; true skips project/direction memory in prompt"
         },
         "attachments": {
           "type": "array",
@@ -999,7 +1009,7 @@
           "items": {
             "type": "string"
           },
-          "description": "absolute paths of pictures/files the user gave in this conversation (Claude Code path or app attachment); copied to the agent, appended to its message with mentions updated; others refused"
+          "description": "abs paths of chat files/images; copied and appended with mentions updated; others refused"
         },
         "launcher": {
           "type": "string",
@@ -1017,6 +1027,15 @@
           "type": "boolean",
           "description": "multi-agent workflows; default false"
         },
+        "agy_mode": {
+          "type": "string",
+          "enum": [
+            "boost",
+            "goal",
+            "teamwork"
+          ],
+          "description": "agy only; empty: none"
+        },
         "worktree": {
           "type": "object",
           "description": "engine-made worktree of cwd's repository",
@@ -1032,7 +1051,7 @@
         },
         "tier": {
           "type": "string",
-          "description": "Agent preset from the 模型档位 line, by kind of work (old names work); picked before approval, shown on the card; explicit launcher/model/effort/speed overrides"
+          "description": "Preset shortcut (old names work); explicit launcher/model/effort/speed override it."
         },
         "host": {
           "type": "string",
@@ -1682,7 +1701,7 @@
   },
   {
     "name": "message_send",
-    "description": "Send IM text (group/DM/reply/thread), not via CLI/ask_user. Uses owner approval or plain oc_ bot-group grant; never auto-switches identity. Reuse idempotency_key on retries; verify uncertain delivery.",
+    "description": "Send IM text (not CLI/ask_user). Approval or oc_ bot-group grant; never switches identity. Reuse idempotency_key; verify uncertain.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -1695,8 +1714,14 @@
         },
         "text": {
           "type": "string",
-          "minLength": 1,
-          "description": "Max 16000 UTF-8 bytes."
+          "minLength": 1
+        },
+        "mentions": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "{user_id(ou_/numeric/all),name}"
         },
         "reply_to": {
           "type": "string"
@@ -1823,7 +1848,7 @@
   },
   {
     "name": "kb_update",
-    "description": "Write settled facts to the KB. Projects: the fields below (dirs: `\u003cmachine\u003e:\u003cpath\u003e`, linking Agents); merge_into folds a duplicate, unmerge reverses it, each alone in its call. Other kinds take annotations; recordings (phone-owned) only tags, pinned, projects; topics only name, note, aliases, tags. Explicit tags beat automatic ones. remove_* (ids) unlinks only that link, for good. At the user's word only: parent (\"\" = top level); milestone adds (no id), edits or removes (id, remove) a flag; its result has the undo. project_mode/source_urls: reference-only keeps pointers and aliases, details stay at the source; full, alone, restores detail writes.",
+    "description": "Write settled facts to the KB. Projects: fields below (dirs: `\u003cmachine\u003e:\u003cpath\u003e` links Agents); merge_into folds a duplicate, unmerge reverses it, each alone. Other kinds take annotations (chats/people: communication_style); recordings (phone-owned) only tags, pinned, projects; topics only name, note, aliases, tags. Explicit tags beat automatic ones. remove_* (ids) permanently unlinks that link. At user's word only: parent (\"\" = top level); milestone adds (no id), edits or removes (id, remove); result has undo. project_mode/source_urls: reference-only keeps pointers/aliases, details stay at source; full alone restores detail writes.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -1846,15 +1871,15 @@
         },
         "id": {
           "type": "string",
-          "description": "id, or a project's name (created when new)"
+          "description": "id or project name (creates if new)"
         },
         "merge_into": {
           "type": "string",
-          "description": "projects: fold into this target (slug or name)"
+          "description": "projects: fold into slug or name"
         },
         "unmerge": {
           "type": "boolean",
-          "description": "projects: undo its merge"
+          "description": "projects: undo merge"
         },
         "parent": {
           "type": "string"
@@ -1908,7 +1933,7 @@
           "items": {
             "type": "string"
           },
-          "description": "user-directed; replace; empty list clears"
+          "description": "user-directed; replace; [] clears"
         },
         "status": {
           "type": "string",
@@ -1926,6 +1951,10 @@
         },
         "note": {
           "type": "string"
+        },
+        "communication_style": {
+          "type": "string",
+          "description": "chats/people: owner tone; \"\" clears"
         },
         "importance": {
           "type": "string",
@@ -1947,11 +1976,11 @@
         },
         "summary": {
           "type": "string",
-          "description": "Markdown, replaces summary.md"
+          "description": "replaces summary.md"
         },
         "log": {
           "type": "string",
-          "description": "one line appended to a project's timeline"
+          "description": "one line appended to project timeline"
         },
         "aliases": {
           "type": "array",
@@ -1964,7 +1993,7 @@
           "items": {
             "type": "string"
           },
-          "description": "projects: aliases that are not this project's (another's name, too generic)"
+          "description": "projects: drop wrong or generic aliases"
         },
         "chats": {
           "type": "array",
@@ -2004,111 +2033,6 @@
         }
       }
     }
-  },
-  {
-    "name": "kb_history_plan",
-    "description": "Show or change what a source's history import reads. What is read of each chat comes from the knowledge base's selection (the same rules as daily ingestion; per-chat settings are changed here with `set`): the whole chat, only the user's own messages (with the messages around them) and mentions of the user, or nothing. Without `set` or `back_days` it refreshes the source's chat list and lists the chats grouped that way, largest first, with each chat's id and any per-chat setting of the user's. `set` changes per-chat settings, which apply to daily ingestion too: a chat by its id or exact name (a name two chats share is refused with their ids, a name no chat has gets close names; then nothing is changed); `read: false` never reads it, `read: true, store: true` keeps the whole chat (for `days`, or as the rules say), `read: true, store: false` only the user's messages and mentions, `reset: true` back to the rules. `back_days` limits how far back the import goes (null: as far as the rules keep messages). A change, or a refreshed list, that reads more than the user approved takes the approval back, so the import needs kb_history_resume again; reading less does not. Listing or changing never starts the import: show the user the list, apply the exceptions they name, show the result again, and only when they say to start call kb_history_resume. Needs `kb.history.enabled` in manager.json.",
-    "input_schema": {
-      "type": "object",
-      "properties": {
-        "source": {
-          "type": "string",
-          "description": "connector id from kb.history.sources; omitted: every configured source (required with set or back_days)"
-        },
-        "set": {
-          "type": "array",
-          "description": "per-chat settings to change, all or none",
-          "items": {
-            "type": "object",
-            "required": [
-              "chat"
-            ],
-            "properties": {
-              "chat": {
-                "type": "string",
-                "description": "the chat's id, or its exact name"
-              },
-              "read": {
-                "type": "boolean",
-                "description": "false: never read it (required unless reset)"
-              },
-              "store": {
-                "type": "boolean",
-                "description": "true: keep the whole chat; false: only the user's messages and mentions"
-              },
-              "days": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "description": "with store: how many days its lines are kept (null: as the rules say)"
-              },
-              "reset": {
-                "type": "boolean",
-                "description": "remove the chat's setting: the rules decide again"
-              }
-            }
-          }
-        },
-        "back_days": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "description": "how many days back the import goes for this source; null: as far as the rules keep messages"
-        }
-      }
-    },
-    "defer_loading": true
-  },
-  {
-    "name": "kb_history_status",
-    "description": "How the history import is doing, per source: its state (running, resting, paused, stopped, done, waiting for approval or for the search index), whether its plan is approved, chats done / to go / paused / in error / unreadable with messages read and written, calls and messages in the last hour, the last slowdown, pause and stop with their reasons, and the last call. Read-only.",
-    "input_schema": {
-      "type": "object",
-      "properties": {
-        "source": {
-          "type": "string",
-          "description": "one connector id; omitted: all configured sources"
-        }
-      }
-    },
-    "defer_loading": true
-  },
-  {
-    "name": "kb_history_stop",
-    "description": "Stop the history import now: it makes no further call until the user resumes it (the call in flight, if any, finishes; nothing is cancelled). Use it whenever the user says to stop or pause importing history.",
-    "input_schema": {
-      "type": "object",
-      "properties": {
-        "reason": {
-          "type": "string",
-          "description": "why, in a few words, as the user said it; shown in the status, never written to the log"
-        }
-      }
-    },
-    "defer_loading": true
-  },
-  {
-    "name": "kb_history_resume",
-    "description": "Approve a source's history import plan, as the selection reads it now, and start or resume the import (it also clears a stop). Only when the user has seen the plan (kb_history_plan) and explicitly says to start or resume; never on your own. After a stop, check kb_history_status first and tell the user why it stopped; `slow` keeps the slowest pace for the first two hours after the import starts again, the safe choice after a stop.",
-    "input_schema": {
-      "type": "object",
-      "required": [
-        "source"
-      ],
-      "properties": {
-        "source": {
-          "type": "string",
-          "description": "connector id from kb.history.sources"
-        },
-        "slow": {
-          "type": "boolean",
-          "description": "the slowest pace for the first two hours of calls"
-        }
-      }
-    },
-    "defer_loading": true
   },
   {
     "name": "persona_settings",
@@ -2652,7 +2576,7 @@
   },
   {
     "name": "conversations_switch",
-    "description": "Preview switches. `fresh_segment` needs idle (else `busy`); busy chats wait. Returns batch/restore IDs.",
+    "description": "Preview switches. `fresh_segment` needs idle (else `busy`); busy chats wait. Returns batch/restore IDs. Handoff switches run asynchronously: `switching`/`queued` (`settled: false`) is not done—poll `batch_id` until `outcome: \"switched\"` (`settled: true`, `phase: \"accepted\"`); report `refused` (`phase: \"rejected\"`) with `reason`.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -2834,6 +2758,44 @@
     },
     "defer_loading": true,
     "work_guide_tool": true
+  },
+  {
+    "name": "owner_messages",
+    "description": "What the owner said over a fixed window: their messages in Persona conversations and every reachable computer's Agent sessions, each with `source` and `why`; use it, not transcripts. `since`/`until`: dates or times, ≤31 days apart. Sources: owner_app, owner_typed (no sender found), unverified (no sender search there), persona_send (sender unproven), relay, agent (another session sent it, or `agent_prefix` regex hit), system. `unread`/`incomplete` name what was not read.",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "since",
+        "until"
+      ],
+      "properties": {
+        "since": {
+          "type": "string"
+        },
+        "until": {
+          "type": "string"
+        },
+        "machine": {
+          "type": "string"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "agent_prefix": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "cursor": {
+          "type": "string"
+        }
+      }
+    },
+    "defer_loading": true
   },
   {
     "name": "conversation_new",
@@ -3161,15 +3123,24 @@
               },
               "ultracode": {
                 "type": "boolean",
-                "description": "large tasks only; never in prompt/title"
+                "description": "large tasks; not in prompt"
+              },
+              "agy_mode": {
+                "type": "string",
+                "enum": [
+                  "boost",
+                  "goal",
+                  "teamwork"
+                ],
+                "description": "agy only; empty: none"
               },
               "multi_issue_report": {
                 "type": "boolean",
-                "description": "several-issue report; needs findings"
+                "description": "multi-issue; needs findings"
               },
               "readonly": {
                 "type": "boolean",
-                "description": "true: no edits, commits or outward writes"
+                "description": "true: no edits/writes"
               },
               "work_mode": {
                 "type": "string",
@@ -3178,7 +3149,7 @@
                   "research",
                   "coordinate"
                 ],
-                "description": "new task; default by readonly"
+                "description": "default by readonly"
               },
               "completion_mode": {
                 "type": "string",
@@ -3189,7 +3160,7 @@
                   "landed",
                   "verified"
                 ],
-                "description": "new task; inherit: settings"
+                "description": "inherit: settings"
               },
               "user_requested": {
                 "type": "boolean",
@@ -3206,7 +3177,7 @@
               },
               "why": {
                 "type": "string",
-                "description": "One-line reason in Chinese for machine, directory and model."
+                "description": "Chinese reason: machine, dir, model."
               },
               "done_when": {
                 "type": "array",
@@ -3218,7 +3189,7 @@
               },
               "goal": {
                 "type": "string",
-                "description": "One-line outcome in Chinese; required for read-only tasks."
+                "description": "Chinese outcome; read-only tasks."
               },
               "out_of_bounds": {
                 "type": "array",
@@ -3319,7 +3290,7 @@
               },
               "tier": {
                 "type": "string",
-                "description": "preset from 模型档位; launcher/model/effort/speed override it"
+                "description": "preset shortcut; launcher/model/effort/speed override it"
               },
               "speed": {
                 "type": "string",
@@ -3366,7 +3337,7 @@
   },
   {
     "name": "task_review",
-    "description": "Record a supervision verdict. accepted closes after delivery gate; user_check waits for owner Pass. accepted(done): list each done_when in checks (evidence/artifacts). Uncovered scope: needs_user or deferred_scope + follow_up_todo_id. Confirm findings(verdict=findings) first. needs_user: headline, recommend, why_owner, options, cost_of_waiting; parked: reason, waiting_on, evidence. Non-main reviewers: accept/cancel only. Rules: persona-work references/task-review.md.",
+    "description": "Record a supervision verdict. accepted closes after delivery gate; user_check needs owner Pass. accepted(done): checks for every done_when; uncovered scope: needs_user or deferred_scope + follow_up_todo_id. Confirm findings first. needs_user: headline, recommend, why_owner, options, cost_of_waiting. parked: reason, waiting_on, evidence; queryable status: prefer evidence.watch (kind: watch, read-only), else a short timer-only wait. Non-main reviewers: accept/cancel only. Rules: persona-work references/task-review.md.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3390,8 +3361,7 @@
           ]
         },
         "owner_cancel_decision_id": {
-          "type": "string",
-          "description": "cancel decision id"
+          "type": "string"
         },
         "findings_review": {
           "type": "object",
@@ -3416,23 +3386,20 @@
                     "type": "string"
                   },
                   "follow_up_todo_id": {
-                    "type": "string",
-                    "description": "follow-up id"
+                    "type": "string"
                   },
                   "follow_up_todo_ids": {
                     "type": "array",
                     "items": {
                       "type": "string"
-                    },
-                    "description": "follow-up ids"
+                    }
                   },
                   "needs_user_todo_id": {
                     "type": "string",
                     "description": "needs_user child"
                   },
                   "wait_target": {
-                    "type": "string",
-                    "description": "park target"
+                    "type": "string"
                   },
                   "done_evidence": {
                     "type": "string",
@@ -3467,8 +3434,7 @@
             ],
             "properties": {
               "criterion": {
-                "type": "string",
-                "description": "done_when entry"
+                "type": "string"
               },
               "met": {
                 "type": "boolean"
@@ -3519,8 +3485,7 @@
                 }
               }
             }
-          },
-          "description": "per-criterion evidence"
+          }
         },
         "note": {
           "type": "string",
@@ -3536,8 +3501,7 @@
         },
         "headline": {
           "type": "string",
-          "maxLength": 120,
-          "description": "core question"
+          "maxLength": 120
         },
         "reason": {
           "type": "string",
@@ -3545,8 +3509,7 @@
         },
         "evidence_detail": {
           "type": "string",
-          "maxLength": 2000,
-          "description": "collapsed detail"
+          "maxLength": 2000
         },
         "visual_evidence": {
           "type": "object",
@@ -3589,12 +3552,10 @@
           "description": "duration/RFC3339"
         },
         "link": {
-          "type": "string",
-          "description": "direct URL"
+          "type": "string"
         },
         "recommend": {
-          "type": "string",
-          "description": "recommended option"
+          "type": "string"
         },
         "why_owner": {
           "type": "string",
@@ -3663,8 +3624,7 @@
         },
         "cost_of_waiting": {
           "type": "string",
-          "maxLength": 80,
-          "description": "cost of waiting"
+          "maxLength": 80
         },
         "question_quote": {
           "type": "string",
@@ -3810,7 +3770,7 @@
                   "maxLength": 2048
                 }
               },
-              "description": "command watch"
+              "description": "Prefer read-only status checks: {machine: computer, command: gh run view 42 --json status, trigger: changed}"
             },
             "deploy_contains": {
               "type": "object",
@@ -3938,7 +3898,7 @@
               "description": "exact lark-cli ids"
             }
           },
-          "description": "parked (req)"
+          "description": "parked: prefer kind=watch for queryable config, releases, CI, PRs or approvals"
         }
       }
     },
@@ -5043,6 +5003,111 @@
         }
       },
       "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "kb_history_plan",
+    "description": "Show or change what a source's history import reads. What is read of each chat comes from the knowledge base's selection (the same rules as daily ingestion; per-chat settings are changed here with `set`): the whole chat, only the user's own messages (with the messages around them) and mentions of the user, or nothing. Without `set` or `back_days` it refreshes the source's chat list and lists the chats grouped that way, largest first, with each chat's id and any per-chat setting of the user's. `set` changes per-chat settings, which apply to daily ingestion too: a chat by its id or exact name (a name two chats share is refused with their ids, a name no chat has gets close names; then nothing is changed); `read: false` never reads it, `read: true, store: true` keeps the whole chat (for `days`, or as the rules say), `read: true, store: false` only the user's messages and mentions, `reset: true` back to the rules. `back_days` limits how far back the import goes (null: as far as the rules keep messages). A change, or a refreshed list, that reads more than the user approved takes the approval back, so the import needs kb_history_resume again; reading less does not. Listing or changing never starts the import: show the user the list, apply the exceptions they name, show the result again, and only when they say to start call kb_history_resume. Needs `kb.history.enabled` in manager.json.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "description": "connector id from kb.history.sources; omitted: every configured source (required with set or back_days)"
+        },
+        "set": {
+          "type": "array",
+          "description": "per-chat settings to change, all or none",
+          "items": {
+            "type": "object",
+            "required": [
+              "chat"
+            ],
+            "properties": {
+              "chat": {
+                "type": "string",
+                "description": "the chat's id, or its exact name"
+              },
+              "read": {
+                "type": "boolean",
+                "description": "false: never read it (required unless reset)"
+              },
+              "store": {
+                "type": "boolean",
+                "description": "true: keep the whole chat; false: only the user's messages and mentions"
+              },
+              "days": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "with store: how many days its lines are kept (null: as the rules say)"
+              },
+              "reset": {
+                "type": "boolean",
+                "description": "remove the chat's setting: the rules decide again"
+              }
+            }
+          }
+        },
+        "back_days": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "how many days back the import goes for this source; null: as far as the rules keep messages"
+        }
+      }
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "kb_history_status",
+    "description": "How the history import is doing, per source: its state (running, resting, paused, stopped, done, waiting for approval or for the search index), whether its plan is approved, chats done / to go / paused / in error / unreadable with messages read and written, calls and messages in the last hour, the last slowdown, pause and stop with their reasons, and the last call. Read-only.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "description": "one connector id; omitted: all configured sources"
+        }
+      }
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "kb_history_stop",
+    "description": "Stop the history import now: it makes no further call until the user resumes it (the call in flight, if any, finishes; nothing is cancelled). Use it whenever the user says to stop or pause importing history.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string",
+          "description": "why, in a few words, as the user said it; shown in the status, never written to the log"
+        }
+      }
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "kb_history_resume",
+    "description": "Approve a source's history import plan, as the selection reads it now, and start or resume the import (it also clears a stop). Only when the user has seen the plan (kb_history_plan) and explicitly says to start or resume; never on your own. After a stop, check kb_history_status first and tell the user why it stopped; `slow` keeps the slowest pace for the first two hours after the import starts again, the safe choice after a stop.",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "source"
+      ],
+      "properties": {
+        "source": {
+          "type": "string",
+          "description": "connector id from kb.history.sources"
+        },
+        "slow": {
+          "type": "boolean",
+          "description": "the slowest pace for the first two hours of calls"
+        }
+      }
     },
     "defer_loading": true
   },

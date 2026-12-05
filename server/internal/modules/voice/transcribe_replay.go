@@ -376,6 +376,12 @@ func (j *trJob) replayPick(rw *trReplayWin) bool {
 			return false
 		}
 		kept = k
+		j.refUse[use]++
+		for _, early := range stopped {
+			if early {
+				j.stoppedEarly++
+			}
+		}
 		if pick >= 0 {
 			sentences = spreadSentences(pieces[pick], speech, trSeconds(rw.from), trSeconds(rw.to))
 			how = fmt.Sprintf("sent session %d's text", rw.sessions[pick].no)

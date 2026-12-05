@@ -287,7 +287,8 @@ export function rowSetup(provider: Pick<PanelProvider, "id" | "models" | "runtim
   const currentEffort = displayOnly ? undefined : current?.effort;
   const effort = now ? (state.starting ? takes(model, currentEffort) : currentEffort) : takes(model, override?.effort);
   const speed = now && !state.starting ? current?.speed : takesSpeed(model, now ? current?.speed : override?.speed);
-  return cleanSetup({ provider: provider.id, runtime: provider.runtime, channel: provider.channel, model: model.id, effort, speed });
+  const route = now && (current?.runtime || current?.channel) ? current : undefined;
+  return cleanSetup({ provider: provider.id, runtime: route?.runtime ?? provider.runtime, channel: route?.channel ?? provider.channel, model: route?.model ?? model.id, effort, speed });
 }
 
 const takesSpeed = (model: PanelModel, speed: string | undefined) => model.speeds?.some((choice) => choice.id === speed) ? speed : undefined;

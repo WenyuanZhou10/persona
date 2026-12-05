@@ -1,4 +1,4 @@
-Record a supervision verdict. accepted closes after delivery gate; user_check waits for owner Pass. accepted(done): list each done_when in checks (evidence/artifacts). Uncovered scope: needs_user or deferred_scope + follow_up_todo_id. Confirm findings(verdict=findings) first. needs_user: headline, recommend, why_owner, options, cost_of_waiting; parked: reason, waiting_on, evidence. Non-main reviewers: accept/cancel only. Rules: persona-work references/task-review.md.{{template "shared/mcp_language" .}}
+Record a supervision verdict. accepted closes after delivery gate; user_check needs owner Pass. accepted(done): checks for every done_when; uncovered scope: needs_user or deferred_scope + follow_up_todo_id. Confirm findings first. needs_user: headline, recommend, why_owner, options, cost_of_waiting. parked: reason, waiting_on, evidence; queryable status: prefer evidence.watch (kind: watch, read-only), else a short timer-only wait. Non-main reviewers: accept/cancel only. Rules: persona-work references/task-review.md.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -14,8 +14,7 @@ Record a supervision verdict. accepted closes after delivery gate; user_check wa
       "enum": ["accepted", "rework", "needs_user", "parked", "cancelled", "findings"]
     },
     "owner_cancel_decision_id": {
-      "type":"string",
-      "description":"cancel decision id"
+      "type":"string"
     },
     "findings_review": {
       "type": "object",
@@ -30,10 +29,10 @@ Record a supervision verdict. accepted closes after delivery gate; user_check wa
             "required":["id"],
             "properties": {
               "id":{"type":"string"},
-              "follow_up_todo_id":{"type":"string","description":"follow-up id"},
-              "follow_up_todo_ids":{"type":"array","items":{"type":"string"},"description":"follow-up ids"},
+              "follow_up_todo_id":{"type":"string"},
+              "follow_up_todo_ids":{"type":"array","items":{"type":"string"}},
               "needs_user_todo_id":{"type":"string","description":"needs_user child"},
-              "wait_target":{"type":"string","description":"park target"},
+              "wait_target":{"type":"string"},
               "done_evidence":{"type":"string","description":"proof"},
               "owner_drop_decision_id":{"type":"string","description":"drop decision id"}
             }
@@ -52,13 +51,12 @@ Record a supervision verdict. accepted closes after delivery gate; user_check wa
         "type": "object",
         "required": ["criterion", "met"],
         "properties": {
-          "criterion": {"type": "string", "description": "done_when entry"},
+          "criterion": {"type": "string"},
           "met": {"type": "boolean"},
           "evidence": {"type": "string", "description": "proof or gap"},
           "artifacts": {"type":"array","maxItems":8,"description":"checked artifacts","items":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["pr","file","image","url","deploy"]},"url":{"type":"string"},"machine_id":{"type":"string"},"path":{"type":"string"},"label":{"type":"string"},"head_oid":{"type":"string"},"build":{"type":"string"}}}}
         }
-      },
-      "description": "per-criterion evidence"
+      }
     },
     "note": {
       "type": "string",
@@ -71,8 +69,7 @@ Record a supervision verdict. accepted closes after delivery gate; user_check wa
     },
     "headline": {
       "type": "string",
-      "maxLength": 120,
-      "description": "core question"
+      "maxLength": 120
     },
     "reason": {
       "type": "string",
@@ -80,8 +77,7 @@ Record a supervision verdict. accepted closes after delivery gate; user_check wa
     },
     "evidence_detail": {
       "type": "string",
-      "maxLength": 2000,
-      "description": "collapsed detail"
+      "maxLength": 2000
     },
     "visual_evidence": {
       "type": "object",
@@ -102,12 +98,10 @@ Record a supervision verdict. accepted closes after delivery gate; user_check wa
       "description": "duration/RFC3339"
     },
     "link": {
-      "type": "string",
-      "description": "direct URL"
+      "type": "string"
     },
     "recommend": {
-      "type": "string",
-      "description": "recommended option"
+      "type": "string"
     },
     "why_owner": {
       "type": "string",
@@ -141,8 +135,7 @@ Record a supervision verdict. accepted closes after delivery gate; user_check wa
     },
     "cost_of_waiting": {
       "type": "string",
-      "maxLength": 80,
-      "description": "cost of waiting"
+      "maxLength": 80
     },
     "question_quote": {
       "type": "string",
@@ -214,7 +207,7 @@ Record a supervision verdict. accepted closes after delivery gate; user_check wa
             "exit_code": {"type": "integer", "enum": [0, 1]},
             "match": {"type": "string", "maxLength": 2048}
           },
-          "description": "command watch"
+          "description": "Prefer read-only status checks: {machine: computer, command: gh run view 42 --json status, trigger: changed}"
         },
         "deploy_contains": {
           "type": "object",
@@ -256,7 +249,7 @@ Record a supervision verdict. accepted closes after delivery gate; user_check wa
           "description": "exact lark-cli ids"
         }
       },
-      "description": "parked (req)"
+      "description": "parked: prefer kind=watch for queryable config, releases, CI, PRs or approvals"
     }
   }
 }

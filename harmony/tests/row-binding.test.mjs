@@ -141,11 +141,13 @@ test('the generic native resource list keeps a retained row current through refr
 });
 
 test('streamed Persona text reaches the same rendered paragraph and a new source gets a fresh binding', () => {
-  const page = pageMethods('AssistantMessage', ['syncSource'], {
+  const page = pageMethods('AssistantMessage', ['displayText', 'extractsSlots', 'syncSource'], {
     AssistantMessagePart, assistantMessageParts, parseAssistantViewBlocks: () => [], tr: key => key,
   });
   page.model = { target: () => 'chat', selected: { id: 'chat', kind: 'conversation' }, profile: { manager: '' } };
   page.parts = [];
+  page.translation = undefined;
+  page.translationVersion = 0;
   page.message = { itemId: 'reply', role: 'assistant', ownerTarget: 'chat', text: 'First sentence.' };
   page.syncSource();
   const paragraph = page.parts[0];
@@ -153,7 +155,25 @@ test('streamed Persona text reaches the same rendered paragraph and a new source
   page.syncSource();
   assert.equal(page.parts[0], paragraph);
   assert.equal(paragraph.value.text, page.message.text);
+  page.translation = {
+    visible: true,
+    inPlace: false,
+    version: 1,
+    bilingualMarkdown: () => 'First sentence. Final sentence. \uE010b0\uE011',
+    translatedMarkdown: () => '第一句。最后一句。'
+  };
+  page.translationVersion = 1;
+  page.syncSource();
+  assert.equal(page.parts[0].value.text, 'First sentence. Final sentence. \uE010b0\uE011');
+  assert.equal(page.extractsSlots(), true);
+  page.translation = { ...page.translation, inPlace: true, version: 2 };
+  page.translationVersion = 2;
+  page.syncSource();
+  assert.equal(page.parts[0].value.text, '第一句。最后一句。');
+  assert.equal(page.extractsSlots(), false);
   page.message = { ...page.message, itemId: 'other' };
+  page.translation = undefined;
+  page.translationVersion = 0;
   page.syncSource();
   assert.notEqual(page.parts[0].key, paragraph.key);
 });

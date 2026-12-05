@@ -247,8 +247,20 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 		}
 		open, done := index.openFor(source + "\x00" + t.Thread)
 		if t.Done != "" {
+			if open != nil {
+				// The user's reply is evidence for the settle pass, not a filing (inbox_owner_response.go).
+				if deferred, moved := b.deferOwnerReply(open, t); deferred {
+					if moved && !containsItem(changed, open) {
+						changed = append(changed, open)
+					}
+					continue
+				}
+			}
 			if open != nil && b.settleThing(open, t, now) {
-				changed = append(changed, open)
+				index.note(open)
+				if !containsItem(changed, open) {
+					changed = append(changed, open)
+				}
 			}
 			continue
 		}
@@ -291,6 +303,10 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 				}
 			}
 			index.note(open) // its blocks may be another thread's now
+			// The user's reaction (or its absence) is evidence about the item's newest move only.
+			if (t.At.IsZero() || !t.At.Before(open.UpdatedAt)) && b.takeOwnerResponse(open, t) && !containsItem(changed, open) {
+				changed = append(changed, open)
+			}
 			if t.Read && !open.Read {
 				b.roundWrite(open)
 				open.Read, open.Count = true, t.Extra.Count
@@ -317,6 +333,7 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 		}
 		fillMigrated(it, t)
 		b.setConnectorExternalPath(it, t)
+		initOwnerResponse(it, t.OwnerResponse)
 		b.noteReceived(it, inboxSeen{}, nil)
 		if t.Tier != "" {
 			b.noteTriaged(it)

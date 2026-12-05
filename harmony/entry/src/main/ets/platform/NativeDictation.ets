@@ -4,7 +4,7 @@ import { util } from '@kit.ArkTS';
 import { requestRecordingMicrophone } from './NativeRecording';
 
 export interface DictationListener {
-  listening: () => void;
+  listening: (locale?: string) => void;
   preview: (text: string) => void;
   completed: (text: string) => void;
   failed: (message: string) => void;
@@ -14,6 +14,20 @@ export interface DictationListener {
 // Core Speech consumes 20 ms of mono 16 kHz signed PCM in each 640-byte frame.
 const FRAME_BYTES: number = 640;
 const MAX_FRAMES: number = 60 * 50 - 2;
+
+export function normalizeDictationAsrLocale(rawLocale?: string): string {
+  const clean = (rawLocale || '').trim().replace(/_/g, '-');
+  if (!clean || clean === 'default' || clean === 'auto' || clean === 'keyboard') return 'zh-CN';
+  const lower = clean.toLowerCase();
+  if (lower === 'zh' || lower.startsWith('zh-')) return 'zh-CN';
+  if (lower === 'en' || lower.startsWith('en-')) return 'en-US';
+  if (lower === 'ja' || lower.startsWith('ja-')) return 'ja-JP';
+  if (/^[a-z]{2,3}-[a-z]{2}$/i.test(clean)) {
+    const parts = clean.split('-');
+    return parts[0].toLowerCase() + '-' + parts[1].toUpperCase();
+  }
+  return 'zh-CN';
+}
 
 export class NativeDictation {
   private static current: NativeDictation | undefined;
@@ -30,12 +44,15 @@ export class NativeDictation {
   private pendingText: string = '';
   private confirmedText: string = '';
   private owner: string;
+  private activeLocale: string = 'zh-CN';
   private read: (data: ArrayBuffer) => void = (data: ArrayBuffer): void => this.feed(data);
 
   constructor(listener: DictationListener, owner: string) {
     this.listener = listener;
     this.owner = owner;
   }
+
+  resolvedLocale(): string { return this.activeLocale; }
 
   takeConfirmed(owner: string): string {
     const text = this.confirmedText;
@@ -52,15 +69,37 @@ export class NativeDictation {
     this.deadline = setTimeout((): void => this.fail('phone_dictation_unavailable'), ms);
   }
 
-  async start(context: Object): Promise<void> {
+  private async createEngineWithFallback(preferredLocale?: string): Promise<speechRecognizer.SpeechRecognitionEngine> {
+    const requested = normalizeDictationAsrLocale(preferredLocale);
+    const locate = requested === 'zh-CN' ? 'CN' : requested.split('-')[1] || 'CN';
+    try {
+      const engine = await speechRecognizer.createEngine({
+        language: requested,
+        online: 1,
+        extraParams: { locate: locate, recognizerMode: 'long' }
+      });
+      this.activeLocale = requested;
+      return engine;
+    } catch (primaryError) {
+      if (requested === 'zh-CN') throw primaryError as Error;
+      const fallbackEngine = await speechRecognizer.createEngine({
+        language: 'zh-CN',
+        online: 1,
+        extraParams: { locate: 'CN', recognizerMode: 'long' }
+      });
+      this.activeLocale = 'zh-CN';
+      return fallbackEngine;
+    }
+  }
+
+  async start(context: Object, preferredLocale?: string): Promise<void> {
     NativeDictation.cancelActive();
     NativeDictation.current = this;
     try {
       await requestRecordingMicrophone(context);
       if (!this.active()) return;
       this.timeout(12000);
-      const engine = await speechRecognizer.createEngine({language: 'zh-CN', online: 1,
-        extraParams: {locate: 'CN', recognizerMode: 'long'}});
+      const engine = await this.createEngineWithFallback(preferredLocale);
       if (!this.active()) { engine.shutdown(); return; }
       this.engine = engine;
       engine.setListener({
@@ -106,7 +145,7 @@ export class NativeDictation {
       await input.start();
       if (!this.active() || this.ending) return;
       this.timeout(65000);
-      this.listener.listening();
+      this.listener.listening(this.activeLocale);
     } catch (_) { this.fail('phone_dictation_unavailable'); }
   }
 

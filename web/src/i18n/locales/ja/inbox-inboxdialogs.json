@@ -14,7 +14,6 @@
   "instruction_placeholder": "AI に修正を依頼：トーン、要点…",
   "instruction_label": "AI に修正を依頼",
   "rewrite": "書き直す",
-  "handed_to_persona": "Persona に任せました",
   "handoff_title": "AI に任せる",
   "also_done": "対応済みにする",
   "ask_label": "依頼内容",

@@ -14,6 +14,7 @@ import persona.core.contracts.api.MainConversationSender
 import persona.core.designsystem.AppFeedback
 import persona.core.navigation.AppTab
 import persona.core.navigation.AgentsRoute
+import persona.core.navigation.CompareRunsRoute
 import persona.core.navigation.AssistantRoute
 import persona.core.navigation.ChatRoute
 import persona.core.navigation.ConversationKind
@@ -213,7 +214,7 @@ internal fun resolveHubPage(page: HubPage, namespace: String?, sessions: List<Se
                 if (it is MachineDetailRoute) it.copy(machineId = machine(it.machineId)) else it
             }
             val tab = when (key) {
-                AgentsRoute, TodosRoute, is TodoDetailRoute -> AppTab.Agents
+                AgentsRoute, TodosRoute, is TodoDetailRoute, is CompareRunsRoute -> AppTab.Agents
                 else -> AppTab.Persona
             }
             route(tab, key)

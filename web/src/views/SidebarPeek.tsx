@@ -10,7 +10,7 @@
 // unfolds the column for good. Loaded off the first screen (App.tsx); the rail asks for it (SidebarRail `onPeek`).
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { getSidebarWidth } from "../lib/layout";
-import { EASE } from "../ui/atoms";
+import { CLOSE_EASE, OPEN_EASE } from "../ui/follow";
 import { prefersReducedMotion } from "../ui/stream/motion";
 
 /** How long the pointer rests on the rail before it unfolds (a pass on the way to an icon unfolds nothing). */
@@ -20,23 +20,11 @@ export const PEEK_CLOSE_MS = 200;
 const RAIL = 56;
 const OPEN_MS = 340;
 const CLOSE_MS = 220;
-const CLOSE_EASE = "cubic-bezier(0.32, 0.72, 0, 1)";
 /** What the pointer may be over and keep it: the rail, the panel, and the menus and dialogs the panel opens (portals). */
 const KEEPS = '[data-sidebar-rail], [data-sidebar-peek], [role="menu"], [role="dialog"], [role="listbox"]';
 /** The rail's and the sidebar's things that move: the assistant, the fold button, links (by address), labelled buttons. */
 const MOVERS = "[data-assistant-switcher], [data-sidebar-collapse], a[href], button[aria-label]";
 const typing = (el: Element | null) => Boolean(el?.matches("input, textarea, [contenteditable='true']"));
-
-/** A lightly damped spring (ζ 0.8, settling in about 340 ms) as a CSS linear() curve; the house ease without it. */
-export function springEase(): string {
-  if (typeof CSS === "undefined" || !CSS.supports?.("transition-timing-function", "linear(0, 1)")) return EASE;
-  const w = (2 * Math.PI) / 0.4,
-    z = 0.8,
-    wd = w * Math.sqrt(1 - z * z);
-  const at = (t: number) => 1 - Math.exp(-z * w * t) * (Math.cos(wd * t) + ((z * w) / wd) * Math.sin(wd * t));
-  const n = 32;
-  return `linear(${Array.from({ length: n + 1 }, (_, i) => (i === n ? 1 : at((i / n) * (OPEN_MS / 1000))).toFixed(4)).join(", ")})`;
-}
 
 const keyOf = (el: Element): string | null =>
   el.hasAttribute("data-assistant-switcher") ? "switcher"
@@ -68,7 +56,6 @@ const shift = (from: DOMRect, to: DOMRect) => `translate(${to.left - from.left}p
 /** The motion: lifts the movers into a layer over everything, unfolds, and folds back from wherever it is. */
 function peekMotion(panel: HTMLElement, surface: HTMLElement, content: HTMLElement, fade: HTMLElement, edge: HTMLElement) {
   const motion = !prefersReducedMotion() && typeof panel.animate === "function";
-  const spring = springEase();
   let layer: HTMLElement | null = null;
   let flights: Flight[] = [];
   let running: Animation[] = [];
@@ -133,7 +120,7 @@ function peekMotion(panel: HTMLElement, surface: HTMLElement, content: HTMLEleme
       if (!motion) return;
       lift();
       prime(false);
-      const o = { duration: OPEN_MS, easing: spring };
+      const o = { duration: OPEN_MS, easing: OPEN_EASE }; // no overshoot, as the panels (the owner, 2026-12-03)
       run(surface, [{ transform: `translateX(${off}px)` }, { transform: "none" }], o);
       run(content, [{ transform: `translateX(${-off}px)` }, { transform: "none" }], o);
       run(edge, [{ transform: `translateX(${off}px)` }, { transform: "none" }], o);

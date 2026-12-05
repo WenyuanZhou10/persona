@@ -674,6 +674,15 @@ func (s *Service) sendToLeaderNow(ctx context.Context, lead TodoAgent, text stri
 }
 
 func (s *Service) sendLeaderSupervision(ctx context.Context, lead TodoAgent, text string, list []superviseSignal) error {
+	if len(text) > eventSupervisionBytes {
+		header, _, _ := strings.Cut(text, "\n")
+		msg := relayMsg{Tool: superviseTool, Text: text, Signals: encodeDigestSignals(list)}
+		inline, _, err := s.budgetSupervisionEvent(ctx, lead.MachineID, lead.SessionID, "task leader supervision", msg, text, header)
+		if err != nil {
+			return beforeNodeWrite(DeviceSessionSend, err)
+		}
+		text = inline
+	}
 	id, attempts, err := s.beginTodoLeaderDelivery(ctx, lead, list)
 	if err != nil {
 		return err

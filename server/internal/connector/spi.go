@@ -159,13 +159,13 @@ var (
 
 // Helpers of the SPI.
 var (
-	Write             = connectorwire.Write
-	WriteWithApproval = connectorwire.WriteWithApproval
-	RecallerOf        = connectorwire.RecallerOf
-	OutboundSenderOf  = connectorwire.OutboundSenderOf
+	Write               = connectorwire.Write
+	WriteWithApproval   = connectorwire.WriteWithApproval
+	RecallerOf          = connectorwire.RecallerOf
+	OutboundSenderOf    = connectorwire.OutboundSenderOf
 	ChatTitleReaderOf   = connectorwire.ChatTitleReaderOf
 	MessageChatReaderOf = connectorwire.MessageChatReaderOf
-	CheckKinds        = connectorwire.CheckKinds
+	CheckKinds          = connectorwire.CheckKinds
 )
 
 // Egress is defined in the leaf library netproxy, so a connector built as a module reaches it too; the old name stays.

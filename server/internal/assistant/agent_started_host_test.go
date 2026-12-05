@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -17,32 +19,6 @@ import (
 // An Agent another Agent starts (a2a_send's new Agent, dispatch_start) opens where agent_start's would: an agy launcher
 // on the computer's Antigravity companion where that runs it; a read-only start its launcher cannot hold there is
 // refused before anything is recorded; and a start that did not happen says why (#14887, start_host.go).
-
-// startedHostFixture is memA2AFixture (an Agent on mac, A2A on its default scope) with Agent dispatch on, answers in
-// English and the starts answered with the session id the launch reserved. Every computer lists launchers.
-func startedHostFixture(t *testing.T, launchers []proto.Launcher) (*Service, *a2aTestHub, *memA2AStore, a2aCaller) {
-	t.Helper()
-	s, h, st, parent, _ := memA2AFixture(t)
-	h.fakeModel(t)
-	on := true
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.hello.Locale = string(i18n.En)
-	h.hello.Agents.Dispatch.Enabled = &on
-	h.launcherList = launchers
-	h.startReply = func(args map[string]any, row *proto.Session) *proto.StartInstead {
-		if id, _ := args["session_id"].(string); id != "" {
-			row.SessionID = id
-		}
-		return nil
-	}
-	return s, h, st, parent
-}
-
-// startedCall is the Agent's call of one of its tools.
-func startedCall(ctx context.Context, s *Service, parent a2aCaller, tool, args string) proto.ToolResult {
-	return s.mcpCall(ctx, parent.Ref.Machine, parent.Ref.Session, tool, json.RawMessage(args), false)
-}
 
 // startedLaunch makes a new a2a_send launch with args (in ctx, which may carry the caller's attestation) and runs it
 // until its start has an outcome: the task as it ended up.
@@ -240,7 +216,7 @@ func TestAgentStartedRetryIsAnsweredAsBefore(t *testing.T) {
 	h.mu.Lock()
 	h.launcherList = paneLaunchers()
 	h.mu.Unlock()
-	s.invalidateLauncherListCache("box") // launchers.list is cached for a minute (launcher_list_cache.go)
+	s.invalidateLauncherListCache("box") // launchers.list is cached for a minute (assistant/launcherlist)
 	var again a2aTaskView
 	res := startedCall(ctx, s, parent, "a2a_send", launch)
 	if res.IsError || json.Unmarshal([]byte(resultText(res)), &again) != nil || again.ID != first.ID {
@@ -318,7 +294,7 @@ func TestDispatchStartTakesTheAgentStartHost(t *testing.T) {
 		h.mu.Lock()
 		h.launcherList = paneLaunchers()
 		h.mu.Unlock()
-		s.invalidateLauncherListCache("box") // launchers.list is cached for a minute (launcher_list_cache.go)
+		s.invalidateLauncherListCache("box") // launchers.list is cached for a minute (assistant/launcherlist)
 		res := startedCall(ctx, s, parent, "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"Review the change.","message_id":"d-pane"}`)
 		if text := resultText(res); !res.IsError || !strings.HasPrefix(text, "agy on box starts ") || !strings.HasSuffix(text, "launchers: claude") {
 			t.Fatalf("read-only dispatch to a pane: %s", text)

@@ -7,11 +7,13 @@ import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import {
   CONVERSATION_TOPICS_FEATURE,
-  ConversationTopic,
-  ConversationTopicBoard,
-  ConversationTopicLabels,
   canJumpTopicSource,
   isTopicPendingDelivery
+} from '../core/ConversationTopics';
+import type {
+  ConversationTopic,
+  ConversationTopicBoard,
+  ConversationTopicLabels
 } from '../core/ConversationTopics';
 import { ClientModel } from '../models/ClientModel';
 import { ConversationTopicsCell, conversationTopicsStore } from '../models/ConversationTopicsStore';
@@ -559,7 +561,8 @@ export struct ConversationTopicsSection {
   }
 
   build() {
-    Column({ space: Tokens.spaceM }) {
+    Column() {
+      Column({ space: Tokens.spaceM }) {
       if (!this.embedded) {
         PersonaSheetHeader({
           title: tr('topics_title'),
@@ -809,16 +812,19 @@ export struct ConversationTopicsSection {
         .id('overview.topics.empty')
       }
     }
+      .width('100%')
+      .height(this.embedded ? undefined : '100%')
+      .backgroundColor(Colors.sheetBackground)
+      .bindSheet($$this.addOpen, this.addTopicForm(), {
+        height: SheetSize.MEDIUM,
+        keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
+        dragBar: true,
+        showClose: false,
+        backgroundColor: Colors.sheetBackground
+      })
+    }
     .width('100%')
     .height(this.embedded ? undefined : '100%')
-    .backgroundColor(Colors.sheetBackground)
-    .bindSheet($$this.addOpen, this.addTopicForm(), {
-      height: SheetSize.MEDIUM,
-      keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
-      dragBar: true,
-      showClose: false,
-      backgroundColor: Colors.sheetBackground
-    })
     .bindSheet(this.resolvingTopic !== null, this.resolveTopicForm(), {
       height: SheetSize.MEDIUM,
       keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,

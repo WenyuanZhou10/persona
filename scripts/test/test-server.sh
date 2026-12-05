@@ -58,7 +58,10 @@ rsync -a scripts/test/go_partitions.py scripts/test/go_test_partitioned.py "$H":
 RESOLVER=$(python3 scripts/persona_identity.py --service hub --prefix -)
 # The recovered service root is only for locating the database configuration, never the Go test environment.
 # ~/.local/bin: the pinned Bun (docs/operations/testing.md), which a non-interactive shell may not have on PATH (#1947).
+# The whole suite here includes the tests marked testkit.Slow: PERSONA_SLOW_TESTS defaults to 1 and is written into the
+# remote command, since a local variable does not travel over ssh (docs/operations/testing.md "Slow server tests").
 ssh "$H" "$RESOLVER
 cd ~/$D/server && export PATH=\$PATH:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/go/bin && \
+  export PERSONA_SLOW_TESTS=${PERSONA_SLOW_TESTS:-1} && \
   python3 -I ../server_test_env.py --database-file \"\$PERSONA_HOME/hub.json\" -- \
   python3 -I ../go_test_partitioned.py ${GOCMD:-go test -count=1 -p 1} ${*:-./...}"

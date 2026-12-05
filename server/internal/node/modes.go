@@ -257,24 +257,35 @@ func (n *Node) noteModes(id, mode, effort string) {
 // persistModes keeps an assistant conversation's mode / effort in its session state (the hub's Postgres), so they
 // outlive the node. The optional explicit flag marks a deliberate mode choice without a second state write.
 func (n *Node) persistModes(id, mode, effort string, explicit ...bool) {
+	n.persistModesIn(id, "", mode, effort, explicit...)
+}
+
+func (n *Node) persistModesIn(id, cwd, mode, effort string, explicit ...bool) {
 	if n.state == nil || id == "" || (mode == "" && effort == "") {
 		return
 	}
 	markExplicit := len(explicit) > 0 && explicit[0] && mode != ""
-	st, _ := n.state.get(id)
-	if (mode == "" || st.AppMode == mode) && (effort == "" || st.AppEffort == effort) && (!markExplicit || st.AppModeExplicit) {
-		return
+	if cwd == "" {
+		if _, ok := n.state.get(id); !ok {
+			cwd = n.sessionCwd(id)
+		}
 	}
-	if mode != "" {
-		st.AppMode = mode
-	}
-	if markExplicit {
-		st.AppModeExplicit = true
-	}
-	if effort != "" {
-		st.AppEffort = effort
-	}
-	n.state.put(id, st)
+	n.state.updateOrCreate(id, sessionState{Cwd: cwd}, func(st *sessionState) bool {
+		changed := false
+		if st.Cwd == "" && cwd != "" {
+			st.Cwd, changed = cwd, true
+		}
+		if mode != "" && st.AppMode != mode {
+			st.AppMode, changed = mode, true
+		}
+		if markExplicit && !st.AppModeExplicit {
+			st.AppModeExplicit, changed = true, true
+		}
+		if effort != "" && st.AppEffort != effort {
+			st.AppEffort, changed = effort, true
+		}
+		return changed
+	})
 }
 
 // claudeResumeRecord: st is a terminal Claude Agent's record whose AppMode is the explicit mode it resumes in
@@ -328,9 +339,12 @@ func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed string, 
 // modeFromCodex reads the app's mode back from what an assistant's Codex turn ran with (codexPolicy in reverse), so
 // it survives a node restart. acceptEdits runs like default and reads back as default.
 func modeFromCodex(approval, sandbox string) string {
-	// Older assistant turns used node-approved untrusted requests for full access.
+	// Older assistant turns used node-approved untrusted requests for full access and read-only plan mode.
 	if approval == "untrusted" && sandbox == "danger-full-access" {
 		return proto.ModeBypass
+	}
+	if approval == "untrusted" && sandbox == "read-only" {
+		return proto.ModePlan
 	}
 	for _, mode := range []string{"default", "auto", "plan", proto.ModeBypass} {
 		if a, s := codexPolicy(mode); a == approval && s == sandbox {
@@ -540,10 +554,10 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 				p.mu.Lock()
 				p.model.Effort = effort
 				p.mu.Unlock()
-				if st, ok := n.state.get(id); ok {
+				n.state.update(id, func(st *sessionState) bool {
 					st.ModelEffort = effort
-					n.state.put(id, st)
-				}
+					return true
+				})
 			}
 		} // else: applied when the next message starts the process
 		n.notifySessions()
@@ -703,10 +717,13 @@ func (n *Node) saveStoppedClaudeMode(ctx context.Context, id, mode string) (save
 		return false, false, nil
 	}
 	prev, _ := n.modesOf(id)
-	st.AppMode = mode
-	st.AppModeExplicit = true
-	st.AppModeAt = time.Now().UTC().UnixNano()
-	n.state.put(id, st)
+	now := time.Now().UnixNano()
+	if !n.state.update(id, func(st *sessionState) bool {
+		st.AppMode, st.AppModeExplicit, st.AppModeAt = mode, true, now
+		return true
+	}) {
+		return false, false, nil
+	}
 	n.noteModes(id, mode, "")
 	n.notifySessions()
 	n.logf("session %s: not running; recorded permission mode %s to apply on next resume", id, mode)
@@ -1289,15 +1306,18 @@ func (n *Node) recordAssistantMode(p *assistantProc, field, value string, explic
 	p.mu.Unlock()
 	if field == "mode" {
 		n.noteModes(p.id, value, "")
-		n.persistModes(p.id, value, "", explicit...)
+		n.persistModesIn(p.id, p.cwd, value, "", explicit...)
 	} else {
 		n.noteModes(p.id, "", value)
-		n.persistModes(p.id, "", value)
+		n.persistModesIn(p.id, p.cwd, "", value)
 		if n.state != nil {
-			if st, ok := n.state.get(p.id); ok && st.ModelEffort != value {
+			n.state.update(p.id, func(st *sessionState) bool {
+				if st.ModelEffort == value {
+					return false
+				}
 				st.ModelEffort = value
-				n.state.put(p.id, st)
-			}
+				return true
+			})
 		}
 	}
 }

@@ -171,6 +171,7 @@ func TestNotifyPayloadMutableContent(t *testing.T) {
 
 func TestNotifyAPI(t *testing.T) {
 	h := newTestHub(t)
+	disablePushGradingForTest(t, h.push)
 	c := &client{device: "phone-1", out: make(chan []byte, 8)}
 	addTestClient(h, c)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
@@ -319,6 +320,7 @@ func TestNotifyNotForAnswerOnly(t *testing.T) {
 // Through APNs: the level and the prefixed collapse id reach the push; "Phone Muted" holds it while a desktop is online.
 func TestNotifyAPNs(t *testing.T) {
 	h, f := macHub(t)
+	disablePushGradingForTest(t, h.push)
 	// Ordinary alerts do not use the Live Activity-only store from testLive.
 	// Leave API authentication on this fixture's original in-memory path.
 	h.store = nil
@@ -427,6 +429,7 @@ func TestNotifyAPNs(t *testing.T) {
 // same muting and the same preferences; it cannot carry an extension's actions.
 func TestNodeScriptNotify(t *testing.T) {
 	h := newTestHub(t)
+	disablePushGradingForTest(t, h.push)
 	c := &client{device: "phone-1", out: make(chan []byte, 8)}
 	addTestClient(h, c)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
@@ -532,6 +535,7 @@ func TestPrefsOnlyDeviceGoesWithItsCredential(t *testing.T) {
 // refused), even when its bytes would not fit a push: 1000 emoji, or 1000 of < (six bytes each in JSON), #3798.
 func TestNodeScriptNotifyCutsToFit(t *testing.T) {
 	h := newTestHub(t)
+	disablePushGradingForTest(t, h.push)
 	c := &client{device: "phone-1", out: make(chan []byte, 8), meta: clientMeta{features: map[string]bool{"ws_notify": true}}}
 	addTestClient(h, c)
 	m := &Machine{hub: h, cfg: MachineConfig{ID: "box1", Name: "Studio"}}

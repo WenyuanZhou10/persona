@@ -26,11 +26,7 @@ func readList(t *testing.T, name string) []string {
 	var out []string
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		line := sc.Text()
-		if i := strings.Index(line, "#"); i >= 0 {
-			line = line[:i]
-		}
-		if line = strings.Join(strings.Fields(line), " "); line != "" {
+		if line := listLine(sc.Text()); line != "" {
 			out = append(out, line)
 		}
 	}
@@ -38,6 +34,25 @@ func readList(t *testing.T, name string) []string {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// listLines reads a list's text as readList reads its file.
+func listLines(text string) []string {
+	var out []string
+	for _, raw := range strings.Split(text, "\n") {
+		if line := listLine(raw); line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// listLine is a list's line without its comment, its fields joined by one space; "" when nothing is left.
+func listLine(line string) string {
+	if i := strings.Index(line, "#"); i >= 0 {
+		line = line[:i]
+	}
+	return strings.Join(strings.Fields(line), " ")
 }
 
 // goList runs go list with a template over packages (paths under the module) and returns its lines.

@@ -164,6 +164,9 @@ func (w *Writers) PhotoNote(rawID string, n int, text string) error {
 func (w *Writers) RenameRecording(rawID, title string, now time.Time) (*Recording, error) {
 	return w.engine().RenameRecording(rawID, title, now)
 }
+func (w *Writers) StopRecording(rawID string, now time.Time) (*Recording, bool, error) {
+	return w.engine().StopRecording(rawID, now)
+}
 func (w *Writers) AudioOpen(rawID string) (*AudioWriter, error) { return w.engine().AudioOpen(rawID) }
 func (w *Writers) AudioHeld(rawID string) ([][2]float64, error) { return w.engine().AudioHeld(rawID) }
 func (w *Writers) AudioPut(rawID string, at float64, pcm []byte) ([][2]float64, error) {

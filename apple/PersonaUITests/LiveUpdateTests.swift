@@ -4,7 +4,8 @@ import XCTest
 /// while choosing a machine, a screenshot being looked at in a chat's work closed itself). The mock hub pushes a busy
 /// hub's updates on demand (GET /mock/churn: sessions with new lines and a moving order, the machine list, a new step
 /// in each open conversation); the app counts view bodies and main-thread time per push (`-perfCounts YES`).
-///   PORT=18797 MOCK_AGENTS=1 MOCK_CHURN=1 python3 scripts/mock/mock_hub.py &
+/// One manager keeps the MacBook on the default assistant's Agents list (#13574, #22027).
+///   PORT=18797 MOCK_AGENTS=1 MOCK_CHURN=1 MOCK_MANAGERS=1 python3 scripts/mock/mock_hub.py &
 ///   TEST_RUNNER_PERSONA_CHURN_HUB=http://127.0.0.1:18797 xcodebuild test … -only-testing:PersonaUITests/LiveUpdateTests
 final class LiveUpdateTests: XCTestCase {
     private var hub = ""
@@ -15,7 +16,7 @@ final class LiveUpdateTests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         guard let h = ProcessInfo.processInfo.environment["PERSONA_CHURN_HUB"] else {
-            throw XCTSkip("needs scripts/mock/mock_hub.py with MOCK_AGENTS=1 MOCK_CHURN=1 (PERSONA_CHURN_HUB)")
+            throw XCTSkip("needs scripts/mock/mock_hub.py with MOCK_AGENTS=1 MOCK_CHURN=1 MOCK_MANAGERS=1 (PERSONA_CHURN_HUB)")
         }
         hub = h
         _ = mock("reset")
@@ -98,7 +99,7 @@ final class LiveUpdateTests: XCTestCase {
 
     // The ⋯ menu over the Agents list stays open where it was while updates come in: it was rebuilt on every push
     // (the machine list, the sections it folds) and jumped, or scrolled itself, under the finger choosing a machine.
-    func testListMenuHoldsStillThroughUpdates() {
+    @MainActor func testListMenuHoldsStillThroughUpdates() {
         launch()
         // Both retained pages carry the switch: use the one that can be tapped.
         XCTAssertTrue(app.buttons["shell-agents"].firstMatch.waitForExistence(timeout: 15), "the list's options")
@@ -106,22 +107,11 @@ final class LiveUpdateTests: XCTestCase {
         let menuButton = shells.first(where: { $0.isHittable }) ?? app.buttons["shell-agents"].firstMatch
         sleep(2)
         menuButton.tap()
+        // The first item is visible before the machine choices enter the accessibility tree (#22027).
+        XCTAssertTrue(app.buttons[Self.menuItems[0]].waitForExistence(timeout: 5), "the menu opened")
         let machines = app.buttons["全部机器"]
-        XCTAssertTrue(machines.waitForExistence(timeout: 5), "the menu opened")
-        if !machines.isHittable {
-            // The long native menu exposes offscreen rows. Drag inside its visible bounds, not an empty row frame.
-            let first = app.buttons["按仓库"]
-            let display = app.buttons["细列表"]
-            XCTAssertTrue(first.isHittable && display.isHittable, "visible menu rows for the scroll gesture")
-            let origin = app.windows.firstMatch.coordinate(withNormalizedOffset: .zero)
-            let start = origin.withOffset(CGVector(dx: display.frame.midX, dy: display.frame.midY))
-            let end = origin.withOffset(CGVector(dx: first.frame.midX, dy: first.frame.midY))
-            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: 600, thenHoldForDuration: 0)
-        }
-        XCTAssertTrue(machines.isHittable, "machine choices must really be on screen")
-        sleep(1)
         let last = app.buttons["训练机"]
-        XCTAssertTrue(last.isHittable, "the last machine must really be on screen")
+        scrollMenu(toShow: machines, and: last)
         let lastY = last.frame.minY
         let machinesY = machines.frame.minY
         let before = counts()
@@ -162,10 +152,7 @@ final class LiveUpdateTests: XCTestCase {
         keep("menu-opened")
         XCTAssertTrue(opened, "the menu opened:\n\(app.debugDescription)")
         let last = app.buttons["训练机"]
-        scrollMenu(to: last)
-        sleep(1)
-        XCTAssertTrue(last.isHittable, "the last machine must really be on screen")
-        XCTAssertTrue(machines.isHittable, "All Machines must really be on screen")
+        scrollMenu(toShow: machines, and: last)
         let lastY = last.frame.minY
         let machinesY = machines.frame.minY
         keep("menu-scrolled")
@@ -240,6 +227,29 @@ final class LiveUpdateTests: XCTestCase {
         XCTAssertTrue(target.isHittable, "\(target.label) must really be on screen:\n\(app.debugDescription)")
     }
 
+    @MainActor private func scrollMenu(toShow first: XCUIElement, and last: XCUIElement) {
+        scrollMenu(to: last)
+        sleep(1)
+        // The churn fixture's machines near the end give the short drag two visible menu rows to land on.
+        let machineRows = app.buttons.matching(NSPredicate(format: "label IN %@", ["构建机", "测试机", "Mac mini", "Mac mini 2"]))
+        for _ in 0..<4 {
+            let firstVisible = first.isHittable
+            if firstVisible && last.isHittable { break }
+            let frames = machineRows.allElementsBoundByIndex.filter(\.isHittable).map(\.frame)
+                .filter { !$0.isEmpty }.sorted { $0.midY < $1.midY }
+            guard frames.count >= 2 else { break }
+            let middle = frames.count / 2
+            let upper = frames[middle - 1], lower = frames[middle]
+            let (from, to) = firstVisible ? (lower, upper) : (upper, lower)
+            let origin = app.windows.firstMatch.coordinate(withNormalizedOffset: .zero)
+            let start = origin.withOffset(CGVector(dx: from.midX, dy: from.midY))
+            let end = origin.withOffset(CGVector(dx: to.midX, dy: to.midY))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0)
+            usleep(500_000)
+        }
+        XCTAssertTrue(first.isHittable && last.isHittable, "both machine choices must really be on screen:\n\(app.debugDescription)")
+    }
+
     // A row's long-press menu stays open through updates of that very agent (it is working: a new line every push).
     @MainActor func testRowMenuHoldsStillThroughUpdates() {
         launch(["-dev.machineFilter", "macbook"])
@@ -265,18 +275,24 @@ final class LiveUpdateTests: XCTestCase {
     }
 
     // Scrolled into the middle of the list, what is on screen stays where it is while agents above it change order.
-    func testScrolledListHoldsStillThroughUpdates() {
+    @MainActor func testScrolledListHoldsStillThroughUpdates() {
         launch()
         XCTAssertTrue(app.buttons["agents.filter.all"].waitForExistence(timeout: 15))
         sleep(2)
         let list = app.collectionViews.firstMatch
-        list.swipeUp(velocity: .slow)
-        sleep(2)
-        // A row in the middle of the screen, and where it is.
         let rows = app.buttons.matching(identifier: "agents.row")
-        let mid = app.frame.midY
-        let row = (0..<rows.count).map { rows.element(boundBy: $0) }
-            .filter { $0.isHittable }.min { abs($0.frame.midY - mid) < abs($1.frame.midY - mid) }
+        let screen = app.frame
+        let mid = screen.midY
+        var row: XCUIElement?
+        // The Needs You cards can fill the screen after the first swipe (#22027).
+        for _ in 0..<6 {
+            list.swipeUp(velocity: .slow)
+            sleep(2)
+            row = rows.allElementsBoundByIndex
+                .filter { $0.isHittable && abs($0.frame.midY - mid) <= screen.height / 4 }
+                .min { abs($0.frame.midY - mid) < abs($1.frame.midY - mid) }
+            if row != nil { break }
+        }
         guard let row else { return XCTFail("no row on screen") }
         // Found again by its title: the label also has its time (「3 分钟前」), which may turn over meanwhile.
         let parts = row.label.components(separatedBy: "、")
@@ -387,14 +403,13 @@ final class LiveUpdateTests: XCTestCase {
         XCTAssertTrue(close.exists, "the menu is still open")
     }
 
-    // The Agents badge in the shell is the hub's: a question coming adds
-    // one within 2 s, its answer takes it off again (docs/apple/ios-state.md「Step 3」: counted in the model, published
-    // when the number changes).
-    @MainActor func testTheAgentsBadgeIsTheHubs() {
+    // The badge counts Agents that need you (#22027). A question for a working Agent adds one within 2 s, and its
+    // answer takes it off again (docs/apple/ios-state.md「Step 3」).
+    @MainActor func testTheAgentsBadgeIsTheHubs() throws {
         launch()
-        let hubAsks = { (self.mock("truth")["asks"] as? [Any])?.count ?? -1 }
-        eventually("the badge shows the hub's questions", within: 5) { self.badgeDiffers(hubAsks()) }
-        let before = agentsBadge()
+        let needsYou = try XCTUnwrap(mock("truth")["needs_you"] as? [String], "the hub's Agents that need you")
+        let before = needsYou.count
+        eventually("the badge shows the hub's Agents that need you", within: 5) { self.badgeDiffers(before) }
         mock("bump?what=ask")
         if let took = eventually("a question adds one", within: 2, { self.badgeDiffers(before + 1) }) {
             print(String(format: "TRUTH badge: a question counted %.2f s after the push", took))

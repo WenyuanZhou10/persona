@@ -12,6 +12,8 @@
   "rpc_unsupported_os": "当前 macOS {current} 低于 ego lite 要求的 {required}，无法运行",
   "rpc_unknown": "还不知道 ego-browser 能不能用",
   "rpc_probe": "ego-browser 没跑通：{detail}",
+  "rpc_ego_touch_id": "ego lite 起不来：这台 Mac 的触控 ID 系统服务（biometrickitd）没有响应，ego lite 启动时要等它。重启这台 Mac（或在终端运行 sudo killall biometrickitd）后再试",
+  "rpc_ego_not_answering": "ego lite 没有响应：它在运行，但它的浏览器服务一直没起来。在这台 Mac 上退出 ego lite（不响应就强制退出）再试；还不行就重启这台 Mac",
   "rpc_applications_step": "装进「应用程序」",
   "rpc_applications": "没装进「应用程序」：{detail}",
   "rpc_download_step": "下载 ego lite",

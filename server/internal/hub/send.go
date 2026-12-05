@@ -357,9 +357,11 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		if isText && personSent(r.Context()) {
 			spoke.Text = text
 			spoke.ClientMsgID = wireids.ClientMsgID(clientMsgID)
-			// Owner provenance (#15641) marks owner input to an Agent only, never the assistant's own conversations.
+			// Provenance (#15641) marks a send to an Agent only, never the assistant's own conversations, and says
+			// which route it came through: any full device opens the Agent-message route, so a send through it is not
+			// the owner's own input (#22055).
 			if terminal {
-				spoke.Source = assistantwire.OwnerInputTerminal
+				spoke.Source = assistantwire.InputAgentMessage
 			} else if !m.isAssistant(spokeSession) {
 				spoke.Source = assistantwire.OwnerInputApp
 			}

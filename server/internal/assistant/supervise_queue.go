@@ -83,13 +83,10 @@ func (s *Service) moveOutsideDirectionDigests(ctx context.Context, from, main st
 		next.Queue[from] = kept
 	}
 	next.Queue[main] = append(slices.Clone(next.Queue[main]), moved...)
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, relayKey, next); err != nil {
-			s.logf("supervise: could not move the outside direction's queue to main: %v", err)
-			return false
-		}
+	if _, err := s.commitRelayLocked(ctx, next); err != nil {
+		s.logf("supervise: could not move the outside direction's queue to main: %v", err)
+		return false
 	}
-	r.st = next
 	return true
 }
 
@@ -427,12 +424,12 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 	q := b.st.Queue[to]
 	index := 0
 	if anywhere {
-		index = slices.Index(q, msg)
+		index = slices.IndexFunc(q, func(m relayMsg) bool { return sameRelayValue(m, msg) })
 		if index < 0 || b.draining[to] || b.replacing[to] {
 			b.mu.Unlock()
 			return msg, false, true, false
 		}
-	} else if len(q) == 0 || q[0] != msg {
+	} else if len(q) == 0 || !sameRelayValue(q[0], msg) {
 		b.mu.Unlock()
 		return msg, false, true, false
 	}
@@ -469,13 +466,10 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		}
 	}
 	// Save moves and the corresponding source removal together, before anything can send the new payload.
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, relayKey, state); err != nil {
-			b.mu.Unlock()
-			return msg, false, true, false
-		}
+	if _, err := s.commitRelayLocked(ctx, state); err != nil {
+		b.mu.Unlock()
+		return msg, false, true, false
 	}
-	b.st = state
 	b.mu.Unlock()
 	s.restoreDrainedWakeSignals(ctx, deferred, web, now)
 	return next, len(groups[to]) == 0, false, false

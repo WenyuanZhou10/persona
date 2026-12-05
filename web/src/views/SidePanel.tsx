@@ -1,13 +1,14 @@
 // The right-hand panel next to the page (docs/web/web.md "Side panel"): one at a time, chosen in lib/panel.ts. (A session's
 // terminal is not one: it is the agent page's own view, lib/session-view.ts.)
 // Wide screens (lg+) get a resizable column that pushes the page; narrower ones an overlay over the page.
-import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEventHandler, type ReactNode, type Ref } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEventHandler, type ReactNode, type Ref } from "react";
 import { closePanel, directoryPanelKey, panelOpener, popPanel, SidePanelBackContext, usePanel, usePanelCanGoBack, type Panel } from "../lib/panel";
 import { activeComposer } from "../lib/links";
 import { returnFocus } from "../ui/overlay";
 import { CHAT_MIN, PANEL_MIN, useLayout } from "../lib/layout";
 import { sameValue } from "../lib/stable-lines";
-import { cx, EASE, Loading } from "../ui/atoms";
+import { cx, Loading } from "../ui/atoms";
+import { usePanelMotion } from "../ui/use-panel-motion";
 import { ResizeHandle } from "../ui/ResizeHandle";
 import { useCloseOnBack } from "../lib/back-close";
 import { mediaMatches, NARROW, PHONE, useMedia } from "../lib/viewport";
@@ -24,6 +25,7 @@ const PreviewPanel = lazy(() => import("./session/PreviewPanel").then((m) => ({ 
 const ReviewPanel = lazy(() => import("./session/ReviewPanel").then((m) => ({ default: m.ReviewPanel })));
 const ChangesPanel = lazy(() => import("./session/ChangesPanel").then((m) => ({ default: m.ChangesPanel })));
 const LinkPanel = lazy(() => import("./link/LinkPanel").then((m) => ({ default: m.LinkPanel })));
+const ScreenPanel = lazy(() => import("./machines/ScreenPanel").then((m) => ({ default: m.ScreenPanel })));
 const ConversationTasksPanel = lazy(() => import("./chat/ConversationTasksPanel").then((m) => ({ default: m.ConversationTasksPanel })));
 const TaskPanel = lazy(() => import("./assistant/TaskPanel").then((m) => ({ default: m.TaskPanel })));
 const AgentPanel = lazy(() => import("./assistant/TaskPanel").then((m) => ({ default: m.AgentPanel })));
@@ -70,6 +72,36 @@ export interface SidePanelViewProps {
   onKeyDown?: KeyboardEventHandler<HTMLElement>;
   renderPanel?: (panel: Panel, actions: SidePanelRenderActions) => ReactNode;
   fallback?: ReactNode;
+  /** Over the page instead of beside it, while it opens or closes (ui/panel-motion.ts): the page keeps its layout. */
+  floating?: boolean;
+  /** It is closing: drawn as it goes, nothing in it takes the focus or a click. */
+  leaving?: boolean;
+}
+
+/** A wide screen's panel over the page while it moves: where its place beside the page is (the shell's padding and
+ *  the panel's own margins), with the gap to the page drawn around it, since it now covers the page's edge. */
+const FLOAT: CSSProperties = { position: "absolute", top: "var(--panel-gap)", bottom: "var(--panel-gap)", right: "var(--panel-gap)", margin: 0, zIndex: 20, boxShadow: "0 0 0 var(--panel-gap) var(--canvas)" };
+
+/** The page beside the panel: `<main>`, its sibling in the shell (App.tsx). */
+const pageBeside = (el: HTMLElement) => el.parentElement?.querySelector<HTMLElement>(":scope > main") ?? null;
+
+/** Resolves once what the panel shows is in, when it is still loading (its part's first use); nothing when it is. */
+function loaded(el: HTMLElement): Promise<void> | undefined {
+  const loading = () => Boolean(el.querySelector("[data-panel-loading]"));
+  if (!loading()) return undefined;
+  return new Promise((done) => {
+    const watch = new MutationObserver(() => {
+      if (loading()) return;
+      watch.disconnect();
+      done();
+    });
+    watch.observe(el, { childList: true, subtree: true });
+  });
+}
+
+/** Puts the panel over the page (or back beside it) at once, outside React: what the motion reads layouts around. */
+function floatAside(el: HTMLElement, over: boolean) {
+  for (const [k, v] of Object.entries(FLOAT)) el.style.setProperty(k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`), over ? String(v) : "");
 }
 
 export interface SidePanelDeps {
@@ -272,6 +304,8 @@ export function SidePanelView({
   onKeyDown,
   renderPanel,
   fallback,
+  floating,
+  leaving,
 }: SidePanelViewProps) {
   if (!panel) return null;
   const back = canGoBack ? onBack : undefined;
@@ -302,6 +336,7 @@ export function SidePanelView({
       id={asideId}
       data-side-panel=""
       aria-label={panelLabel(panel)}
+      inert={leaving || undefined}
       onKeyDown={handleKeyDown}
       // narrow: over the visible part of the page (--kb-top / --kb-h, lib/viewport.ts), so on iOS the terminal's key
       // bar sits on the keyboard instead of under it; fixed, it is outside #root's safe-area padding, so it keeps clear
@@ -310,7 +345,7 @@ export function SidePanelView({
         "fixed inset-x-0 top-(--kb-top) z-30 flex h-(--kb-h) flex-col bg-page shadow-overlay max-lg:pr-[env(safe-area-inset-right)] max-lg:pl-[env(safe-area-inset-left)] lg:relative lg:inset-auto lg:top-auto lg:z-auto lg:h-auto lg:w-(--panel-w) lg:shrink-0 lg:border-l lg:border-line lg:shadow-none",
         maximized && "lg:hidden",
       )}
-      style={{ "--panel-w": `${width}px`, animation: `slide-in-right 260ms ${EASE} backwards` } as React.CSSProperties}
+      style={{ "--panel-w": `${width}px`, ...(floating ? FLOAT : null) } as CSSProperties}
     >
       {/* the panel is on the right: dragging its left edge left (or ArrowLeft) widens it */}
       <ResizeHandle
@@ -330,7 +365,7 @@ export function SidePanelView({
         {/* a chunk gone after a hub redeploy reloads once, else shows a retry; never a blank panel */}
         <SidePanelBackContext.Provider value={back}>
           <PageBoundary key={contentKey} page={pageKey ?? JSON.stringify(panel)}>
-            <Suspense fallback={fallback ?? <div className="flex flex-1 items-center justify-center"><Loading /></div>}>
+            <Suspense fallback={fallback ?? <div data-panel-loading className="flex flex-1 items-center justify-center"><Loading /></div>}>
               {renderPanel ? renderPanel(panel, { onClose, onBack: back }) : body(panel, onClose)}
             </Suspense>
           </PageBoundary>
@@ -416,6 +451,18 @@ function SidePanelBody({
   const id = useId();
   const aside = useRef<HTMLElement>(null);
   const open = Boolean(panel);
+
+  // Opening and closing move (ui/panel-motion.ts): a closed panel stays drawn while it goes, and a new one is drawn
+  // over the page first, so nothing on the page is laid out before it moves. Without Web Animations (tests) or with
+  // reduced motion, it comes and goes at once as before.
+  const presence = usePanelMotion(panel, { enabled: !maximized, side: "right", push: !narrow, page: pageBeside, float: floatAside, ready: loaded });
+  const drawn = presence.shown;
+  const leaving = presence.leaving;
+  const motionRef = presence.ref;
+  const setAside = useCallback((el: HTMLElement | null) => {
+    aside.current = el;
+    motionRef(el);
+  }, [motionRef]);
 
   const activeEpochRef = useRef(scopeEpoch);
   const minValidEpochRef = useRef(scopeEpoch);
@@ -538,7 +585,12 @@ function SidePanelBody({
       setMeasuredRoom({ gen: roomGen, value: fallbackRoom() });
       return;
     }
-    const measure = () => setMeasuredRoom({ gen: roomGen, value: main.getBoundingClientRect().width + el.getBoundingClientRect().width });
+    // over the page while it moves, the page has the whole room (less the gap the panel keeps from it)
+    // (the same room again draws nothing again: the page widening as a panel closes would redraw what is in it)
+    const measure = () => {
+      const value = main.getBoundingClientRect().width + (el.style.position === "absolute" ? -(parseFloat(getComputedStyle(el).getPropertyValue("--panel-gap")) || 0) : el.getBoundingClientRect().width);
+      setMeasuredRoom((was) => (was.gen === roomGen && Math.abs(was.value - value) < 0.5 ? was : { gen: roomGen, value }));
+    };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measure);
@@ -596,16 +648,18 @@ function SidePanelBody({
     }
   };
 
-  const pageKey = panel ? (hasScope ? JSON.stringify([scopeEpoch, panel]) : JSON.stringify(panel)) : undefined;
+  const pageKey = drawn ? (hasScope ? JSON.stringify([scopeEpoch, drawn]) : JSON.stringify(drawn)) : undefined;
   const viewProps: SidePanelViewProps = {
-    panel,
+    panel: drawn,
+    floating: presence.floating,
+    leaving,
     maximized,
     canGoBack,
     width: shown,
     minWidth: PANEL_MIN,
     maxWidth: panelWidth(Infinity, room),
     asideId: id,
-    asideRef: aside,
+    asideRef: setAside,
     pageKey,
     contentKey: hasScope ? scopeEpoch : undefined,
     onClose: handleClose,
@@ -686,6 +740,7 @@ function panelLabel(p: Panel) {
   if (p.kind === "subagent") return t("sidepanel.subagent");
   if (p.kind === "usage") return t("sidepanel.usage");
   if (p.kind === "inbox-chat") return t("sidepanel.inbox_chat");
+  if (p.kind === "screen") return t("sidepanel.screen");
   return p.kind === "files" ? t("sidepanel.files") : p.kind === "git" ? "Git" : p.kind === "review" ? t("sidepanel.review") : p.kind === "changes" ? t("sidepanel.changes") : p.kind === "file" ? t("sidepanel.files") : p.kind === "preview" ? t("sidepanel.preview") : p.kind === "team" ? t("sidepanel.team") : p.kind === "sides" ? t("sidepanel.sides") : p.kind === "background" ? t("sidepanel.background") : p.kind === "task" ? t("sidepanel.task") : p.kind === "agent" ? t("sidepanel.agent") : t("sidepanel.link");
 }
 
@@ -706,7 +761,7 @@ function body(p: Panel, onClose: () => void) {
     case "conversation-tasks":
       return <ConversationTasksPanel key={JSON.stringify([p.manager, p.mid, p.sid])} sid={p.sid} manager={p.manager} onClose={onClose} />;
     case "task":
-      return <TaskPanel key={p.todo} todoId={p.todo} onClose={onClose} />;
+      return <TaskPanel key={p.todo} todoId={p.todo} agent={p.agent} onClose={onClose} />;
     case "agent":
       // never a subagent's own conversation: openPanel opens its parent's instead (#5030, lib/subagent-link.ts)
       return <AgentPanel key={`${p.mid}/${p.sid}`} mid={p.mid} sid={p.sid} onClose={onClose} />;
@@ -726,5 +781,7 @@ function body(p: Panel, onClose: () => void) {
       return <PreviewPanel key={`${p.mid}/${p.sid}/${p.port ?? ""}${p.path ?? ""}`} mid={p.mid} sid={p.sid} cwd={p.cwd} port={p.port} path={p.path} onClose={onClose} />;
     case "usage":
       return <UsagePanel key="usage" onClose={onClose} />;
+    case "screen":
+      return <ScreenPanel key={p.mid} mid={p.mid} onClose={onClose} />;
   }
 }

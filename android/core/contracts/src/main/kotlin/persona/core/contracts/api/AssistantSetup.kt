@@ -149,6 +149,19 @@ data class AssistantConfig(
      * docs/assistant/knowledge.md "Topics"): on by default; null from an older hub that omits it.
      */
     @SerialName("kb_topics") val kbTopics: Boolean? = null,
+    /** Auto-clear unseen badge policy under `todos_v2` (`off` / `subtasks` / `all_autonomous`); null on older hubs. */
+    @SerialName("todos_v2_auto_seen") val todosV2AutoSeen: String? = null,
+    /** Pending review quiet window in hours (`0`, `12`, `24`, `48`); null on older hubs. */
+    @SerialName("todos_v2_pending_review_sla_hours") val todosV2PendingReviewSlaHours: Int? = null,
+    /** Non-urgent decision deferral window in hours (`0`, `24`, `48`, `72`); null on older hubs. */
+    @SerialName("todos_v2_can_wait_sla_hours") val todosV2CanWaitSlaHours: Int? = null,
+    /** Fold non-urgent subtasks under parent goals; null on older hubs. */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("todos_v2_fold_children") val todosV2FoldChildren: Boolean? = null,
+    /** Quiet hours range (`""` or `"HH:MM-HH:MM"`); null on older hubs. */
+    @SerialName("todos_v2_quiet_hours") val todosV2QuietHours: String? = null,
+    /** Digest batch window in minutes (`0`, `30`, `60`, `120`); null on older hubs. */
+    @SerialName("todos_v2_digest_window_minutes") val todosV2DigestWindowMinutes: Int? = null,
 ) {
     /** Whether the main conversation folds its background rounds: on unless turned off, also on a hub that omits it. */
     val backgroundFolded: Boolean get() = mainBackgroundFolded ?: true
@@ -255,6 +268,18 @@ data class AssistantConfigUpdate(
     @SerialName("expected_agents_highlights") val expectedAgentsHighlights: Boolean? = null,
     /** Background knowledge-point topic curation (`kb_topics`); null leaves the setting unchanged. */
     @SerialName("kb_topics") val kbTopics: Boolean? = null,
+    /** Auto-clear unseen badge policy (`off` / `subtasks` / `all_autonomous`); null leaves unchanged. */
+    @SerialName("todos_v2_auto_seen") val todosV2AutoSeen: String? = null,
+    /** Pending review quiet window in hours (`0`, `12`, `24`, `48`); null leaves unchanged. */
+    @SerialName("todos_v2_pending_review_sla_hours") val todosV2PendingReviewSlaHours: Int? = null,
+    /** Non-urgent decision deferral window in hours (`0`, `24`, `48`, `72`); null leaves unchanged. */
+    @SerialName("todos_v2_can_wait_sla_hours") val todosV2CanWaitSlaHours: Int? = null,
+    /** Fold non-urgent subtasks under parent goals; null leaves unchanged. */
+    @SerialName("todos_v2_fold_children") val todosV2FoldChildren: Boolean? = null,
+    /** Quiet hours range (`""` or `"HH:MM-HH:MM"`); null leaves unchanged. */
+    @SerialName("todos_v2_quiet_hours") val todosV2QuietHours: String? = null,
+    /** Digest batch window in minutes (`0`, `30`, `60`, `120`); null leaves unchanged. */
+    @SerialName("todos_v2_digest_window_minutes") val todosV2DigestWindowMinutes: Int? = null,
 ) {
     companion object {
         const val CLEAR_MAIN = "-"

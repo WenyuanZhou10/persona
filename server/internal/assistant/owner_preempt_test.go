@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -11,18 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// ownerSend is what the hub does with the owner's message to conversation id: UserSpoke, then SendParams.
-func ownerSend(t *testing.T, s *Service, id, text string) map[string]any {
-	t.Helper()
-	ctx := context.Background()
-	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: id})
-	params, err := s.SendParams(ctx, SendParams{MachineID: "server", SessionID: id, Params: map[string]any{"text": text}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return params
-}
 
 // seeStatus is the node's list showing conversation id in status.
 func seeStatus(s *Service, f *fakeHub, id, status string) {
@@ -86,7 +76,7 @@ func TestBackgroundRoundKind(t *testing.T) {
 		{"wake", wake, prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: wake}), ""},
 		{"backup launcher", fallback, prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: fallback}), ""},
 	} {
-		if got := backgroundRoundKind(tt.text, tt.source); got != tt.want {
+		if got := prompts.BackgroundRoundKind(tt.text, tt.source); got != tt.want {
 			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
 		}
 	}

@@ -4,6 +4,7 @@ import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
 import { Symbols } from '../design/Symbols';
 import { AgentDecisionQueue, AgentDecisionCard } from '../models/AgentDecisionQueue';
 import { InteractionDecisionForm } from './InteractionDecisionForm';
+import { OutboundSenderPicker } from './OutboundSenderPicker';
 import { RuleSuggestionBar } from './RuleSuggestionBar';
 import { util } from '@kit.ArkTS';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
@@ -27,7 +28,16 @@ import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Motion } from '../design/Motion';
 import { MotionTokens } from '../core/MotionTokens';
+import {
+  AcceptVerificationItem,
+  acceptAllItems,
+  acceptVerificationErrorKey,
+  isAcceptAllEligibleCount,
+  summarizeAcceptVerificationCounts,
+  VerificationCandidate
+} from '../core/AcceptVerifications';
 import { Haptics } from '../platform/Haptics';
+import { toastCenter } from '../models/ToastCenter';
 import { assistantBoardRows, assistantTrayRows, TaskTrayRow, TrayRequest } from '../models/AssistantTrays';
 import { ButtonStyles } from '../design/Controls';
 import { tr } from '../design/Strings';
@@ -396,6 +406,85 @@ export struct AssistantCards {
   }
   private trayLabel(bucket: string): string { return tr(bucket === 'needs' ? 'chat_tray_needs' : bucket === 'done' ? 'done' : 'chat_tray_progress'); }
   private trayColor(bucket: string): ResourceColor { return bucket === 'needs' ? Colors.needs : bucket === 'done' ? Colors.positive : Colors.working; }
+
+  private acceptAllCandidates(): AcceptVerificationItem[] {
+    if (!this.model.mainId || this.feed.conversationId !== this.model.mainId) return [];
+    const candidates: VerificationCandidate[] = [];
+    for (const row of this.trayRows) {
+      if (row.bucket !== 'needs' || row.kind !== 'todo') continue;
+      const agents = Wire.rows(row.data, 'agents').filter((a: Record<string, Object>) =>
+        !Wire.text(a, 'released_at') && !Wire.text(a, 'dismissed_at')
+      );
+      const asks = this.requests.cards.filter((c: AgentDecisionCard) => {
+        if (interactionIsDelegated(c.request)) return false;
+        const raw = Wire.parse(c.request.raw);
+        if (Wire.text(Wire.object(raw, 'todo'), 'id') === row.id || Wire.text(raw, 'todo_id') === row.id) {
+          return true;
+        }
+        return agents.some((a: Record<string, Object>) =>
+          Wire.text(a, 'machine_id') === c.machine && Wire.text(a, 'session_id') === c.session
+        );
+      }).length;
+      candidates.push({ todo: row.data, asks: asks });
+    }
+    return acceptAllItems(candidates);
+  }
+
+  private promptAcceptAll(items: AcceptVerificationItem[]): void {
+    if (!this.active || !items.length || this.feed.acceptingVerifications) return;
+    Haptics.tap();
+    const count = items.length;
+    const scope = this.trayScope();
+    const titleKey = count === 1 ? 'accept_all_title_one' : 'accept_all_title_other';
+    this.getUIContext().showAlertDialog({
+      title: tr(titleKey).replace('{count}', String(count)),
+      message: tr('accept_all_message'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('accept_all_confirm'),
+        action: () => {
+          if (!this.active || this.trayScope() !== scope) return;
+          void this.executeAcceptAll(items);
+        }
+      }
+    });
+  }
+
+  private async executeAcceptAll(items: AcceptVerificationItem[]): Promise<void> {
+    const scope = this.trayScope();
+    try {
+      const reply = await this.feed.acceptVerifications(items);
+      if (!reply || !this.active || this.trayScope() !== scope) return;
+      const summary = summarizeAcceptVerificationCounts(
+        reply.accepted,
+        reply.handled,
+        reply.skipped,
+        reply.failed,
+        reply.detailCode || ''
+      );
+      if (summary.kind === 'success') {
+        Haptics.success();
+        toastCenter.success(tr(summary.messageKey).replace('{count}', String(summary.acceptedCount)));
+      } else if (summary.kind === 'partial') {
+        Haptics.warning();
+        toastCenter.info(
+          tr(summary.messageKey)
+            .replace('{count}', String(summary.acceptedCount))
+            .replace('{left}', String(summary.leftCount))
+        );
+      } else {
+        Haptics.error();
+        toastCenter.error(tr(summary.messageKey));
+      }
+    } catch (error) {
+      if (!this.active || this.trayScope() !== scope) return;
+      Haptics.error();
+      const rec = error as Object as Record<string, Object>;
+      const status = typeof rec['status'] === 'number' ? rec['status'] as number : 0;
+      const code = typeof rec['code'] === 'string' ? rec['code'] as string : '';
+      toastCenter.error(tr(acceptVerificationErrorKey(status, code)));
+    }
+  }
 
   private editorReady: boolean = false;
   private editorNodeId: string = 'assistant.editor.' + util.generateRandomUUID();
@@ -976,13 +1065,43 @@ export struct AssistantCards {
   }
   @Builder trayList() {
     Column() {
-      Row({space:8}) {
+      Flex({
+        wrap: FlexWrap.Wrap,
+        alignItems: ItemAlign.Center,
+        alignContent: FlexAlign.Center,
+        space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(4) }
+      }) {
         Text(this.trayLabel(this.trayBucket))
           .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('caption'))
           .maxFontScale(Tokens.typeMaxScale('caption'))
           .fontWeight(FontWeight.Medium)
-          .fontColor(Colors.secondary).layoutWeight(1)
+          .fontColor(Colors.secondary)
+          .flexGrow(1)
+          .flexShrink(1)
+        if (this.trayBucket === 'needs' && isAcceptAllEligibleCount(this.acceptAllCandidates().length)) {
+          Button({ type: ButtonType.Capsule }) {
+            if (this.feed.acceptingVerifications) {
+              LoadingProgress().width(16).height(16).color(Colors.onAction)
+            } else {
+              Text(tr('accept_all_button').replace('{count}', String(this.acceptAllCandidates().length)))
+                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.onAction)
+                .maxLines(1)
+            }
+          }
+            .constraintSize({ minHeight: 32 })
+            .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
+            .padding({ left: 10, right: 10 })
+            .backgroundColor(Colors.action)
+            .enabled(!this.feed.acceptingVerifications && this.model.connected)
+            .onClick(() => { this.promptAcceptAll(this.acceptAllCandidates()); })
+            .id('tray-accept-all')
+        }
         Button({type:ButtonType.Normal}) {
           Text(tr('all'))
             .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
@@ -1593,6 +1712,18 @@ export struct AssistantCards {
           .onChange((value: string) => this.feed.setMessageDraft(this.messageId(item), value)).id('assistant-feed.draft.' + this.messageId(item))
       }
       if (this.messageState(item) === 'open') {
+        if (this.feed.messageSenderState(item).hasOptions || this.feed.messageSenderState(item).loading || this.feed.messageSenderState(item).loadFailed) {
+          OutboundSenderPicker({
+            state: this.feed.messageSenderState(item),
+            forApproval: false,
+            disabled: this.feed.busyKeys.includes('message:' + this.messageId(item)),
+            compact: this.environment.isCompactSlab,
+            canRetry: true,
+            identityPrefix: 'assistant.message.sender.' + this.messageId(item),
+            onSelect: (key: string) => this.feed.selectMessageSender(this.messageId(item), key),
+            onRetry: () => { void this.feed.loadMessageSenders(item, true); }
+          })
+        }
         Row({ space: Tokens.gap }) {
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('assistant_feed_send')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('assistant_feed_send', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('assistant_feed_send')).bindTips(tr('assistant_feed_send')).enabled(this.feed.messageCanSend(item)).onClick(() => this.confirmSend(item))
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('assistant_feed_dismiss')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('assistant_feed_dismiss', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('assistant_feed_dismiss')).bindTips(tr('assistant_feed_dismiss')).enabled(this.feed.messageCanDismiss(item))
@@ -1627,8 +1758,11 @@ export struct AssistantCards {
 
   private confirmSend(item: Record<string, Object>): void {
     const id = Wire.text(item, 'id'), body = Wire.object(item, 'body'), draft = this.feed.messageDraft(item);
+    const senderState = this.feed.messageSenderState(item);
+    if (!this.feed.messageCanSend(item) || !senderState.canSend) return;
+    const senderLine = senderState.effectiveSelected ? tr('outbound_send_as') + ': ' + senderState.effectiveSelected.label : '';
     const destination = [Wire.text(body, 'source'), Wire.text(body, 'sender'), Wire.text(body, 'chat')].filter((value: string) => !!value).join(' · ');
-    const details = [destination, Wire.text(body, 'text'), draft].filter((value: string) => !!value).join('\n\n');
+    const details = [destination, senderLine, Wire.text(body, 'text'), draft].filter((value: string) => !!value).join('\n\n');
     this.getUIContext().showAlertDialog({ title: tr('assistant_feed_confirm_send'), message: details,
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('assistant_feed_send'), action: () => this.feed.sendMessage(id, draft) } });

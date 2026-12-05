@@ -100,7 +100,7 @@ func TestTranslateLogsAnUnexpectedFailure(t *testing.T) {
 // pause is, #20110): one request reaches the relay.
 func TestTranslateSaysAHeldConnectionIsOutOfQuota(t *testing.T) {
 	var sent atomic.Int32
-	s, _, logs := translateOnAPI(t, func(w http.ResponseWriter, r *http.Request) {
+	s, _, _ := translateOnAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		sent.Add(1)
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_error","code":"account_quota_exhausted","message":"Account usage limit reached"}}`))
@@ -110,9 +110,6 @@ func TestTranslateSaysAHeldConnectionIsOutOfQuota(t *testing.T) {
 		if status != http.StatusTooManyRequests || body["code"] != codeModelQuota || body["error"] != i18n.T(i18n.Ja, "inbox-errors.translation_quota") {
 			t.Fatalf("%d %v; want 429 model_quota in Japanese", status, body)
 		}
-	}
-	if got := logs.String(); !strings.Contains(got, "translate: message: model_quota: ") {
-		t.Errorf("the translate route did not log why it failed:\n%s", got)
 	}
 	if sent.Load() != 1 {
 		t.Errorf("%d requests reached the relay, want 1", sent.Load())

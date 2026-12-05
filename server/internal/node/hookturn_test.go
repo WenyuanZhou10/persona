@@ -214,7 +214,7 @@ func TestHookAgentFindsClaudeAmongAncestors(t *testing.T) {
 
 func TestSameProcess(t *testing.T) {
 	self := os.Getpid()
-	if !sameProcess(self, "") || sameProcess(0, "") || sameProcess(999999, "") {
+	if !sameProcess(self, "") || sameProcess(0, "") || sameProcess(deadPID, "") {
 		t.Fatal("liveness by pid alone")
 	}
 	prefix := map[string]string{"linux": "linux:", "windows": "windows:"}[runtime.GOOS]
@@ -231,7 +231,7 @@ func TestSameProcess(t *testing.T) {
 	if sameProcess(self, start+"1") {
 		t.Fatal("a pid whose start differs was taken for the same process (pid reuse)")
 	}
-	if sameProcess(999999, prefix+"1") {
+	if sameProcess(deadPID, prefix+"1") {
 		t.Fatal("a process that does not exist")
 	}
 	if claudeFileStart("123") != prefix+"123" || claudeFileStart("") != "" {

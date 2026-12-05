@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -18,7 +20,7 @@ import (
 
 func buildTodoBoardProjection(items []listedTodo, directions map[string]string) *assistantwire.TodoBoardProjection {
 	items = slices.Clone(items)
-	(&Service{}).populateTodoEffectiveDirections(items, directions)
+	(withKnowledge(&Service{})).populateTodoEffectiveDirections(items, directions)
 	facts := make([]projection.Facts, len(items))
 	views := make([]assistantwire.TodoSummary, len(items))
 	for i, item := range items {

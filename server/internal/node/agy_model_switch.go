@@ -153,7 +153,7 @@ func agyModelEffort(model string) string {
 	return ""
 }
 
-// agyPaneControls populates live model/effort capabilities and current switch state on a terminal agy row.
+// agyPaneControls populates live model, effort and permission controls on a terminal agy row.
 func (n *Node) agyPaneControls(s *proto.Session, id string) {
 	if s == nil {
 		return
@@ -170,6 +170,7 @@ func (n *Node) agyPaneControls(s *proto.Session, id string) {
 	n.mu.Lock()
 	m, hasModes := n.modes[id]
 	n.mu.Unlock()
+	s.PermissionMode = cmp.Or(m.Mode, s.PermissionMode)
 	if hasModes && m.Effort != "" && time.Since(m.EffortAt) <= pendingModelTTL {
 		if m.Model == nil || fromTranscript == m.Model.From {
 			s.Effort = m.Effort
@@ -185,6 +186,11 @@ func (n *Node) agyPaneControls(s *proto.Session, id string) {
 		return
 	}
 	s.Capabilities.Model = proto.Bool(true)
+	s.Capabilities.Modes = proto.CanModes(s.PermissionMode != proto.ModeBypass)
+	s.Capabilities.PermissionModes = 0
+	if *s.Capabilities.Modes {
+		s.Capabilities.PermissionModes = proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan)
+	}
 
 	activeModel := cmp.Or(s.Model, stModel)
 	if entry, ok := n.agyCatalogFor(cmp.Or(s.Launcher, stLauncher), activeModel); ok && len(entry.efforts) > 0 {
@@ -470,16 +476,16 @@ func (n *Node) agyPaneModesCall(ctx context.Context, id string, a host.Agent, pa
 	return n.setAgyPaneModes(ctx, id, a, p.Model, p.PermissionMode, p.Effort)
 }
 
-// setAgyPaneModes switches model and/or effort on a live terminal agy session.
+// setAgyPaneModes switches model, effort or permission mode on a live terminal agy session.
 func (n *Node) setAgyPaneModes(ctx context.Context, id string, a host.Agent, model, mode, effort string) error {
 	model = strings.TrimSpace(model)
 	mode = strings.TrimSpace(mode)
 	effort = strings.TrimSpace(effort)
 
-	if mode != "" {
+	if mode != "" && mode != proto.ModeDefault && mode != proto.ModePlan {
 		return refusal(proto.CodeModesUnsupported, i18n.T(i18n.Default, "rpc-errors.modes_unsupported"), nil)
 	}
-	if model == "" && effort == "" {
+	if model == "" && effort == "" && mode == "" {
 		return nil
 	}
 
@@ -515,7 +521,7 @@ func (n *Node) setAgyPaneModes(ctx context.Context, id string, a host.Agent, mod
 	if err != nil {
 		return unreadBoxRefusal()
 	}
-	if agyHasDraft(before) {
+	if agyHasDraft(before) && (model != "" || effort != "" || agyPanePermissionMode(before) == "") {
 		return refusal(screen.InputDraft, "Terminal input box has an unsent draft; clear it before switching model or effort", nil)
 	}
 
@@ -573,8 +579,58 @@ func (n *Node) setAgyPaneModes(ctx context.Context, id string, a host.Agent, mod
 		n.noteAgySwitch(id, nextModel, fromTranscript, effort, true)
 	}
 
-	n.notifySessions()
+	defer n.notifySessions()
+	if mode != "" {
+		if err := n.setAgyPermissionMode(ctx, live.PaneID, mode); err != nil {
+			return err
+		}
+		n.noteModes(id, mode, "")
+	}
 	return nil
+}
+
+// The CLI puts its cycle-mode hints inside the composer. Inspect only that box.
+func agyPanePermissionMode(text string) string {
+	lines := strings.Split(text, "\n")
+	top, bottom := agyInputBoxBounds(lines)
+	if top < 0 || bottom != top+2 || agyStartNotice(text) || screen.Choosing(text) {
+		return ""
+	}
+	prompt := strings.TrimSpace(lines[top+1])
+	switch {
+	case prompt == ">":
+		return proto.ModeDefault
+	case strings.HasPrefix(prompt, "> Plan mode") && strings.Contains(prompt, "shift+tab to cycle"):
+		return proto.ModePlan
+	case strings.HasSuffix(prompt, "(shift+tab to cycle)") &&
+		(strings.HasPrefix(prompt, "> Auto mode") || strings.HasPrefix(prompt, "> Accept-edits mode") || strings.HasPrefix(prompt, "> Best-of-N mode")):
+		return "other"
+	default:
+		return ""
+	}
+}
+
+func (n *Node) setAgyPermissionMode(ctx context.Context, pane, want string) error {
+	for step := range 6 {
+		text, err := n.readPane(ctx, pane, "visible", 60)
+		if err != nil {
+			return err
+		}
+		current := agyPanePermissionMode(text)
+		if current == want {
+			return nil
+		}
+		if current == "" || step == 5 {
+			break
+		}
+		if err := n.sendKeys(ctx, pane, "shift+tab"); err != nil {
+			return err
+		}
+		if !sleepCtx(ctx, modelLook) {
+			return ctx.Err()
+		}
+	}
+	return agySwitchUnconfirmed{kind: "permission mode", value: want}
 }
 
 // reconcileAgyEffort computes the effective effort after switching to model: a suffixed variant

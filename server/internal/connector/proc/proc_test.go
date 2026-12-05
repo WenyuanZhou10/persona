@@ -289,7 +289,9 @@ func program(t *testing.T, s connector.Secrets, env ...string) Config {
 
 func waitUntil(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+	// A readiness poll returns as soon as the condition holds, so the cap is generous: a loaded machine can take
+	// longer than 10s just to start the program's process.
+	for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		if ok() {
 			return
 		}

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -21,7 +23,7 @@ func TestCIWatchWaitsForEveryCheckAndSendsOnce(t *testing.T) {
 	f.sessions["box"] = []proto.Session{c}
 	at := turnEnd.Add(10 * time.Minute)
 	e := db.SessionWork{MachineID: "box", SessionID: c.SessionID, TurnAt: turnEnd, WakeAt: &at,
-		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at}}
+		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at}}
 	startCIWatch(c, &e, turnEnd, "", "")
 	if e.Work.CI == nil {
 		t.Fatal("watch not registered")
@@ -68,7 +70,7 @@ func TestCIWatchCancellationAndOutboxRestart(t *testing.T) {
 	f.sessions["box"] = []proto.Session{c}
 	at := turnEnd.Add(time.Minute)
 	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at,
-		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at}}
+		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at}}
 	startCIWatch(c, &e, turnEnd, "", "")
 	s.putWork(ctx, e)
 	if !s.prepareCI(ctx, e, "CI finished: lint failed") {
@@ -118,7 +120,7 @@ func TestCIConnectorPreferredAndRateLimit(t *testing.T) {
 	c := stopped("ci", "Waiting for https://github.com/example/repo/pull/12")
 	f.sessions["box"] = []proto.Session{c}
 	at := turnEnd.Add(10 * time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at}}
 	startCIWatch(c, &e, turnEnd, "", "")
 	s.putWork(ctx, e)
 	reset := turnEnd.Add(50 * time.Minute)
@@ -145,7 +147,7 @@ func TestCIWatchCancelledDuringPoll(t *testing.T) {
 	c := stopped("ci", "Waiting for https://github.com/example/repo/pull/12")
 	f.sessions["box"] = []proto.Session{c}
 	at := turnEnd.Add(10 * time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at}}
 	startCIWatch(c, &e, turnEnd, "", "")
 	s.putWork(ctx, e)
 	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -183,7 +185,7 @@ func TestCIOutboxRestoresFromWorkStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := c.UpdatedAt.Add(time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: c.UpdatedAt, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: c.UpdatedAt, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at}}
 	startCIWatch(c, &e, c.UpdatedAt, "", "")
 	s.putWork(ctx, e)
 	if !s.prepareCI(ctx, e, "CI finished: lint failed") {
@@ -205,7 +207,7 @@ func TestCIOutboxRestoresFromWorkStore(t *testing.T) {
 func TestCIWatchDoesNotWakeForPRReview(t *testing.T) {
 	c := stopped("review", "CI passed; waiting for review on https://github.com/example/repo/pull/12")
 	at := turnEnd.Add(10 * time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "review", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "PR review", WakeAt: &at}}
+	e := db.SessionWork{MachineID: "box", SessionID: "review", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "PR review", WakeAt: at}}
 	startCIWatch(c, &e, turnEnd, "", "")
 	if e.Work.CI != nil || !e.WakeAt.Equal(at) {
 		t.Fatal("registered a CI watch for a review wait")
@@ -218,7 +220,7 @@ func TestCIEmptyChecksReturnToScheduledWake(t *testing.T) {
 	c := stopped("ci", "Waiting for PR #12 CI")
 	f.sessions["box"] = []proto.Session{c}
 	at := turnEnd.Add(10 * time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at}}
 	startCIWatch(c, &e, turnEnd, "", "")
 	s.putWork(ctx, e)
 	f.answerNode("git.pr", func(_ string, _ json.RawMessage) (any, error) {
@@ -300,7 +302,7 @@ func TestCILongOfflineWatchAndOutboxRestore(t *testing.T) {
 			if outbox {
 				ci.Message = "CI finished"
 			}
-			s.putWork(ctx, db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: c.UpdatedAt, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at, CI: ci}})
+			s.putWork(ctx, db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: c.UpdatedAt, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at, CI: ci}})
 			if !outbox {
 				f.devices = []Device{{ID: "box", Online: false, Reachable: false}}
 			}
@@ -333,7 +335,7 @@ func TestCIWatchCancelsWhenUserViewsTurn(t *testing.T) {
 	f.sessions["box"] = []proto.Session{c}
 	s.workStarted(ctx, "box", "ci", turnEnd.Add(-30*time.Second))
 	at := turnEnd.Add(10 * time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at}}
 	startCIWatch(c, &e, turnEnd, "", "")
 	s.putWork(ctx, e)
 	s.workSeen("box", "ci", turnEnd.Add(-time.Minute))
@@ -366,7 +368,7 @@ func TestCIWatchPullRequestReferences(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := stopped("ci", tc.text)
 			at := turnEnd.Add(10 * time.Minute)
-			e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at}}
+			e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at}}
 			if tc.artifact != "" {
 				e.Work.Artifacts = []proto.WorkArtifact{{Kind: "pr", Ref: tc.artifact}}
 			}
@@ -410,7 +412,7 @@ func TestCIWatchOldResultCannotWakeNewTurn(t *testing.T) {
 	c := stopped("ci", "PR #12 CI")
 	f.sessions["box"] = []proto.Session{c}
 	at := turnEnd.Add(3 * time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at, CI: &proto.WorkCI{Number: 12, Repo: "example/repo", Observed: "old", ObservedAt: turnEnd}}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at, CI: &proto.WorkCI{Number: 12, Repo: "example/repo", Observed: "old", ObservedAt: turnEnd}}}
 	s.putWork(ctx, e)
 	armed, hellos, swapped := false, 0, false
 	h := &ciSwapHub{fakeHub: f}
@@ -428,7 +430,7 @@ func TestCIWatchOldResultCannotWakeNewTurn(t *testing.T) {
 		next := e
 		next.TurnAt = later
 		next.WakeAt = &laterWake
-		next.Work.WakeAt = &laterWake
+		next.Work.WakeAt = laterWake
 		next.Work.CI = &proto.WorkCI{Number: 13, Repo: "example/repo"}
 		s.work.mu.Lock()
 		s.work.entries[[2]string{"box", "ci"}] = &next
@@ -452,38 +454,54 @@ func TestCIWatchOldResultCannotWakeNewTurn(t *testing.T) {
 	}
 }
 
+// A CI watch's wake cannot overwrite a new turn that replaced its entry meanwhile: one written while the wake read the
+// computer offline, or while it read the session list with the wake switch turned off.
 func TestCIWatchGuardCannotOverwriteNewTurn(t *testing.T) {
-	ctx := context.Background()
-	s, f := workService(t)
-	c := stopped("ci", "PR #12 CI")
-	f.sessions["box"] = []proto.Session{c}
-	at := turnEnd.Add(time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at, CI: &proto.WorkCI{Number: 12}}}
-	s.putWork(ctx, e)
-	f.devices = []Device{{ID: "box", Online: false, Reachable: false}}
-	swapped := false
-	h := &ciSwapHub{fakeHub: f}
-	h.onDevice = func(p DeviceCall) {
-		if swapped || p.Method != DeviceDevicesList {
-			return
-		}
-		swapped = true
-		later := turnEnd.Add(time.Minute)
-		wake := later.Add(time.Minute)
-		next := e
-		next.TurnAt = later
-		next.WakeAt = &wake
-		next.Work.WakeAt = &wake
-		next.Work.CI = &proto.WorkCI{Number: 13}
-		s.work.mu.Lock()
-		s.work.entries[[2]string{"box", "ci"}] = &next
-		s.work.mu.Unlock()
-	}
-	setHub(s, h)
-	s.workWake(ctx, s.newWorkView(ctx), [2]string{"box", "ci"}, at)
-	got := entryOf(t, s, "ci")
-	if !swapped || got.Work.CI == nil || got.Work.CI.Number != 13 || !got.TurnAt.Equal(turnEnd.Add(time.Minute)) {
-		t.Fatalf("new turn overwritten: %+v", got)
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+	}{{"computer offline", false}, {"wake switched off", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s, f := workService(t)
+			c := stopped("ci", "PR #12 CI")
+			f.sessions["box"] = []proto.Session{c}
+			at := turnEnd.Add(time.Minute)
+			e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at, CI: &proto.WorkCI{Number: 12}}}
+			s.putWork(ctx, e)
+			swapOn := DeviceSessionsList
+			if !tc.disabled {
+				f.devices = []Device{{ID: "box", Online: false, Reachable: false}}
+				swapOn = DeviceDevicesList
+			}
+			swapped := false
+			h := &ciSwapHub{fakeHub: f}
+			h.onDevice = func(p DeviceCall) {
+				if swapped || p.Method != swapOn {
+					return
+				}
+				swapped = true
+				later := turnEnd.Add(time.Minute)
+				wake := later.Add(time.Minute)
+				next := e
+				next.TurnAt = later
+				next.WakeAt = &wake
+				next.Work.WakeAt = wake
+				next.Work.CI = &proto.WorkCI{Number: 13}
+				s.work.mu.Lock()
+				s.work.entries[[2]string{"box", "ci"}] = &next
+				if tc.disabled {
+					s.work.switches.Wake = false
+				}
+				s.work.mu.Unlock()
+			}
+			setHub(s, h)
+			s.workWake(ctx, s.newWorkView(ctx), [2]string{"box", "ci"}, at)
+			got := entryOf(t, s, "ci")
+			if !swapped || got.Work.CI == nil || got.Work.CI.Number != 13 || !got.TurnAt.Equal(turnEnd.Add(time.Minute)) {
+				t.Fatalf("new turn overwritten: %+v", got)
+			}
+		})
 	}
 }
 
@@ -493,7 +511,7 @@ func TestCIWatchTrustChangesDuringRead(t *testing.T) {
 	c := stopped("ci", "PR #12 CI")
 	f.sessions["box"] = []proto.Session{c}
 	at := turnEnd.Add(3 * time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at, CI: &proto.WorkCI{Number: 12, Repo: "example/repo", Observed: "hash", ObservedAt: turnEnd}}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at, CI: &proto.WorkCI{Number: 12, Repo: "example/repo", Observed: "hash", ObservedAt: turnEnd}}}
 	s.putWork(ctx, e)
 	s.ext = fakeCIExtensions{call: func(context.Context, string, int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
 		if err := s.guestSet(ctx, "box", "ci", []string{"other"}); err != nil {
@@ -516,7 +534,7 @@ func TestCIOutboxRechecksTrustBeforeSend(t *testing.T) {
 	c := stopped("ci", "PR #12 CI")
 	f.sessions["box"] = []proto.Session{c}
 	at := turnEnd.Add(time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at, CI: &proto.WorkCI{Number: 12, Message: "sensitive"}}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at, CI: &proto.WorkCI{Number: 12, Message: "sensitive"}}}
 	s.putWork(ctx, e)
 	if err := s.guestSet(ctx, "box", "ci", []string{"other"}); err != nil {
 		t.Fatal(err)
@@ -535,7 +553,7 @@ func TestCIWatchWaitsForLateChecks(t *testing.T) {
 	c := stopped("ci", "PR #12 CI")
 	f.sessions["box"] = []proto.Session{c}
 	at := turnEnd.Add(10 * time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at}}
 	startCIWatch(c, &e, turnEnd, "", "")
 	s.putWork(ctx, e)
 	phase := 0
@@ -575,7 +593,7 @@ func TestCIWatchRetriesTransientConnectorFailure(t *testing.T) {
 	c := stopped("ci", "CI https://github.com/example/repo/pull/12")
 	f.sessions["box"] = []proto.Session{c}
 	at := turnEnd.Add(10 * time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at}}
 	startCIWatch(c, &e, turnEnd, "", "")
 	s.putWork(ctx, e)
 	calls := 0
@@ -600,48 +618,13 @@ func TestCIWatchRetriesTransientConnectorFailure(t *testing.T) {
 	}
 }
 
-func TestCIWatchDisabledGuardCannotOverwriteNewTurn(t *testing.T) {
-	ctx := context.Background()
-	s, f := workService(t)
-	c := stopped("ci", "PR #12 CI")
-	f.sessions["box"] = []proto.Session{c}
-	at := turnEnd.Add(time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at, CI: &proto.WorkCI{Number: 12}}}
-	s.putWork(ctx, e)
-	swapped := false
-	h := &ciSwapHub{fakeHub: f}
-	h.onDevice = func(p DeviceCall) {
-		if swapped || p.Method != DeviceSessionsList {
-			return
-		}
-		swapped = true
-		later := turnEnd.Add(time.Minute)
-		wake := later.Add(time.Minute)
-		next := e
-		next.TurnAt = later
-		next.WakeAt = &wake
-		next.Work.WakeAt = &wake
-		next.Work.CI = &proto.WorkCI{Number: 13}
-		s.work.mu.Lock()
-		s.work.entries[[2]string{"box", "ci"}] = &next
-		s.work.switches.Wake = false
-		s.work.mu.Unlock()
-	}
-	setHub(s, h)
-	s.workWake(ctx, s.newWorkView(ctx), [2]string{"box", "ci"}, at)
-	got := entryOf(t, s, "ci")
-	if !swapped || got.Work.CI == nil || got.Work.CI.Number != 13 || !got.TurnAt.Equal(turnEnd.Add(time.Minute)) {
-		t.Fatalf("new turn overwritten: %+v", got)
-	}
-}
-
 func TestCIWatchHeadChangeRestartsStabilityWindow(t *testing.T) {
 	ctx := context.Background()
 	s, f := workService(t)
 	c := stopped("ci", "PR #12 CI")
 	f.sessions["box"] = []proto.Session{c}
 	at := turnEnd.Add(10 * time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at}}
 	startCIWatch(c, &e, turnEnd, "", "")
 	s.putWork(ctx, e)
 	head := "0123456789abcdef0123456789abcdef01234567"
@@ -671,7 +654,7 @@ func TestCIWatchContinuesForLongRunningChecks(t *testing.T) {
 	f.sessions["box"] = []proto.Session{c}
 	wake := now.Add(-time.Minute)
 	ci := &proto.WorkCI{Number: 12, FallbackAt: c.UpdatedAt.Add(10 * time.Minute), Polls: 240}
-	s.putWork(ctx, db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: c.UpdatedAt, WakeAt: &wake, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &wake, CI: ci}})
+	s.putWork(ctx, db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: c.UpdatedAt, WakeAt: &wake, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: wake, CI: ci}})
 	f.answerNode("git.pr", func(_ string, _ json.RawMessage) (any, error) {
 		return map[string]any{"pr": map[string]any{"number": 12, "url": "https://github.com/example/repo/pull/12", "head_oid": "0123456789abcdef0123456789abcdef01234567", "checks_complete": true, "checks": []map[string]string{{"name": "test", "state": "pending"}}}}, nil
 	})
@@ -715,7 +698,7 @@ func TestCIWatchURLWithoutSessionDirectory(t *testing.T) {
 	c.Cwd = ""
 	f.sessions["box"] = []proto.Session{c}
 	at := turnEnd.Add(10 * time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at}}
 	startCIWatch(c, &e, turnEnd, "", "")
 	if e.Work.CI == nil {
 		t.Fatal("full URL without cwd not watched")
@@ -776,7 +759,7 @@ func TestCIOutboxDoesNotSendWhenPersistenceFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := turnEnd.Add(3 * time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at, CI: &proto.WorkCI{Repo: "example/repo", Number: 12, Observed: "ready", ObservedAt: turnEnd}}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at, CI: &proto.WorkCI{Repo: "example/repo", Number: 12, Observed: "ready", ObservedAt: turnEnd}}}
 	s.putWork(ctx, e)
 	s.ext = fakeCIExtensions{call: func(context.Context, string, int) (githubwire.PRCheckSnapshot, time.Time, bool, error) {
 		return githubwire.PRCheckSnapshot{Count: 1, Fingerprint: "ready"}, time.Time{}, true, nil
@@ -801,7 +784,7 @@ func TestCIEmptyThenChecksAppear(t *testing.T) {
 	c := stopped("ci", "PR #12 CI")
 	f.sessions["box"] = []proto.Session{c}
 	at := turnEnd.Add(10 * time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at}}
 	startCIWatch(c, &e, turnEnd, "", "")
 	s.putWork(ctx, e)
 	phase := 0
@@ -910,7 +893,7 @@ func TestCIWatchRetiredDuringSettleSurvivesRestartAndReopen(t *testing.T) {
 			// The todo ends after the turn ended, before post-settle triage.
 			s.retireTodoWork([2]string{"box", "ci"})
 			retired := entryOf(t, s, "ci")
-			if retired.Work.RetiredAt == nil {
+			if retired.Work.RetiredAt.IsZero() {
 				t.Fatal("retirement not recorded")
 			}
 			s.workTurnSettled(ctx, "box", "ci")
@@ -923,7 +906,7 @@ func TestCIWatchRetiredDuringSettleSurvivesRestartAndReopen(t *testing.T) {
 			}
 			restarted.workTurnSettled(ctx, "box", "ci")
 			got := entryOf(t, restarted, "ci")
-			if got.Work.RetiredAt == nil || got.WakeAt != nil || got.Work.CI != nil {
+			if got.Work.RetiredAt.IsZero() || got.WakeAt != nil || got.Work.CI != nil {
 				t.Fatalf("retired turn gained watch: %+v", got)
 			}
 			// A genuinely later user-started turn may work on a reopened todo.
@@ -933,7 +916,7 @@ func TestCIWatchRetiredDuringSettleSurvivesRestartAndReopen(t *testing.T) {
 			f.setSessions("box", c)
 			restarted.workTurnSettled(ctx, "box", "ci")
 			got = entryOf(t, restarted, "ci")
-			if got.Work.RetiredAt != nil || got.WakeAt == nil || got.Work.CI == nil {
+			if !got.Work.RetiredAt.IsZero() || got.WakeAt == nil || got.Work.CI == nil {
 				t.Fatalf("new turn did not register watch: %+v", got)
 			}
 		})
@@ -956,7 +939,7 @@ func TestCIRetirementUsesNodeTurnIdentityAcrossClockSkew(t *testing.T) {
 			}
 			s.retireTodoWork([2]string{"box", "ci"})
 			e := entryOf(t, s, "ci")
-			if e.Work.RetiredTurnAt == nil || !e.Work.RetiredTurnAt.Equal(c.UpdatedAt) {
+			if e.Work.RetiredTurnAt.IsZero() || !e.Work.RetiredTurnAt.Equal(c.UpdatedAt) {
 				t.Fatalf("node identity not recorded: %+v", e)
 			}
 			restarted := newServiceOn(t, f, st)
@@ -1012,7 +995,7 @@ func TestCIRetirementWithoutNodeIdentityWaitsForNewStart(t *testing.T) {
 	f.answerNode(DeviceSessionGet, func(_ string, _ json.RawMessage) (any, error) { return nil, errors.New("offline") })
 	s.retireTodoWork([2]string{"box", "ci"})
 	e := entryOf(t, s, "ci")
-	if e.Work.RetiredAt == nil || e.Work.RetiredTurnAt != nil {
+	if e.Work.RetiredAt.IsZero() || !e.Work.RetiredTurnAt.IsZero() {
 		t.Fatalf("unexpected retirement: %+v", e)
 	}
 	// Restore ordinary node lookup for triage.
@@ -1041,7 +1024,7 @@ func TestCIActiveWatchViewIgnoresNodeClockSkew(t *testing.T) {
 			s.workStarted(ctx, "box", "ci", localStart)
 			nodeTurn := localStart.Add(time.Minute).Add(offset)
 			wake := time.Now().Add(time.Minute)
-			e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: nodeTurn, WakeAt: &wake, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: &wake, CI: &proto.WorkCI{Number: 12}}}
+			e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: nodeTurn, WakeAt: &wake, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: wake, CI: &proto.WorkCI{Number: 12}}}
 			s.putWork(ctx, e)
 			s.workSeen("box", "ci", localStart.Add(-time.Second))
 			if entryOf(t, s, "ci").Work.CI == nil {
@@ -1067,7 +1050,7 @@ func TestCICompletedTodoGuardsAfterRetirementWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := time.Now().UTC().Add(-time.Second)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: c.UpdatedAt, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &at, CI: &proto.WorkCI{Number: 12, Message: "CI finished"}}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: c.UpdatedAt, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: at, CI: &proto.WorkCI{Number: 12, Message: "CI finished"}}}
 	s.putWork(ctx, e)
 	// Simulate the todo row committing while the separate work-state writes fail.
 	st.fail = true
@@ -1102,42 +1085,6 @@ func TestCICompletedTodoGuardsAfterRetirementWriteFailure(t *testing.T) {
 	if closed, _, err = restarted.ciClosedTodo(ctx, "box", "ci", "", proto.WorkState{}, time.Time{}); err != nil || closed {
 		t.Fatalf("reopened todo blocked: %v %v", closed, err)
 	}
-}
-
-// restoredTodoCIStore keeps the completed todo and its agent separately from
-// work-state writes, as the production database does across a restart.
-type restoredTodoCIStore struct {
-	failingDeferredWorkStore
-	todoStore
-	doneAt     time.Time
-	reopenedAt *time.Time
-	failTodo   bool
-}
-
-func (s *restoredTodoCIStore) ListTodos(context.Context) ([]db.TodoRow, error) {
-	if s.failTodo {
-		return nil, errors.New("todo database unavailable")
-	}
-	if s.doneAt.IsZero() {
-		return nil, nil
-	}
-	row := db.TodoRow{ID: "done", DoneAt: &s.doneAt, ReopenedAt: s.reopenedAt}
-	if s.reopenedAt != nil {
-		row.DoneAt = nil
-	}
-	return []db.TodoRow{row}, nil
-}
-func (*restoredTodoCIStore) ListAllTodoSpaces(context.Context) ([]db.TodoSpaceRow, error) {
-	return nil, nil
-}
-func (*restoredTodoCIStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, error) {
-	return []db.TodoAgentRow{{TodoID: "done", MachineID: "box", SessionID: "ci"}}, nil
-}
-func (*restoredTodoCIStore) ListTodoThreads(context.Context) (map[string]db.TodoThread, error) {
-	return nil, nil
-}
-func (*restoredTodoCIStore) ListTodoSources(context.Context) (map[string]db.TodoSource, error) {
-	return nil, nil
 }
 
 func TestCIWatchRetriesTriageAfterTodoReadFailure(t *testing.T) {
@@ -1234,7 +1181,7 @@ func TestCIWatchReopenedTodoSurvivesTwoRestarts(t *testing.T) {
 			}
 			s.retireTodoWork([2]string{"box", "ci"})
 			old := entryOf(t, s, "ci")
-			if old.Work.RetiredTurnAt == nil {
+			if old.Work.RetiredTurnAt.IsZero() {
 				t.Fatal("node turn not recorded")
 			}
 			// First restart: the todo was reopened before a new node turn ended
@@ -1329,7 +1276,7 @@ func TestCIWatchRequiresCIWaitIntent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := stopped("ci", tc.reply)
 			at := turnEnd.Add(10 * time.Minute)
-			e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: tc.wait, Line: tc.line, WakeAt: &at}}
+			e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &at, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: tc.wait, Line: tc.line, WakeAt: at}}
 			startCIWatch(c, &e, turnEnd, "", tc.reply)
 			if (e.Work.CI != nil) != tc.want {
 				t.Fatalf("watch %+v, want %v", e.Work.CI, tc.want)
@@ -1356,7 +1303,7 @@ func TestCIWatchUnusableSourcesFallBack(t *testing.T) {
 			c := stopped("ci", "CI https://github.com/example/repo/pull/12")
 			f.sessions["box"] = []proto.Session{c}
 			fallback := turnEnd.Add(10 * time.Minute)
-			e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &fallback, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &fallback}}
+			e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &fallback, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: fallback}}
 			startCIWatch(c, &e, turnEnd, "", "")
 			s.putWork(ctx, e)
 			if tc.connectorErr != nil {
@@ -1403,7 +1350,7 @@ func TestCIWatchPendingAndRateLimitsDoNotExhaustSourceRetries(t *testing.T) {
 	c := stopped("ci", "CI https://github.com/example/repo/pull/12")
 	f.sessions["box"] = []proto.Session{c}
 	fallback := turnEnd.Add(10 * time.Minute)
-	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &fallback, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &fallback}}
+	e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &fallback, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: fallback}}
 	startCIWatch(c, &e, turnEnd, "", "")
 	e.Work.CI.SourceErrors = 2
 	s.putWork(ctx, e)
@@ -1442,7 +1389,7 @@ func TestCIWatchCompletedWithSkippedUsesAccurateWording(t *testing.T) {
 			c := stopped("ci", "PR #12 CI")
 			f.sessions["box"] = []proto.Session{c}
 			fallback := turnEnd.Add(10 * time.Minute)
-			e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &fallback, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: &fallback}}
+			e := db.SessionWork{MachineID: "box", SessionID: "ci", TurnAt: turnEnd, WakeAt: &fallback, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI", WakeAt: fallback}}
 			startCIWatch(c, &e, turnEnd, "", "")
 			s.putWork(ctx, e)
 			f.answerNode("git.pr", func(_ string, _ json.RawMessage) (any, error) {

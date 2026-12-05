@@ -129,7 +129,7 @@ func workOf(l i18n.Lang, sess proto.Session, reported *proto.WorkState, asking m
 		return nil
 	}
 	w := *reported
-	if w.InteractionID != "" && (!asks || ix.ID != w.InteractionID) {
+	if w.InteractionID != "" && (!asks || ix.ID != string(w.InteractionID)) {
 		w.InteractionID = "" // answered, withdrawn, or not shown yet
 	}
 	// Normalize old records too: the guard on opening a card did not run for
@@ -138,10 +138,10 @@ func workOf(l i18n.Lang, sess proto.Session, reported *proto.WorkState, asking m
 	if !workShown(&w) {
 		return nil
 	}
-	if w.WakeAt != nil && time.Since(*w.WakeAt) > wakeGrace {
-		w.WakeAt = nil // long overdue: nobody is waking it, it is no wait that ends by itself
+	if !w.WakeAt.IsZero() && time.Since(w.WakeAt) > wakeGrace {
+		w.WakeAt = time.Time{} // long overdue: nobody is waking it, it is no wait that ends by itself
 	}
-	if w.ResetsAt != nil && w.On == proto.WaitExternal && w.WakeAt == nil && !sess.TurnErrorResumes && w.Wait == "" {
+	if !w.ResetsAt.IsZero() && w.On == proto.WaitExternal && w.WakeAt.IsZero() && !sess.TurnErrorResumes && w.Wait == "" {
 		// A usage-limit wait nothing ends (no continue set: auto_continue off, or dropped; a CLI that does not go on by
 		// itself): it names what it waits for, so the lists keep it for the user, not as a wait that ends by itself.
 		w.Wait = w.Line
@@ -157,12 +157,12 @@ func workOf(l i18n.Lang, sess proto.Session, reported *proto.WorkState, asking m
 
 // selfWakes: w is a wait the agent ends by itself, with nothing the manager sends: managerWaits without a wake.
 func selfWakes(w *proto.WorkState) bool {
-	return managerWaits(w) && w.WakeAt == nil
+	return managerWaits(w) && w.WakeAt.IsZero()
 }
 
 // transientReported is a pending continuation or a transient failure with a retry budget to report.
 func transientReported(w proto.WorkState) bool {
-	return w.Phase == proto.WorkBlocked && w.On == proto.WaitTransient && !w.Deferred && w.RetiredAt == nil && (w.WakeAt != nil || w.Max > 0)
+	return w.Phase == proto.WorkBlocked && w.On == proto.WaitTransient && !w.Deferred && w.RetiredAt.IsZero() && (!w.WakeAt.IsZero() || w.Max > 0)
 }
 
 // wakeGrace is how late a reported wake may be and still count: the Agents business sends what is due within its
@@ -188,7 +188,7 @@ func managerWaits(w *proto.WorkState) bool {
 	if w.Phase != proto.WorkBlocked || w.On == proto.WaitUser {
 		return false
 	}
-	return w.WakeAt != nil || w.On == proto.WaitExternal && w.Wait == "" && w.Agent == nil
+	return !w.WakeAt.IsZero() || w.On == proto.WaitExternal && w.Wait == "" && w.Agent == nil
 }
 
 // interactionLineMost is how many runes of a pending interaction's work line are kept (the ellipsis after them).

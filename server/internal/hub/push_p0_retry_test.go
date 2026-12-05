@@ -47,6 +47,7 @@ func TestP0PushExtendedRetryVsNonP0Unchanged(t *testing.T) {
 		srv := httptest.NewServer(handler)
 		t.Cleanup(srv.Close)
 		p := newPusher(t.TempDir(), nil, t.Logf)
+		disablePushGradingForTest(t, p)
 		t.Cleanup(p.sends.Wait)
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
@@ -182,6 +183,7 @@ func TestP0PushExtendedRetryVsNonP0Unchanged(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 		p := newPusher(t.TempDir(), nil, t.Logf)
+		disablePushGradingForTest(t, p)
 		t.Cleanup(p.sends.Wait)
 		key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		p.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
@@ -230,6 +232,7 @@ func TestP0PushExtendedRetryVsNonP0Unchanged(t *testing.T) {
 			t.Cleanup(relaySrv.Close)
 
 			p := newPusher(t.TempDir(), nil, t.Logf)
+			disablePushGradingForTest(t, p)
 			t.Cleanup(p.sends.Wait)
 			now := time.Date(2026, 12, 3, 7, 0, 0, 0, time.UTC)
 			var sleeps []time.Duration

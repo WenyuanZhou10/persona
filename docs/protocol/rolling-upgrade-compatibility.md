@@ -46,6 +46,7 @@
 | pi 同进程接管 slot | `__jarvisPi`, `__jarvisPiHost`, `__jarvisPiAskUser` | `__personaPi`, `__personaPiHost`, `__personaPiAskUser` | reload 接管同一旧 host 并 stop 原实例 | 新旧模块使用同一 slot，不启动第二个宿主 |
 | pi reload 命令／配置 | `/jarvis-reload`, `jarvis.json`, `JARVIS_PI_HOST` | `/persona-reload`, `persona.json`, `PERSONA_PI_HOST` | 命令 alias、明确配置优先级、显式空变量优先 | 旧配置继续有效，不扩大权限 |
 | mDNS service | `_jarvis-hub._tcp` | `_persona-hub._tcp` | 两套广播，同一 hub 身份 | 两套 browse，按 hub id 去重 |
+| 对话转发信封里的产品名 | `是 Jarvis 的另一段对话…` | `是 Persona 的另一段对话…` | 来源识别（`prompts.ParseRelaySource`）两种产品名都认；句子只留产品名和发送工具名两个槽位（工具名是一个 token，#22266），其余逐字匹配，标题、跳数和首尾对话 id 相同这三项校验不放宽 | 无需改动：旧信封已写进各对话的 transcript，只被读取，从不重写 |
 | 证书备用 DNS | `*.jarvis.invalid` | `*.persona.invalid` | 不替换已有证书和 pin | 接受旧证书身份 |
 | runtime 包名 | `jarvis-{dsh,pi,paseo}-runtime` | `persona-…` | 同一包内容接受旧 ID | 查询旧 node 时用旧 ID |
 
@@ -53,13 +54,17 @@
 
 ### Unified integrations and channel settings
 
+[#22476](https://github.com/nwverse/persona/issues/22476) graduates Server and Web and retires the four legacy Web
+settings pages. [#18024](https://github.com/nwverse/persona/issues/18024) tracks native assistant scoping, draft revision
+checks, and projection parity on its own schedule. Domain endpoints serve both milestones.
+
 | Field | Mixed-version behavior |
 | --- | --- |
-| `integrations_v2`, `expected_integrations_v2` | A missing boolean in the selected assistant’s profile keeps legacy Settings and a read-only Labs row. A supporting manager returns `true` after reading an unset preference and preserves an explicit `false` across sparse updates. It rejects a different expectation with 409. An unreadable cold profile returns 503, and channel receipts are retried by the hub. |
-| `thread_mode`, `thread_idle_hours` | The web offers editing on installed extension channels reporting a supported mode. Older clients preserve both values on partial writes. With a mode unset, thread-capable channels keep their opaque group and thread routes. Complete topic coordinates can identify a topic while the feature is enabled. Switching off uses legacy message threads and 30 days of inactivity. Switching back on reuses saved preferences. In split modes older plugins can still supply the opaque `thread` key. |
-| Channel `revision`, `expected_revision` | Send `expected_revision` when the selected assistant returns a channel `revision`. Older assistants omit the field. Older clients can omit the expectation and the supporting assistant checks the revision from its request snapshot at commit time. HTTP 409 `settings_moved` asks the client to fetch the detail again. The version counter is stored with the existing channel preferences and defaults to zero for older data. |
-| Topic bindings in `channels` | The new manager stores one topic identity, alias index and generation in `thread_topics` and writes the legacy `threads` projection for an older manager. With legacy-only storage it imports live bindings. An older manager can read and update the projection. On roll-forward, a legacy write can omit the new identity, generation and unbound aliases. Newer-only writes preserve them across restart and across Labs changes. |
-| `target_override` | Optional detail metadata. Clients can display the reported `topics`, `groups_and_topics`, or `threads` precedence hint. An absent hint needs no placeholder. Older clients ignore it and can still edit the default target. |
+| `integrations_v2`, `expected_integrations_v2` | A GA manager returns `true` in the assistant profile and successful settings receipts, including `labs_seen`. It preserves the stored Labs preference for downgrade. The released Android switch can still send `false`. The manager rejects the entire request with `409 integrations_v2_graduated`, which the app handles as a save failure. A write of `true` expecting `false` returns `409 configuration_conflict`. A pre-GA manager still applies its saved Labs choice. A cold unreadable profile returns 503 and new plugin messages get `try_again` before a receipt is stored. |
+| `thread_mode`, `thread_idle_hours` | A GA manager applies the saved values. Partial writes from older clients preserve omitted fields. With no mode saved, thread-capable channels accept their opaque `thread` or complete topic coordinates. Split modes also accept opaque keys from older plugins when only those keys are available. During mixed-version rollout, the channel's actual owner must confirm that the two routing fields take effect before Web offers editing. |
+| Channel `revision`, configuration `expected_revision` | Send the revision from the original draft when the selected assistant returns one. With the field omitted, channel writes use a snapshot captured before body decoding and extension writes use the revision of the selected record. Each save rechecks under its write lock. Changes made before the snapshot can be overwritten by a stale draft. A change after the snapshot returns `409 settings_moved`. Extension conflicts include `current` for editable records, and legacy writes preserve entry lists. |
+| Topic bindings in `channels` | The manager stores topic identity, aliases and generation in `thread_topics`. The same write projects aliases with a `SessionID` into `threads` for older managers. A pre-topic manager's write can drop identities, generations and unbound aliases. On roll-forward, settled bindings can be imported from `threads` with fresh identities. Queued receipts tied to missing identities fail without rerouting on recovery. Drain pending deliveries before rolling back to a manager that writes legacy-only bindings. |
+| `target_override` | Optional detail metadata. Clients can display `topics`, `groups_and_topics`, or `threads` as the precedence hint. Older clients can still edit the default target and follow `settings_url` to `settings/plugins/<id>` or `settings/connectors/feishu-bot`. |
 | `configuration.*.section` | A manifest property can group a field under `connection`, `channel`, `inbox`, or `advanced`. Omitted or empty keeps the existing form valid. Older clients ignore the returned form hint. Extensions declaring the hint need a matching minimum hub version in `engines.persona` for install-time validation. |
 | `integrations_projection_v1` | A connected assistant names it in `manager.hello`. A hub that serves the projection publishes `integrations_projection_v1: true` on that assistant's entry in `GET /api/v1/managers`. With the field absent, use the existing settings reads for the same assistant. Older clients keep their existing read and write routes. |
 | Projection `credentials_read_only` and `subscription_alert` | Older clients can ignore both optional fields. The existing `edit: settings` value keeps bot controls available for file-managed credentials. With an older assistant, use its reported `edit` and use the returned availability for the catalog status. |
@@ -81,6 +86,19 @@ built or is more than five seconds old returns an error rather than claiming abs
 
 The hub's display cache alone never proves absence. The owner-result transaction's final recheck remains in-memory
 with no RPC or database read, and existing turn-closure and result-delivery proofs are unchanged.
+
+### Transcript search for a line's sender (#22324)
+
+`sessions.senders` is an additive node method and announces no capability: the manager's `owner_messages` asks each
+computer about the lines that arrived in its Agents' sessions and that nothing it read already gives a sender, and
+the node answers from the sending tool calls in the transcripts on its disk (its row in `docs/protocol/protocol.md` "hub ↔ node RPC").
+
+| Pair or state | Behavior |
+| --- | --- |
+| New manager and new node | A line the node finds a sender for is an Agent's (`agent`); one it does not, on a disk searched through, stays the owner's (`owner_typed`). |
+| New manager and older node | The node answers `unknown method`: that computer's lines with no sender are `unverified`, never counted as the owner's; the lines other evidence settles keep their source. |
+| Older manager and new node | The method is never called. |
+| Timeout, a search stopped at its deadline, another error | As an older node for that computer's lines, and the computer is named under `incomplete`. |
 
 ### Sessions started by Persona
 
@@ -487,6 +505,33 @@ the hub's program does not link the language reader (depguard). Nothing else cha
 | Any node, older client | The field is ignored: the button shows as before. |
 | Any hub | Forwards the field as it comes; a hub from before it moved to the node set it itself. |
 
+### The node's report of Agent session lines (#22405)
+
+`agents.owner_lines` is a new node → manager request; the devices never pass it on to the hub, and refuse it while
+the manager does not answer it (docs/protocol/protocol.md, its row). The node sends it only while its manager names
+`owner_lines_v1` in `node.configure`'s new `manager_features`; a manager names it in a partial `node.configure` of
+its own, and only to a node that announces the `owner_lines_v1` capability. No manager names it yet: the manager's
+side is the next step of #22393.
+
+| Pair | What happens |
+| --- | --- |
+| New node, manager that takes the lines | The node reads its Agents' transcripts and reports their user lines; unsent ones wait in `~/.persona/owner-lines.json`. |
+| New node, manager that does not take them, or an older manager | No `owner_lines_v1`: the node reads and sends nothing, and writes no file. A full `node.configure` without the field turns it off; what it had queued waits for a manager that takes the lines again (at most 2,000 lines, 7 days). |
+| Older node, manager that takes the lines | The node announces no `owner_lines_v1`, so it is sent no partial `node.configure` (one it would read as an update of nothing, and reset its Claude directories with) and sends nothing. |
+| Any hub | Unchanged: the request never reaches it, and `manager_features` is the manager's own field of `node.configure`. |
+
+### Titles of new sessions in Claude's desktop app (#13728)
+
+The node seeds a new desktop session under its folder's name, and the manager names it from `session.start_ended`'s
+optional `started` (`docs/integrations/claude-integration.md`, "New sessions in the desktop app"). A start the manager
+sends itself is named from its own `session.start` answer, whatever the hub's version.
+
+| Pair | What happens |
+| --- | --- |
+| New node, hub and manager | The folder name shows until the model's name arrives, then the automatic name. |
+| Older node, new hub and manager | The older node still seeds the first message as the title; the manager names the session the same way and the automatic name stands over that title. |
+| New node, older hub or older manager | An older hub sends no `started`, and an older manager ignores it: an app's start keeps the folder name until **Auto Rename** or a rename. With an older manager, so does a start it sends. |
+
 ## Start-defaults field convergence (#11719)
 
 The rule fields of `GET`/`PUT /api/v1/assistant/start-defaults` and of the nested `start_defaults` in `PUT /api/v1/assistant` converge on new names in #11719. This is extension-facing JSON, and the same structure is persisted in the Postgres settings, so dual-read must cover both live requests and already-stored policies.
@@ -613,6 +658,16 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 | New manager and older node (neither capability) | The node omits `session_route_leases_v1` and `session_route_fencing_v1`; the manager leaves multi-instance read-only reasons intact, attaches no `route_lease`, and strips/omits `route` and `route_epoch` on session writes so the older node keeps its local rules. |
 | Older manager and new node | The older manager sends no `route_epoch_prefix`, no `route_epoch`, and (if pre-Step-2) no `route`; the node skips epoch fencing when `route_epoch` is absent and keeps Step-2 or local routing rules (including refusing unrouted ambiguous multi-instance Codex writes as view-only). |
 
+### Session list patches (#18637)
+
+Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.ManagerFeatures`) announce `session_list_patch_v1`. Only the devices manager reads a node's `sessions.patch`: it rebuilds the whole list and hands it on as the node's `sessions.changed`, so the hub, the assistant and every client get whole lists from any node.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager and new node | When the manager holds the node's last list, the node writes `sessions.patch {base, rows, order?}` (the rows that changed and the ids' order when it changed, `server/internal/node/sessions_sent.go`), else the whole `sessions.changed`. The manager rebuilds the whole list from the raw rows it kept (`server/internal/devices/session_list_patch.go`); a patch that does not apply goes nowhere and the manager sends `sessions.resync` once, after which the node writes its whole list. |
+| New manager and older node | The node does not read `manager_features` for patches and writes whole lists as before; the manager takes them as before and keeps their rows unused. |
+| Older manager and new node | The manager does not announce `session_list_patch_v1`, so the node writes whole `sessions.changed` lists, byte for byte as before, and never `sessions.patch`. |
+
 ## Outbound sender selection and `outbound_send`
 
 `sender_options`, `default_sender`, and `selected_sender` on `Interaction` / `Resolution`, the connector capability `outbound_send` (`connector.outbound.prepare` / `connector.outbound.send`), and the optional `reply_to`, `reply_in_thread`, `source_account`, and `canonical_target` outbound protocol fields (plus server-internal `dispatch_target` binding) are additive and do not raise any protocol version floor.
@@ -625,6 +680,16 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 | New hub and older `outbound_send` extension (without `canonical_target` / reply fields) | Older extensions ignore optional `reply_to`, `reply_in_thread`, and `source_account` fields and omit `canonical_target`; the hub skips phase-2 re-probing and preserves single-phase prepare behavior. Cross-channel `canonical_target` resolution and thread-reply enforcement take effect once the extension is upgraded. |
 | New extension declaring `outbound_send` (with `canonical_target`) and older hub | Hubs built since `#1680` drop an unknown extension capability once with a log while keeping other capabilities running; older hubs that already support `outbound_send` ignore the optional `canonical_target` field and keep single-phase prepare behavior. Extensions depending on `outbound_send` should pin `engines.persona` to a build that includes it. |
 | New hub and older manager | An older manager does not invoke `inbox.outbound_prepare` / `inbox.outbound_send` and continues using its existing single-connector outbound send path. |
+
+## External quiet bookkeeping messages (`quiet_external_messages`, #22439)
+
+`POST /api/v1/assistant/conversations/{id}/quiet-messages`, the `conversations.quiet_write` scope, `personad quiet-send` (`conversation.quiet_send` over `node.sock`), and `RelayLaterItem.External` are strictly additive. Entries reuse the existing `relayState.Later` queue (`Tool = "external_quiet_note"`) and require no schema migration or client change.
+
+| Pair | Behavior |
+| --- | --- |
+| New hub and older manager | The hub omits `quiet_external_messages` from its hello features until the default manager announces it. Calls to `POST /api/v1/assistant/conversations/{id}/quiet-messages` answer 404; `personad quiet-send` receives an unknown-method / unavailable reply (exit 4) and never falls back to a waking send. |
+| New CLI and older node | An older node does not recognize `conversation.quiet_send` and replies `{"error":"unknown kind"}`; `personad quiet-send` maps it to `unavailable` (exit 4). |
+| Older manager reading `relayState.Later` saved by a new manager | Existing `relayMsg` fields (`from`, `from_title`, `tool`, `text`, `once_id`, `queued_at`, `at`) decode cleanly; the older manager still drains queued notes on the next turn without losing them, and older web/iOS/Android clients display them in the existing composer queue strip unchanged. |
 
 ## Follow-ups that wait for a reply (`wake_on`)
 
@@ -640,6 +705,29 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 ## Apple 端交接
 
 原生协议兼容跟踪 #6192；本地状态与系统身份跟踪 #6152。Apple 的实现应遵循上述能力和字节约定；本清单不替它们宣称 Keychain、Intent、偏好、Shortcut、旧 controls、活动或 watch 在途数据已经验证。
+
+## Wire corpus
+
+`TestWireCorpusReplay` (`server/internal/compatprobe/wire_replay_test.go`) runs with the server's ordinary Go tests,
+without a database, network or a build of an older release. The corpus is one message of each wire type that crosses
+versions (conversation items, machines, the node handshake, questions and their answers, the manager's hello, the
+requests the hub relays to a manager), with every field filled, as the previous release writes it. It is recorded from
+that release's own code into `server/internal/compatprobe/testdata/wire-corpus-<tag>.json`. Session rows are left
+out, because they carry a pre-rename key that only registered compatibility carriers may hold; proto's compatibility
+tests check them. The test checks both directions:
+
+- Today's code reads each recorded message without an error and writes back every field the release sent, under the
+  same key and with the same value. A zero value may be omitted. Nothing is renamed, retyped or refused, and a hub that
+  passes a message on keeps the information an older peer needs.
+- Where today's code writes a field that the release reads, it uses the same JSON type.
+- The corpus also records the release's node handshake terms: its protocol versions, the capabilities its manager
+  requires and those its node announces. Today's manager must drive the release's node, and the release's manager must
+  drive today's node. Their protocol ranges overlap, and each node announces what the other side's manager requires.
+  At the same protocol version, today's node still announces every capability the release's node announced.
+
+A field removed on purpose is listed in the test's `retiredWireFields`, with the row in this document that covers it.
+After each release, record its corpus with the commands in `server/internal/compatprobe/wire_corpus_test.go` and remove
+the previous corpus. A type added to the corpus is recorded with the next release.
 
 ## 可重复验证
 

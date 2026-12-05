@@ -4,10 +4,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../i18n";
 import { Icon } from "../ui/icons";
 import type { AgentSession } from "../lib/agents";
+import { chooseAgentRowStyle } from "../lib/agents-display";
 import type { Session } from "../lib/types";
 import { setAgentDetails } from "../lib/context-usage";
 import { shortTime } from "../lib/format";
-import { stateName } from "../lib/state-labels";
+import { stateCount, stateName } from "../lib/state-labels";
 import type { RowHoverDetail } from "./SidebarRowHover";
 import { AgentRow, PersonaRow, SessionRow } from "./Sidebar";
 import { InSidebarRoot, unreadShown } from "./SidebarRows";
@@ -58,11 +59,41 @@ describe("unread shown in sidebar counts", () => {
 });
 
 describe("an agent's row", () => {
+  const waiting: Session = { ...session, status: "done", state: "needs_you", pending_interactions: 2,
+    view: { phase: "needs_you", reason: { kind: "cards", n: 2 }, counted: true, rank: 10 } };
   it("is aria-current with the open row's fill when it is open", () => {
     const html = renderToStaticMarkup(<SessionRow {...rowProps} active />);
     expect(link(html)).toContain('aria-current="page"');
     expect(link(html)).toMatch(/class="[^"]*\bbg-hover-2\b/);
   });
+  it("keeps the needs-you mark and count beside an unread result", () => {
+    const render = (s: Session) => renderToStaticMarkup(<SessionRow {...rowProps} s={s} active={false} />);
+    const both = render({ ...waiting, unseen_result: true });
+    expect(both).toContain("data-unseen-result");
+    expect(both).toContain('data-state="needs_you"');
+    expect(both).toMatch(/text-status-needs-ink[^>]*><span aria-hidden="true">2<\/span>/);
+    expect(both).toContain(`<span class="sr-only">${stateCount("needs_you", 2)}</span>`);
+    expect(render(waiting)).not.toContain("data-unseen-result");
+    expect(render({ ...waiting, status: "blocked" })).not.toContain("data-unseen-result");
+    expect(render({ ...waiting, unseen_result: true,
+      view: { phase: "needs_you", reason: { kind: "cards", n: 2, held: true }, rank: 11 } })).not.toContain("data-unseen-result");
+    expect(unreadShown({ ...waiting, unseen_result: true })).toBe(false);
+  });
+
+  it.each(["list", "compact", "cards", "avatar"] as const)("keeps the unread result at the trailing count in %s rows", (style) => {
+    chooseAgentRowStyle(style);
+    try {
+      const html = renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...waiting, unseen_result: true }} active={false} />);
+      const title = html.indexOf(`>${session.title}</span>`);
+      expect(title).toBeGreaterThan(html.indexOf('data-state="needs_you"'));
+      const afterTitle = html.slice(title);
+      expect(afterTitle).toMatch(/group-hover\/row:invisible[^>]*><span data-unseen-result/);
+      expect(afterTitle.indexOf("text-status-needs-ink")).toBeGreaterThan(afterTitle.indexOf("data-unseen-result"));
+    } finally {
+      chooseAgentRowStyle("list");
+    }
+  });
+
   it("draws an error phase with the error mark, not the Seen dot its activity folds it into (#16873)", () => {
     const mark = (s: Session) => renderToStaticMarkup(<SessionRow {...rowProps} s={s} showState active={false} />).match(/class="status-mark[^"]*"[^>]*data-state="([^"]+)"/)?.[1];
     expect(mark({ ...session, view: { phase: "error", reason: { kind: "start_refused" }, rank: 10 } } as Session)).toBe("error");
@@ -262,6 +293,16 @@ describe("Persona's main row", () => {
     expect(link(html)).toContain(`aria-label="${t("sidebar.main_waiting_badge_title", { count: 2 })}"`);
     expect(link(html)).toContain('data-main-waiting="2"');
     expect(html).toMatch(/<span aria-hidden="true" class="[^"]*text-status-needs-ink[^"]*">2<\/span>/);
+  });
+  it.each([true, false])("keeps the direct waiting badge and describes its unread result (row: %s)", (row) => {
+    const main: Session = { ...session, assistant: true, status: "done", state: "needs_you", unseen_result: true };
+    const html = renderToStaticMarkup(<PersonaRow {...props} main={main} row={row} active={false} waiting={2} />);
+    expect(link(html)).toContain('data-main-waiting="2"');
+    const waitingLabel = t("sidebar.main_waiting_badge_title", { count: 2 });
+    expect(link(html)).toContain(`aria-label="${waitingLabel}"`);
+    expect(link(html)).toContain(`title="${waitingLabel}"`);
+    expect(link(html)).toContain(t("sidebar.unseen_result"));
+    expect(html).toContain("data-unseen-result");
   });
   it("has no ⋯ of its own when the main conversation is there: its menu is a right click or the menu key", () => {
     const html = renderToStaticMarkup(<PersonaRow {...props} active={false} onMenu={() => {}} />);

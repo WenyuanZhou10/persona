@@ -263,9 +263,9 @@ beside it.
 ## KaTeX, Mermaid and Phosphor Icons
 
 The apps draw formulas and diagrams offline with copies of KaTeX 0.16.22 (`katex.min.js`, `katex.min.css`) and Mermaid
-12.3.0 (`mermaid.min.js`) in `apple/Persona/Resources/Render` and `android/core/designsystem/src/main/assets/render`
-(the same files), each with its license beside it (`KaTeX-LICENSE.txt`, `mermaid-LICENSE.txt`). The web client takes
-the npm packages instead (see "Web client").
+12.3.0 (`mermaid.min.js`) in `apple/Persona/Resources/Render`, `android/core/designsystem/src/main/assets/render`, and
+`harmony/entry/src/main/resources/rawfile/render` (the same files), each with its license beside it (`KaTeX-LICENSE.txt`,
+`mermaid-LICENSE.txt`). The web client takes the npm packages instead (see "Web client").
 
 `mermaid.min.js` is Mermaid's own bundle and carries its dependencies, among them DOMPurify, used under Apache-2.0, and
 elkjs, used under EPL-2.0 (source at https://github.com/kieler/elkjs). The web client's generated notices list the same

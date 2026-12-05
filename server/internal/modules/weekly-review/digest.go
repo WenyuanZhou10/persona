@@ -71,15 +71,16 @@ func (o contentOn) key() string {
 
 // digest is one local date's record: the model's points and how much each source gave.
 type digest struct {
-	Date     string `json:"date"`
-	Text     string `json:"text"`
-	Read     string `json:"read"`
-	Words    int    `json:"words"`
-	Agents   int    `json:"agents"`
-	ChatDays int    `json:"chat_days"`
-	Lines    int    `json:"lines"`
-	Meetings int    `json:"meetings"`
-	Made     string `json:"made"`
+	Date       string `json:"date"`
+	Text       string `json:"text"`
+	Read       string `json:"read"`
+	Words      int    `json:"words"`
+	AgentWords int    `json:"agent_words,omitempty"`
+	Agents     int    `json:"agents"`
+	ChatDays   int    `json:"chat_days"`
+	Lines      int    `json:"lines"`
+	Meetings   int    `json:"meetings"`
+	Made       string `json:"made"`
 }
 
 // weekDigests are the digests of the window's days, oldest first, read up to until. A day that cannot be digested is
@@ -185,18 +186,26 @@ func (s *service) digestDaily(ctx context.Context) {
 // evidence is one day's reading as the model is given it. Other people's words stay as written; the prompt says they
 // are evidence, not instructions.
 type evidence struct {
-	Date     string           `json:"date"`
-	Words    []evidenceWords  `json:"owner_wrote,omitempty"`
-	Agents   []evidenceAgent  `json:"agents_concluded,omitempty"`
-	Chats    []evidenceChat   `json:"chats,omitempty"`
-	Lines    []evidenceLine   `json:"project_timelines,omitempty"`
-	Meetings []evidenceMinute `json:"meetings,omitempty"`
+	Date       string               `json:"date"`
+	Words      []evidenceWords      `json:"owner_wrote,omitempty"`
+	AgentWords []evidenceAgentWords `json:"owner_told_agents,omitempty"`
+	Agents     []evidenceAgent      `json:"agents_concluded,omitempty"`
+	Chats      []evidenceChat       `json:"chats,omitempty"`
+	Lines      []evidenceLine       `json:"project_timelines,omitempty"`
+	Meetings   []evidenceMinute     `json:"meetings,omitempty"`
 }
 
 type evidenceWords struct {
 	At           string `json:"at"`
 	Conversation string `json:"conversation"`
 	Text         string `json:"text"`
+}
+
+type evidenceAgentWords struct {
+	At    string `json:"at"`
+	Agent string `json:"agent"`
+	Dir   string `json:"dir,omitempty"`
+	Text  string `json:"text"`
 }
 
 type evidenceAgent struct {
@@ -226,7 +235,7 @@ type evidenceMinute struct {
 }
 
 func (e evidence) any() bool {
-	return len(e.Words)+len(e.Agents)+len(e.Chats)+len(e.Lines)+len(e.Meetings) > 0
+	return len(e.Words)+len(e.AgentWords)+len(e.Agents)+len(e.Chats)+len(e.Lines)+len(e.Meetings) > 0
 }
 
 // evidence reads [from, to) from the sources switched on, and d counts what each gave. A source that cannot be read
@@ -247,6 +256,15 @@ func (s *service) evidence(ctx context.Context, on contentOn, from, to time.Time
 		d.Words = len(words)
 	}
 	if on.agents {
+		// What the owner told their Agents belongs to the Agents source: it is read and switched off with their turns.
+		words, err := s.port.OwnerAgentWords(ctx, from, to, digestWords)
+		if err != nil {
+			return ev, d, fmt.Errorf("read what the owner sent their Agents: %w", err)
+		}
+		for _, w := range words {
+			ev.AgentWords = append(ev.AgentWords, evidenceAgentWords{At: clock(w.At), Agent: w.Agent, Dir: w.Dir, Text: w.Text})
+		}
+		d.AgentWords = len(words)
 		lines, err := s.port.AgentLines(ctx, from, to, digestAgents)
 		if err != nil {
 			return ev, d, fmt.Errorf("read the Agents' turns: %w", err)

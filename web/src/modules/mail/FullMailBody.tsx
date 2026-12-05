@@ -13,6 +13,7 @@ import { Button, cx, Loading, Spinner } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { ComposeDialog } from "./ComposeDialog";
 import { Glyph } from "../../views/inbox/InboxParts";
+import { keepHandoffMail } from "../../views/inbox/handoff-content";
 
 export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: () => void }) {
   const m = item.mail!;
@@ -34,6 +35,7 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
 
   useEffect(() => {
     let live = true;
+    let releaseBody: (() => void) | undefined;
     const abort = new AbortController();
     setMsg(null);
     setError("");
@@ -41,11 +43,13 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
       .then((r) => {
         if (!live) return;
         setMsg(r.message);
+        if (r.message) releaseBody = keepHandoffMail(item, r.message);
         if (unread && r.message?.seen !== true) void markMailSeen(m.account_id, uid, mailbox, manager);
       })
       .catch((e) => { if (live && !isAbort(e)) setError(errorText(e)); });
     return () => {
       live = false;
+      releaseBody?.();
       abort.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

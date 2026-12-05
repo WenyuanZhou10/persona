@@ -82,6 +82,8 @@ internal fun LabsPage(
 
     LabsLoadEffect(controller, owner, canLoad)
 
+    val pushGradingApi = rememberPushGradingApi(services)
+    val requestManager = assistant.choice.manager
     val assistantName = assistant.manager?.shownName
         ?: stringResource(persona.core.designsystem.R.string.designsystem_brand_persona)
     LabsPageContent(
@@ -95,6 +97,21 @@ internal fun LabsPage(
         onRetry = { scope.launch { controller.load() } },
         onBack = onBack,
         footer = footer,
+        todosV2Prefs = if (!services.demo && assistant.offline == null && scopedApi != null) {
+            { cfg ->
+                TodosV2AttentionPrefsSection(
+                    shownManagerId = owner,
+                    requestManager = requestManager,
+                    assistantApi = scopedApi,
+                    pushGradingApi = pushGradingApi,
+                    config = cfg,
+                    onConfigSaved = { updated ->
+                        controller.syncAuthoritativeConfig(updated)
+                        scope.launch { services.assistant?.applyAssistantConfig(owner, updated) }
+                    },
+                )
+            }
+        } else null,
     )
 }
 
@@ -121,6 +138,7 @@ internal fun LabsPageContent(
     onRetry: () -> Unit,
     onBack: () -> Unit,
     footer: @Composable () -> Unit = {},
+    todosV2Prefs: (@Composable (AssistantConfig) -> Unit)? = null,
 ) {
     JListPage(title = stringResource(R.string.settings_home_labs), onBack = onBack) {
         item("labs-intro") { LabsIntroSection() }
@@ -132,6 +150,7 @@ internal fun LabsPageContent(
             uiState = uiState,
             onToggle = onToggle,
             onRetry = onRetry,
+            todosV2Prefs = todosV2Prefs,
         )
         if (styleStore != null) {
             labsDeviceSection(styleStore)
@@ -162,6 +181,7 @@ private fun LazyListScope.labsAssistantSection(
     uiState: LabsUiState,
     onToggle: (AssistantLabFlag, Boolean) -> Unit,
     onRetry: () -> Unit,
+    todosV2Prefs: (@Composable (AssistantConfig) -> Unit)? = null,
 ) {
     item("labs-assistant-head") {
         JSectionHeader(stringResource(R.string.settings_labs_section_assistant, assistantName))
@@ -231,6 +251,12 @@ private fun LazyListScope.labsAssistantSection(
                 enabledOf = { config.labValue(it) != null && !uiState.isSaving(it) },
                 onToggle = onToggle,
             )
+            if (config.todosV2 == true && uiState.configAuthoritative && todosV2Prefs != null) {
+                item("labs-todos-v2-attention-prefs") {
+                    Spacer(Modifier.height(Tokens.Space.s))
+                    todosV2Prefs(config)
+                }
+            }
             item("labs-assistant-caption") {
                 SettingsCaption(
                     text = stringResource(R.string.settings_labs_assistant_scope_caption),
@@ -329,7 +355,7 @@ private fun DeviceNativeInboxRow(styleStore: AppStyleStore) {
     }
 }
 
-private fun AssistantSnapshot.toSeededLabsConfig(owner: String): AssistantConfig? {
+internal fun AssistantSnapshot.toSeededLabsConfig(owner: String): AssistantConfig? {
     if (managerId != owner) return null
     if (integrationsV2 == null && todosV2 == null && timelineHighlights == null && agentsHighlights == null) return null
     return AssistantConfig(

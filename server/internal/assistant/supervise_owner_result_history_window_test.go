@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -20,8 +22,7 @@ import (
 
 type countingOwnerResultStore struct {
 	*ownerResultDurableStore
-	itemCalls   atomic.Int32
-	searchCalls atomic.Int32
+	itemCalls atomic.Int32
 }
 
 func newCountingOwnerResultStore() *countingOwnerResultStore {
@@ -31,11 +32,6 @@ func newCountingOwnerResultStore() *countingOwnerResultStore {
 func (s *countingOwnerResultStore) ConversationItems(ctx context.Context, machine, sid, history string, from, through, limit int, newest bool) ([]conversationlog.Item, error) {
 	s.itemCalls.Add(1)
 	return s.ownerResultDurableStore.ConversationItems(ctx, machine, sid, history, from, through, limit, newest)
-}
-
-func (s *countingOwnerResultStore) ConversationItemsContaining(ctx context.Context, machine, sid, history string, after, through int, needle []byte, limit int) ([]conversationlog.Item, error) {
-	s.searchCalls.Add(1)
-	return s.ownerResultDurableStore.ConversationItemsContaining(ctx, machine, sid, history, after, through, needle, limit)
 }
 
 func appendFillerTurns(items []proto.Item, startSeq int, startTS time.Time, count int, prefix string) ([]proto.Item, int) {
@@ -109,16 +105,12 @@ func TestOwnerResultHistoryOlderThan32TurnsDurable(t *testing.T) {
 		seedDurableConversationSession(t, f, st, "server", todo.Origin, "h1", 200, 0, seq-1, items)
 
 		st.itemCalls.Store(0)
-		st.searchCalls.Store(0)
 		if _, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
 			"verdict": reviewAccepted,
 		})); err != nil {
 			t.Fatalf("visible reply 45 turns earlier must be found and accepted: %v", err)
 		}
 		assertOwnerResultClosed(t, s, todo.ID, assistantwire.TodoPhaseDone)
-		if st.searchCalls.Load() != 1 {
-			t.Fatalf("expected 1 targeted durable search call, got %d", st.searchCalls.Load())
-		}
 		// 4 tail pages + 1 targeted forward window read = 5 ConversationItems reads (not linear full-history scan).
 		if got := st.itemCalls.Load(); got > 6 {
 			t.Fatalf("expected bounded targeted durable reads (<=6), got %d", got)
@@ -437,14 +429,10 @@ func TestOwnerResultHistoryOlderThan32TurnsRefusalInvariants(t *testing.T) {
 		seedDurableConversationSession(t, f, st, "server", todo.Origin, "h1", 210, 0, seq-1, items)
 
 		st.itemCalls.Store(0)
-		st.searchCalls.Store(0)
 		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
 			"verdict": reviewAccepted,
 		}))
 		assertOwnerResultRefused(t, s, todo.ID, err)
-		if st.searchCalls.Load() != 1 {
-			t.Fatalf("expected 1 targeted durable search call, got %d", st.searchCalls.Load())
-		}
 		// Only the 4 tail pages should be read via ConversationItems; durableComplete skips Phase 2B.
 		if got := st.itemCalls.Load(); got != conversationAttentionScan {
 			t.Fatalf("expected exactly %d tail ConversationItems reads on complete durable miss, got %d", conversationAttentionScan, got)

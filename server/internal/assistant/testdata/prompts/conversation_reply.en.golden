@@ -1,1 +1,0 @@
-Your previous turn asked for a user decision only in prose. Read the user's new reply first; if a decision is still needed, send an ask_user or task_review needs_user card. Do not repeat answered questions. This reminder is neither authorization nor a default decision. Finishing a turn remains allowed.

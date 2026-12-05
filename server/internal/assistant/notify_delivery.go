@@ -11,6 +11,12 @@ import (
 // never assumes the user was alerted when nobody was (#8138), and the north star counts the notice as an interruption
 // only when a device took it (north_star.go).
 
+// Delivery-drop reasons shared with the hub. They are not Held: no grading intercept or briefing entry was created.
+const (
+	notifyReasonMuted          = "muted"
+	notifyReasonNotifyCooldown = "ln_notify_cooldown_10m"
+)
+
 // Why no device took a notify_user notice when it was made (the work event's "missed", the readout's notify_missed).
 const (
 	missedNoDevice = "no_device" // no phone, computer or browser could take it
@@ -26,7 +32,11 @@ func notifyMissed(res NotifyResult) string {
 	switch {
 	case res.Queued:
 		return missedHubAway
-	case res.Devices == nil || *res.Devices > 0:
+	case res.Devices != nil && *res.Devices > 0:
+		return ""
+	case res.Reason == notifyReasonMuted || res.Reason == notifyReasonNotifyCooldown:
+		return res.Reason
+	case res.Devices == nil:
 		return ""
 	case res.Held:
 		return missedHeld
@@ -53,6 +63,8 @@ func notifyAnswerText(l i18n.Lang, res NotifyResult, copies []pushCopy) string {
 	switch {
 	case res.Queued:
 		lead = i18n.T(l, "assistant-notify.hub_away_copied")
+	case res.Reason == notifyReasonMuted || res.Reason == notifyReasonNotifyCooldown:
+		lead = notifyDevicesText(l, res)
 	case res.Held, res.Devices == nil, *res.Devices > 0:
 		lead = notifyDevicesText(l, res)
 	case res.Kept > 0:
@@ -89,6 +101,10 @@ func notifyDevicesText(l i18n.Lang, res NotifyResult) string {
 	switch {
 	case res.Queued:
 		return i18n.T(l, "assistant-notify.hub_away_notice")
+	case res.Reason == notifyReasonMuted:
+		return i18n.T(l, "assistant-notify.muted_notice")
+	case res.Reason == notifyReasonNotifyCooldown:
+		return i18n.T(l, "assistant-notify.cooldown_notice")
 	case res.Held:
 		if isDecisionGateHeldReason(res.Reason) {
 			return decisionGateAnswerText(l, res.Reason)
@@ -106,4 +122,10 @@ func notifyDevicesText(l i18n.Lang, res NotifyResult) string {
 		return i18n.T(l, "assistant-notify.filtered_notice")
 	}
 	return i18n.T(l, "assistant-notify.no_device_notice")
+}
+
+// notifySuppressesCopies reports whether the hub deliberately suppressed this exact device notice.
+// Such a notice gets no chat-channel copy; no_device and filtered still do, as before.
+func notifySuppressesCopies(res NotifyResult) bool {
+	return res.Held || res.Reason == notifyReasonMuted || res.Reason == notifyReasonNotifyCooldown
 }

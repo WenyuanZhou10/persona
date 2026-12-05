@@ -37,7 +37,12 @@ const (
 	conversationTopicErrorBackoffMax     = 15 * time.Minute
 	conversationTopicNotReadyBackoffBase = 5 * time.Second
 	conversationTopicNotReadyBackoffMax  = 5 * time.Minute
+	conversationTopicPausedBackoffMax    = 24 * time.Hour
 	conversationTopicNotReadyMaxRetries  = 5
+	// conversationTopicFailureWriteTimeout bounds the detached failure-board write. The organizer context has a
+	// three-minute deadline and may already be expired when a real model deadline lands, so the failure commit must
+	// not inherit that expired context.
+	conversationTopicFailureWriteTimeout = 5 * time.Second
 )
 
 type conversationTopicJSONModel interface {
@@ -45,10 +50,12 @@ type conversationTopicJSONModel interface {
 }
 
 type conversationTopicBackoff struct {
-	signature string
-	failures  int
-	until     time.Time
-	transient bool
+	signature   string
+	failures    int
+	until       time.Time
+	transient   bool
+	paused      bool
+	pinnedLimit bool
 }
 
 type conversationTopicWorkerBook struct {
@@ -127,6 +134,16 @@ func (b *conversationTopicWorkerBook) stopTimerLocked(jobKey string) {
 	}
 }
 
+func conversationTopicsAllUserOverridesAtLimit(topics []db.AssistantConversationTopicRow) bool {
+	overrides := 0
+	for _, row := range topics {
+		if row.DeletedAt == nil && row.UserOverride {
+			overrides++
+		}
+	}
+	return overrides >= db.AssistantConversationTopicsMost
+}
+
 func (s *Service) conversationTopicsBackoffActive(key db.AssistantConversationTopicKey, signature string, snapshot *db.AssistantConversationTopicSnapshot, force bool) bool {
 	jobKey := conversationTopicJobKey(key)
 	b := &s.conversationTopicWorkers
@@ -141,7 +158,13 @@ func (s *Service) conversationTopicsBackoffActive(key db.AssistantConversationTo
 	b.mu.Lock()
 	entry, ok := b.backoff[jobKey]
 	b.mu.Unlock()
-	if !ok || entry.failures <= 0 || entry.signature != signature || !now.Before(entry.until) {
+	if !ok || entry.failures <= 0 || !now.Before(entry.until) {
+		return false
+	}
+	if entry.pinnedLimit {
+		return snapshot != nil && snapshot.Board.Freshness == "error" && conversationTopicsAllUserOverridesAtLimit(snapshot.Topics)
+	}
+	if entry.signature != signature {
 		return false
 	}
 	if !entry.transient && (snapshot == nil || snapshot.Board.Freshness != "error") {
@@ -150,7 +173,7 @@ func (s *Service) conversationTopicsBackoffActive(key db.AssistantConversationTo
 	return true
 }
 
-func (s *Service) conversationTopicsRecordError(key db.AssistantConversationTopicKey, signature string) time.Duration {
+func (s *Service) conversationTopicsRecordError(key db.AssistantConversationTopicKey, signature string, minDelay time.Duration, pinnedLimit bool) time.Duration {
 	jobKey := conversationTopicJobKey(key)
 	now := s.conversationTopicsNow()
 	b := &s.conversationTopicWorkers
@@ -160,14 +183,21 @@ func (s *Service) conversationTopicsRecordError(key db.AssistantConversationTopi
 	}
 	b.stopTimerLocked(jobKey)
 	entry := b.backoff[jobKey]
-	if entry.signature == signature && !entry.transient {
+	if !entry.transient && (entry.signature == signature || (pinnedLimit && entry.pinnedLimit)) {
 		entry.failures++
+		entry.signature = signature
+		entry.pinnedLimit = pinnedLimit
 	} else {
 		entry.signature = signature
 		entry.failures = 1
 		entry.transient = false
+		entry.paused = false
+		entry.pinnedLimit = pinnedLimit
 	}
 	delay := conversationTopicBackoffDelay(entry.failures)
+	if minDelay > delay {
+		delay = minDelay
+	}
 	entry.until = now.Add(delay)
 	b.backoff[jobKey] = entry
 	b.mu.Unlock()
@@ -175,6 +205,10 @@ func (s *Service) conversationTopicsRecordError(key db.AssistantConversationTopi
 }
 
 func (s *Service) conversationTopicsRecordTransient(key db.AssistantConversationTopicKey, signature string) (int, time.Duration) {
+	return s.conversationTopicsRecordTransientWithBounds(key, signature, false, 0, conversationTopicNotReadyBackoffMax)
+}
+
+func (s *Service) conversationTopicsRecordTransientWithBounds(key db.AssistantConversationTopicKey, signature string, paused bool, minDelay, maxDelay time.Duration) (int, time.Duration) {
 	jobKey := conversationTopicJobKey(key)
 	now := s.conversationTopicsNow()
 	b := &s.conversationTopicWorkers
@@ -183,14 +217,22 @@ func (s *Service) conversationTopicsRecordTransient(key db.AssistantConversation
 		b.backoff = map[string]conversationTopicBackoff{}
 	}
 	entry := b.backoff[jobKey]
-	if entry.signature == signature && entry.transient {
+	if entry.signature == signature && entry.transient && entry.paused == paused {
 		entry.failures++
 	} else {
 		entry.signature = signature
 		entry.failures = 1
 		entry.transient = true
+		entry.paused = paused
+		entry.pinnedLimit = false
 	}
 	delay := conversationTopicNotReadyDelay(entry.failures)
+	if minDelay > delay {
+		delay = minDelay
+	}
+	if maxDelay > 0 && delay > maxDelay {
+		delay = maxDelay
+	}
 	entry.until = now.Add(delay)
 	b.backoff[jobKey] = entry
 	failures := entry.failures
@@ -290,6 +332,34 @@ func (s *Service) deferConversationTopicHistoryNotReady(resolved conversationTop
 		short(resolved.key.LogicalConversationID), conversationTopicNotReadyMaxRetries, cause)
 }
 
+// deferConversationTopicPaused puts a model request the ai gate put off (connection held or no slot under the cap)
+// on the same transient retry path as a not-ready history. A pause is capacity deferral, not a model failure: it must
+// never commit an error board or overwrite a healthy one. When the gate supplies a future Until (such as a 30-minute
+// quota hold), the retry waits for Until (capped at conversationTopicPausedBackoffMax) instead of burning the retry
+// budget inside the pause window; after the retry budget is spent the next event wakes the job.
+func (s *Service) deferConversationTopicPaused(resolved conversationTopicResolved,
+	snapshot *db.AssistantConversationTopicSnapshot, paused *ai.PausedError) {
+	var minDelay time.Duration
+	if paused != nil && !paused.Until.IsZero() {
+		minDelay = paused.Until.Sub(s.conversationTopicsNow())
+	}
+	failures, delay := s.conversationTopicsRecordTransientWithBounds(
+		resolved.key,
+		conversationTopicFailureSignature(resolved, snapshot),
+		true,
+		minDelay,
+		conversationTopicPausedBackoffMax,
+	)
+	if failures <= conversationTopicNotReadyMaxRetries {
+		s.logf("conversation topics: model paused for %s (retry %d/%d in %s): %v",
+			short(resolved.key.LogicalConversationID), failures, conversationTopicNotReadyMaxRetries, delay, paused)
+		s.scheduleConversationTopicRetry(resolved.key, delay)
+		return
+	}
+	s.logf("conversation topics: model paused for %s (retry limit %d reached; waiting for next event): %v",
+		short(resolved.key.LogicalConversationID), conversationTopicNotReadyMaxRetries, paused)
+}
+
 func (s *Service) scheduleConversationTopics(resolved conversationTopicResolved) {
 	s.enqueueConversationTopicJob(conversationTopicJob{machine: resolved.key.MachineID, id: resolved.key.LogicalConversationID})
 }
@@ -334,6 +404,25 @@ func (s *Service) conversationTopicsDirty(key db.AssistantConversationTopicKey) 
 	b.mu.Lock()
 	if b.running[id] {
 		b.dirty[id] = true
+	}
+	b.mu.Unlock()
+}
+
+// conversationTopicsClearBackoffAndDirtyForce atomically clears any existing backoff/timer and, if a worker is
+// currently running, marks it dirty+force under the same lock so an exiting worker cannot slip a new backoff in
+// between clearing backoff and checking running.
+func (s *Service) conversationTopicsClearBackoffAndDirtyForce(key db.AssistantConversationTopicKey) {
+	id := conversationTopicJobKey(key)
+	b := &s.conversationTopicWorkers
+	b.mu.Lock()
+	delete(b.backoff, id)
+	b.stopTimerLocked(id)
+	if b.running[id] {
+		b.dirty[id] = true
+		if b.force == nil {
+			b.force = map[string]bool{}
+		}
+		b.force[id] = true
 	}
 	b.mu.Unlock()
 }
@@ -917,6 +1006,13 @@ func (s *Service) organizeConversationTopicsWithOptions(ctx context.Context, res
 			BoundOutput:     true,
 		}
 		if err := s.conversationTopicModel().JSONRequest(ctx, req, &result); err != nil {
+			// A gate pause (held connection or a slot wait that outlasted this attempt's deadline) is a deferral:
+			// retry on the transient path and never write an error board, including on a cold start.
+			var paused *ai.PausedError
+			if errors.As(err, &paused) {
+				s.deferConversationTopicPaused(resolved, snapshot, paused)
+				return false, nil
+			}
 			return false, s.commitConversationTopicFailure(ctx, resolved, snapshot, conversationTopicModelFailure(err), err)
 		}
 		if strings.TrimSpace(result.Goal) != "" {
@@ -1004,7 +1100,13 @@ func (s *Service) commitConversationTopicFailure(ctx context.Context, resolved c
 	if code == "" {
 		code = assistantwire.ConversationTopicOrganizationFailed
 	}
-	delay := s.conversationTopicsRecordError(resolved.key, conversationTopicFailureSignature(resolved, snapshot))
+	var minDelay time.Duration
+	var pinnedLimit bool
+	if errors.Is(cause, db.ErrAssistantConversationTopicLimit) {
+		minDelay = conversationTopicErrorBackoffMax
+		pinnedLimit = snapshot != nil && conversationTopicsAllUserOverridesAtLimit(snapshot.Topics)
+	}
+	delay := s.conversationTopicsRecordError(resolved.key, conversationTopicFailureSignature(resolved, snapshot), minDelay, pinnedLimit)
 	s.logf("conversation topics: %s failed for %s (backoff %s): %v", code, short(resolved.key.LogicalConversationID), delay, cause)
 	expected := int64(0)
 	board := db.AssistantConversationTopicBoardRow{LogicalConversationID: resolved.key.LogicalConversationID,
@@ -1020,8 +1122,23 @@ func (s *Service) commitConversationTopicFailure(ctx context.Context, resolved c
 		board.Epoch = snapshot.Board.Epoch
 		board.ProjectionVersion = snapshot.Board.ProjectionVersion
 	}
-	updated, err := resolved.store.ApplyAssistantConversationTopicsAutomatic(ctx, resolved.key, expected, board, nil)
+	// The caller's context is the job's three-minute timeout and can already be expired when a real model deadline
+	// triggers this commit; the failure board must still persist. Detach from that deadline and give the write its
+	// own short budget, while the service run context still cancels it promptly on shutdown.
+	if runCtx := s.runCtx(); runCtx != nil {
+		if err := runCtx.Err(); err != nil {
+			return err
+		}
+	}
+	writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(ctx), conversationTopicFailureWriteTimeout)
+	defer cancelWrite()
+	if runCtx := s.runCtx(); runCtx != nil {
+		stopShutdownCancel := context.AfterFunc(runCtx, cancelWrite)
+		defer stopShutdownCancel()
+	}
+	updated, err := resolved.store.ApplyAssistantConversationTopicsAutomatic(writeCtx, resolved.key, expected, board, nil)
 	if errors.Is(err, db.ErrAssistantConversationTopicVersion) {
+		s.conversationTopicsClearBackoff(resolved.key)
 		s.conversationTopicsDirty(resolved.key)
 		return nil
 	}

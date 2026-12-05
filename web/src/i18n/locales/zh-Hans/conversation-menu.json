@@ -23,5 +23,6 @@
   "make_leader_confirm": "确认设为常驻",
   "make_leader_confirm_detail": "此对话将移至常驻区，不再显示于「最近」列表中。",
   "end_leader_confirm": "确认取消常驻",
-  "end_leader_confirm_detail": "对话将移回「最近」列表，进行中的任务会交回主对话督办，不会被关闭或删除。"
+  "end_leader_confirm_detail": "对话将移回「最近」列表，进行中的任务会交回主对话督办，不会被关闭或删除。",
+  "move_to_direction": "移到方向…"
 }

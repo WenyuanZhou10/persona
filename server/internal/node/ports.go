@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -38,10 +39,17 @@ import (
 // (portKickGap after the last) when an agent's transcript grew — a dev server is usually started by a tool call — or
 // a forward found its port gone. The host is asked for a pane's foreground processes only when its first one is no
 // longer the process it was (#5515): with agents at work, asking for each pane on each scan was ~10 herdr calls/s.
+// On macOS a scan a transcript kicked runs `lsof` only when a process the agents own appeared within portQuiet or the
+// last listing is portSweep old (listenerCache, #21939): with agents at work it ran on every kick, about 15 times a
+// minute.
 
 const (
 	portSweep   = 15 * time.Second
 	portKickGap = 4 * time.Second
+	// portQuiet: how long after a new owned process appears a kicked scan still lists the sockets on macOS. A dev server
+	// is a new process that starts listening seconds later; a port an older process opens later waits until the last
+	// listing is portSweep old.
+	portQuiet = 30 * time.Second
 	// portProbeWait: a dev server compiling its first page (next dev) takes seconds to answer; one that accepted the
 	// connection and said nothing by then is listed without a title and asked again next time.
 	portProbeWait = 3 * time.Second
@@ -63,6 +71,51 @@ type portState struct {
 	scanErr string
 	// roots: each live pane's foreground processes as the host last reported them (only scanPorts touches it).
 	roots map[string]paneRoots
+	// lsof: the last socket listing on macOS (only scanPorts touches it); relist: the next scan that gets as far as
+	// the socket listing reads it even if kicked (a forward found nothing listening on a port the list has).
+	lsof   listenerCache
+	relist atomic.Bool
+}
+
+// listenerCache keeps the last socket listing where reading one runs a command (lsof on macOS, #21939). A kicked scan
+// reuses it unless a process the agents own appeared within portQuiet: a dev server is a new process that starts
+// listening seconds later, so the kicks after it appears still list. A listing is reused only while it is younger
+// than portSweep, so a port an older process opens later shows up at the first scan after that, even when kicks keep
+// winning over the sweep's tick in watchPorts. A process that exited needs no new listing: its listeners are dropped
+// from the reused one.
+type listenerCache struct {
+	seen   map[int]proc // the owned processes at the last scan
+	fresh  time.Time    // when one of them last appeared (a pid not seen before, or seen as another process)
+	listed time.Time    // when ls was read
+	ls     []listener   // the last listing
+	ok     bool         // ls is usable: there was one, and the last attempt did not fail
+}
+
+// listeners are pids' listeners: from list on a sweep (kicked false), after a new process, after a failed listing or
+// once the last listing is portSweep old, else the last listing's for those of pids still there.
+func (c *listenerCache) listeners(pids []int, procs map[int]proc, kicked bool, now time.Time,
+	list func(pids []int) ([]listener, error)) ([]listener, error) {
+	seen := make(map[int]proc, len(pids))
+	for _, pid := range pids {
+		p := procs[pid]
+		if q, in := c.seen[pid]; !in || q != p {
+			c.fresh = now
+		}
+		seen[pid] = p
+	}
+	c.seen = seen
+	if kicked && c.ok && now.Sub(c.fresh) >= portQuiet && now.Sub(c.listed) < portSweep {
+		var out []listener
+		for _, l := range c.ls {
+			if _, in := seen[l.pid]; in {
+				out = append(out, l)
+			}
+		}
+		return out, nil
+	}
+	ls, err := list(pids)
+	c.ls, c.ok, c.listed = ls, err == nil, now
+	return ls, err
 }
 
 // paneRoots is a pane's foreground processes and what the process table said of each then (seen[0] is the first
@@ -113,12 +166,26 @@ type proc struct {
 	cmd  string
 }
 
-// kickPorts asks for a scan soon (a transcript grew, a forward found nothing listening).
+// kickPorts asks for a scan soon (a transcript grew: a tool call may have started a server).
 func (n *Node) kickPorts() {
 	select {
 	case n.ports.kick <- struct{}{}:
 	default:
 	}
+}
+
+// recheckPorts asks for a scan soon that lists the sockets again (a forward found nothing listening: the port may be
+// gone, which a reused listing would not show).
+func (n *Node) recheckPorts() {
+	n.ports.relist.Store(true)
+	n.kickPorts()
+}
+
+// mayReuseListing: whether a scan about to list the sockets may reuse the last listing: only a kicked one, and not
+// when a recheck was asked for since the last listing. Called only where the listing happens, so a scan that ends
+// before it (no processes to list, a failed process table) leaves the recheck to the next one.
+func (n *Node) mayReuseListing(kicked bool) bool {
+	return !n.ports.relist.Swap(false) && kicked
 }
 
 // watchPorts scans while the node serves the hub.
@@ -127,11 +194,13 @@ func (n *Node) watchPorts(ctx context.Context) {
 	defer t.Stop()
 	var last time.Time
 	for {
+		kicked := false
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		case <-n.ports.kick:
+			kicked = true
 			select {
 			case <-ctx.Done():
 				return
@@ -139,14 +208,15 @@ func (n *Node) watchPorts(ctx context.Context) {
 			}
 		}
 		last = time.Now()
-		if n.scanPorts(ctx) {
+		if n.scanPorts(ctx, kicked) {
 			n.notifySessions()
 		}
 	}
 }
 
-// scanPorts finds each live agent's ports; changed: they differ from the last scan.
-func (n *Node) scanPorts(ctx context.Context) (changed bool) {
+// scanPorts finds each live agent's ports; changed: they differ from the last scan. kicked: a transcript asked for
+// it, so on macOS the last socket listing may do unless a recheck is pending (listenerCache, mayReuseListing).
+func (n *Node) scanPorts(ctx context.Context, kicked bool) (changed bool) {
 	n.mu.Lock()
 	panes := map[string]bool{}
 	for _, a := range n.agents {
@@ -202,7 +272,13 @@ func (n *Node) scanPorts(ctx context.Context) (changed bool) {
 	var found map[string][]listener
 	if len(roots) > 0 {
 		var err error
-		if found, err = scanListeners(ctx, procs, roots, n.panesOfPID); err != nil {
+		lsof := func(ctx context.Context, pids []int) ([]listener, error) {
+			reuse := n.mayReuseListing(kicked)
+			return n.ports.lsof.listeners(pids, procs, reuse, time.Now(), func(pids []int) ([]listener, error) {
+				return lsofListeners(ctx, pids)
+			})
+		}
+		if found, err = scanListeners(ctx, procs, roots, n.panesOfPID, lsof); err != nil {
 			return failed(err)
 		}
 	}
@@ -416,8 +492,9 @@ func listProcs(ctx context.Context) (map[int]proc, error) {
 
 // scanListeners finds, for each pane, the listeners of the processes it owns (owned) in procs. On Windows, where Git
 // Bash breaks the process tree, also those of a process whose environment names the pane (panesOf, paneListeners).
+// Elsewhere lsof lists them (lsofListeners, through the node's listenerCache).
 func scanListeners(ctx context.Context, procs map[int]proc, roots map[string][]int,
-	panesOf func(pid int) []string) (map[string][]listener, error) {
+	panesOf func(pid int) []string, lsof func(ctx context.Context, pids []int) ([]listener, error)) (map[string][]listener, error) {
 	var err error
 	owners := map[int]string{} // pid -> pane
 	var all []int
@@ -447,7 +524,7 @@ func scanListeners(ctx context.Context, procs map[int]proc, roots map[string][]i
 	case "windows":
 		ls, err = winListeners(owners, roots, panesOf) // adds to owners the processes it finds by their environment
 	default:
-		ls, err = lsofListeners(ctx, all)
+		ls, err = lsof(ctx, all)
 	}
 	if err != nil {
 		return nil, err
@@ -730,7 +807,7 @@ func (n *Node) portDial(ctx context.Context, params json.RawMessage) (any, error
 	defer cancel()
 	c, err := portDialer(dctx, p.Port, addr)
 	if err != nil {
-		n.kickPorts() // it may be gone: the list says so sooner
+		n.recheckPorts() // it may be gone: the list says so sooner
 		return nil, &rpc.Error{Code: "port_gone", Message: fmt.Sprintf("nothing is listening on port %d", p.Port)}
 	}
 	if err := n.streams.Open(p.ID); err != nil {

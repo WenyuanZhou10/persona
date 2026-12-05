@@ -68,13 +68,13 @@ export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: 
     }
   };
   const voiceItems = async (): Promise<MenuItem[]> => {
-    const list = await listVoices(call.extensionID, snap.model);
+    const list = await listVoices(call.extensionID, snap.model, call.manager);
     if (!list.voices.length) return [{ key: "none", label: t("voice.voice_none"), note: true, onSelect: () => {} }];
     const picked = snap.voice ?? list.default;
     return list.voices.map((v) => ({
       key: v.id, label: v.name || v.id, radio: true, checked: v.id === picked,
       onSelect: () => {
-        chooseVoice(call.extensionID, v.id);
+        chooseVoice(call.extensionID, v.id, call.manager);
         call.changeVoice(v.id);
       },
     }));

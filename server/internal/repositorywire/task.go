@@ -284,10 +284,10 @@ func NormalizeRef(ref RequestedRef) (RequestedRef, error) {
 	return ref, nil
 }
 
-// CloneTransport accepts credential-free repository roots, not provider subpages. An extension provider's address was
+// CloneTransport accepts credential-free repository roots. A custom provider's address was
 // checked against its hosts when it was saved; here only its shape is, so it works with the provider gone.
 func CloneTransport(raw string, identity Identity) (string, error) {
-	if IsExtensionProvider(identity.Provider) {
+	if IsCustomProvider(identity.Provider) {
 		if _, ok := CloneHost(raw); !ok {
 			return "", Problem("invalid")
 		}
@@ -334,8 +334,8 @@ func NormalizeLink(identity Identity, in LinkInput) (TaskLink, error) {
 	if roleErr != "" {
 		return TaskLink{}, roleErr
 	}
-	if IsExtensionProvider(identity.Provider) {
-		return extensionLink(identity, in, role)
+	if IsCustomProvider(identity.Provider) {
+		return providerLink(identity, in, role)
 	}
 	if identity.Provider == GenericProvider && in.URL == "" {
 		return genericResolvedLink(identity, in, role)
@@ -418,9 +418,8 @@ func genericResolvedLink(identity Identity, in LinkInput, role string) (TaskLink
 	return NormalizeLink(identity, LinkInput{URL: stored.CanonicalURL, Title: title, Role: role})
 }
 
-// extensionLink is an extension identity's link as the service resolved it before the transaction: a stored link or the
-// provider's answer, re-checked. Nothing is synthesized from a kind and number: without an answer the link is refused.
-func extensionLink(identity Identity, in LinkInput, role string) (TaskLink, error) {
+// providerLink re-checks a stored link or a custom provider's answer resolved before the transaction.
+func providerLink(identity Identity, in LinkInput, role string) (TaskLink, error) {
 	if in.URL != "" && (in.Kind != "" || in.Number != "" || len(in.URL) > 2048) || in.URL == "" && in.Kind == "" {
 		return TaskLink{}, Problem("invalid")
 	}
@@ -747,14 +746,14 @@ func MergeTaskLinks(current []TaskRepository, urls []string, catalog Catalog) ([
 }
 
 // ParseTaskLinkInput accepts an exact URL and optional title, without a remote lookup. A link the service resolved
-// through its extension provider keeps that provider's repository and link.
+// through a custom provider keeps that provider's repository and link.
 func ParseTaskLinkInput(in LinkInput) (Identity, TaskLink, error) {
 	if in.Kind != "" || in.Number != "" {
 		return Identity{}, TaskLink{}, Problem("invalid")
 	}
 	if in.Resolved != nil {
 		identity := in.Resolved.Source.Identity
-		if !IsExtensionProvider(identity.Provider) {
+		if !IsCustomProvider(identity.Provider) {
 			return Identity{}, TaskLink{}, Problem("invalid")
 		}
 		link, err := NormalizeLink(identity, in)

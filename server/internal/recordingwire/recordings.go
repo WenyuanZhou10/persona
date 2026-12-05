@@ -252,6 +252,10 @@ type Recording struct {
 	// TrimmedAt is the hub's: when its transcript went with recording_days and only meta.json and the minutes stayed
 	// (recording_trim.go); nil while it is whole.
 	TrimmedAt *time.Time `json:"trimmed_at,omitempty"`
+	// StoppedAt is the hub's: when it ended the meeting itself, its recorder away or not ending when the owner asked
+	// (#22551, POST /api/v1/recordings/{id}/stop). From then on it is complete whatever an upload says, and takes no
+	// more live audio. Zero while the recorder ends it, as before.
+	StoppedAt time.Time `json:"stopped_at,omitzero"`
 	// An all-day recording (recording_day.go). Day, TZ, Part and Coverage are the phone's; Base is the revision of the
 	// last PUT, which appends must name, and Next how many positions the hub holds on it (empty segments included).
 	Day      string             `json:"day,omitempty"`
@@ -322,6 +326,9 @@ type RecordingWriter struct {
 // Trimmed: the transcript went with recording_days; only the metadata and the minutes are left.
 func (r *Recording) Trimmed() bool { return r.TrimmedAt != nil }
 
+// Stopped: the hub ended the meeting itself (StoppedAt).
+func (r *Recording) Stopped() bool { return !r.StoppedAt.IsZero() }
+
 // RecordingPut is PutRecording's result: Status is RecordingStored, RecordingStale or RecordingExpired; Attendance the
 // role in effect after it (AttendanceOff, AttendanceListener or AttendanceParticipant: the stored recording's, so the
 // one already there for a stale upload and off for an expired one), and AttendanceProblem what was wrong with this
@@ -352,6 +359,9 @@ type RecordingPut struct {
 	// Segments are the upload's segments as stored: trimmed, empty ones dropped, in order (the upload itself is never
 	// changed). Nil when the upload was refused before they were read.
 	Segments []kbwire.RecordingSegment
+	// Stopped: the hub ended this meeting (Recording.StoppedAt), so the upload counted as complete; its 200 says stop
+	// and the recorder ends.
+	Stopped bool
 }
 
 // NameSource is where r's name comes from: the owner's name from the web, the upload's title (the phone's calendar when

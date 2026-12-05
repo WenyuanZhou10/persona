@@ -13,7 +13,12 @@ import type {
   WorkspaceFilterOption,
   WorkspaceWriteConflict,
 } from "./api";
-import { TaskWorkspaceDirectionKanban } from "./TaskWorkspaceDirectionKanban";
+import {
+  type DirectionKanbanNestingMode,
+  readKanbanNestingModePref,
+  TaskWorkspaceDirectionKanban,
+  writeKanbanNestingModePref,
+} from "./TaskWorkspaceDirectionKanban";
 import {
   WorkspaceConflictsPanel,
   WorkspaceDecisionsPanel,
@@ -169,11 +174,19 @@ export function TaskWorkspaceCanvas({
 }: TaskWorkspaceCanvasProps) {
   const isDirectionScoped = Boolean(directionFilter);
   const [overviewMode, setOverviewMode] = useState<WorkspaceOverviewMode>(readOverviewModePref);
+  const [kanbanNestingMode, setKanbanNestingMode] = useState<DirectionKanbanNestingMode>(readKanbanNestingModePref);
   const [showEmptyDirections, setShowEmptyDirections] = useState(false);
   const [emptyDirectionCount, setEmptyDirectionCount] = useState(0);
   const chooseOverviewMode = useCallback((next: WorkspaceOverviewMode) => {
     setOverviewMode(next);
     writeOverviewModePref(next);
+  }, []);
+  const toggleKanbanNestingMode = useCallback(() => {
+    setKanbanNestingMode((prev) => {
+      const next: DirectionKanbanNestingMode = prev === "auto" ? "grouped" : "auto";
+      writeKanbanNestingModePref(next);
+      return next;
+    });
   }, []);
   const showDirectionKanban = !isDirectionScoped && activeTab === "overview" && overviewMode === "board";
   const showRailToggle = Boolean(!onBack && onToggleRail && (showDirectionKanban || railCollapsed));
@@ -393,9 +406,27 @@ export function TaskWorkspaceCanvas({
             )}
           </nav>
 
-          {/* Restrained Overview view switcher + empty-direction toggle: ONLY under Global Workspace Overview */}
+          {/* Restrained Overview view switcher + kanban controls: ONLY under Global Workspace Overview */}
           {!isDirectionScoped && activeTab === "overview" && (
             <div className="flex shrink-0 items-center gap-2">
+              {showDirectionKanban && (
+                <button
+                  type="button"
+                  data-testid="tw-kanban-nesting-toggle"
+                  data-nesting-mode={kanbanNestingMode}
+                  aria-pressed={kanbanNestingMode === "grouped"}
+                  title={t(
+                    kanbanNestingMode === "grouped"
+                      ? "task-workspace.kanban_nesting_switch_to_auto"
+                      : "task-workspace.kanban_nesting_switch_to_grouped",
+                  )}
+                  onClick={toggleKanbanNestingMode}
+                  className="tw-kanban-empty-toggle touch-hit"
+                >
+                  <Icon name="layers" size={12} className="shrink-0" />
+                  <span>{t("task-workspace.kanban_group_by_parent")}</span>
+                </button>
+              )}
               {showDirectionKanban && emptyDirectionCount > 0 && (
                 <button
                   type="button"
@@ -507,6 +538,7 @@ export function TaskWorkspaceCanvas({
               directionLabelById={directionLabelById}
               resolveTitle={resolveTitle}
               showEmptyDirections={showEmptyDirections}
+              nestingMode={kanbanNestingMode}
               onEmptyCountChange={setEmptyDirectionCount}
               onSelectDirection={onSelectDirection}
               onSelectTask={onSelectTask}

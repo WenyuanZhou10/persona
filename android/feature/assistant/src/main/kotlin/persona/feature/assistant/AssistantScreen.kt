@@ -282,6 +282,8 @@ private class AssistantPageFlags {
     val endingBusy = mutableStateOf(false)
     // The 设为常驻 / 取消常驻 menu asks before the hub call (#6214).
     val leaderConfirm = mutableStateOf<Session?>(null)
+    // Archiving a leader conversation via its menu asks before calling the archive API.
+    val leaderArchiveConfirm = mutableStateOf<Session?>(null)
     val spaceBusy = mutableStateOf(false)
     val spaceArchiveBusy = mutableStateOf(false)
     val spaceMenu = mutableStateOf(false)
@@ -439,6 +441,15 @@ private class AssistantPageContext(
     /** The space in front: its chat or its home. */
     val frontSpace: String? get() = onSpaceChat ?: homeSpace
     val onMain: Boolean get() = active != null && active == snapshot.mainSession
+    val conversationIdentity: AssistantConversationIdentity
+        get() = resolveAssistantConversationIdentity(
+            active = active,
+            snapshot = snapshot,
+            words = words,
+            onHealthChat = onHealthChat,
+            onSpaceChat = onSpaceChat,
+            demo = inputs.demo,
+        )
     val clearedPage: Boolean
         get() = mainConversation.clearedMain.value != null && active == null && view.newChat.value == null && !view.viewingMainQueue.value
 
@@ -477,11 +488,20 @@ private class AssistantPageContext(
         mainConversation.clear(snapshot.mainSession, active, onFailed, ::newConversation, ::openConversation)
     fun clearMain(onFailed: () -> Unit = {}) = mainChatClear.request(onFailed = onFailed)
 
-    fun archive(session: Session) = mutations.archive(
-        session, archivedWords,
-        hide = { view.archived.value = view.archived.value + session.key },
-        restore = { view.archived.value = view.archived.value - session.key },
-    )
+    fun archive(session: Session) {
+        if (session.key in view.archived.value) return
+        mutations.archive(
+            session, archivedWords,
+            hide = { view.archived.value = view.archived.value + session.key },
+            restore = { view.archived.value = view.archived.value - session.key },
+        )
+    }
+
+    fun requestArchive(session: Session) {
+        if (session.key in view.archived.value) return
+        if (isLeaderArchiveTarget(session, snapshot)) flags.leaderArchiveConfirm.value = session
+        else archive(session)
+    }
 
     fun setLeader(session: Session) = mutations.setLeader(session, snapshot.leaders)
 
@@ -1084,7 +1104,7 @@ private fun AssistantSidebarPane(ctx: AssistantPageContext) {
         onSettings = { view.drawerOpen.value = false; inputs.navigator.navigate(SettingsRoute) },
         onInbox = { view.drawerOpen.value = false; inputs.onOpenInbox?.invoke() ?: inputs.navigator.navigate(InboxRoute) },
         onCopy = { ctx.copyId(it.key) },
-        onArchive = if (pageManagement != null && !inputs.demo) ({ ctx.archive(it) }) else null,
+        onArchive = if (pageManagement != null && !inputs.demo) ({ ctx.requestArchive(it) }) else null,
         onLeader = if (pageManagement != null && !inputs.demo) ({ session -> flags.leaderConfirm.value = session }) else null,
         onRename = if (pageManagement != null && !inputs.demo) ({ history.renaming = it }) else null,
         onEditTags = if (pageManagement != null && !inputs.demo) ({ history.editingTags = it }) else null,
@@ -1181,7 +1201,7 @@ private fun AssistantTopBar(ctx: AssistantPageContext, wide: Boolean) {
         }) else null,
     ) {
         JTopBar(
-            title = ctx.assistantName, subtitle = inputs.connectionLabel,
+            title = assistantTopBarTitle(ctx.conversationIdentity, ctx.assistantName), subtitle = inputs.connectionLabel,
             titleBusy = !inputs.connectionLabel.isNullOrBlank(), onTitleClick = { flags.menu.value = true },
             actions = {
                 val health = ctx.onHealthChat || ctx.healthPage
@@ -1452,17 +1472,29 @@ private fun AssistantMainBodyContent(
     val firstMessage = ctx.composerState.sendState.first.value
     val homeSpace = ctx.homeSpace
     if (active != null && ctx.hasChat) {
+        val identity = ctx.conversationIdentity
+        val banner = identity as? AssistantConversationIdentity.Banner
+        val hasTopBanner = inputs.demo || banner != null
+        val canReturnToMain = canReturnToMainConversation(active, ctx.snapshot.mainSession, ctx.mainMessages.isNotEmpty())
+        val chatPlaceholder = (identity as? AssistantConversationIdentity.PinnedLeader)?.let { leader ->
+            stringResource(R.string.assistant_leader_composer_placeholder, leader.title)
+        }
         val host = ChromeInsets(bottom = padding.calculateBottomPadding(), handlesNavigationBar = true)
-        Column(Modifier.fillMaxSize().then(if (inputs.demo) Modifier.padding(top = padding.calculateTopPadding()) else Modifier)) {
+        Column(Modifier.fillMaxSize().then(if (hasTopBanner) Modifier.padding(top = padding.calculateTopPadding()) else Modifier)) {
             if (inputs.demo) AssistantDemoNotice()
+            if (banner != null) AssistantConversationIdentityBar(
+                identity = banner,
+                onBackToMain = if (canReturnToMain) ({ ctx.openMain() }) else null,
+            )
             Box(Modifier.weight(1f)) {
-                CompositionLocalProvider(LocalChromeInsets provides if (inputs.demo) host else host.copy(top = padding.calculateTopPadding())) {
+                CompositionLocalProvider(LocalChromeInsets provides if (hasTopBanner) host else host.copy(top = padding.calculateTopPadding())) {
                     CompositionLocalProvider(
                         persona.feature.chat.LocalNewMainChat provides
                             (if (ctx.onMain && ctx.mainActions.newMain) ({ ctx.mainConversation.newMainOpen = true }) else null),
                         persona.feature.chat.LocalMainChatClear provides (if (ctx.onMain && ctx.mainActions.clear) ctx.mainChatClear else null),
                         persona.feature.chat.LocalMainChatGuidance provides ctx.readinessPreparation.guidance,
                         persona.feature.chat.LocalComposerFocusAsk provides ctx.focusAsk,
+                        persona.feature.chat.LocalAssistantChatPlaceholder provides chatPlaceholder,
                     ) {
                         if (inputs.assistantChatContent != null) inputs.assistantChatContent.invoke(
                             active, AssistantChatOptions(readOnlyNote = ctx.managers.offline, healthChat = ctx.onHealthChat),
@@ -1475,7 +1507,7 @@ private fun AssistantMainBodyContent(
                         line,
                         onDismiss = { ctx.mainConversation.compaction = ctx.mainConversation.compaction.dismissed() },
                         modifier = Modifier.align(Alignment.TopCenter)
-                            .then(if (inputs.demo) Modifier else Modifier.padding(top = padding.calculateTopPadding())),
+                            .then(if (hasTopBanner) Modifier else Modifier.padding(top = padding.calculateTopPadding())),
                     )
                 }
             }
@@ -1609,6 +1641,24 @@ private fun AssistantOverlaysAndDialogs(ctx: AssistantPageContext) {
         info = view.info.value, demo = inputs.demo, topicsController = ctx.topicsController,
         onOpenTodo = { id -> inputs.navigator.navigate(TodoDetailRoute(id)) },
         onInfoDismiss = { view.info.value = null },
+    )
+    LeaderArchiveConfirmDialog(
+        pending = flags.leaderArchiveConfirm.value,
+        snapshot = ctx.snapshot,
+        archiving = view.archived.value,
+        words = ctx.words,
+        enabled = pageManagement != null && !inputs.demo,
+        active = ctx.active,
+        scopeKey = pageManagement,
+        drawerOpen = view.drawerOpen.value,
+        sidebarVisible = view.sidebarVisible.value,
+        onDismiss = { flags.leaderArchiveConfirm.value = null },
+        onConfirm = { session ->
+            if (flags.leaderArchiveConfirm.value?.key == session.key) {
+                flags.leaderArchiveConfirm.value = null
+                ctx.archive(session)
+            }
+        },
     )
     if (view.newSpaceOpen.value && ctx.spacesApi != null) NewSpaceSheet(
         ctx.spacesApi, taken = ctx.spaces?.tracks.orEmpty().map { it.slug },
@@ -2216,6 +2266,7 @@ internal fun AssistantDrawer(
                         onEditTags = if (row.session.sessionId == groups.background) null
                             else onEditTags?.let { action -> { action(row.session) } },
                         onDiagnostics = onDiagnostics?.let { action -> { action(row.session) } },
+                        leader = !row.session.archived && row.session.sessionId in groups.leaderIds,
                         onLeader = onLeader?.let { action -> { action(row.session) } },
                         onArrange = onArrange,
                         menuEnabled = external == null,
@@ -2460,7 +2511,7 @@ private val ConversationLiftElevation = Tokens.Space.Standard.s
 private const val ConversationLiftScale = 0.02f
 
 /**
- * One conversation of the history (iOS `AssistantSidebar.row`). A swipe left archives it ([onArchive]; not the main one).
+ * One conversation of the history (iOS `AssistantSidebar.row`). A swipe left archives non-leader chats ([onArchive]; not the main one or a leader).
  * Its menu (⋯, or a long press) shows what it last said and when, over iOS's items: Pin / Unpin ([onLeader]), Rename…
  * ([onRename]), Archive, Copy session ID, Copy diagnostics ([onDiagnostics]) and End… while it runs ([onEnd]). [counts]
  * is what the leader has open (#4331).
@@ -2513,7 +2564,7 @@ internal fun ConversationRow(
     // A hub title's day and kind ("1101 | Fix | ") in the quiet ink, so the topic is what the eye finds (iOS `titleText`); Glass.
     val dated = if (PersonaTheme.style == AppStyle.Glass) ConversationTitle.parse(title) else null
     val resources = androidx.compose.ui.platform.LocalResources.current
-    val swipe = onArchive?.takeIf { menuEnabled }?.let {
+    val swipe = onArchive?.takeIf { menuEnabled && !leader }?.let {
         SwipeAction(stringResource(R.string.assistant_archive), PersonaIcons.archive, Status.Working, it)
     }
     val deliveryHint = if (said == null) assistantDeliveryHint(session) else null

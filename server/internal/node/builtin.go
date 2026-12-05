@@ -6,6 +6,12 @@ package node
 // in node.info's builtin_programs asks them over plugin.node.call {id, method, params}; one from before asks by their
 // old names (computer.<method>, browser.<method>, and for imessage connector.<method>), which stay. Both go through
 // builtinCall: the same code answers either way.
+//
+// A built-in id in builtinHandoffs may instead be taken over by an installed package of the same id (#16271): the
+// node announces it in node.info's builtin_handoffs, plugin.node.start accepts that id, and while the package runs
+// with a live lease the calls go to it (plugins_run.go's callHandoff); otherwise the code below answers as before.
+// The package is a child of the node, so it runs under the macOS privacy grant the node already has (privacy_env.go).
+// Only imessage is handed off; cua, ego and iphone never are.
 
 import (
 	"context"
@@ -15,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/node/iphoneport"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -25,6 +32,16 @@ import (
 // handle, and its methods keep those names over plugin.node.call, as the connector protocol has them; "" for iphone too:
 // it came after builtin_programs, so a node that has it is never asked by an old name).
 var builtinPrograms = map[string]string{"cua": "computer.", "ego": "browser.", "imessage": "", "iphone": ""}
+
+// builtinHandoffs are the built-in program ids an installed package of the same id may take over (#16271). A package
+// of one of these ids is allowed through plugin.node.start and answers calls while it runs; the built-in stays the
+// fallback (and the only answer on a build without the reader). cua, ego and iphone are never added.
+var builtinHandoffs = map[string]bool{imessagewire.ID: true}
+
+// builtinHandoffsInfo is node.info's builtin_handoffs, in a fixed order. It is the same on every build, including
+// persona_without_imessage and persona_core_only: a node built without the reader still lets the official package
+// supply Messages through the hand-off.
+func builtinHandoffsInfo() []string { return []string{imessagewire.ID} }
 
 // builtinProgramIDs is builtin_programs, in a fixed order.
 var builtinProgramIDs = []string{"cua", "ego", "imessage", "iphone"}
@@ -47,6 +64,9 @@ func builtinProgramsInfo() []string {
 
 // errNoBuiltinMethod is a method the built-in program does not have.
 var errNoBuiltinMethod = errors.New("no such method")
+
+// iphoneBridgeFor returns the active phone-extra bridge; tests may override it.
+var iphoneBridgeFor = iphoneport.Get
 
 // builtinCall answers method of the built-in program id (cua: status, call, install, grant, cancel, clipboard, cursor,
 // nolock, lock; ego: status, install, open, cancel, call, cookies.list, cookies.import, cookies.clear; iphone: status,
@@ -129,13 +149,17 @@ func builtinCall(ctx context.Context, id, method string, params json.RawMessage,
 			return browserCookies(ctx, "browser."+method, params)
 		}
 	case "iphone":
-		iphone := iphoneport.Get(nodeModules()) // the phone-extra module's (internal/node/iphoneport); none: no such method
+		iphone := iphoneBridgeFor(nodeModules()) // the phone-extra module's (internal/node/iphoneport); none: no such method
 		if iphone == nil {
 			break
 		}
 		switch method {
 		case "status": // the iPhones this computer reaches, asked only while the user has the extension on
-			return iphone.Status(ctx), nil
+			var req proto.IPhoneStatusRequest
+			if len(params) > 0 {
+				_ = json.Unmarshal(params, &req)
+			}
+			return iphone.Status(ctx, req), nil
 		case "call":
 			return iphone.Call(ctx, params)
 		case "pair", "forget", "prepare": // background jobs; their state comes back with status
@@ -144,7 +168,7 @@ func builtinCall(ctx context.Context, id, method string, params json.RawMessage,
 			return iphone.Install(ctx, params)
 		case "cancel":
 			iphone.Cancel()
-			return iphone.Status(ctx), nil
+			return iphone.Status(ctx, proto.IPhoneStatusRequest{}), nil
 		}
 	case "imessage":
 		switch method {

@@ -303,7 +303,9 @@ internal fun InteractionForm(
                 canAllow = AnswerBuilder.build(interaction, AnswerAction.Allow, draft.copy(values = fieldValues), context).allowed,
                 onDeny = { act(AnswerAction.Deny) }, onAllow = { act(AnswerAction.Allow, draft.copy(values = fieldValues)) },
                 modifier = Modifier.padding(top = Tokens.Space.s)) else {
-                // "Always" is Claude's, or another agent's when its TUI says what it would allow (as on iOS).
+                // "Always" is never offered when sender_options is present or edited_text has been modified.
+                val textEdited = interaction.hasEditableText && draft.editedText != null && draft.editedText != interaction.editableText
+                val showAlways = interaction.offersAlways && !textEdited
                 DecisionButtons(
                     primary = JAction(stringResource(R.string.chat_request_allow), enabled = enabled(AnswerAction.Allow)) { act(AnswerAction.Allow) },
                     secondary = JAction(stringResource(R.string.chat_request_deny), enabled = enabled(AnswerAction.Deny)) { act(AnswerAction.Deny) },
@@ -312,11 +314,11 @@ internal fun InteractionForm(
                             add(JAction(stringResource(R.string.chat_request_owner_reply, phrase),
                                 enabled = enabled(AnswerAction.OwnerReply)) { act(AnswerAction.OwnerReply) })
                         }
-                        if (interaction.offersAlways) add(JAction(interaction.alwaysActionLabel.text(),
+                        if (showAlways) add(JAction(interaction.alwaysActionLabel.text(),
                             enabled = enabled(AnswerAction.Always)) { act(AnswerAction.Always) })
                     },
                 )
-                interaction.alwaysScopeDetail?.takeIf { interaction.offersAlways }?.let {
+                interaction.alwaysScopeDetail?.takeIf { showAlways }?.let {
                     Text(stringResource(R.string.chat_request_always_allows, it.text()), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
                 }
             }
@@ -443,6 +445,8 @@ internal fun InteractionForm(
                     ChatLinkText(it, style = PersonaTheme.type.callout.copy(color = PersonaTheme.palette.ink2))
                 }
                 PermissionRequestSummary(interaction)
+                PermissionSenderPicker(interaction, draft, update, editable)
+                if (!interaction.hasFieldsForm) PermissionEditableTextSection(interaction, draft, update, editable)
                 interaction.toolInput?.let { input ->
                     var showInput by remember(interaction) { mutableStateOf(false) }
                     JTextButton(stringResource(if (showInput) R.string.chat_permission_hide_input else R.string.chat_permission_show_input), { showInput = !showInput })

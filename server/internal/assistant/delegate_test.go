@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -13,20 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func branchQuestion() proto.Interaction {
-	return proto.Interaction{ID: "ix_1", MachineID: "box", SessionID: "s1", Kind: proto.IxQuestion,
-		Questions: []proto.Question{{Question: "用哪个分支？", Options: []proto.QuestionOption{
-			{Label: "feat/x", Description: "推荐：任务就在这上面"}, {Label: "main"}}}},
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(30 * time.Minute).UTC()}
-}
-
-func mergeQuestion() proto.Interaction {
-	return proto.Interaction{ID: "ix_2", MachineID: "box", SessionID: "s1", Kind: proto.IxQuestion,
-		Questions: []proto.Question{{Question: "CI 过了，现在合并 PR 吗？", Options: []proto.QuestionOption{
-			{Label: "合并"}, {Label: "先不合并"}}}},
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(30 * time.Minute).UTC()}
-}
 
 func delegateOutOf(t *testing.T, s string) delegateOut {
 	t.Helper()
@@ -112,7 +100,7 @@ func TestDelegateAsksTheModel(t *testing.T) {
 	}
 }
 
-// An assistant conversation's question, and one of the manager's cards that asks to open a link, are the user's: no
+// An assistant conversation's question, and one of the manager's cards about a risky step, are the user's: no
 // model is asked.
 func TestDelegateLeavesSomeAsTheyAre(t *testing.T) {
 	s, f := workService(t)
@@ -133,16 +121,12 @@ func TestDelegateLeavesSomeAsTheyAre(t *testing.T) {
 		t.Fatal("answered a permission")
 	}
 
-	// A triage card asking to open a link.
-	f.setSessions("box", stopped("s2", "打开这个链接授权：https://example.com/device"))
-	f.triage = `{"phase":"blocked","on":"user","line":"等你授权","link":{"url":"https://example.com/device"},"questions":[{"question":"授权好了吗？","options":[{"label":"好了"},{"label":"先不管"}]}]}`
-	triage(t, s, "s2")
-	cards := s.workCards()
-	if len(cards) != 1 {
-		t.Fatalf("%d cards", len(cards))
-	}
-	if res, _ := s.Delegate(context.Background(), DelegateParams{Interaction: cards[0]}); res.Answer || len(f.delegateAsked) != 0 {
-		t.Fatalf("an authorization card: %+v", res)
+	// A card about a risky step (the manager's own, after its wakes ran out): the user's to approve.
+	f.setSessions("box", stopped("s2", "CI 过了我就推到 beta"))
+	card := ruleWorkCard(t, s, "s2", proto.WorkState{Line: "等 CI", Wait: "CI 通过", Then: "push 到 beta",
+		Questions: []proto.Question{choice("CI 还没过，还要等吗？", "继续等", "先停下")}})
+	if res, _ := s.Delegate(context.Background(), DelegateParams{Interaction: card}); res.Answer || len(f.delegateAsked) != 0 {
+		t.Fatalf("a risky step's card: %+v", res)
 	}
 }
 

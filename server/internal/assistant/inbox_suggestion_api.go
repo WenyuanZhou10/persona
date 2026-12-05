@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,6 +36,7 @@ type suggestionReq struct {
 	Changes *[]DocChange `json:"changes,omitempty"`
 	// Due is a to-do suggestion's due time as the user left it (a day or a moment, "" none); absent keeps the suggestion's.
 	Due            *string         `json:"due"`
+	Section        *string         `json:"section,omitempty"`
 	ClientID       string          `json:"client_id"`
 	SelectedSender proto.SenderKey `json:"selected_sender,omitempty"`
 }
@@ -93,6 +95,8 @@ func (s *Service) inboxSuggestionRoutes() {
 			apierr.WriteBody(w, http.StatusConflict, body)
 		case errors.Is(err, errAnswerOnly):
 			apierr.Write(w, http.StatusForbidden, err)
+		case errors.Is(err, errInboxTodoSection):
+			apierr.Write(w, http.StatusBadRequest, err)
 		case errors.Is(err, errMailReplyTargetChanged):
 			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "mail_reply_target_changed", "error": i18n.T(l, "assistant-inbox.mail_target_changed"), "retryable": false, "delivered": "none", "item": it})
 		case errors.As(err, new(errSuggestion)):
@@ -122,6 +126,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 		}
 	}
 	inboxCfg := s.inboxConfig(ctx)
+	haveFreshCfg := false
 	var preVeto *InboxReplyPolicySnapshot
 	var vetoErr error
 	if in.Action == suggestConfirm {
@@ -177,6 +182,9 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 			// reserving a send, and a second fresh read closes a policy transition during its model call.
 			vetoCfg, err := s.inboxConfigFresh(ctx)
 			if err != nil {
+				if !full {
+					return InboxItem{}, errAnswerOnly
+				}
 				return InboxItem{}, errReplyPolicyBlocked
 			}
 			b.mu.Lock()
@@ -194,6 +202,9 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 				vetoErr = s.vetoEditedReply(ctx, id, in, vetoCfg.ReplyPolicy)
 				freshCfg, err := s.inboxConfigFresh(ctx)
 				if err != nil {
+					if !full {
+						return InboxItem{}, errAnswerOnly
+					}
 					return InboxItem{}, errReplyPolicyDenied
 				}
 				b.mu.Lock()
@@ -228,6 +239,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 					return InboxItem{}, errReplyPolicyDenied
 				}
 				inboxCfg = freshCfg
+				haveFreshCfg = true
 			} else {
 				vetoPolicy := compileReplyPolicy(vetoCfg.ReplyPolicy)
 				b.mu.Lock()
@@ -238,6 +250,9 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 				}
 				freshCfg, err := s.inboxConfigFresh(ctx)
 				if err != nil {
+					if !full {
+						return InboxItem{}, errAnswerOnly
+					}
 					return InboxItem{}, errReplyPolicyBlocked
 				}
 				freshPolicy := compileReplyPolicy(freshCfg.ReplyPolicy)
@@ -276,6 +291,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 					}
 				}
 				inboxCfg = freshCfg
+				haveFreshCfg = true
 			}
 		} else if it != nil {
 			// Local to-do/conclusion operations need fresh configuration only when a visibility boundary is configured.
@@ -287,6 +303,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 				}
 			} else {
 				inboxCfg = freshCfg
+				haveFreshCfg = true
 			}
 		}
 	}
@@ -325,7 +342,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 	if in.Text != nil && strings.TrimSpace(*in.Text) != "" {
 		text = strings.TrimSpace(*in.Text)
 	}
-	if !full && (g == nil || in.Action != suggestConfirm || g.Kind == SuggestAgent || g.Kind == SuggestTodo || g.Kind == SuggestHandoff || g.Handback || len(g.Changes) > 0 || assistantwire.AsksAgent(text)) {
+	if !full && (g == nil || in.Action != suggestConfirm || g.Kind == SuggestAgent || g.Kind == SuggestTodo || g.Kind == SuggestHandoff || g.Handback || len(g.Changes) > 0 || !haveFreshCfg || inboxCfg.AgentPrefixesUnreadable || assistantwire.AsksAgentWith(text, inboxCfg.AgentPrefixes)) {
 		b.mu.Unlock()
 		return InboxItem{}, errAnswerOnly
 	}
@@ -365,6 +382,15 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 	if g != nil && g.Conversation != nil {
 		resetInboxFollowChecks(it)
 		return s.actOnHandedSuggestion(ctx, it, g, in, text) // it lets b.mu go
+	}
+	var todoFields db.PersonalTodoFieldsEdit
+	if g != nil && g.Kind == SuggestTodo && in.Action == suggestConfirm && !g.Handback {
+		var err error
+		todoFields, err = inboxTodoFields(in.Section)
+		if err != nil {
+			b.mu.Unlock()
+			return InboxItem{}, err
+		}
 	}
 	w := beginWrite(it)
 	resetInboxFollowChecks(it)
@@ -450,16 +476,12 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 		if in.Due != nil {
 			due = strings.TrimSpace(*in.Due)
 		}
-		var (
-			out InboxItem
-			err error
-		)
+		var sourceNote *string
 		if externalAsked != "" && g.SourceOf == externalAsked {
-			out, err = s.confirmTodo(ctx, it, text, due, g.Note)
-		} else {
-			out, err = s.confirmTodo(ctx, it, text, due)
+			sourceNote = &g.Note
 		}
-		if ownerPromise && err != nil {
+		out, err := s.confirmTodo(ctx, it, text, due, todoFields, sourceNote)
+		if err != nil {
 			b.mu.Lock()
 			if b.items[id] == it && it.open() && it.Suggestion == nil && it.SuggestSeq == g.Version {
 				// The same card can retry a failed task write. A new

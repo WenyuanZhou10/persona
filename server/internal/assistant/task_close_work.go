@@ -64,8 +64,8 @@ func (s *Service) taskCloseWorkSnapshot(t Todo, now time.Time) *taskCloseWork {
 		if monitor {
 			items = append(items, "monitor")
 		}
-		if c.Work != nil && c.Work.WakeAt != nil && c.Work.WakeAt.After(now) ||
-			reported.WakeAt != nil && reported.WakeAt.After(now) && sameTurn(c, reported.TurnAt) {
+		if c.Work != nil && !c.Work.WakeAt.IsZero() && c.Work.WakeAt.After(now) ||
+			!reported.WakeAt.IsZero() && reported.WakeAt.After(now) && sameTurn(c, reported.TurnAt) {
 			items = append(items, "scheduled wake")
 		}
 		if len(items) != 0 {

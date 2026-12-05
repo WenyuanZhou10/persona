@@ -31,9 +31,49 @@ func (s *Service) SecretFillReady(ctx context.Context, machine string) error {
 		return fmt.Errorf("%s is not connected by this manager: secrets are filled only on its own computers", machine)
 	}
 	if !nodes.NodeAnnounced(machine, nodeproto.BrowserSecretFill) {
-		return fmt.Errorf("%s cannot fill secrets now: its Persona Link is offline, older than secret fills, or not resident", machine)
+		return s.secretNodeMissing(ctx, machine, nodes, "filled")
 	}
 	return nil
+}
+
+// secretNodeMissing is why machine's node did not announce what a secret needs, with what fixes it: the computer is
+// offline; the hub starts its node over ssh for each connection (no resident node, the only one that keeps the values
+// hidden from one call and connection to the next, nodeproto.BrowserSecretFill); or its resident node is from before.
+// done is what is not done there ("filled", "handed to an Agent"). The tool's answer, for the model to relay.
+func (s *Service) secretNodeMissing(ctx context.Context, machine string, nodes nodeAnnouncer, done string) error {
+	name := machine
+	d, known := s.device(ctx, machine)
+	if known && d.Name != "" {
+		name = d.Name
+	}
+	switch {
+	case !known || !d.Reachable:
+		return fmt.Errorf("%s is not connected right now, so no secret can be %s there: try again once it is back online", name, done)
+	case !nodes.NodeAnnounced(machine, nodeproto.NodeResume):
+		return fmt.Errorf("%s has no resident node, so no secret can be %s there: the hub starts its node over ssh for each "+
+			"connection, and only a resident node (Persona Link's) keeps the values hidden after the call. To fix it, install "+
+			"Persona Link on %s (on a Mac the hub reaches over ssh, its resident node is enough: scripts/deploy/node-launchd.sh "+
+			"install, run on that Mac), then reconnect it on the Machines page", name, done, name)
+	}
+	return fmt.Errorf("%s runs a Persona Link older than this, so no secret can be %s there: update Persona on it (the "+
+		"Machines page offers the update), then try again", name, done)
+}
+
+// secretFillFact is machines_list's secret_fill for d: true when a call may fill secrets on it, else false with why
+// (secretNodeMissing's cases), unknown while it is offline.
+func (s *Service) secretFillFact(d Device) machineFact {
+	nodes, _ := s.physicalDevices().(nodeAnnouncer)
+	switch {
+	case !d.Reachable:
+		return unknown("connection_not_available")
+	case s.devs == nil || nodes == nil || !s.devs.Has(d.ID):
+		return machineFact{Value: false, Reason: "not_connected_by_this_manager"}
+	case nodes.NodeAnnounced(d.ID, nodeproto.BrowserSecretFill):
+		return known(true)
+	case !nodes.NodeAnnounced(d.ID, nodeproto.NodeResume):
+		return machineFact{Value: false, Reason: "no_resident_node_install_persona_link"}
+	}
+	return machineFact{Value: false, Reason: "persona_link_older_than_secret_fill"}
 }
 
 // ApproveSecretFill has filling items (scheme://vault/item) into a page of site (or an app, site app://<bundle id>,

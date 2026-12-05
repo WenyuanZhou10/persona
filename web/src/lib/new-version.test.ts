@@ -2,7 +2,7 @@
 // An open page picks up a new web build (#4331): the shell's entry script tells the build; the page reloads by itself
 // only when nothing would be lost, else it says so once and reloads at the next quiet moment.
 import { describe, expect, it } from "vitest";
-import { CHECK_GAP_MS, hasDraft, hasOverlay, isNewBuild, mayReload, newVersionChecker, QUIET_MS, runningEntry, shellEntry, shellFingerprint, type Calm } from "./new-version";
+import { CHECK_GAP_MS, hasDraft, hasOverlay, holdReload, isNewBuild, mayReload, newVersionChecker, QUIET_MS, reloadHeld, runningEntry, shellEntry, shellFingerprint, type Calm } from "./new-version";
 
 const shell = (entry: string, css = "styles-CCCC.css") =>
   `<!doctype html><html><head><base href="/"><script type="module" crossorigin src="./assets/${entry}"></script><link rel="modulepreload" crossorigin href="./assets/react-AAAA.js"><link rel="stylesheet" href="./assets/${css}"></head><body><div id="root"></div></body></html>`;
@@ -43,6 +43,8 @@ describe("whether the page may reload itself", () => {
     expect(mayReload(calm({ draft: true }))).toBe(false);
     expect(mayReload(calm({ draft: true, hidden: true }))).toBe(false);
     expect(mayReload(calm({ overlay: true, hidden: true }))).toBe(false);
+    // #22594: something live a reload would end (a meeting recording) holds it, however idle the page looks
+    expect(mayReload(calm({ held: "录音结束后再加载", hidden: true }))).toBe(false);
   });
 });
 
@@ -89,8 +91,8 @@ describe("the checker", () => {
       },
       calm: () => calm,
       reload: () => log.push("reload"),
-      notify: (reloadNow) => {
-        log.push("notify");
+      notify: (reloadNow, held) => {
+        log.push(held ? `notify: ${held}` : "notify");
         reloadLater = reloadNow;
       },
       now: () => now,
@@ -105,6 +107,16 @@ describe("the checker", () => {
       click: () => reloadLater?.(),
     };
   }
+
+  it("while something live holds it, says so in the holder's words and reloads once it is let go (#22594)", async () => {
+    const t = setup({ served: shell("index-B.js"), calm: { held: "录音结束后再加载", hidden: true } });
+    await t.c.check(true);
+    t.c.tick();
+    expect(t.log).toEqual(["fetch", "notify: 录音结束后再加载"]);
+    t.setCalm({ held: undefined });
+    t.c.tick();
+    expect(t.log).toEqual(["fetch", "notify: 录音结束后再加载", "reload"]);
+  });
 
   it("does nothing while the hub serves the same build", async () => {
     const t = setup();
@@ -163,5 +175,19 @@ describe("the checker", () => {
     await t.c.check(true);
     expect(t.log).toEqual(["fetch", "fetch", "fetch"]);
     expect(t.c.waiting()).toBe(false);
+  });
+});
+
+// #22594: a meeting recorded in the page holds its reloads; the toast says why in the holder's words.
+describe("holding the reload", () => {
+  it("is the newest hold's words until each is let go", () => {
+    expect(reloadHeld()).toBeUndefined();
+    const a = holdReload(() => "a");
+    const b = holdReload(() => "b");
+    expect(reloadHeld()).toBe("b");
+    b();
+    expect(reloadHeld()).toBe("a");
+    a();
+    expect(reloadHeld()).toBeUndefined();
   });
 });

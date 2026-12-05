@@ -123,6 +123,31 @@ type SessionRef struct {
 	SessionID string `json:"session_id"`
 }
 
+// ConversationParamIDs names every conversation a request touches: the
+// session itself, the transcript a resume copies, and the new session.
+func ConversationParamIDs(params any) [3]string {
+	var ids [3]string
+	if p, ok := params.(map[string]any); ok {
+		ids[0], _ = p["session_id"].(string)
+		ids[1], _ = p["resume_session_id"].(string)
+		ids[2], _ = p["new_session_id"].(string)
+		return ids
+	}
+	var raw []byte
+	if payload, ok := params.(json.RawMessage); ok {
+		raw = payload
+	} else {
+		raw, _ = json.Marshal(params)
+	}
+	var p struct {
+		SessionID wireids.SessionID `json:"session_id"`
+		Resume    wireids.SessionID `json:"resume_session_id"`
+		New       wireids.SessionID `json:"new_session_id"`
+	}
+	_ = json.Unmarshal(raw, &p)
+	return [3]string{string(p.SessionID), string(p.Resume), string(p.New)}
+}
+
 // UserSpokeParams carries text only when the hub authenticated a person's own app, for both
 // Agent conversations and the assistant's own supervisor / direction conversations. The event
 // reaches the manager before the message is persisted, so a direction's decision cards rely on
@@ -131,8 +156,9 @@ type SessionRef struct {
 type UserSpokeParams struct {
 	SessionRef
 	Text string `json:"text,omitempty"`
-	// Source is set only with Text from authenticated owner input to an Agent: "app" for the app's message route,
-	// "terminal" for the terminal Agent-message route. It is never a runtime transcript role.
+	// Source is set only with Text from an authenticated full-device send to an Agent, and says which route it came
+	// through, not who wrote it: OwnerInputApp for the app's message route, InputAgentMessage for the Agent-message
+	// route. It is never a runtime transcript role. Only OwnerInputApp proves the owner wrote it (#22055).
 	Source string `json:"source,omitempty"`
 	// ClientMsgID is the send's client_msg_id, sent with Text when the message has one: the same id its
 	// session.assistant_sent (ConversationSent) names, so the manager can wait for the send's outcome before an
@@ -141,9 +167,16 @@ type UserSpokeParams struct {
 	At          time.Time           `json:"at,omitempty"`
 }
 
-// Verified owner-input provenance carried by UserSpokeParams.
+// The routes a UserSpokeParams.Source names.
 const (
-	OwnerInputApp      = "app"
+	// OwnerInputApp: the owner's own app wrote it (POST .../messages from a full device). The one value that proves
+	// the owner wrote the text.
+	OwnerInputApp = "app"
+	// InputAgentMessage: the Agent-message route (POST .../agent-messages, `personad agent send`) delivered it. Any
+	// full device token opens that route, so the sender is usually another Agent and never provably the owner (#22055).
+	InputAgentMessage = "agent_message"
+	// OwnerInputTerminal is what hubs before #22055 sent for the Agent-message route. It claimed owner input, which
+	// that route cannot prove, so nothing reads it as the owner's any more: an unprovable sender is not the owner.
 	OwnerInputTerminal = "terminal"
 )
 
@@ -285,7 +318,8 @@ func startsWithAny(s string, prefixes []string) bool {
 // StartEnded is session.start_ended's params: how an app's start that the node ran before answering went (a resume, a
 // Codex, an older app; one answered at once is followed in the session lists), for launcher health
 // (docs/server/launcher-health.md). Launcher is the one the start ran ("" : claude); Error and Code, Data are the
-// node's answer when it failed (its rpc.Error's code and data, when it had them).
+// node's answer when it failed (its rpc.Error's code and data, when it had them). Started is the new session a start
+// made in Claude's desktop app, for the manager to name (an older hub sends none).
 type StartEnded struct {
 	MachineID string          `json:"machine_id"`
 	SessionID string          `json:"session_id,omitempty"`
@@ -294,7 +328,23 @@ type StartEnded struct {
 	Error     string          `json:"error,omitempty"`
 	Code      string          `json:"code,omitempty"`
 	Data      json.RawMessage `json:"data,omitempty"`
+	Started   *StartedSession `json:"started,omitempty"`
 }
+
+// StartedSession is a new session an app's start made in Claude's desktop app (#13728): the node seeds it under a
+// placeholder title, never its first message, and the manager names it from NameFrom with the model once the start
+// has ended (assistant/desktop_start_naming.go). SessionID and Title are the node's answer; NameFrom is the start's
+// first message, or the name hint when the app sends the message after the start, cut to StartedNameFromRunes.
+// SessionID is an AgentSessionID, as for the late tab name of agents.tab_name_started (agents.go).
+type StartedSession struct {
+	SessionID AgentSessionID `json:"session_id"`
+	Title     string         `json:"title,omitempty"`
+	NameFrom  string         `json:"name_from,omitempty"`
+}
+
+// StartedNameFromRunes bounds StartedSession.NameFrom: a name is made from the start of the message (the manager reads
+// no more than this), so a long first message does not travel twice.
+const StartedNameFromRunes = 2000
 
 // ConversationSent is session.assistant_sent's params: an app's message the hub sent to the assistant's conversation
 // SessionID, and what became of it. Outcome is ConversationDelivered, ConversationFailed or ConversationUnknown (it may

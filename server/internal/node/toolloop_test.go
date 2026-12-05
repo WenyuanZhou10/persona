@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 func TestToolLoopIncrementalAndListPush(t *testing.T) {
@@ -66,6 +67,7 @@ func TestToolLoopIncrementalAndListPush(t *testing.T) {
 }
 
 func TestToolLoopPollPush(t *testing.T) {
+	testkit.Slow(t, "waits on the 1 s agent poll tick")
 	n, f, home := herdrNode(t)
 	const cwd = "/tmp/tool-loop-poll"
 	at := time.Now().UTC().Add(-time.Minute)

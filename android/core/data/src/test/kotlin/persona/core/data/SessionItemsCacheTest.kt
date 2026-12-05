@@ -1,11 +1,15 @@
 package persona.core.data
 
 import androidx.room.Room
+import java.io.File
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -297,5 +301,118 @@ class SessionItemsCacheTest {
         ItemsDatabase.MIGRATION_6_7.migrate(db)
         db.query("SELECT (SELECT COUNT(*) FROM items) + (SELECT COUNT(*) FROM cursors)").use { it.moveToFirst(); assertEquals(0, it.getInt(0)) }
         db.close()
+    }
+
+    @Test fun corruptDatabaseFileAndSidecarsAreDeletedAndRebuiltOnOpen() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val dir = File(context.cacheDir, "items-corrupt-${java.util.UUID.randomUUID()}").apply { mkdirs() }
+        val dbPath = File(dir, "items.db")
+        val walPath = File(dir, "items.db-wal")
+        val shmPath = File(dir, "items.db-shm")
+        val journalPath = File(dir, "items.db-journal")
+        try {
+            dbPath.writeText("not a valid sqlite database")
+            walPath.writeText("corrupt wal")
+            shmPath.writeText("corrupt shm")
+            journalPath.writeText("corrupt journal")
+
+            val rebuilt = openItemsDatabase(context, dbPath)
+            try {
+                assertFalse("stale journal sidecar must be removed", journalPath.exists())
+                val cache = SessionItemsCache(rebuilt, scope)
+                val session = SessionKey("computer", "rebuilt")
+                val expected = listOf(Item("1#0", 1, role = "user", kind = "text", text = "hello"))
+                cache.save(session, expected)
+                assertEquals(expected, cache.load(session).items)
+            } finally {
+                rebuilt.close()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun incompatibleSchemaVersionDatabaseIsRebuiltOnOpen() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val dir = File(context.cacheDir, "items-schema-${java.util.UUID.randomUUID()}").apply { mkdirs() }
+        val dbPath = File(dir, "items.db")
+        try {
+            val helper = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(
+                androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context).name(dbPath.absolutePath)
+                    .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(99) {
+                        override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                            db.execSQL("CREATE TABLE stale (id TEXT PRIMARY KEY)")
+                        }
+                        override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                    }).build()
+            )
+            helper.writableDatabase.close()
+            helper.close()
+
+            val rebuilt = openItemsDatabase(context, dbPath)
+            try {
+                val cache = SessionItemsCache(rebuilt, scope)
+                val session = SessionKey("computer", "schema-rebuilt")
+                val expected = listOf(Item("1#0", 1, role = "user", kind = "text", text = "recovered"))
+                cache.save(session, expected)
+                assertEquals(expected, cache.load(session).items)
+            } finally {
+                rebuilt.close()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun loadSkipsCorruptRowsPrunesThemAndClearsCursor() = runBlocking {
+        val cache = SessionItemsCache(database, scope)
+        val session = SessionKey("computer", "mixed")
+        val good1 = Item("1#0", 1, role = "user", kind = "text", text = "first")
+        val good2 = Item("3#0", 3, role = "assistant", kind = "text", text = "third")
+        cache.save(session, CachedChat(listOf(good1, good2), history = "h1", covered = 3, hasMore = false))
+        database.items().insert(listOf(
+            ItemRow(scope.path, session.machineId, session.sessionId, 2, 0, "bad#0", "{not valid json"),
+        ))
+
+        val loaded = cache.load(session)
+        assertEquals(listOf(good1, good2), loaded.items)
+        assertNull("cursor history must be cleared after dropping corrupt rows", loaded.history)
+        assertEquals(0, loaded.covered)
+        assertNull(loaded.hasMore)
+        assertNull(database.items().cursor(scope.path, session.machineId, session.sessionId))
+        val remainingIds = database.items().stored(scope.path, session.machineId, session.sessionId).map { it.id }
+        assertEquals(listOf("1#0", "3#0"), remainingIds)
+    }
+
+    @Test fun observeSkipsCorruptRowsAndPrunesThem() = runBlocking {
+        val cache = SessionItemsCache(database, scope)
+        val session = SessionKey("computer", "observe-mixed")
+        val good = Item("1#0", 1, role = "user", kind = "text", text = "ok")
+        cache.save(session, CachedChat(listOf(good), history = "h1", covered = 1, hasMore = false))
+        database.items().insert(listOf(
+            ItemRow(scope.path, session.machineId, session.sessionId, 2, 0, "corrupt#0", """{"id":123,"seq":"bad"}"""),
+        ))
+
+        assertEquals(listOf(good), cache.observe(session).first())
+        assertNull(database.items().cursor(scope.path, session.machineId, session.sessionId))
+        assertEquals(listOf("1#0"), database.items().stored(scope.path, session.machineId, session.sessionId).map { it.id })
+    }
+
+    @Test fun retainLoadObserveAndReleaseDegradeWhenTablesAreBroken() = runBlocking {
+        val broken = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), ItemsDatabase::class.java).build()
+        try {
+            val cache = SessionItemsCache(broken, scope)
+            val session = SessionKey("computer", "broken")
+            broken.openHelper.writableDatabase.execSQL("DROP TABLE items")
+            broken.openHelper.writableDatabase.execSQL("DROP TABLE cursors")
+
+            cache.retain(session)
+            assertEquals(CachedChat(), cache.load(session))
+            assertTrue(cache.observe(session).first().isEmpty())
+            cache.release(session)
+            assertTrue(cache.activeSessions().isEmpty())
+        } finally {
+            broken.close()
+        }
     }
 }

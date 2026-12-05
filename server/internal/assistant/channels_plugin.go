@@ -535,18 +535,17 @@ func (s *Service) uploadBytesInto(ctx context.Context, machine, name string, dat
 // textChannels are the connected IM plugin channels with their settings: what asks, pushes and the mirror go to.
 // Mention channels stay out of this proactive fan-out; only their own request/answer run uses the unified pipeline.
 func (s *Service) textChannels(ctx context.Context) []channel.View {
+	if err := s.ensureSettingsReadable(ctx); err != nil {
+		return nil
+	}
 	list, err := s.channelsNow(ctx)
 	if err != nil {
 		return nil
 	}
 	var out []channel.View
-	v2, err := s.integrationsV2On(ctx)
-	if err != nil {
-		return nil
-	}
 	for _, v := range list {
 		if v.Source == channel.SourcePlugin && v.Kind == channel.KindIM && v.State == channel.StateConnected {
-			out = append(out, s.filledChannel(ctx, v, v2))
+			out = append(out, s.filledChannel(ctx, v))
 		}
 	}
 	return out

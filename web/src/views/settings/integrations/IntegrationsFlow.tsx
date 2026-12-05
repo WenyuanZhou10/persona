@@ -30,16 +30,16 @@ import { externalRefLabel, providerLabel } from "../../../features/external-sour
 import { cx, Loading } from "../../../ui/atoms";
 import { Icon, type IconName } from "../../../ui/icons";
 import { usePersona } from "../../assistant/Persona";
+import { LazySourcesUI } from "../../subscriptions/lazy-sources";
 import { askAssistant } from "../ExtensionView";
 import { InboxForwardSetting } from "../InboxForwardSetting";
 import { OwnerMark } from "../OwnerMark";
 import { Group, Row } from "../SettingsParts";
-import type { DataFlowTab } from "../integrations-route";
+import type { DataFlowTab } from "../../../lib/settings-href";
 import { SectionHeading } from "./primitives";
 import { useScopedAssistant } from "./useScopedAssistant";
 
 const SourcesGraphView = lazyPage(() => import("../../subscriptions/SourcesGraph").then((m) => m.SourcesGraphView));
-const LazySourcesUI = lazyPage(() => import("../../subscriptions/SourcesUI").then((m) => m.SourcesUI));
 
 export type FlowTabId = DataFlowTab;
 

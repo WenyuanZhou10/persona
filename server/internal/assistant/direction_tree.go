@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"slices"
 	"sync"
@@ -128,21 +129,38 @@ type treeAgent struct {
 
 // directionTreeBook is what the apps were last told the tree is (its digest), and the scheduled compare.
 type directionTreeBook struct {
-	mu     sync.Mutex
-	armed  bool
-	told   bool
-	digest [sha256.Size]byte
-	after  func(d time.Duration, f func()) // tests: a fake clock
-	run    sync.Mutex                      // one build and compare at a time
-	timer  *time.Timer                     // a real-clock comparison not yet run (tests can stop it during teardown)
-	runs   sync.WaitGroup                  // scheduled real-clock comparisons; fixtures wait before closing their store
-	// wake, wakeTimer: the build directionTreeAt scheduled for when a computer stops being shown as before.
+	mu      sync.Mutex
+	armed   bool
+	told    bool
+	digest  [sha256.Size]byte
+	after   func(d time.Duration, f func()) // tests: a fake clock
+	run     sync.Mutex                      // one build at a time
+	compare sync.Mutex
+	gen     uint64
+	latest  *directionTreeResult
+	timer   *time.Timer    // a real-clock comparison not yet run (tests can stop it during teardown)
+	runs    sync.WaitGroup // scheduled real-clock comparisons; fixtures wait before closing their store
+	// wake, wakeTimer: the next time-derived change the tree may contain.
 	wake      time.Time
 	wakeTimer *time.Timer
 	// sessions and machines: the directions' sessions in the tree told last, and their computers (directionSessionsOn).
 	// A build that cannot place sessions keeps those (directionTree).
 	sessions map[string][]directionSession
 	machines map[string]bool
+}
+
+type directionTreeResult struct {
+	gen       uint64
+	body      []byte
+	digest    [sha256.Size]byte
+	until     time.Time
+	computers map[string]directionComputer
+	projects  []string
+	names     map[string]string
+	namesOK   bool
+	partial   bool
+	sessions  map[string][]directionSession
+	machines  map[string]bool
 }
 
 // directionTreeRoutes: GET /api/v1/assistant/directions/tree is the tree as it is now.
@@ -152,7 +170,14 @@ func (s *Service) directionTreeRoutes() {
 			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 			return
 		}
-		apierr.WriteJSON(w, s.directionTree(r.Context(), time.Now()))
+		if _, scoped := r.Context().Value(extensionReaderKey{}).(extensionGrant); scoped {
+			apierr.WriteJSON(w, s.directionTree(r.Context(), time.Now()))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if result := s.directionTreeRead(r.Context()); result != nil {
+			_, _ = w.Write(result.body)
+		}
 	})
 }
 
@@ -162,14 +187,19 @@ func (s *Service) directionTreeRoutes() {
 func (s *Service) directionTreeSoon() {
 	b := &s.dtree
 	b.mu.Lock()
+	b.gen++
+	s.directionTreeScheduleLocked()
+	b.mu.Unlock()
+}
+
+func (s *Service) directionTreeScheduleLocked() {
+	b := &s.dtree
 	if b.armed || s.runCtx().Err() != nil {
-		b.mu.Unlock()
 		return
 	}
 	b.armed = true
 	after := b.after
 	if after != nil {
-		b.mu.Unlock()
 		after(directionTreeSettle, func() { s.directionTreeSync(context.Background()) })
 		return
 	}
@@ -181,22 +211,12 @@ func (s *Service) directionTreeSoon() {
 		b.mu.Unlock()
 		s.directionTreeSync(context.Background())
 	})
-	b.mu.Unlock()
 }
 
 // directionTreeSessions: the sessions of machine d changed, or its computer went away (NodeDetached); the tree is built
 // again when that can change it: an open task's Agent is there, or a direction's session may be (directionSessionsOn).
 func (s *Service) directionTreeSessions(d DeviceSessions) {
-	s.todos.mu.RLock()
-	on := false
-	for k := range s.todos.activeBySession {
-		if k[0] == d.MachineID {
-			on = true
-			break
-		}
-	}
-	s.todos.mu.RUnlock()
-	if on || s.directionSessionsOn(context.Background(), d.MachineID, d.Sessions) {
+	if s.todoRunsOn(d.MachineID) || s.directionSessionsOn(context.Background(), d.MachineID, d.Sessions) {
 		s.directionTreeSoon()
 	}
 }
@@ -205,11 +225,7 @@ func (s *Service) directionTreeSessions(d DeviceSessions) {
 // owner filed one there, or a session of list (the machine's) was opened by a current direction's leader conversation.
 func (s *Service) directionSessionsOn(ctx context.Context, machine string, list []proto.Session) bool {
 	machine = s.canonical(machine)
-	b := &s.dtree
-	b.mu.Lock()
-	told := b.machines[machine]
-	b.mu.Unlock()
-	if told {
+	if s.directionTreeMachine(machine) {
 		return true
 	}
 	cfg := s.settings(ctx)
@@ -238,6 +254,18 @@ func (s *Service) directionSessionsOn(ctx context.Context, machine string, list 
 	return slices.ContainsFunc(opened, func(m string) bool { return s.canonical(m) == machine })
 }
 
+func (s *Service) directionTreeMachine(machine string) bool {
+	b := &s.dtree
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	seen := b.machines[machine]
+	if b.latest != nil {
+		_, placed := b.latest.computers[machine]
+		seen = seen || placed
+	}
+	return seen
+}
+
 // directionTreeSync builds the tree and tells the apps {"type":"directions"} when it is not the one they were last told
 // of. Nothing is told before the to-dos are loaded.
 func (s *Service) directionTreeSync(ctx context.Context) {
@@ -248,41 +276,123 @@ func (s *Service) directionTreeSync(ctx context.Context) {
 	if !s.todosLoaded() {
 		return
 	}
-	b.run.Lock()
-	defer b.run.Unlock()
-	tree, wake := s.directionTreeWake(ctx, time.Now())
-	raw, err := json.Marshal(tree)
-	if err != nil {
+	b.compare.Lock()
+	defer b.compare.Unlock()
+	result := s.directionTreeRead(ctx)
+	if result == nil {
 		return
 	}
-	sum := sha256.Sum256(raw)
-	sessions, machines := map[string][]directionSession{}, map[string]bool{}
-	for _, d := range tree.Directions {
-		if len(d.Sessions) > 0 {
-			sessions[d.ID] = d.Sessions
-		}
-		for _, session := range d.Sessions {
-			machines[session.MachineID] = true
-		}
-	}
 	b.mu.Lock()
-	same := b.told && b.digest == sum
-	b.digest, b.told, b.sessions, b.machines = sum, true, sessions, machines
+	if b.gen != result.gen || b.latest != result {
+		s.directionTreeScheduleLocked()
+		b.mu.Unlock()
+		return
+	}
+	same := b.told && b.digest == result.digest
+	b.digest, b.told, b.sessions, b.machines = result.digest, true, result.sessions, result.machines
 	b.mu.Unlock()
 	if !same {
 		s.broadcastEvent(ctx, assistantwire.ChangedEvent{Type: assistantwire.DirectionsChanged})
 	}
-	if !wake.IsZero() {
-		s.directionTreeAt(wake)
+}
+
+// directionTreeRead shares the exact wire payload between reads and comparisons. A change that arrives during the
+// build invalidates that build, not the next one. The digest of the last broadcast is tracked separately.
+func (s *Service) directionTreeRead(ctx context.Context) *directionTreeResult {
+	b := &s.dtree
+	if result := s.directionTreeCached(ctx); result != nil {
+		return result
 	}
+	b.run.Lock()
+	defer b.run.Unlock()
+	for ctx.Err() == nil {
+		b.mu.Lock()
+		latest, gen := b.latest, b.gen
+		b.mu.Unlock()
+		if result := s.directionTreeCached(ctx); result != nil {
+			return result
+		}
+		result := s.buildDirectionTreeResult(ctx, time.Now(), gen)
+		if result == nil || ctx.Err() != nil {
+			return nil
+		}
+		b.mu.Lock()
+		if gen != b.gen || (!result.until.IsZero() && !time.Now().Before(result.until)) {
+			b.mu.Unlock()
+			continue
+		}
+		b.latest = result
+		if latest != nil && latest.gen == gen && b.told && b.digest != result.digest {
+			s.directionTreeScheduleLocked()
+		}
+		s.directionTreeAtLocked(result.until)
+		b.mu.Unlock()
+		return result
+	}
+	return nil
+}
+
+func (s *Service) directionTreeCached(ctx context.Context) *directionTreeResult {
+	b := &s.dtree
+	b.mu.Lock()
+	latest, gen := b.latest, b.gen
+	b.mu.Unlock()
+	if latest == nil || latest.gen != gen || !s.directionTreeCurrent(ctx, latest, time.Now()) || ctx.Err() != nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if latest != b.latest || gen != b.gen || !latest.until.IsZero() && !time.Now().Before(latest.until) {
+		return nil
+	}
+	return latest
+}
+
+func (s *Service) directionTreeCurrent(ctx context.Context, result *directionTreeResult, now time.Time) bool {
+	if result.partial || !result.until.IsZero() && !now.Before(result.until) {
+		return false
+	}
+	for machine, was := range result.computers {
+		if s.computerState(machine) != was {
+			return false
+		}
+	}
+	if len(result.projects) == 0 {
+		return true
+	}
+	names, ok := s.projectNames(ctx, result.projects...)
+	return ok == result.namesOK && maps.Equal(names, result.names)
+}
+
+func (s *Service) buildDirectionTreeResult(ctx context.Context, now time.Time, gen uint64) *directionTreeResult {
+	tree, result := s.directionTreeWake(ctx, now)
+	raw, err := json.Marshal(tree)
+	if err != nil {
+		return nil
+	}
+	result.gen, result.digest, result.body = gen, sha256.Sum256(raw), append(raw, '\n')
+	result.sessions, result.machines = map[string][]directionSession{}, map[string]bool{}
+	for _, direction := range tree.Directions {
+		if len(direction.Sessions) > 0 {
+			result.sessions[direction.ID] = direction.Sessions
+		}
+		for _, session := range direction.Sessions {
+			result.machines[session.MachineID] = true
+		}
+	}
+	return &result
 }
 
 // currentLeaders are the current leaders (assistant.leaders without the main conversation) in the order
 // GET /api/v1/assistant/leaders lists them (by when each became a direction, then id; one not recorded yet last), and
 // their names as it gives them.
 func (s *Service) currentLeaders(ctx context.Context, cfg Settings) ([]string, map[string]string) {
-	titles, _ := s.conversationTitles()
 	pnames, pok := s.projectNames(ctx, s.directionProjects(ctx)...)
+	return s.currentLeadersNamed(ctx, cfg, pnames, pok)
+}
+
+func (s *Service) currentLeadersNamed(ctx context.Context, cfg Settings, pnames map[string]string, pok bool) ([]string, map[string]string) {
+	titles, _ := s.conversationTitles()
 	type lead struct {
 		id   string
 		rec  bool
@@ -325,9 +435,8 @@ func (s *Service) directionTree(ctx context.Context, now time.Time) directionTre
 	return out
 }
 
-// directionTreeWake is directionTree, and when a computer of its directions' sessions stops being shown as before
-// (zero: none will): the tree can change then, and nothing tells the manager.
-func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directionTree, time.Time) {
+// directionTreeWake builds the tree with the dependencies and deadlines needed to reuse it.
+func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directionTree, directionTreeResult) {
 	tb, cfg, names := s.directionTreeParts(ctx, now)
 	out := tb.tree(names)
 	for i := range out.Directions {
@@ -344,6 +453,7 @@ func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directi
 		// this build's tasks (directionTreeSessionRows below).
 		s.logf("direction sessions: %v", err)
 		groups = tb.directionLastSessions(s.taskFollowers())
+		tb.result.partial = true
 	}
 	tb.directionTreeSessionRows(groups, out)
 	for i := range out.Directions {
@@ -351,7 +461,9 @@ func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directi
 			out.Directions[i].Sessions = groups[out.Directions[i].ID]
 		}
 	}
-	return out, wake
+	tb.noteTreeDeadline(wake)
+	tb.treeDeadlines()
+	return out, tb.result
 }
 
 // directionLastSessions are the directions' sessions in the tree told last, copied, without those that follow a task
@@ -373,33 +485,31 @@ func (tb *treeBuild) directionLastSessions(followers taskFollowers) map[string][
 	return groups
 }
 
-// directionTreeAt builds the tree again at at: a computer of a direction's session stops being shown as before then
-// (its reconnect grace or the warm start after a restart ends), and the devices tell the manager nothing of it. One
-// wake is kept, the earliest; the build itself waits directionTreeSettle more, past the devices' own change.
-func (s *Service) directionTreeAt(at time.Time) {
+// directionTreeAtLocked schedules the current result's deadline in place of the previous result's (b.mu held).
+func (s *Service) directionTreeAtLocked(at time.Time) {
 	b := &s.dtree
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.wake.IsZero() && !b.wake.After(at) || s.runCtx().Err() != nil {
-		return
-	}
-	b.wake = at
-	fire := func() {
-		b.mu.Lock()
-		if b.wake.Equal(at) {
-			b.wake, b.wakeTimer = time.Time{}, nil
-		}
-		b.mu.Unlock()
-		if s.runCtx().Err() == nil {
-			s.directionTreeSoon()
-		}
-	}
-	if b.after != nil {
-		b.after(time.Until(at), fire)
+	if b.wake.Equal(at) || s.runCtx().Err() != nil {
 		return
 	}
 	if b.wakeTimer != nil {
 		b.wakeTimer.Stop()
+	}
+	b.wake, b.wakeTimer = at, nil
+	if at.IsZero() {
+		return
+	}
+	fire := func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if !b.wake.Equal(at) {
+			return
+		}
+		b.wake, b.wakeTimer = time.Time{}, nil
+		s.directionTreeScheduleLocked()
+	}
+	if b.after != nil {
+		b.after(time.Until(at), fire)
+		return
 	}
 	b.wakeTimer = time.AfterFunc(time.Until(at), fire)
 }
@@ -407,12 +517,19 @@ func (s *Service) directionTreeAt(at time.Time) {
 // directionTreeParts builds the open tree. To-do attribution includes historical directions. directionOf restricts
 // the tree's groups to current leaders.
 func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeBuild, Settings, map[string]string) {
-	cfg := s.settings(ctx)
-	cfg.Leaders = s.listedDirectionLeaders(ctx, cfg.Leaders)
-	leads, names := s.currentLeaders(ctx, cfg)
+	saved, settingsOK := s.settingsLastGood(ctx)
+	cfg := s.effective(ctx, saved)
+	inactive, leadersErr := s.inactiveDirectionLeaders(ctx, cfg.Leaders)
+	if len(inactive) > 0 {
+		cfg.Leaders = slices.DeleteFunc(slices.Clone(cfg.Leaders), func(id string) bool { return slices.Contains(inactive, id) })
+	}
+	projects := s.directionProjects(ctx)
+	projectNames, namesOK := s.projectNames(ctx, projects...)
+	leads, names := s.currentLeadersNamed(ctx, cfg, projectNames, namesOK)
 	all := s.treeTodos()
-	if err := s.listDecisionReviews(ctx, all); err != nil {
-		s.logf("direction tree decision reviews: %v", err)
+	reviewErr := s.listDecisionReviews(ctx, all)
+	if reviewErr != nil {
+		s.logf("direction tree decision reviews: %v", reviewErr)
 	}
 	if cfg.todosV2On() {
 		s.populateTodoActiveBlockers(ctx, all)
@@ -444,11 +561,84 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 	lists, reached := s.agentSessionLists(ctx, undone)
 	cards := s.todoRunCards(wantCards)
 	heldOnly := s.heldOnlySessions()
-	tb := newTreeBuild(s, cfg.Main, leads, all, lists, cards, heldOnly, reached, now, s.location(ctx), cfg)
+	loc := zoneOf(cfg.Timezone)
+	tb := newTreeBuild(s, cfg.Main, leads, all, lists, cards, heldOnly, reached, now, loc, cfg)
+	tb.loc = loc
+	tb.result = directionTreeResult{projects: projects, names: projectNames, namesOK: namesOK,
+		partial: !settingsOK || leadersErr != nil || reviewErr != nil}
 	if cfg.todosV2On() {
 		tb.effectiveDirs = tb.resolveEffectiveDirections(all, s.todoDirectionLabels(ctx, cfg))
 	}
 	return tb, cfg, names
+}
+
+func (tb *treeBuild) noteTreeDeadline(at time.Time) {
+	if at.After(tb.now) && (tb.result.until.IsZero() || at.Before(tb.result.until)) {
+		tb.result.until = at
+	}
+}
+
+func (tb *treeBuild) treeDeadlines() {
+	for id, todo := range tb.todos {
+		if todo.DoneAt != nil && todo.StartError == "" {
+			continue
+		}
+		tb.noteTreeDeadline(tb.views[id].NextChangeAt)
+		placed := tb.placed[id]
+		if todo.blockerReadFailed || todo.DoneAt == nil && !tb.reached[id] && !tb.s.fleetOn() {
+			tb.result.partial = true
+		}
+		if todo.DoneAt == nil {
+			tb.noteTreeDeadline(placed.Last.Add(leaderTaskStuckAfter(todo.Todo)))
+		}
+		if park := todo.Supervision.parking(); park != nil {
+			tb.noteTreeDeadline(park.Until)
+			if park.Handoff == nil && !park.DueAt.IsZero() && park.DueResends >= maxParkedDueResends {
+				tb.noteTreeDeadline(laterTime(park.DueAt, park.Until).Add(parkedDueResendAfter))
+			}
+		}
+		if !tb.todosV2 {
+			tb.noteTreeDeadline(placed.Last.Add(triageShelveAfter))
+			if due, ok := triageDueBy(todo.Todo, tb.loc); ok {
+				tb.noteTreeDeadline(due.Add(time.Nanosecond))
+			}
+			if pr := todo.PRStatus; pr != nil {
+				tb.noteTreeDeadline(pr.CheckedAt)
+				tb.noteTreeDeadline(pr.CheckedAt.Add(triagePRStatusFreshFor + time.Nanosecond))
+			}
+			for _, pr := range todo.OtherPRs {
+				tb.noteTreeDeadline(pr.CheckedAt)
+				tb.noteTreeDeadline(pr.CheckedAt.Add(triagePRStatusFreshFor + time.Nanosecond))
+			}
+		}
+	}
+	if !tb.todosV2 {
+		for _, session := range tb.sessions {
+			if !triageUsageLimit(session, tb.now) {
+				continue
+			}
+			if reset := session.TurnErrorResetsAt; reset != nil {
+				tb.noteTreeDeadline(reset.Add(triageLimitGrace + time.Nanosecond))
+			} else if session.Work != nil && !session.Work.ResetsAt.IsZero() {
+				tb.noteTreeDeadline(session.Work.ResetsAt.Add(triageLimitGrace + time.Nanosecond))
+			}
+		}
+	}
+	asks := &tb.s.askTodos
+	asks.mu.Lock()
+	tb.result.partial = tb.result.partial || !asks.loaded
+	for _, ask := range asks.list {
+		if !ask.ByDefault && ask.held(tb.now) {
+			tb.noteTreeDeadline(ask.ClaimedAt.Add(askClaimHold))
+		}
+	}
+	asks.mu.Unlock()
+	tb.s.accept.mu.Lock()
+	tb.result.partial = tb.result.partial || !tb.s.accept.loaded
+	tb.s.accept.mu.Unlock()
+	tb.s.titles.mu.Lock()
+	tb.result.partial = tb.result.partial || !tb.s.titles.loaded
+	tb.s.titles.mu.Unlock()
 }
 
 // treeTodos are every to-do as the tree reads them, by id.
@@ -457,7 +647,7 @@ func (s *Service) treeTodos() []listedTodo {
 	all := make([]listedTodo, 0, len(s.todos.todos))
 	for _, t := range s.todos.todos {
 		raw := copyTodoLocked(t)
-		shown := formatTodo(raw)
+		shown := formatOwnedTodo(raw)
 		// formatTodo uses "review" for older clients' cancellation labels. Keep the stored marker in this internal
 		// projection so the single-direction read can distinguish cancellation from ordinary completion.
 		shown.DoneBy = raw.DoneBy
@@ -492,6 +682,8 @@ type treeBuild struct {
 	open          []string           // the ids the To-dos page counts open, by id
 	reached       map[string]bool
 	now           time.Time
+	loc           *time.Location
+	result        directionTreeResult
 
 	sessions map[[2]string]proto.Session
 	lists    map[string][]proto.Session    // the complete lists read once for this build, by machine

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -92,6 +94,7 @@ func TestInboxSaveFailureRollback(t *testing.T) {
 	})
 	t.Run("adoption", func(t *testing.T) {
 		h, st := newBulkFailHub(t)
+		h.enableTwin()
 		it := actionItem("a", time.Now())
 		it.Agent = &InboxAgent{State: AgentQueued, Task: "t"}
 		h.inbox.items["a"] = it
@@ -111,6 +114,7 @@ func TestInboxSaveFailureRollback(t *testing.T) {
 	})
 	t.Run("start keeps the live conversation", func(t *testing.T) {
 		h, st := newBulkFailHub(t)
+		h.enableTwin()
 		it := actionItem("a", time.Now())
 		it.Agent = &InboxAgent{State: AgentQueued, Task: "t"}
 		h.inbox.items["a"] = it
@@ -128,6 +132,7 @@ func TestInboxSaveFailureRollback(t *testing.T) {
 	})
 	t.Run("start refused for now", func(t *testing.T) {
 		h, st := newBulkFailHub(t)
+		h.enableTwin()
 		it := actionItem("a", time.Now())
 		it.Agent = &InboxAgent{State: AgentQueued, Task: "t"}
 		h.inbox.items["a"] = it

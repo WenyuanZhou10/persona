@@ -40,8 +40,8 @@ func IndexText(it proto.Item) (string, bool) {
 		// a card as its fallback words, never its JSON; the rest as the chat shows it, without Markdown's markup (#7072)
 		text = searchPlain(wire.AssistantCardText(it.Text))
 	case "user":
-		if it.From != "" || searchInjected(it) {
-			return "", false // another session's message, or Persona's to the model: not the user's words
+		if it.From != "" || searchInjected(it) || searchDelivered(it) {
+			return "", false // another session's message, Persona's to the model or one it delivered: not the user's words
 		}
 		text = searchUserText(it.Text)
 	default:
@@ -62,6 +62,14 @@ func searchInjected(it proto.Item) bool {
 		return false
 	}
 	return prompts.ParseInjected(it.Text) != nil
+}
+
+// searchDelivered: a message Persona delivered for someone else (#22046): another conversation's relay, a notice, an
+// A2A delivery, an extension's event, a meeting's batch, the weekly review's opening. Its item says so (a source of its
+// own, or one read off a template), or its text does whatever ids its line got: the index reads only the assistant's
+// conversations, where the app's messages carry the owner's mark on any block they paste (ProtectUserMessage).
+func searchDelivered(it proto.Item) bool {
+	return prompts.ItemSource(it) != nil || prompts.DeliveredSource(it.Text) != nil
 }
 
 // searchUserText is the user's words as the bubble shows them: without the view errors, quoted contexts, files,

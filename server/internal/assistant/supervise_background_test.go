@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -12,57 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// newBackgroundService is newSupervisedService with the background supervisor on, as it is by default: the main
-// conversation conv1 handed out one task (agent s1 on box). The conversations the fake starts get ids from s101 on, so
-// the background supervisor's is not the agent's.
-func newBackgroundService(t *testing.T) (*Service, *fakeHub, Todo) {
-	t.Helper()
-	return newBackgroundServiceOn(t, nil)
-}
-
-func newBackgroundServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
-	t.Helper()
-	s, f, todo := newSupervisedServiceOn(t, st)
-	s.noBackground = false
-	f.mu.Lock()
-	f.made = 100
-	f.mu.Unlock()
-	return s, f, todo
-}
-
-// tellLegacyBackground delivers a real pre-#5732 signal to an existing background conversation, granting its closeout
-// permission for that task. Tests of legacy model, decision and review behavior use this rather than bypassing the gate.
-func tellLegacyBackground(t *testing.T, s *Service, f *fakeHub, todoID, background string) {
-	t.Helper()
-	s.signal(superviseSignal{Todo: todoID, Kind: sigStalled, Key: "legacy-notice", To: background, Minutes: 50, At: time.Now()})
-	waitFor(t, "the legacy background notification", func() bool {
-		return strings.Contains(strings.Join(f.noticesTo(background), "\n"), todoID)
-	})
-	// Visibility precedes deliverDigest's grant defer. Use the production read barrier before inspecting or restarting.
-	if !s.legacyBackgroundNotice(context.Background(), background, todoID) {
-		t.Fatal("the visible legacy notice did not publish its closeout grant")
-	}
-}
-
-// conversationStarts are the assistant.send calls that started a conversation (no session id).
-func conversationStarts(f *fakeHub) []map[string]any {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []map[string]any
-	for _, a := range f.sends {
-		if id, _ := a["session_id"].(string); id == "" {
-			out = append(out, a)
-		}
-	}
-	return out
-}
 
 // New task signals stay with main even when the legacy background setting is on: no background conversation is
 // started. Main reviews the task and its ledger and origin stay unchanged (#5732).
@@ -1281,7 +1239,7 @@ func TestGoldenBackgroundSupervisor(t *testing.T) {
 
 	bare := claudeMDHub(Device{ID: "server", Name: "服务器", Kind: "local"})
 	s := newTestService(t, bare)
-	s.kb.dir = "<hub>/data"
+	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
 	off := s.claudeMD(context.Background(), "server", false)
 	s.noBackground = false
 	on := s.claudeMD(context.Background(), "server", false)

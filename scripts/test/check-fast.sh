@@ -21,6 +21,9 @@
 #   scripts/check-fast.sh --no-server-go  # plan as usual, but leave the server module's go test, go build, repo-wide guard
 #                                         # and go vet steps to the caller (scripts/ci/affected.sh tests the affected
 #                                         # packages against Postgres itself); gofmt, sdk/go and the rest still run
+#   scripts/check-fast.sh --assistant-root-tests
+#                                         # run the assistant root package's tests for a change that only touches its
+#                                         # component packages too (as CHECK_FAST_ASSISTANT_ROOT_TESTS=1 does; #22548)
 #   scripts/check-fast.sh -h|--help
 #
 # Path mapping (diff mode): the table in scripts/ci/check_fast_map.py maps each changed path to its checks, and a new
@@ -45,6 +48,18 @@
 #                              edited, deleted or renamed; comment- and whitespace-only edits pass; a new file may be
 #                              added, named YYYYMMDDHHMMSS_<name>.sql by the UTC second it was written). A rename out of
 #                              the directory counts too. --all runs it when the script is present.
+#   server/internal/assistant/<component>/**, and no other server/ or sdk/go/ path (no file of the root package
+#   server/internal/assistant itself)
+#                              the component rule (#22548): go test on each changed component package's subtree and on
+#                              the packages under internal/assistant whose tests link it (they import it directly or
+#                              through other packages of the module, not through the root package), then go build
+#                              ./internal/assistant, instead of ./internal/assistant/...; the root package's tests,
+#                              its guard tests in the repo-wide guard job included, are left to the PR gate
+#                              (scripts/ci/affected.sh) and CI on main. A gone component directory is not tested.
+#                              A file of the root package (testdata and directories without Go files count as the
+#                              package above them), another server/ or sdk/go/ path in the diff, a root test that
+#                              reads a changed input, or CHECK_FAST_ASSISTANT_ROOT_TESTS=1 / --assistant-root-tests
+#                              keeps the whole subtree. An INFO line names the rule that applied.
 #   server/**/*_test.go, sdk/go/**/*_test.go, scripts/ci/sleep_ratchet.py, scripts/ci/sleep_baseline.json
 #                              python3 scripts/ci/sleep_ratchet.py (each Go test file's time.Sleep count may stay or
 #                              fall, never rise; comments, strings and a // sleep-ok: reason line do not count; a new
@@ -139,6 +154,8 @@ DRY_RUN=0
 CHANGED_FROM=""
 EACH=0
 NO_SERVER_GO=0
+# The assistant component rule (#22548) is off when this is set to anything but 0 or empty, or with --assistant-root-tests.
+case "${CHECK_FAST_ASSISTANT_ROOT_TESTS:-0}" in 0|"") ASSISTANT_ROOT_TESTS=0 ;; *) ASSISTANT_ROOT_TESTS=1 ;; esac
 while [ $# -gt 0 ]; do
   case "$1" in
     --all) ALL=1 ;;
@@ -158,6 +175,7 @@ while [ $# -gt 0 ]; do
       [ -n "$CHANGED_FROM" ] || { echo "check-fast: --changed-from needs a file (- for stdin)" >&2; exit 2; } ;;
     --each) EACH=1 ;;
     --no-server-go) NO_SERVER_GO=1 ;;
+    --assistant-root-tests) ASSISTANT_ROOT_TESTS=1 ;;
     --compare-main) [ "$COMPARE" -eq 2 ] || COMPARE=1 ;;
     --compare-tip) COMPARE=2 ;;
     -h|--help) usage; exit 0 ;;
@@ -212,6 +230,8 @@ fi
 HEAVY_SLOT="$PWD/scripts/heavy_slot.py"
 # The per-path table: the checks each changed path selects (plan_changes reads it once a run).
 CHECK_FAST_MAP=scripts/ci/check_fast_map.py
+# The assistant root package, whose tests a change in its component packages only leaves to CI (assistant_plan, #22548).
+ASSISTANT_ROOT=internal/assistant
 # What a failed step's rerun line is, and --compare-main's reruns at the merge base (#12733).
 COMPARE_HELPER=scripts/ci/check_fast_compare.py
 
@@ -575,16 +595,22 @@ GO_GUARD_TESTS='^(TestHubAnswersOnlyItsOwnRoutes|TestHubDoesNotImportTheManager|
 # In diff mode the first runs with CI_BASE_SHA set to the merge-base check-fast resolved, so archguard's
 # TestDomainLayers holds each domain count to the lower of its baseline and its count there, as the sleep ratchet's
 # --base does; --all is a full-tree run, held to the baseline only.
+# Under the assistant component rule (assistant_plan, #22548) the second command leaves out the assistant root package:
+# its guard tests are root package tests, and compiling them is the cost the rule saves.
 job_go_guards() {
   [ "$HAVE_GO" -eq 1 ] || skip "go not found"
   JOB_SLOT=go
-  local _inner=$((TIMEOUT_GO_TEST - 10)) _rc=0 _base=""
+  local _inner=$((TIMEOUT_GO_TEST - 10)) _rc=0 _base="" _pkgs=() _p
   [ "$_inner" -lt 5 ] && _inner=5
   [ "$ALL" -eq 1 ] || _base=$MB
+  for _p in "${GO_GUARD_TEST_PKGS[@]}"; do
+    [ "$ASSISTANT_RULE" = components ] && [ "$_p" = "./$ASSISTANT_ROOT" ] && continue
+    _pkgs+=("$_p")
+  done
   in_dir server step "$TIMEOUT_GO_TEST" "CI_BASE_SHA=$_base go test ${GO_GUARD_PKGS[*]}" \
     env "CI_BASE_SHA=$_base" go test -count=1 -timeout "${_inner}s" "${GO_GUARD_PKGS[@]}" || _rc=$?
-  in_dir server step "$TIMEOUT_GO_TEST" "go test -run <guard tests> ${GO_GUARD_TEST_PKGS[*]}" \
-    go test -count=1 -timeout "${_inner}s" -run "$GO_GUARD_TESTS" "${GO_GUARD_TEST_PKGS[@]}" || _rc=$?
+  in_dir server step "$TIMEOUT_GO_TEST" "go test -run <guard tests> ${_pkgs[*]}" \
+    go test -count=1 -timeout "${_inner}s" -run "$GO_GUARD_TESTS" "${_pkgs[@]}" || _rc=$?
   return "$_rc"
 }
 
@@ -649,10 +675,12 @@ no_windows_package() {
   [ "$_out" = "go: warning: \"$1\" matched no packages" ]
 }
 
-job_go_build() {
+job_go_build() {  # $1 = a package dir to build (internal/assistant), or empty for ./...
   [ "$HAVE_GO" -eq 1 ] || skip "go not found"
   JOB_SLOT=go
-  in_dir server step "$TIMEOUT_GO_TEST" "go build ./..." go build ./...
+  local _pattern=./...
+  [ -n "$1" ] && _pattern="./$1"
+  in_dir server step "$TIMEOUT_GO_TEST" "go build $_pattern" go build "$_pattern"
 }
 
 job_sdk_go() {  # sdk/go is its own Go module (its own go.mod), not part of server/.
@@ -840,6 +868,7 @@ plan_reset() {
   SITE=0; SDKGO=0; EXTREFS=0; SDKBUNDLE=0; WEB_INSTALL=0; DENO_ADAPTER=0
   INTEG=(); GO_GROUPS=(); UNMAPPED_FILES=(); SCRIPT_TESTS=(); TABLE_SUITES=(); GO_FMT_FILES=(); GO_VET_GROUPS=()
   CORE_MISSING=(); INFO=()
+  ASSISTANT_PATHS=(); ASSISTANT_ROOT_READER=0; ASSISTANT_RULE=""; ASSISTANT_OTHER=""
   JOB_NAME=(); JOB_FN=(); JOB_ARG=(); JOB_LOG=(); JOB_STATUS=()
 }
 plan_reset
@@ -1002,9 +1031,14 @@ else
           # A diff includes the old path of a moved or deleted package. --changed-from also plans hypothetical paths.
           if [ -d "server/$_g" ] || [ -n "$CHANGED_FROM" ]; then
             arr_has "$_g" "${GO_GROUPS[@]:-}" || GO_GROUPS+=("$_g")
+            # The assistant component rule (assistant_plan, #22548) looks at which package each of these is in.
+            [ "$_g" = internal/assistant ] && ASSISTANT_PATHS+=("$f")
           fi ;;
         server-build) SERVER_BUILD=1 ;;
-        go-guards) GO_GUARDS=1 ;;
+        go-guards)
+          GO_GUARDS=1
+          # A server/ or sdk/go/ path outside internal/assistant keeps the assistant root package's tests (assistant_plan).
+          if [ -z "$ASSISTANT_OTHER" ] && [ "${f#server/"$ASSISTANT_ROOT"/}" = "$f" ]; then ASSISTANT_OTHER=$f; fi ;;
         go-vet:*) _g=${_c#go-vet:}; arr_has "$_g" "${GO_VET_GROUPS[@]:-}" || GO_VET_GROUPS+=("$_g") ;;
         go-fmt) GO_FMT_FILES+=("$f") ;;
         sdk-go) SDKGO=1 ;;
@@ -1099,6 +1133,14 @@ client_named() {
   CLIENT_NAMED_READ=1
 }
 
+# go_reader_add adds the package directory of a server test that reads a changed input to the Go groups. One in the
+# assistant root package keeps that package's tests in the plan (assistant_plan below).
+go_reader_add() {
+  [ -n "$1" ] || return 0
+  [ "$1" = internal/assistant ] && ASSISTANT_ROOT_READER=1
+  arr_has "$1" "${GO_GROUPS[@]:-}" || GO_GROUPS+=("$1")
+}
+
 # Repository inputs that server tests read (the extra paths in server-test.yml's filter): a change to one also runs go
 # test on the packages that read it. Each regex matches the input as a path string or as filepath.Join elements.
 if [ "$ALL" -eq 0 ]; then
@@ -1115,9 +1157,7 @@ if [ "$ALL" -eq 0 ]; then
       echo "check-fast: the per-path reader index names $_reader_path instead of $CHANGED; no plan made" >&2
       exit 2
     fi
-    while IFS= read -r _g; do
-      [ -n "$_g" ] && { arr_has "$_g" "${GO_GROUPS[@]:-}" || GO_GROUPS+=("$_g"); }
-    done <<< "$_server_named"
+    while IFS= read -r _g; do go_reader_add "$_g"; done <<< "$_server_named"
     while IFS= read -r _pkg; do
       [ -n "$_pkg" ] || continue
       case "$_pkg" in
@@ -1143,18 +1183,14 @@ if [ "$ALL" -eq 0 ]; then
   for _re in "${READER_RES[@]:-}"; do
     [ -n "$_re" ] || continue
     readers_of "$_re"
-    while IFS= read -r _g; do
-      [ -n "$_g" ] && { arr_has "$_g" "${GO_GROUPS[@]:-}" || GO_GROUPS+=("$_g"); }
-    done < "$READERS_FILE"
+    while IFS= read -r _g; do go_reader_add "$_g"; done < "$READERS_FILE"
   done
   # Client sources the Go contract tests read (internal/proto reads "apple/Shared/Models.swift"): only a test that names
   # the whole path in quotes counts, not a longer string that mentions it (client_named).
   if [ "$_client" -eq 1 ]; then
     client_named
     printf '%s\n' "$CHANGED" | LC_ALL=C grep -E '^(apple|android)/' > "$WORK/client-changed.txt"
-    while IFS= read -r _g; do
-      [ -n "$_g" ] && { arr_has "$_g" "${GO_GROUPS[@]:-}" || GO_GROUPS+=("$_g"); }
-    done < <(LC_ALL=C awk -F '\t' 'NR == FNR { changed[$0] = 1; next } $1 in changed { print $2 }' \
+    while IFS= read -r _g; do go_reader_add "$_g"; done < <(LC_ALL=C awk -F '\t' 'NR == FNR { changed[$0] = 1; next } $1 in changed { print $2 }' \
                "$WORK/client-changed.txt" "$CLIENT_NAMED" | LC_ALL=C sort -u)
   fi
   fi
@@ -1208,6 +1244,152 @@ if [ "$ALL" -eq 0 ] && [ "$DENO_ADAPTER" -eq 1 ]; then
   elif ! arr_has internal/extension "${GO_GROUPS[@]:-}"; then  # ./internal/extension/... already covers it
     arr_has internal/extension/denohost "${GO_GROUPS[@]:-}" || GO_GROUPS+=(internal/extension/denohost)
   fi
+fi
+
+# The assistant component rule (#22548). ./internal/assistant/... holds the root package, whose test binary takes about
+# a minute and 17 GiB to compile, and its component packages, which the root package imports. A diff whose server/
+# and sdk/go/ paths are all in component packages under server/internal/assistant/ runs, in place of that subtree, go
+# test on each changed component's subtree and on the packages under internal/assistant whose tests link one of them
+# (they import it directly or through other packages of the module, inside internal/assistant or not; never through
+# the root package), then go build ./internal/assistant, so the root package still has to compile. The root package's
+# tests, the guard and contract tests the repo-wide guard job runs there included, are left to the PR gate
+# (scripts/ci/affected.sh: its Go packages are every importer of a changed one, the root package among them) and to
+# CI on main. The whole subtree runs as before when a changed path is in the root package, when a server/ or sdk/go/
+# path outside internal/assistant changes too (ASSISTANT_OTHER: that change still needs the root's guard and contract
+# tests), when a root test reads a changed input (go_reader_add), when the module path cannot be read, or on request
+# (CHECK_FAST_ASSISTANT_ROOT_TESTS=1, --assistant-root-tests). An INFO line names the rule that applied.
+
+# assistant_package prints the package directory (relative to server/) a path under server/internal/assistant/ counts
+# for: its directory, cut at the first testdata, .* or _* directory (go leaves those out), then the nearest one with a
+# .go file in it (an embedded or other non-Go directory belongs to the package above it). A .go path names its own
+# directory even when it is gone, as a deleted package's file does.
+assistant_package() {
+  local _dir=${1%/*} _cut=server/$ASSISTANT_ROOT _rest _part _parts _go
+  _rest=${_dir#server/$ASSISTANT_ROOT}; _rest=${_rest#/}
+  IFS=/ read -r -a _parts <<< "$_rest"
+  for _part in ${_parts[@]+"${_parts[@]}"}; do
+    case "$_part" in testdata|.*|_*) break ;; esac
+    _cut="$_cut/$_part"
+  done
+  _dir=$_cut
+  while [ "$_dir" != "server/$ASSISTANT_ROOT" ]; do
+    case "$1" in "$_dir"/*.go) [ "${1%/*}" = "$_dir" ] && break ;; esac
+    for _go in "$_dir"/*.go; do break; done
+    [ -e "$_go" ] && break
+    _dir=${_dir%/*}
+  done
+  printf '%s\n' "${_dir#server/}"
+}
+
+# assistant_edges writes ASSISTANT_EDGES once a run: "<importer dir><tab><imported dir><tab><1 if only a _test.go
+# imports it, else 0>" for each import of a package of the server module by a .go file under server/, outside a //
+# comment line and outside the directories go leaves out (testdata, .*, _*). One git grep of the whole module: a
+# package under internal/assistant can reach a component through one outside it (kblark's tests import
+# internal/modules/all, which imports assistant/kernel).
+ASSISTANT_EDGES=""; ASSISTANT_EDGES_READ=0
+assistant_edges() {
+  [ "$ASSISTANT_EDGES_READ" -eq 1 ] && return 0
+  ASSISTANT_EDGES="$WORK/assistant-edges.txt"
+  search "the server packages that import each other" "$WORK/assistant-imports.txt" \
+    -nF "\"$1/" -- "server/*.go"
+  LC_ALL=C grep -vE '^[^:]*:[0-9]+:[[:space:]]*//' "$WORK/assistant-imports.txt" | LC_ALL=C awk -v mod="$1/" '
+    {
+      file = $0; sub(/:.*/, "", file)
+      if (file ~ /\/(testdata|[._][^\/]*)\//) next
+      name = file; sub(/.*\//, "", name)
+      if (name ~ /^[._]/) next
+      dir = file; sub(/\/[^\/]*$/, "", dir); sub(/^server\//, "", dir)
+      test = (name ~ /_test\.go$/) ? 1 : 0
+      text = $0; sub(/^[^:]*:[0-9]+:/, "", text)
+      while (match(text, /"[^"]*"/)) {
+        imported = substr(text, RSTART + 1, RLENGTH - 2)
+        text = substr(text, RSTART + RLENGTH)
+        if (index(imported, mod) == 1) print dir "\t" substr(imported, length(mod) + 1) "\t" test
+      }
+    }' | LC_ALL=C awk -F '\t' '  # one non-test file of a package that imports another makes it a non-test importer
+      { key = $1 "\t" $2; if (!(key in seen) || $3 == 0) seen[key] = $3 }
+      END { for (key in seen) print key "\t" seen[key] }' | LC_ALL=C sort > "$ASSISTANT_EDGES"
+  ASSISTANT_EDGES_READ=1
+}
+
+assistant_plan() {
+  local _f _p _module="" _components=() _tested _g _groups=() _gone=()
+  ASSISTANT_RULE=root
+  if [ "$ASSISTANT_ROOT_TESTS" -eq 1 ]; then
+    INFO+=("INFO  assistant: the root package's tests run, on request (CHECK_FAST_ASSISTANT_ROOT_TESTS=1 or --assistant-root-tests; #22548)")
+    return 0
+  fi
+  for _f in "${ASSISTANT_PATHS[@]}"; do
+    _p=$(assistant_package "$_f")
+    if [ "$_p" = "$ASSISTANT_ROOT" ]; then
+      INFO+=("INFO  assistant: $_f is in the root package, so go test ./$ASSISTANT_ROOT/... runs whole (#22548)")
+      return 0
+    fi
+    arr_has "$_p" "${_components[@]:-}" || _components+=("$_p")
+  done
+  if [ -n "$ASSISTANT_OTHER" ]; then
+    INFO+=("INFO  assistant: $ASSISTANT_OTHER changes too, outside $ASSISTANT_ROOT, and the root package's guard and contract tests check it, so go test ./$ASSISTANT_ROOT/... runs whole (#22548)")
+    return 0
+  fi
+  if [ "$ASSISTANT_ROOT_READER" -eq 1 ]; then
+    INFO+=("INFO  assistant: a test of the root package reads a changed file, so go test ./$ASSISTANT_ROOT/... runs whole (#22548)")
+    return 0
+  fi
+  [ -f server/go.mod ] && _module=$(LC_ALL=C sed -n 's/^module[[:space:]]*//p' server/go.mod | LC_ALL=C sed -n '1{s/["[:space:]]//g;p;}')
+  if [ -z "$_module" ]; then
+    INFO+=("INFO  assistant: server/go.mod names no module to find the importers by, so go test ./$ASSISTANT_ROOT/... runs whole (#22548)")
+    return 0
+  fi
+  assistant_edges "$_module"
+  # The changed components, then every package under internal/assistant that imports one of the packages found so far,
+  # except the root package. A package anywhere in the module leads further when a non-test file of it imports one
+  # (a package's tests are not imported), except the root package. Then the ones under another one found are
+  # dropped, since ./<dir>/... covers them.
+  _tested=$(LC_ALL=C awk -F '\t' -v seeds="${_components[*]}" -v root="$ASSISTANT_ROOT" '
+    { k = ++count[$2]; importer[$2, k] = $1; testonly[$2, k] = $3 }
+    END {
+      n = split(seeds, s, " ")
+      for (i = 1; i <= n; i++) { tested[s[i]] = 1; led[s[i]] = 1; queue[++tail] = s[i] }
+      for (head = 1; head <= tail; head++) {
+        cur = queue[head]
+        for (k = 1; k <= count[cur]; k++) {
+          p = importer[cur, k]
+          if (p == root) continue
+          if (index(p, root "/") == 1) tested[p] = 1
+          if (testonly[cur, k] == 0 && !(p in led)) { led[p] = 1; queue[++tail] = p }
+        }
+      }
+      for (p in tested) print p
+    }' "$ASSISTANT_EDGES" | LC_ALL=C sort -u)
+  # Groups under internal/assistant already planned (a component test that reads a changed input) join them.
+  for _g in "${GO_GROUPS[@]}"; do
+    case "$_g" in
+      "$ASSISTANT_ROOT") ;;
+      "$ASSISTANT_ROOT"/*) _tested="$_tested"$'\n'"$_g" ;;
+      *) _groups+=("$_g") ;;
+    esac
+  done
+  # A deleted or moved component's directory is gone: go test ./<gone>/... would fail to set up (in diff mode; the
+  # go-package rule leaves gone groups out the same way). Its importers that still name it are found and tested, and
+  # go build ./internal/assistant still has to compile without it.
+  while IFS= read -r _g; do
+    [ -n "$_g" ] || continue
+    if [ -z "$CHANGED_FROM" ] && [ ! -d "server/$_g" ]; then
+      _gone+=("./$_g/...")
+      continue
+    fi
+    _groups+=("$_g")
+  done < <(printf '%s\n' "$_tested" | LC_ALL=C sort -u | LC_ALL=C awk 'NF {
+      for (i = 1; i <= n; i++) if (index($0, kept[i] "/") == 1) next
+      kept[++n] = $0; print }')
+  GO_GROUPS=(${_groups[@]+"${_groups[@]}"})
+  ASSISTANT_RULE=components
+  INFO+=("INFO  assistant: every changed server/ and sdk/go/ path is in a component package under $ASSISTANT_ROOT (${_components[*]}): their tests and those of the packages under $ASSISTANT_ROOT that link them run, then go build ./$ASSISTANT_ROOT; the root package's tests, its guard tests included, are left to the PR gate (scripts/ci/affected.sh) and CI on main (CHECK_FAST_ASSISTANT_ROOT_TESTS=1 or --assistant-root-tests runs them here; #22548)")
+  [ "${#_gone[@]}" -eq 0 ] || INFO+=("INFO  assistant: not tested, the directory is gone: ${_gone[*]} (#22548)")
+}
+if [ "$ALL" -eq 0 ] && [ "$NO_SERVER_GO" -eq 0 ] && [ "${#ASSISTANT_PATHS[@]}" -gt 0 ] &&
+  arr_has "$ASSISTANT_ROOT" "${GO_GROUPS[@]:-}"; then
+  assistant_plan
 fi
 
 # script_test_add adds a scripts/<dir>/test_*.py that exists (a deleted one is not run); for one a dedicated job runs
@@ -1403,6 +1585,14 @@ else
   fi
   if [ "$SERVER_BUILD" -eq 1 ]; then
     if [ "$HAVE_GO" -eq 1 ]; then schedule "server go build ./..." job_go_build ""; else INFO+=("SKIP  server go build: go not found"); fi
+  fi
+  # The assistant component rule builds the root package in place of its tests (assistant_plan, #22548).
+  if [ "$ASSISTANT_RULE" = components ]; then
+    if [ "$HAVE_GO" -eq 1 ]; then
+      schedule "server go build ./$ASSISTANT_ROOT" job_go_build "$ASSISTANT_ROOT"
+    else
+      INFO+=("SKIP  server go build ./$ASSISTANT_ROOT: go not found")
+    fi
   fi
   if [ "$GO_GUARDS" -eq 1 ]; then
     if [ "$HAVE_GO" -eq 1 ]; then schedule "server repo-wide guards" job_go_guards ""; else INFO+=("SKIP  server repo-wide guards: go not found"); fi

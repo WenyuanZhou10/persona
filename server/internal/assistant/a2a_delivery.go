@@ -135,7 +135,7 @@ func a2aReadTurn(items []proto.Item, current bool) a2aTurnView {
 				continue
 			}
 			out.failed = false
-			out.reply = a2aCleanText(item.Text)
+			out.reply = a2aReplyText(item.Text)
 		}
 		if closed && item.ID == end.Key && item.Kind == proto.KindNotice && item.Text == userStoppedNotice {
 			out.interrupted = true
@@ -376,6 +376,7 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 	sess = s.a2aDecorated(sess) // the node's row: the hub's Assistant flag, which a2aTaskSendable and a2aResumeAllowed read
 	now := s.a2aWakes.clock()
 	if sess.Assistant && s.a2aOwnerTurnActive(to.Session, now) {
+		s.a2aHoldInTurn(ctx, t, i, to, from, sess) // the parent sees a child's report at its next tool call (a2a_inturn.go)
 		if _, err := s.a2aSetWaitingReason(ctx, st, t, i, a2aOwnerTurnWaitingReason); err != nil {
 			return false, err
 		}
@@ -385,6 +386,7 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 	assistantWake := a2aAssistantWakeAllowed(sess, t, to)
 	resume := !assistantWake && e.Kind != "message" && a2aResumeAllowed(sess, allowSubagent, a2aOwnSource(t, to))
 	if !assistantWake && !resume && (!a2aTaskSendable(sess, t, to) || !a2aIdle(sess)) {
+		s.a2aHoldInTurn(ctx, t, i, to, from, sess)
 		if reason := a2aCannotDeliverReason(sess, e.Kind == "message"); reason != "" {
 			if _, err := s.a2aSetWaitingReason(ctx, st, t, i, reason); err != nil {
 				return false, err
@@ -407,17 +409,24 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 			return true, s.a2aSave(ctx, st, t)
 		}
 	}
+	execMachine := s.logicalExecutionMachine(ctx, to.Machine, to.Session)
+	body, err := s.budgetA2AReceipt(ctx, t, e, to, from)
+	if err != nil {
+		return false, err
+	}
+	event := *e
+	event.Text = body
+	text := a2aPrompt(t, &event, from, string(s.lang(ctx)), s.a2aSessionExecutable(ctx, execMachine, sess))
 	if assistantWake {
 		senderKey := a2aWakeSenderKey(t, e.Kind == "message")
 		proceed, waitReason := s.a2aWakes.begin(to, senderKey, now)
 		if !proceed {
+			s.a2aHoldInTurn(ctx, t, i, to, from, sess) // it goes with the wake in flight's next one, or a tool call (M3)
 			if _, err := s.a2aSetWaitingReason(ctx, st, t, i, waitReason); err != nil {
 				return false, err
 			}
 			return s.a2aExpireDelivery(ctx, st, t, i)
 		}
-		execMachine := s.logicalExecutionMachine(ctx, to.Machine, to.Session)
-		text := a2aPrompt(t, e, from, string(s.lang(ctx)), s.a2aSessionExecutable(ctx, execMachine, sess))
 		params := map[string]any{
 			"session_id": to.Session, "text": text, "client_msg_id": id, "message_source": a2aMessageSource(from),
 			"a2a_wake_on_send": true,
@@ -434,6 +443,9 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 		if err := s.a2aSave(ctx, st, t); err != nil {
 			s.a2aWakes.finish(to, senderKey, now, true)
 			return false, err
+		}
+		if more := s.inTurnBlock(ctx, to.Session); more != "" {
+			params["text"] = text + "\n\n" + more // M3: what else is kept for it goes in this one wake
 		}
 		taskID, seq, wakeAt := t.ID, e.Seq, now
 		go func() {
@@ -455,8 +467,6 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 	if err := s.a2aSave(ctx, st, t); err != nil {
 		return false, err
 	}
-	execMachine := s.logicalExecutionMachine(ctx, to.Machine, to.Session)
-	text := a2aPrompt(t, e, from, string(s.lang(ctx)), s.a2aSessionExecutable(ctx, execMachine, sess))
 	params := map[string]any{
 		"session_id": to.Session, "text": text, "client_msg_id": id, "message_source": a2aMessageSource(from),
 	}
@@ -557,6 +567,23 @@ func a2aPrompt(t *a2aTask, e *a2aEvent, from a2aRef, language, executable string
 	text := prompts.RenderA2AMessage(prompts.A2AMessage{ID: t.ID, Sender: source.Title, State: state,
 		Request: e.Kind == "message", Text: e.Text, Language: language, Executable: executable})
 	return prompts.RelayMessageText(text, source, a2aDeliveryID(t.ID, e.Seq))
+}
+
+func (s *Service) budgetA2AReceipt(ctx context.Context, t *a2aTask, e *a2aEvent, to, from a2aRef) (string, error) {
+	// Requests can carry the owner's own text. A question must go out with
+	// every option visible to its recipient on the first turn.
+	state := firstNonEmpty(e.State, t.State)
+	if e.Kind == "message" || state == a2aInput || state == a2aAuth {
+		return e.Text, nil
+	}
+	budget := eventA2ABytes
+	if e.Kind == "progress" {
+		budget = eventFYIBytes
+	}
+	return s.budgetSystemEvent(ctx, to.Machine, to.Session, systemEvent{
+		budget: budget, key: a2aDeliveryID(t.ID, e.Seq), title: "A2A task " + t.ID, source: a2aMessageSource(from).Title,
+		status: firstNonEmpty(e.State, e.Kind), payload: e.Text,
+	})
 }
 
 // a2aSessionExecutable returns the recipient node's JSON-encoded executable when sess calls Persona's tools from a

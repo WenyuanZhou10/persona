@@ -39,7 +39,7 @@ import { chosenManager, defaultKnown, defaultManager, messageManager, otherManag
 import { keepView, NATIVE_UI_VERSION, readKeptView } from "../../lib/extension-view-cache";
 import type { UIRowControl } from "../../lib/extension-ui-v6";
 import { ExtensionSetupNotice } from "./ExtensionSetupNotice";
-import { settingsHref } from "../../lib/settings-href";
+import { integrationHref } from "../../lib/settings-href";
 import { currentLanguage, t } from "../../i18n";
 import { HEALTH_INTAKE_UI, STRENGTH_EVENT } from "../../lib/health-intake-ui";
 import { SUBSCRIPTIONS_UI } from "../../lib/subscriptions-ui";
@@ -159,8 +159,7 @@ export function pageHref(extension: string, ui: string, state?: string): string 
 }
 
 export function openOwnExtensionSettings(extension: string, manager: string, { prefill }: ExtensionSettingsIntent, client?: ScopedAssistantClient) {
-  const href = client?.settingsUrl("extensions", extension) ?? settingsHref("extensions", extension, false, manager);
-  navigate(prefill === undefined ? href : `${href}&set=${encodeURIComponent(prefill)}`);
+  navigate(integrationHref({ kind: "extension", id: extension, prefill }, client?.managerId ?? manager));
 }
 
 /**
@@ -187,13 +186,15 @@ function wireFallbackReset() {
 }
 // The native stream page and its schema validator are a chunk of their own: most pages are drawn over HTTP and never need it.
 const NativeExtensionUI = lazyPage(() => import("./NativeExtensionUI").then((m) => m.NativeExtensionUI));
+const ExtensionWebBundleView = lazyPage(() => import("../extensions/ExtensionWebBundleHost").then((m) => m.ExtensionWebBundleView), { listed: false });
 type ExtensionUIProps = Parameters<typeof LegacyExtensionUI>[0] & {
   /** A full page, or a card on Overview (`compact`, #11091): drawn at once from its last view while the extension draws
    *  it again (lib/extension-view-cache.ts). */
   remember?: boolean;
+  webBundlePlace?: Pick<UIPlace, "web_bundle" | "fallback_ui" | "icon" | "nav_icon_url">;
 };
 
-export function ExtensionUI({ client, manager, ...props }: ExtensionUIProps) {
+export function ExtensionUI({ client, manager, webBundlePlace, ...props }: ExtensionUIProps) {
   const defaultId = useKnownDefault();
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, () => "offline");
   const explicit = client?.managerId ?? manager;
@@ -205,6 +206,25 @@ export function ExtensionUI({ client, manager, ...props }: ExtensionUIProps) {
   const hub = globalThis.location?.origin + BASE;
   const partition = JSON.stringify([hub, owner, target]);
   const key = JSON.stringify([hub, owner, mountManager, client?.key, props.extension, props.ui, props.state ?? ""]);
+  if (webBundlePlace?.web_bundle) {
+    return (
+      <PageBoundary page={`extension:${props.extension}/${props.ui}`}>
+        <Suspense fallback={<Loading />}>
+          <ExtensionWebBundleView
+            key={JSON.stringify([key, target])}
+            extensionId={props.extension}
+            pageId={props.ui}
+            manager={target}
+            fallbackUi={webBundlePlace.fallback_ui}
+            icon={webBundlePlace.icon}
+            navIconUrl={webBundlePlace.nav_icon_url}
+            onSwitchToFallback={(page) => navigate(pageHref(props.extension, page))}
+            onOpenReviewSession={(sid, mid) => { if (mid) navigate({ name: "session", mid, sid }); }}
+          />
+        </Suspense>
+      </PageBoundary>
+    );
+  }
   return (
     <ExtensionOwnerScope owner={props.extension} partition={partition}>
       <ExtensionView key={key} {...props} client={client} manager={explicit} target={target} partition={partition} />
@@ -417,7 +437,11 @@ export function LegacyExtensionUI({
   };
   const [failure, setFailure] = useState<{ message: string; checkSetup: boolean; notFound: boolean; attempt: number }>();
   const error = failure?.message;
-  const [unsupported, setUnsupported] = useState(false);
+  const [unsupported, setUnsupported] = useState<string | true>();
+  const showUnsupported = (e: ApiError) => {
+    setUnsupported(e.code === "unsupported_client" ? e.message : true);
+    onUnsupported?.();
+  };
   const [loading, setLoading] = useState(false);
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState("");
@@ -526,7 +550,7 @@ export function LegacyExtensionUI({
     setControls((c) => keepFlying(c, flight.current));
     if (!keep) setQuery(v.search?.value ?? "");
     setFailure(undefined);
-    setUnsupported(false); // a view drawn is something here
+    setUnsupported(undefined);
     setDrawnAt(Date.now());
   };
   // Every request that draws the whole view (a draw, a press, a search) takes the next number when it leaves: an answer
@@ -549,7 +573,7 @@ export function LegacyExtensionUI({
         && show(v, drawManager, keep === true, expectedKey, expectedId, expectedVisit, expectedTarget))
       .catch((e) => {
         if (mine !== asked.current || !isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget)) return;
-        if (isUnsupported(e)) (setUnsupported(true), onUnsupported?.());
+        if (isUnsupported(e)) showUnsupported(e);
         else if (onMissing && e instanceof ApiError && e.status === 404 && depth === 1) onMissing();
         else if (onFailed && !drawnRef.current) onFailed(e);
         else {
@@ -585,7 +609,7 @@ export function LegacyExtensionUI({
     setSlow({});
     setShownView(null);
     setFailure(undefined);
-    setUnsupported(false); // "nothing here" was the page before's answer
+    setUnsupported(undefined); // "nothing here" was the page before's answer
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [load]);
@@ -761,7 +785,7 @@ export function LegacyExtensionUI({
       if (!isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget)) return false;
       // an older one's "unsupported" does not take away a view drawn since; a press that failed still says so
       if (isUnsupported(e)) {
-        if (mine === asked.current) (setUnsupported(true), onUnsupported?.());
+        if (mine === asked.current) showUnsupported(e);
       } else toast(t("settings-extensionview.action_failed", { error: errorText(e) }), "error");
       return false;
     } finally {
@@ -920,7 +944,9 @@ export function LegacyExtensionUI({
   if (unsupported) {
     if (embedded || compact) return null;
     const nothing = (
-      <p className="rounded-card bg-surface px-4 py-6 text-center text-meta text-ink-3 shadow-card">{t("settings-extensionview.nothing_here")}</p>
+      <p role="status" className="rounded-card bg-surface px-4 py-6 text-center text-meta text-ink-3 shadow-card">
+        {unsupported === true ? t("settings-extensionview.nothing_here") : unsupported}
+      </p>
     );
     // a pushed page that has nothing still goes back to the page below
     return back ? <div className="flex flex-col gap-6">{back}{nothing}</div> : nothing;

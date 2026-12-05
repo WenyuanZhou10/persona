@@ -24,7 +24,7 @@ import (
 // Derive the merged layout only after proving that it is the union of both incoming
 // schemas. Removing either new field must reproduce the layout from the branch that
 // did not add it. Any subsequent Session change still fails the layout comparison.
-var sessionWireLayout = uint64(0xf881779ea28564d1)
+var sessionWireLayout = uint64(0x472f22df3bc79794)
 
 var sessionWireCurrent = sessionLayout() == sessionWireLayout && hierarchyLayout() == hierarchyWireLayout
 
@@ -44,7 +44,7 @@ const (
 
 // hierarchyWireLayout is the layout hash of SessionHierarchy and SessionChildren, whose members appendSession writes
 // on the row: while either differs, appendSession leaves every session to the reflect encoder, as for sessionWireLayout.
-const hierarchyWireLayout = 0x9ba1966d8d836a00
+const hierarchyWireLayout = 0xacda91a85958d68
 
 // hierarchyLayout hashes SessionHierarchy's fields, then SessionChildren's.
 func hierarchyLayout() uint64 {
@@ -143,8 +143,12 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 	w.boolean(`"off_launcher":`, s.OffLauncher, true)
 	w.boolean(`"native_turn_verified":`, s.NativeTurnVerified, true)
 	w.boolean(`"auto_degraded":`, s.AutoDegraded, true)
+	w.boolean(`"unseen_result":`, s.UnseenResult, true)
 	if s.BackgroundStalledSince != 0 {
 		w.time(`"background_stalled_since":`, s.BackgroundStalledSince.Time())
+	}
+	if s.ForegroundStalledSince != 0 {
+		w.time(`"foreground_stalled_since":`, s.ForegroundStalledSince.Time())
 	}
 	if s.Ultracode != nil {
 		w.boolean(`"ultracode":`, *s.Ultracode, false)
@@ -359,6 +363,10 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 			w.value(`"archive_source":`, h.ArchiveSource)
 		}
 		w.boolean(`"agent_introduced":`, h.AgentIntroduced, true)
+		if h.TopicSummary != nil {
+			w.value(`"topic_summary":`, h.TopicSummary)
+		}
+		w.str(`"execution_machine_id":`, string(h.ExecutionMachineID), true)
 	}
 	w.currentSummary(s)
 	w.boolean(legacyStartedMember, s.StartedByPersona, false) // sessionWire's legacy key (compatibility.go)

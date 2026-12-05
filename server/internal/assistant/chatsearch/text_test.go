@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -60,6 +61,48 @@ func TestSearchIndexTextLeavesOutWhatIsNotTheUsersWords(t *testing.T) {
 	}
 	if _, ok := IndexText(proto.Item{Role: "user", Kind: proto.KindText, Text: notice, ClientMsgID: "c1"}); !ok {
 		t.Error("the user's own message was left out because it reads like a notice")
+	}
+}
+
+// What Persona delivered into an assistant conversation for someone else is a user turn but never the owner's words
+// (#22046): the index keeps none of it, whatever ids its line got, so neither search nor the weekly review's OwnerWords
+// reads it as something the owner wrote. The owner's message that pastes such a block is protected and stays theirs.
+func TestSearchIndexTextLeavesOutPersonasDeliveries(t *testing.T) {
+	notice := prompts.MessageSourceText("The task is done.", &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"})
+	relay := prompts.RenderRelay(prompts.Relay{FromID: "conv-2", FromTitle: "Research", Tool: "conversation_send", Hop: 1, MaxHops: 4, Text: "Read the result."})
+	relayID := proto.SegmentOnceIDPrefix + "relay-conv-1-7"
+	a2aID := proto.A2ADeliveryPrefix + "task-1-1"
+	a2a := prompts.RelayMessageText("Check the build.", &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "s2", Title: "m1/s2"}, a2aID)
+	snapshot := "<persona-context>\nsnapshot\n</persona-context>\n"
+	for name, it := range map[string]proto.Item{
+		"a notice":                          {Role: "user", Kind: proto.KindText, Text: notice},
+		"a notice after the snapshot":       {Role: "user", Kind: proto.KindText, Text: snapshot + notice},
+		"a notice its echo gave an id":      {Role: "user", Kind: proto.KindText, Text: snapshot + notice, ClientMsgID: relayID},
+		"another conversation's relay":      {Role: "user", Kind: proto.KindText, Text: snapshot + relay},
+		"a relay its echo gave an id":       {Role: "user", Kind: proto.KindText, Text: relay, ClientMsgID: relayID},
+		"an a2a delivery":                   {Role: "user", Kind: proto.KindText, Text: a2a, ClientMsgID: a2aID},
+		"a meeting's batch":                 {Role: "user", Kind: proto.KindText, Text: prompts.MessageSourceText("Ada: hello.", &proto.MessageSource{Kind: proto.SourceMeeting, Title: "Design review"})},
+		"the weekly review's opening":       {Role: "user", Kind: proto.KindText, Text: prompts.MessageSourceText("This week.", &proto.MessageSource{Kind: proto.SourceWeeklyReview, Title: "Week 49"})},
+		"an item whose source the node set": {Role: "user", Kind: proto.KindText, Text: "Continue.", ClientMsgID: "model-retry:1", Source: &proto.MessageSource{Kind: proto.SourceAutoContinue}},
+	} {
+		if got, ok := IndexText(it); ok {
+			t.Errorf("%s: indexed %q", name, got)
+		}
+	}
+	quiet := prompts.RenderRelayLater(prompts.RelayLater{Items: []prompts.RelayLaterItem{{FromID: "conv-2", FromTitle: "Research", At: "10:00", Text: "Quiet sync."}}})
+	for name, c := range map[string]struct {
+		it   proto.Item
+		want string
+	}{
+		"a pasted notice":                {proto.Item{Role: "user", Kind: proto.KindText, Text: prompts.ProtectUserMessage(notice), ClientMsgID: "app-1"}, "The task is done."},
+		"a pasted relay before its echo": {proto.Item{Role: "user", Kind: proto.KindText, Text: prompts.ProtectUserMessage(relay)}, ""},
+		"quiet relays carried in front":  {proto.Item{Role: "user", Kind: proto.KindText, Text: quiet + "\nWhat changed?", ClientMsgID: "app-2"}, "What changed?"},
+		"the owner after the snapshot":   {proto.Item{Role: "user", Kind: proto.KindText, Text: snapshot + "Book the trip."}, "Book the trip."},
+	} {
+		got, ok := IndexText(c.it)
+		if !ok || c.want != "" && got != c.want {
+			t.Errorf("%s: indexed %q (%v), want the owner's words", name, got, ok)
+		}
 	}
 }
 

@@ -7,7 +7,7 @@ import { fetchMessages, mergeMessages, personalAgentDraftKey, providerLabel, typ
 import { sessionHarnessLabel } from "../lib/agent-chatlist-filter";
 import { storedPageDraft } from "../lib/drafts";
 import { backgroundWaiting, sessionCan, sessionPreview, sourceSubtitle, stateOf } from "../lib/format";
-import { machineWithHub } from "../lib/mesh";
+import { executionMachineId, machineWithHub } from "../lib/mesh";
 import { plainMarkdown } from "../lib/plain-markdown";
 import { launcherTitle, useProviderNames } from "../lib/provider-names";
 import { exactTime, relativeTime } from "../lib/relative-time";
@@ -76,7 +76,8 @@ function Launcher({ session, launcher, tool }: { session: Session; launcher: str
 function SessionDetails({ detail, row }: { detail: Extract<RowHoverDetail, { session: Session }>; row: HTMLElement }) {
   const { session: s } = detail;
   const { machine, ix, awaiting, finished } = useStore((store) => {
-    const machine = s.machine_id ? machineWithHub(s.machine_id, store.machines) : "";
+    const runningMachineId = executionMachineId(s);
+    const machine = runningMachineId ? machineWithHub(runningMachineId, store.machines) : "";
     const { ix } = rowCards(store.interactions, s.machine_id, s.session_id);
     return { machine, ix, awaiting: awaitsReply(s, store.mutes), finished: justFinished(s, store.mutes) };
   });

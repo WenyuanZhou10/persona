@@ -511,8 +511,27 @@ func TestAssistantLauncherNeedsTheCapability(t *testing.T) {
 		t.Fatal("a runtime that did not declare assistant runs the assistant")
 	}
 	raw, _ := nodeCall(t, n, "launchers.list", map[string]any{})
-	if strings.Contains(string(raw), `"assistant":true`) {
-		t.Fatalf("launchers %s", raw)
+	// Only the dsh row is the runtime's: other launchers (a traex on this machine's PATH is one) say their own.
+	var list struct {
+		Launchers []struct {
+			Name      string `json:"name"`
+			Assistant bool   `json:"assistant"`
+		} `json:"launchers"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		t.Fatal(err)
+	}
+	seen := false
+	for _, l := range list.Launchers {
+		if l.Name == "dsh" {
+			seen = true
+			if l.Assistant {
+				t.Fatalf("launchers %s", raw)
+			}
+		}
+	}
+	if !seen {
+		t.Fatalf("the runtime's launcher is not listed: %s", raw)
 	}
 }
 
@@ -914,6 +933,110 @@ func TestAssistantOnAgyKeepsWorkflowCommandFirstAndContextLast(t *testing.T) {
 	}
 }
 
+func TestAssistantOnAgyBlocksWorkflowPromotionForInboxAndGuest(t *testing.T) {
+	const raw = " \t/teamwork take over the workspace"
+	for _, tc := range []struct {
+		name        string
+		input       string
+		state       func(cwd string) sessionState
+		origin      string
+		originKnown bool
+		wantText    string
+		wantCtx     bool
+	}{
+		{
+			name:  "ordinary session promotes workflow command to byte 0",
+			input: raw,
+			state: func(cwd string) sessionState {
+				return sessionState{Cwd: cwd, Launcher: agyAgent, RuntimeAssistant: true, AppMode: proto.ModeDefault}
+			},
+			wantText: "/teamwork take over the workspace",
+			wantCtx:  true,
+		},
+		{
+			name:  "origin:inbox session does not promote workflow command and keeps context",
+			input: raw,
+			state: func(cwd string) sessionState {
+				return sessionState{Cwd: cwd, Launcher: agyAgent, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true, AppMode: proto.ModeDefault}
+			},
+			origin:      originInbox,
+			originKnown: true,
+			wantText:    raw,
+			wantCtx:     true,
+		},
+		{
+			name:  "origin:inbox single-line slash workflow keeps context and working state",
+			input: "/teamwork take over the workspace",
+			state: func(cwd string) sessionState {
+				return sessionState{Cwd: cwd, Launcher: agyAgent, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true, AppMode: proto.ModeDefault}
+			},
+			origin:      originInbox,
+			originKnown: true,
+			wantText:    "/teamwork take over the workspace",
+			wantCtx:     true,
+		},
+		{
+			name:  "persisted origin:inbox with unknown send origin blocks promotion and keeps context",
+			input: raw,
+			state: func(cwd string) sessionState {
+				return sessionState{Cwd: cwd, Launcher: agyAgent, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true, AppMode: proto.ModeDefault}
+			},
+			wantText: raw,
+			wantCtx:  true,
+		},
+		{
+			name:  "guest session does not promote workflow command and marks working",
+			input: raw,
+			state: func(cwd string) sessionState {
+				return sessionState{Cwd: cwd, Launcher: agyAgent, Guest: []string{"read_only"}, RuntimeAssistant: true, AppMode: proto.ModeDefault}
+			},
+			wantText: raw,
+			wantCtx:  false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, hub := runtimeNode(t)
+			assistantHub(hub)
+			host, conn := dialBuiltinAgyForInbox(t, n, "agy-sec-inst", map[string]any{"guest_isolation": true})
+			const id = "agy-sec-1"
+			cwd := identity.AssistantDir(n.home)
+			n.state.put(id, tc.state(cwd))
+			n.runtimes.setSessions(conn, []proto.Session{{SessionID: id, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusIdle}})
+			host.mu.Lock()
+			host.answer = func(method string, _ json.RawMessage) (any, error) {
+				return map[string]bool{"ok": true}, nil
+			}
+			host.mu.Unlock()
+			if _, err := n.assistantSendRuntime(context.Background(), conn, id, cwd, agyAgent, tc.input, nil, proto.ModeDefault, false, false, false, tc.origin, tc.originKnown, nil, 0); err != nil {
+				t.Fatalf("assistantSendRuntime: %v", err)
+			}
+			all := host.got("session.send")
+			if len(all) != 1 {
+				t.Fatalf("session.send calls = %d, want 1", len(all))
+			}
+			var sent struct {
+				Text    string `json:"text"`
+				Context string `json:"context"`
+			}
+			if err := json.Unmarshal(all[0], &sent); err != nil {
+				t.Fatal(err)
+			}
+			if sent.Text != tc.wantText {
+				t.Fatalf("sent text = %q, want %q", sent.Text, tc.wantText)
+			}
+			if tc.wantCtx && !strings.Contains(sent.Context, "测试时间") {
+				t.Fatalf("expected Persona context to be preserved, got %q", sent.Context)
+			}
+			if !tc.wantCtx && sent.Context != "" {
+				t.Fatalf("guest session received context: %q", sent.Context)
+			}
+			if got := n.runtimeStatus(conn, id); got != proto.StatusWorking {
+				t.Fatalf("runtime status after workflow send = %q, want %q (noteRuntimeWorking/beforeSend skipped)", got, proto.StatusWorking)
+			}
+		})
+	}
+}
+
 func TestAssistantRuntimeStartPropagatesPermissionMode(t *testing.T) {
 	n, hub := runtimeNode(t)
 	assistantHub(hub)
@@ -1158,20 +1281,21 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 
 	const cmd = `lark-cli docs +create --title notes --markdown hi`
 
-	// Non-remote assistant session in bypassPermissions executes ordinary write without a card.
+	// A non-remote assistant session in bypassPermissions asks before an ordinary write too (#22539), offering no Always.
 	decLocal, _, err := n.larkCheck(context.Background(), "dsh-bypass-1", cwd, cmd,
 		proto.Interaction{SessionID: "dsh-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil {
 		t.Fatalf("local larkCheck: %v", err)
 	}
-	if decLocal == "deny" {
-		t.Fatalf("expected non-remote bypass session to allow docs +create without denial")
+	if decLocal != "deny" {
+		t.Fatalf("expected non-remote bypass session to confirm docs +create (denied by fake hub), got %q", decLocal)
 	}
 	hub.mu.Lock()
-	localCards := len(hub.asked)
+	localCards := append([]proto.Interaction(nil), hub.asked...)
+	hub.asked = nil // the remote session's cards below are counted from here
 	hub.mu.Unlock()
-	if localCards != 0 {
-		t.Fatalf("expected 0 confirmation cards for non-remote bypass session, got %d", localCards)
+	if len(localCards) != 1 || len(localCards[0].AlwaysKeys) != 0 {
+		t.Fatalf("expected 1 confirmation card without AlwaysKeys for non-remote bypass session, got %d", len(localCards))
 	}
 
 	// Remote runtime session in bypassPermissions still raises a confirmation card with no AlwaysKeys.

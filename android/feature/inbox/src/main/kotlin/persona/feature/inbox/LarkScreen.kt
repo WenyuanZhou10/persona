@@ -106,10 +106,75 @@ fun LarkScreen(repository: InboxRepository, route: LarkRoute, navigator: Navigat
 /** A chat's thread, read with the chat's message display settings (a pin that replies in a thread opens here too, iOS `LarkThreadView`). */
 @Composable
 internal fun LarkChatThreadSheet(root: LarkMessage, repository: InboxRepository, display: LarkMessageDisplay,
-    mentionFeed: String? = null, onDismiss: () -> Unit) {
+    mentionFeed: String? = null, conversationFeedId: String? = mentionFeed, onDismiss: () -> Unit) {
     CompositionLocalProvider(LocalLarkMessageDisplay provides display) {
-        LarkThreadSheet(root, repository, mentionFeed = mentionFeed, onDismiss = onDismiss)
+        LarkThreadSheet(root, repository, mentionFeed = mentionFeed, conversationFeedId = conversationFeedId, onDismiss = onDismiss)
     }
+}
+
+@Composable
+private fun LarkConversationBottomBar(
+    repository: InboxRepository,
+    route: LarkRoute,
+    title: String,
+    conversation: LarkConversation,
+    record: InboxRecord?,
+    composer: ReplyComposer,
+    composers: ReplyComposers,
+    reply: ReplyComposerState,
+    navigator: Navigator,
+    refreshing: Boolean,
+    error: String?,
+    readRetry: List<LarkMessage>?,
+    onReadRetryChange: (List<LarkMessage>?) -> Unit,
+    onDraft: () -> Unit,
+    onHandOff: () -> Unit,
+    onEditingDraftChange: (Boolean) -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val senders = rememberMessagingSenders(repository, source = "lark", conversationId = route.feedId)
+    val senderSelection = senders.selection
+    val alternateSender = persona.core.domain.answer.OutboundSenderRules.isAlternateMessagingSender(senderSelection, "lark")
+    LarkReplyComposerField(
+        repository = repository,
+        composer = composer,
+        state = reply,
+        mentionFeed = larkMentionFeed(route.feedId, conversation),
+        onSend = {
+            if (senderSelection.canSend) {
+                composer.send(
+                    context = repository.pagePins,
+                    selectedSender = senderSelection.effectiveKey.takeIf { alternateSender },
+                    outboundConversationId = route.feedId.takeIf { alternateSender },
+                    outboundSource = "lark".takeIf { alternateSender },
+                    onSenderInvalidated = senders::refreshAfterInvalidation,
+                )
+            }
+        },
+        placeholder = stringResource(R.string.inbox_lark_reply_to, title),
+        modifier = Modifier.imePadding(),
+        sendEnabled = senderSelection.canSend,
+        accessory = {
+            if (senderSelection.hasOptions || senderSelection.loading) OutboundSenderPicker(senders, enabled = reply.canEdit, compact = true)
+            // Opened in place of the item's extension page, which broke: one line with "Retry" (inbox_item, #1683).
+            InboxExtensionNotice(route.itemId, route, Modifier)
+            record?.let { InboxAiActions(onDraft = onDraft, onHandOff = onHandOff) }
+            record?.item?.summary?.let { Text(it, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+            if (record != null && !record.item.isDone) AgentDraftCard(record, composers, navigator, onEditingChange = onEditingDraftChange,
+                repository = repository, onEdit = onDraft, keepComposer = true)
+            if (conversation.loading || refreshing || conversation.loadingNewer) JChip(stringResource(R.string.inbox_lark_loading_messages), status = Status.Working)
+            readRetry?.let { captured -> JNotice(stringResource(R.string.inbox_conversations_read_failed),
+                actionLabel = stringResource(R.string.inbox_retry), onAction = { scope.launch {
+                    try { if (repository.markVisible(route.feedId, captured)) onReadRetryChange(null) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { onReadRetryChange(captured) }
+                } }) }
+            (error ?: conversation.failure?.let { stringResource(it.text) } ?: conversation.error)?.let { message ->
+                JNotice(message, status = Status.NeedsYou, actionLabel = stringResource(R.string.inbox_retry), onAction = onRefresh)
+            }
+        },
+    )
 }
 
 @Composable
@@ -296,6 +361,7 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
     val openImage: (LarkPart.Image) -> Unit = remember { { image -> viewer = larkGallery(larkImages(messages), image) } }
     thread?.let { root -> CompositionLocalProvider(LocalLarkImageOpener provides openImage) {
         LarkChatThreadSheet(root, repository, shownDisplay, mentionFeed = larkMentionFeed(route.feedId, conversation),
+            conversationFeedId = route.feedId,
             onDismiss = { thread = null })
     } }
     profilePerson?.let { person ->
@@ -404,27 +470,25 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
                 JIconButton(PhIcons.DotsThree, stringResource(R.string.inbox_more), { more = true })
             })
     }, bottomBar = {
-        LarkReplyComposerField(repository, composer, reply, larkMentionFeed(route.feedId, conversation),
-            onSend = { composer.send(context = repository.pagePins) },
-            placeholder = stringResource(R.string.inbox_lark_reply_to, title),
-            modifier = Modifier.imePadding(), accessory = {
-                // Opened in place of the item's extension page, which broke: one line with "Retry" (inbox_item, #1683).
-                InboxExtensionNotice(route.itemId, route, Modifier)
-                record?.let { InboxAiActions(onDraft = { drafting = true }, onHandOff = { handingOff = true }) }
-                record?.item?.summary?.let { Text(it, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-                if (record != null && !record.item.isDone) AgentDraftCard(record, composers, navigator, onEditingChange = { editingDraft = it },
-                    repository = repository, onEdit = { drafting = true }, keepComposer = true)
-                if (conversation.loading || refreshing || conversation.loadingNewer) JChip(stringResource(R.string.inbox_lark_loading_messages), status = Status.Working)
-                readRetry?.let { captured -> JNotice(stringResource(R.string.inbox_conversations_read_failed),
-                    actionLabel = stringResource(R.string.inbox_retry), onAction = { scope.launch {
-                        try { if (repository.markVisible(route.feedId, captured)) readRetry = null }
-                        catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { readRetry = captured }
-                    } }) }
-                (error ?: conversation.failure?.let { stringResource(it.text) } ?: conversation.error)?.let { message ->
-                    JNotice(message, status = Status.NeedsYou, actionLabel = stringResource(R.string.inbox_retry), onAction = { refreshConversation() })
-                }
-            })
+        LarkConversationBottomBar(
+            repository = repository,
+            route = route,
+            title = title,
+            conversation = conversation,
+            record = record,
+            composer = composer,
+            composers = composers,
+            reply = reply,
+            navigator = navigator,
+            refreshing = refreshing,
+            error = error,
+            readRetry = readRetry,
+            onReadRetryChange = { readRetry = it },
+            onDraft = { drafting = true },
+            onHandOff = { handingOff = true },
+            onEditingDraftChange = { editingDraft = it },
+            onRefresh = { refreshConversation() },
+        )
     }) { padding -> CompositionLocalProvider(LocalLarkMessageDisplay provides shownDisplay) {
         val density = LocalDensity.current
         val topInset = with(density) { padding.calculateTopPadding().toPx() }

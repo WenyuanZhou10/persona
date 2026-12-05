@@ -16,7 +16,8 @@ import { useFullText } from "./FullText";
 import { withoutCutMark } from "../../lib/tool-detail";
 import { useChatContext } from "./chat-context";
 import { ChatImageViewer } from "./LazyImageViewer";
-import { PhotoGrid, type GridPicture } from "./PhotoGrid";
+import type { GridPicture } from "./PhotoGrid";
+import { PhotoGrid } from "./LazyPhotos";
 import { t } from "../../i18n";
 
 function firstLine(s?: string) {

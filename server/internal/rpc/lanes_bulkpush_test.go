@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/netshape"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // A slow link with deep buffers on the way, as a node behind Persona Link has: about 200 KB/s, a 300 ms round trip,
@@ -98,6 +99,7 @@ func TestNotifyBulkLeavesRoomForThePong(t *testing.T) {
 // An answer named by CreditReplies waits for credit; the same answer without it goes to the transport at once, ahead
 // of the pong.
 func TestCreditRepliesLeaveRoomForThePong(t *testing.T) {
+	testkit.Slow(t, "pushes megabytes through credit-limited lanes")
 	big := strings.Repeat("r", 1_200_000)
 	ask := func(h *Peer) func() {
 		return func() {

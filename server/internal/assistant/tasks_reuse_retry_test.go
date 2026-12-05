@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -5,27 +7,92 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // countingPlanHistoryStore counts the plan execution history reads through it.
 type countingPlanHistoryStore struct {
-	Store
-	reads atomic.Int64
+	*repositorystore.Store
+	reads        atomic.Int64
+	bindingReads atomic.Int64
 }
 
 func (c *countingPlanHistoryStore) TaskPlansMadeSince(ctx context.Context, since time.Time) ([]db.TaskPlanRow, error) {
 	c.reads.Add(1)
-	if h, ok := c.Store.(planExecutionHistoryStore); ok {
-		return h.TaskPlansMadeSince(ctx, since)
+	return c.Store.TaskPlansMadeSince(ctx, since)
+}
+
+func (c *countingPlanHistoryStore) StartedTaskPlansForTodo(ctx context.Context, todoID string) ([]db.TaskPlanRow, error) {
+	c.bindingReads.Add(1)
+	return c.Store.StartedTaskPlansForTodo(ctx, todoID)
+}
+
+func TestCurrentPlanAssignmentReadsOnlyMatchingPlans(t *testing.T) {
+	store := &countingPlanHistoryStore{Store: repositorystore.New(taskRecoveryDatabase(t))}
+	service := withKnowledge(&Service{})
+	service.setStore(func() Store { return store })
+	ctx := t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	for _, plan := range []TaskPlan{
+		{ID: "binding", Conversation: "previous-owner", State: planStarted, Tasks: []PlanTask{
+			{Title: "Unbound"}, {TodoID: "reused", Title: "Exact binding", Prompt: "Check the example"},
+			{TodoID: "ambiguous"}, {TodoID: "duplicate"}, {TodoID: "duplicate"},
+		}},
+		{ID: "other", Conversation: "different-owner", State: planStarted, Tasks: []PlanTask{
+			{TodoID: "reused-sibling", ReuseTodo: "missing"}, {TodoID: "ambiguous"},
+		}},
+		{ID: "dismissed", State: planDismissed, Tasks: []PlanTask{{TodoID: "reused"}, {TodoID: "missing"}}},
+		{ID: "open", State: planOpen, Tasks: []PlanTask{{TodoID: "reused"}, {TodoID: "missing"}}},
+	} {
+		plan.CreatedAt, plan.UpdatedAt = at, at
+		if err := service.savePlan(ctx, &plan); err != nil {
+			t.Fatal(err)
+		}
 	}
-	return nil, errTaskPlanHistory
+	wantPlan, err := service.loadPlan(ctx, "binding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fixture := range []struct {
+		name         string
+		todo         Todo
+		wantBinding  bool
+		bindingReads int64
+	}{
+		{"no plan ID", Todo{ID: "reused", Origin: "current-owner"}, true, 1},
+		{"previous owner", Todo{ID: "reused", PlanID: "binding", Origin: "current-owner"}, true, 1},
+		{"direct match", Todo{ID: "reused", PlanID: "binding", Origin: "previous-owner"}, true, 0},
+		{"missing plan", Todo{ID: "reused", PlanID: "removed"}, true, 1},
+		{"not bound", Todo{ID: "missing"}, false, 1},
+		{"ambiguous in different plans", Todo{ID: "ambiguous"}, false, 1},
+		{"ambiguous within a plan", Todo{ID: "duplicate"}, false, 1},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			historyBefore, bindingsBefore := store.reads.Load(), store.bindingReads.Load()
+			plan, index, err := service.currentPlanAssignment(ctx, fixture.todo)
+			if fixture.wantBinding {
+				if err != nil || index != 1 || !reflect.DeepEqual(plan, wantPlan) {
+					t.Fatalf("assignment = %+v at %d (%v); want plan %s at 1", plan, index, err, wantPlan.ID)
+				}
+			} else if !errors.Is(err, errTaskNotInPlan) || plan != nil || index != 0 {
+				t.Fatalf("assignment = %+v at %d (%v); want no assignment", plan, index, err)
+			}
+			if count := store.reads.Load() - historyBefore; count != 0 {
+				t.Errorf("full plan history reads: got %d, want 0", count)
+			}
+			if count := store.bindingReads.Load() - bindingsBefore; count != fixture.bindingReads {
+				t.Errorf("exact plan binding reads: got %d, want %d", count, fixture.bindingReads)
+			}
+		})
+	}
 }
 
 // A task that runs on an existing to-do through task_plan's todo_id keeps that to-do's plan id, which a piece of a
@@ -328,7 +395,7 @@ func TestRemedyWatchSharesTheSweepsPlanHistoryRead(t *testing.T) {
 			}
 			var counting *countingPlanHistoryStore
 			if base != nil {
-				counting = &countingPlanHistoryStore{Store: s.store()}
+				counting = &countingPlanHistoryStore{Store: s.store().(*repositorystore.Store)}
 				s.setStore(func() Store { return counting })
 			}
 			s.superviseWatch(ctx, time.Now())
@@ -341,11 +408,81 @@ func TestRemedyWatchSharesTheSweepsPlanHistoryRead(t *testing.T) {
 					t.Fatalf("the remedy did not end on the sweep: %+v", r)
 				}
 			}
-			// The sweep reads the history once for both tasks instead of once per task; giveUpStart then reads it once
-			// more per remedy it gives up, so the count is one (the sweep's) plus one per expired remedy.
-			if counting != nil && counting.reads.Load() != int64(1+len(plans)) {
-				t.Fatalf("plan execution history reads: %d, want one shared read plus %d give-ups", counting.reads.Load(), len(plans))
+			if counting != nil && counting.reads.Load() != 1 {
+				t.Fatalf("plan execution history reads: %d, want one shared read", counting.reads.Load())
 			}
 		})
 	}
+}
+
+func TestSuperviseTickSharesPlanHistoryRead(t *testing.T) {
+	ctx := t.Context()
+	timings := superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
+	s, _ := newQuietServiceTimed(t, taskRecoveryDatabase(t), timings)
+	task := pendingRecoveryTask(t, s, "")
+	if err := s.superviseTodo(ctx, task.TodoID, "conv1", nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	if err := s.savePlan(ctx, &TaskPlan{
+		ID: "plan_stuck", Conversation: "conv1", State: planStarted,
+		CreatedAt: started, UpdatedAt: started, Tasks: []PlanTask{task},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	counting := &countingPlanHistoryStore{Store: s.store().(*repositorystore.Store)}
+	s.setStore(func() Store { return counting })
+
+	s.superviseWatch(ctx, started.Add(2*stuckAfter))
+
+	s.readStuckLedger(ctx, func(ledger *stuckLedger) {
+		if ledger.Incidents[task.TodoID] == nil {
+			t.Error("the supervised to-do with an indirect plan binding was not detected as stuck")
+		}
+	})
+	if reads := counting.reads.Load(); reads != 1 {
+		t.Fatalf("plan execution history reads per supervision tick: got %d, want 1", reads)
+	}
+}
+
+func TestSuperviseTickSeesPlanUpdatedByExpiredRemedy(t *testing.T) {
+	ctx := t.Context()
+	timings := superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
+	s, _ := newQuietServiceTimed(t, taskRecoveryDatabase(t), timings)
+	updated := time.Now().Add(-2 * stuckAfter)
+	expiring := pendingRecoveryTask(t, s, "")
+	expiring.Start = &StartRemedy{State: remedying, Until: updated, Reason: "The tab expired."}
+	siblingTodo, err := s.insertTodo(ctx, db.TodoRow{
+		ID: "todo_plan_sibling", Title: "Verify the second change", Origin: "conv1", CreatedAt: updated, UpdatedAt: updated,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling := PlanTask{Title: siblingTodo.Title, TodoID: siblingTodo.ID, Machine: "box", Cwd: "/code/app"}
+	for _, task := range []PlanTask{expiring, sibling} {
+		if err := s.superviseTodo(ctx, task.TodoID, "conv1", nil, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := &TaskPlan{ID: "plan_siblings", Conversation: "conv1", State: planStarted,
+		CreatedAt: updated, UpdatedAt: updated, Tasks: []PlanTask{expiring, sibling}}
+	if err := s.savePlan(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	counting := &countingPlanHistoryStore{Store: s.store().(*repositorystore.Store)}
+	s.setStore(func() Store { return counting })
+
+	s.superviseWatch(ctx, time.Now().Add(stuckAfter/2))
+
+	if todo := todoNow(s, expiring.TodoID); !todo.failedStart() {
+		t.Fatalf("the expired remedy did not fail its start: %+v", todo)
+	}
+	if reads := counting.reads.Load(); reads != 1 {
+		t.Errorf("plan history reads: got %d, want one for the tick and no full read for the write", reads)
+	}
+	s.readStuckLedger(ctx, func(ledger *stuckLedger) {
+		if incident := ledger.Incidents[sibling.TodoID]; incident != nil {
+			t.Errorf("the sibling was reported stuck using the old plan timestamp: %+v", incident)
+		}
+	})
 }

@@ -112,6 +112,8 @@ struct LarkChatView: View {
     @State private var problem: LarkLoadProblem?
     /// What is typed in the box; with `replyTo`, kept as the chat's draft (LarkDrafts) until it is sent.
     @State private var text: String
+    /// Available outbound sender identities for this conversation (`GET /api/v1/messaging/{source}/conversations/{id}/senders`).
+    @State private var senderState = OutboundSenderSelectionState()
     /// The message Reply picked: quoted over the box and by what is sent next.
     @State private var replyTo: LarkReplyTo?
     /// The message a reply's quote just led back to (`QuoteFlash`).
@@ -615,6 +617,37 @@ struct LarkChatView: View {
         })
         .modifier(LarkAttachmentPicker(attachments: $attachments, photos: $showPhotos, files: $showFiles, preparing: $preparingAttachment))
         .onChange(of: pager.messages) { _, now in settleOutgoing(now) }
+        .task(id: senderTaskKey) { await loadSenders() }
+    }
+
+    private var activeMessagingSource: String {
+        chatAPI?.messagingSource ?? conversation.sourceID ?? "lark"
+    }
+
+    private var senderTaskKey: String {
+        "\(conversation.id)|\(activeMessagingSource)|\(manager ?? "")|\(conversation.account.map(String.init) ?? "")|\(replyTo?.id ?? "")|\(OutboundSendersCache.shared.revision)"
+    }
+
+    private var usesAlternateSender: Bool {
+        OutboundSenderRules.isAlternateMessagingSender(senderState, currentSource: activeMessagingSource)
+    }
+
+    private func loadSenders() async {
+        let source = activeMessagingSource
+        let scope = "\(source)#\(conversation.id)#\(replyTo?.id ?? "")"
+        guard let api = chatAPI else {
+            senderState.update(scopeKey: scope, options: [], defaultSender: nil, loading: false)
+            return
+        }
+        if let hit = OutboundSenderLoader.cachedMessaging(api: api, source: source, conversationID: conversation.id, replyTo: replyTo?.id, thread: false) {
+            senderState.update(scopeKey: scope, options: hit.options, defaultSender: hit.defaultSender, loading: false)
+            return
+        }
+        let keep = senderState.scopeKey == scope
+        senderState.update(scopeKey: scope, options: keep ? senderState.options : [], defaultSender: keep ? senderState.defaultSender : nil, loading: true)
+        let response = await OutboundSenderLoader.fetchMessaging(api: api, source: source, conversationID: conversation.id, replyTo: replyTo?.id, thread: false)
+        guard !Task.isCancelled else { return }
+        senderState.update(scopeKey: scope, options: response.options, defaultSender: response.defaultSender, loading: false)
     }
 
     private var composer: some View {
@@ -659,6 +692,12 @@ struct LarkChatView: View {
                     ProgressView().controlSize(.small)
                     Text("Preparing attachments…").font(Theme.Font.label).foregroundStyle(.secondary)
                 }
+            }
+            if senderState.hasOptions || senderState.loading {
+                OutboundSenderPickerView(selection: senderState, style: .compact, forApproval: false, busy: savingOutgoing) {
+                    senderState.select($0)
+                }
+                .padding(.horizontal, Theme.Space.m)
             }
             // What is sent to a topic group is a new topic (a reply goes into its thread from the topic's card).
             LarkComposer(placeholder: isTopic ? String(localized: "Post a topic") : String(localized: "Replying to \(conversation.name)"), text: $text, focused: $composerFocused,
@@ -1368,8 +1407,27 @@ struct LarkChatView: View {
                 guard !encrypted.cover.isEmpty else { checkEncryption(openCovers: true); return }
             }
         }
+        if !senderState.canSend {
+            let message = senderState.loading
+                ? String(localized: "Checking available senders…")
+                : senderState.blockingHint(forApproval: false)
+            if let message {
+                model.toast = Toast(message, style: .error)
+            }
+            return
+        }
+        let alternateSender = usesAlternateSender
+        if alternateSender && (!attachments.isEmpty || encryptionDraft != nil) {
+            model.toast = Toast(String(localized: "Attachments and encrypted messages can only be sent with your native personal account."), style: .error)
+            return
+        }
         var batch: [LarkOutgoing] = []
-        if !t.isEmpty { batch.append(LarkOutgoing(text: t, replyTo: replyTo, mentions: LarkMentions.mentions(in: t, picked: mentions))) }
+        if !t.isEmpty {
+            var item = LarkOutgoing(text: t, replyTo: replyTo, mentions: LarkMentions.mentions(in: t, picked: mentions))
+            item.selectedSender = senderState.effectiveSelected
+            item.usesOutboundEndpoint = alternateSender
+            batch.append(item)
+        }
         batch += attachments.map { LarkOutgoing(text: "", replyTo: replyTo, attachment: $0) }
         savingOutgoing = true
         Task {

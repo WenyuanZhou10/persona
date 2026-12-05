@@ -113,6 +113,8 @@
     <string name="assistant_no_match">一致するチャットはありません</string>
     <string name="assistant_no_match_detail">別のキーワードでお試しください。</string>
     <string name="assistant_back_to_main">メインチャットに戻る</string>
+    <string name="assistant_identity_back_to_main">メインへ</string>
+    <string name="assistant_leader_composer_placeholder">%1$sに送信…</string>
     <string name="assistant_todos">ToDo</string>
     <string name="assistant_open_settings">設定</string>
     <string name="assistant_make_leader">常駐にする</string>
@@ -121,6 +123,8 @@
     <string name="assistant_make_leader_text">このチャットは常駐に移り、「最近」には出なくなります。</string>
     <string name="assistant_end_leader_title">常駐をやめますか？</string>
     <string name="assistant_end_leader_text">「%1$s」は「最近」に戻ります。進行中のタスクはメインチャットの監督に戻り、終了や削除はされません。</string>
+    <string name="assistant_archive_leader_title">この常駐チャットをアーカイブしますか？</string>
+    <string name="assistant_archive_leader_text">「%1$s」をアーカイブすると常駐も解除されます。進行中のタスクはメインチャットの監督に戻り、終了や削除はされません。あとでアーカイブ解除しても自動では常駐に戻りません。</string>
     <string name="assistant_leader_needs_you">対応待ち %1$d</string>
     <string name="assistant_direction_todos_of">%1$s の ToDo</string>
     <string name="assistant_direction_agents_of">%1$s の Agent</string>

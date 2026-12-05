@@ -249,7 +249,7 @@ func (s *Service) briefStanding(ctx context.Context, t Todo) (line, status strin
 			parts = append(parts, c.Waiting)
 		}
 		if line = clip(oneLine(strings.Join(parts, " ")), 100); line != "" {
-			return line, c.Status
+			return line, string(c.Status)
 		}
 	}
 	return taskStateLabel(taskState(t, agents)), ""

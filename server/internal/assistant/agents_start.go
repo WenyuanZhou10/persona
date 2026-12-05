@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -56,6 +57,7 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 	if launcher, _ := params["launcher"].(string); proto.IsExternalLauncher(launcher) {
 		return nil, badRequest(i18n.Err("external-adapter.purpose_unsupported"), s.appLang(ctx, p.Lang))
 	}
+	inDesktopApp := false // the launcher starts it in Claude's desktop app, which has no tab to name
 	if resume, _ := params["resume_session_id"].(string); resume != "" {
 		if err := checkStartSpeed(params, startAgent{}, resume); err != nil {
 			return nil, badRequest(err, s.appLang(ctx, p.Lang))
@@ -114,6 +116,7 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 				delete(params, "permission_mode")
 			}
 			leaveLauncherNote(ctx, note) // the app says so (agents_bus.go launcher_note, #4661)
+			inDesktopApp = startsInDesktopApp(agent, params)
 			// AGY returns a session only after startup, including for a launcher resolved from Model settings.
 			if declared, _ := params["agent_type"].(string); declared == "" && agent.agent == "agy" {
 				params["agent_type"] = agent.agent
@@ -135,7 +138,9 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 	delete(params, "launcher_default_effort")
 	clearStandardSpeed(params)
 	s.setPlanThen(ctx, p.MachineID, params)
-	if name, _ := params["tab_name"].(string); strings.TrimSpace(name) == "" && p.NameFrom != "" {
+	// A session in Claude's desktop app has no tab: its manager names it from its first message with the model once the
+	// start has ended, off the start's path (desktop_start_naming.go).
+	if name, _ := params["tab_name"].(string); strings.TrimSpace(name) == "" && p.NameFrom != "" && !inDesktopApp {
 		// Start locally; agents.tab_name_started asks the model after the hub has the session identity.
 		params["tab_name"] = localTabName(p.NameFrom)
 	}
@@ -146,6 +151,9 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 // machine says its launcher) goes on Model Settings › Agents' launcher and model rather than plain claude, which may not be
 // signed in there (node/sendsafe.go resumeLauncher). When that cannot run as a launcher the message goes as it was.
 func (s *Service) AgentResumeParams(ctx context.Context, p AgentResumeParams) (map[string]any, error) {
+	if err := webbundlereview.CheckSessions(p.SessionID); err != nil {
+		return nil, badRequest(err, s.requestCtxLang(ctx))
+	}
 	params := p.Params
 	if params == nil {
 		params = map[string]any{}

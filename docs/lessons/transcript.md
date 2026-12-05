@@ -129,6 +129,12 @@ Use synthetic conversations for screenshots, not the user's real main conversati
 
 Dropping a quiet wrapper alone leaves two leaks: `task`, `routed` and `answered` feed cards merge back by timestamp, and a done session still reads unread. Split the main timeline from Background activity before work or supervision expansion, retain only those three feed kinds inside the round's half-open interval, and leave plans, messages, notices and decisions visible. Keep full transcript and feed APIs unchanged and use the full renderer for inspection. Unread needs its own rule: compare `seen_at` with the latest non-silent round's end, preserve earlier visible unread, and fail open when the history scan cannot prove it. Opening Background activity never calls `markSeen`.
 
+A queued send is intent to start an exchange. The running supervision delivery retains its exact relay identity
+after releasing the conversation-wide push hold. Once a competing input exists, check the latest live transcript
+before accepting a silent finish or suppressing a completion. A working session can run consecutive turns without
+a stopped row between them. A user item already absorbed mid-turn belongs to the user. Retrying the same relay ID
+keeps its push release and user-facing promotion through the next delivery attempt.
+
 ## Refusal fallback is session state, not a model setting (#2203)
 
 A `system/model_refusal_fallback` row with session scope can explain a model-route 404 several turns later. Preserve
@@ -443,3 +449,18 @@ step's creation time for completion. Cron iterations and heartbeat messages leav
 - Terminal Codex paginated history needs the database originator and CLI source to include its running turn. Keep the
   old-schema sidebar fallback, decode compressed rollout metadata as a stream, and bump the projection cache version
   when adding item types so existing history rebuilds instead of retaining dropped items (#17768).
+
+## Fold range reads carry the source history generation (#22899)
+
+- Logical conversations read folded steps from the runtime when durable history is stale. Return `history`, `from_seq`,
+  and `to_seq` on fold range reads, including reads served from a cached tail. When there is another page, keep all items
+  from the same source record together and report the covered sequence so the next page can resume without skipping steps.
+
+## Archived Antigravity replies can outlive the compact export (#23011)
+
+A conversation can leave the recent-session list before Antigravity writes its full transcript.
+Its durable history then has no listed revision to compare and no periodic sweep. On a read from a
+reachable machine, an empty page before sequence one identifies the source generation. If it changed,
+serve the requested item or page from the runtime and refill durable history from sequence zero.
+Check the generation on each source page before recording coverage. Frozen segments keep their
+pinned history. Text that quotes a truncation marker is valid message content.

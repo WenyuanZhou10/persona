@@ -144,7 +144,7 @@ func TestModelRetryProcessHelper(t *testing.T) {
 	if phase == "stop" {
 		// A new failure schedules another retry; Stop must persist its retirement.
 		e.WakeAt = ptrRetryTime(time.Now())
-		e.Work.WakeAt = e.WakeAt
+		e.Work.WakeAt = *e.WakeAt
 		s.putWork(ctx, e)
 		s.UserStopped(ctx, SessionRef{MachineID: "box", SessionID: "s1"})
 	} else {
@@ -182,7 +182,7 @@ func TestModelRetryProcessHelper(t *testing.T) {
 	if got.WakeAt != nil {
 		t.Fatalf("retry remains pending after %s: %+v", phase, got)
 	}
-	if phase == "cancelled" && got.Work.RetiredAt == nil {
+	if phase == "cancelled" && got.Work.RetiredAt.IsZero() {
 		t.Fatal("Stop lost on restart")
 	}
 }

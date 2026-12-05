@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -21,11 +22,13 @@ import (
 // (docs/server/launcher-health.md, "A launcher the computer doesn't have").
 
 // startPick is what a start's caller named itself, before a tier and Model configuration › Agents fill in the rest.
-// ultracode is the tri-state the caller gave (nil: it said nothing, false: it explicitly asked for it off). permission
+// ultracode is the tri-state the caller gave (nil: it said nothing, false: it explicitly asked for it off). agyMode is
+// the same for Antigravity execution modes (nil: caller omitted it, "": caller explicitly opted out). permission
 // is a task's permission mode as it stood before the launcher that runs set it (launchPick only; pickOf leaves it "").
 type startPick struct {
 	launcher, effort, model, speed, tier, permission string
 	ultracode                                        *bool
+	agyMode                                          *string
 	// The caller or preset selected omp with no model before Model Settings were applied.
 	ompModelDefault bool
 }
@@ -36,19 +39,19 @@ type startPick struct {
 // neither field and still gives way to one the computer has.
 func (p startPick) explicitLauncher() bool { return p.launcher != "" || p.tier != "" }
 
-// launchPick is what task t holds of its launch now, as pickOf reads it from a start's params, with its ultracode.
+// launchPick is what task t holds of its launch now, as pickOf reads it from a start's params, with its ultracode and agy_mode.
 func (t *PlanTask) launchPick() startPick {
 	return startPick{launcher: strings.TrimSpace(t.Launcher), effort: strings.TrimSpace(t.Effort),
 		model: strings.TrimSpace(t.Model), speed: strings.TrimSpace(t.Speed), tier: strings.TrimSpace(t.Tier), permission: strings.TrimSpace(t.Permission),
-		ultracode: copyBool(t.Ultracode)}
+		ultracode: copyBool(t.Ultracode), agyMode: copyString(t.AgyMode)}
 }
 
 // startFill is what a start-defaults policy filled in on one start try: a preset (which then decided the launcher,
 // model, effort, tier, and with the agent it runs the permission mode its launcher sets), the policy's effort, its
-// ultracode. A rule that fits but fills nothing leaves it empty, and the start is the one without the feature.
-type startFill struct{ preset, effort, ultracode bool }
+// ultracode, or its agy_mode. A rule that fits but fills nothing leaves it empty, and the start is the one without the feature.
+type startFill struct{ preset, effort, ultracode, agyMode bool }
 
-func (f startFill) any() bool { return f.preset || f.effort || f.ultracode }
+func (f startFill) any() bool { return f.preset || f.effort || f.ultracode || f.agyMode }
 
 // startNamed is what a start try put in place of the launch resolved for its task, which the task names from then on
 // (storedLaunch): launcher, the launcher (its tier goes with it) the computer has for a default it lacks (#2661) or an
@@ -94,6 +97,9 @@ func (t PlanTask) storedLaunch() startPick {
 	if t.startFilled.ultracode {
 		kept.ultracode = copyBool(own.ultracode)
 	}
+	if t.startFilled.agyMode {
+		kept.agyMode = copyString(own.agyMode)
+	}
 	return kept
 }
 
@@ -103,6 +109,15 @@ func copyBool(b *bool) *bool {
 		return nil
 	}
 	v := *b
+	return &v
+}
+
+// copyString is a copy of an optional string override, so the copy and the original never change together.
+func copyString(s *string) *string {
+	if s == nil {
+		return nil
+	}
+	v := *s
 	return &v
 }
 
@@ -272,6 +287,7 @@ func (a startAgent) allowAllOver(mode string) bool {
 // way the same on every start but a person's New Agent, list or not (models_desktop.go). What the launcher runs comes
 // from the same list, so a caller changing permissions by it does not have to ask for it again.
 func (s *Service) fitLauncher(ctx context.Context, m Device, own startPick, params map[string]any) (note string, agent startAgent, err error) {
+	ctx = withLauncherStartRead(ctx) // the start acts on this list: ask again past a remembered read failure
 	name, _ := params["launcher"].(string)
 	if proto.IsExternalLauncher(name) {
 		return "", startAgent{}, i18n.Err("external-adapter.purpose_unsupported")
@@ -406,7 +422,18 @@ func (s *Service) lastSeenAgent(ctx context.Context, machine, name string) start
 // list can't be read, or the answer names none of its own: a node that read its shell lists plain claude at least
 // (node mergeLaunchers), so such an answer is no list. The hub-added built-in is not evidence of a readable list.
 func (s *Service) launchersHere(ctx context.Context, machine string) (list []proto.Launcher, known bool) {
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	if memo := taskViewMemoFrom(ctx); memo != nil && ctx.Value(launcherRefreshKey{}) != true {
+		list = memo.here.read(taskViewCatalogKeyFor(ctx, machine, ""), func() []proto.Launcher {
+			found, _ := s.readLaunchersHere(ctx, machine)
+			return found
+		})
+		return list, list != nil
+	}
+	return s.readLaunchersHere(ctx, machine)
+}
+
+func (s *Service) readLaunchersHere(ctx context.Context, machine string) (list []proto.Launcher, known bool) {
+	cctx, cancel := launcherlist.WithBudget(ctx, 10*time.Second, launcherSyncTimeout)
 	defer cancel()
 	list, err := s.machineLaunchers(cctx, machine)
 	if err != nil || !slices.ContainsFunc(list, func(l proto.Launcher) bool {

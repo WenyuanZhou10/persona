@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 func TestManagedLauncherRefreshOnContinue(t *testing.T) {
@@ -93,6 +94,7 @@ func TestManagedLauncherRefreshRefusesAndEvictsVanishedPane(t *testing.T) {
 }
 
 func TestManagedLauncherRefreshCatalog(t *testing.T) {
+	testkit.Slow(t, "waits out the 2 s submit grace on each send")
 	for _, change := range []string{"provider changed", "only the revision changed", "restored with older settings"} {
 		t.Run(change, func(t *testing.T) {
 			n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)

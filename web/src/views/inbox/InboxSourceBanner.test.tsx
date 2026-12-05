@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
 import { navigate } from "../../lib/router";
-import { readIntegrationsAddress } from "../settings/integrations-route";
+import { readIntegrationsAddress } from "../settings/integrations/compat/legacy-routes";
 import { redirectLegacySettings } from "../settings/nav";
 import { InboxSourceBanner } from "./InboxSourceBanner";
 
@@ -107,10 +107,7 @@ describe("Inbox source recovery", () => {
     expect(readIntegrationsAddress(query)).toMatchObject({
       tab: "integrations", route: { scope: { kind: "owned", manager: "assistant" }, view: { kind: "extension", id: "feishu-connector" } },
     });
-    const legacy = redirectLegacySettings(query, "", "/settings", false)!;
-    expect(readIntegrationsAddress(new URL(legacy, location.origin).search)).toMatchObject({
-      tab: "extensions", route: { scope: { manager: "assistant" }, view: { kind: "extension", id: "feishu-connector" } },
-    });
+    expect(redirectLegacySettings(query, "")).toBeNull();
   });
 
   it("holds a dismissal while the outage persists and shows the source again after recovery and a new outage", async () => {

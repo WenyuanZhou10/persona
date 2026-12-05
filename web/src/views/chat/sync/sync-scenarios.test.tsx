@@ -56,6 +56,10 @@ const { resetOutboxClaimsForTests } = await import("../../../lib/outbox");
 const { resetStalePullsForTests } = await import("../useTranscript");
 const { loadPages } = await import("../../../lib/lazy-page");
 await loadPages();
+// A first message loads the start request on send (lib/assistant-start.ts, #22192). That import takes real time, which
+// the fake clock in settle() doesn't wait for: on a busy machine the case's first start was still loading when the
+// next step replied to it ("the page has no write for it in flight"). Load it here, as lazy pages are above.
+await import("../../../lib/assistant-turn");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const files = import.meta.glob<{ cases: SyncCase[] }>("../../../../../spec/fixtures/sync/*.json", { eager: true, import: "default" });

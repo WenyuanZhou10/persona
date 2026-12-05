@@ -6,7 +6,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/domainkit/instant"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/kb/historyconsent/historyconsentadapt"
 	"github.com/nwverse/persona/server/internal/modules/knowledge-history/kbhistory"
 )
 
@@ -18,10 +20,17 @@ type fakeHost struct{ Host }
 func TestChatsFromThePlanWhileStopped(t *testing.T) {
 	data := t.TempDir()
 	at := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
-	p := &kbhistory.Plan{Source: "chat", GeneratedAt: at, Chats: []kbhistory.PlanChat{
-		{ID: "d1", Name: "Direct One", Kind: "dm", Bot: true, Estimate: 7},
-		{ID: "p1", Name: "Posts", Kind: "group", Collapsed: true, FiledAs: "posts"}}}
-	if err := kbhistory.SavePlan(data, p); err != nil {
+	// Build the stored plan record through the consent adapter's regenerate transition (the same mapping the driver
+	// uses), with the list generation time fixed.
+	rec, err := historyconsentadapt.Apply(historyconsentadapt.Record{Source: "chat"},
+		historyconsentadapt.RegenerateCommand([]connectorwire.HistoryChat{
+			{ID: "d1", Name: "Direct One", Kind: "dm", Bot: true, Estimate: 7},
+			{ID: "p1", Name: "Posts", Kind: "group", Collapsed: true, Source: "posts"},
+		}, instant.At(at)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := kbhistory.SavePlan(data, &rec); err != nil {
 		t.Fatal(err)
 	}
 	if err := kbhistory.WriteStop(data, kbhistory.Stop{By: "tool"}); err != nil {

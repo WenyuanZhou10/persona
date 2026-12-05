@@ -242,6 +242,11 @@ func TestBusHello(t *testing.T) {
 			SecretHandoffGate: true,  // this hub checks who approves a hand-off card (secret_handoff.go)
 			ArchivedApart:     true,  // it takes a machine's archived rows apart from its list (fleet.archived, #6836)
 			ApprovalMirrors:   true}} // display-only approval copies are capability-negotiated per client
+	// Push grading is on unless the owner switched it off (#22529): the hello carries the switch and the cards section.
+	want.Hello.QuietPush, want.Hello.PushGradingCards = h.pushGradingForHello(t.Context(), assistantwire.AssistantID)
+	if !want.Hello.QuietPush || want.Hello.PushGradingCards == nil {
+		t.Fatalf("a hub that never saved the switch should say push grading is on: %+v", want.Hello)
+	}
 	if !jsonEqual(reply, want) {
 		t.Fatalf("hello answer %+v, want %+v", reply, want)
 	}

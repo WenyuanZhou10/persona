@@ -296,6 +296,10 @@ export interface Session {
   worktree?: string;
   branch?: string;
   machine_id: string;
+  /** Physical computer running a logical conversation's active segment when it differs from `machine_id`
+   *  (cross-machine switch or automatic failover). Omitted when running on `machine_id`; URLs, routes and
+   *  store keys keep using `machine_id`. */
+  execution_machine_id?: string;
   session_id: string;
   /** The manager it belongs to (docs/protocol/protocol.md "Per-manager routing"); none: the default one. */
   manager?: string;
@@ -437,6 +441,7 @@ export interface Session {
   /** Where it stands in its work (docs/assistant/agent-work.md): set by the hub once it triaged a stopped turn. */
   work?: WorkState;
   pending_interactions?: number;
+  unseen_result?: boolean;
   queued?: string[];
   /** In a Persona chat, the last this many of `queued` came from other conversations: the assistant delivers them when
    *  the turn ends, and the strip's actions leave them alone (#4342). */
@@ -567,6 +572,19 @@ export interface Session {
   switching?: boolean;
   /** Logical conversation has queued inputs waiting to flush (#18238). */
   pending_input?: boolean;
+  /** Optional server-owned Conversation Topics rollup (#18847 Phase 2); omitted when no board exists or unavailable. */
+  topic_summary?: ConversationTopicSummary;
+}
+
+/** Lightweight Conversation Topics rollup attached to an assistant conversation row when a durable board exists
+ *  (#18847 Phase 2). Omitted when no board exists or when the manager/store cannot serve topic summaries. */
+export interface ConversationTopicSummary {
+  needs_action: number;
+  handed_off?: number;
+  resolved?: number;
+  total: number;
+  freshness: string;
+  version?: number;
 }
 
 /** Structured context window occupancy split with exact/estimated honesty marker (proto.ContextBreakdown, #12542).
@@ -1148,9 +1166,11 @@ export interface Interaction {
   mirror_of?: string;
   /** The manager it belongs to (docs/protocol/protocol.md "Per-manager routing"); none: the default one. */
   manager?: string;
+  private?: boolean;
   machine_id: string;
   session_id: string;
   session_title?: string;
+  task_title?: string;
   cwd?: string;
   kind: "question" | "plan" | "permission" | "screen" | "elicitation";
   created_at?: string;
@@ -1170,6 +1190,8 @@ export interface Interaction {
   gated_command?: GatedCommandSummary;
   /** A trusted connector gate marked this as an outward write on behalf of the owner. */
   outward_write?: boolean;
+  /** The decision class from a trusted server-produced card. Older servers can omit it. */
+  decision_class?: string;
   /** The outgoing text the server lets the user edit before Allow, only for an eligible outbound send/reply card. */
   editable_text?: string;
   /** Manager-prepared sender choices for an outbound approval card, and the initial default matching the owner's configured channel identity (never auto-promoted from bot to user or to another connector's personal option). */
@@ -1331,6 +1353,9 @@ export interface AssistantInfo extends TodoReadMetadata {
   machine_handoffs?: boolean;
   /** The manager that answered, including the default whose request carried no manager header. */
   manager?: string;
+  dictation_transcription_mode?: "auto" | "hub" | "device";
+  dictation_transcription_extension?: string;
+  dictation_transcription_ready?: boolean;
   machine_id: string;
   main_machine_id?: string;
   launcher?: string;
@@ -1400,11 +1425,25 @@ export interface MetricPoint {
   gap?: boolean;
 }
 
+/** What keeps a computer from running Agents now (#20496, docs/server/machines.md "Health problems"), in its latest
+ *  sample: a disk nearly full (used and limit are bytes, like df), the user's processes or the node's open files near
+ *  their limit. A critical one refuses Agent starts there. Older nodes send none. */
+export interface MachineProblem {
+  kind: "disk" | "processes" | "open_files" | string;
+  severity: "warning" | "critical" | string;
+  used: number;
+  limit: number;
+  mount?: string;
+  holds?: string[];
+  culprit?: string;
+  culprit_count?: number;
+}
+
 export interface MachineMetrics {
   machine_id: string;
   online: boolean;
   system?: Machine["system"];
-  latest?: { t: number; cpu?: number; load?: number; mem_used?: number; mem_total?: number; net_rx?: number; net_tx?: number; disk_used?: number; disk_total?: number; battery_percent?: number; battery_charging?: boolean; temp_c?: number };
+  latest?: { t: number; cpu?: number; load?: number; mem_used?: number; mem_total?: number; net_rx?: number; net_tx?: number; disk_used?: number; disk_total?: number; battery_percent?: number; battery_charging?: boolean; temp_c?: number; problems?: MachineProblem[] };
   points: MetricPoint[];
   /** Its tokens (docs/server/machines.md "Token usage"): absent from an older hub, or when its node never reported usage. */
   usage?: UsageCard;

@@ -212,6 +212,9 @@ func (j *trJob) sessionUp(u trUp) {
 	s.run(u.up, feed)
 	j.all = append(j.all, s)
 	j.started++
+	if s.why == "rollover" {
+		j.rollovers++
+	}
 	if old := sl.cur; old != nil {
 		old.last, old.retireAt = s.window-1, time.Now().Add(trRollOverlap)
 		sl.old = append(sl.old, old)
@@ -800,6 +803,7 @@ func (j *trJob) finalizeOne(w *trWin) bool {
 		check = "" // windows cut without speech to cut at split sentences unlike the captions do: the sessions agree among themselves
 	}
 	pick, dropped := pickLive(check, texts)
+	tally := trWinTally{speech: j.vad.speechIn(w.from, w.to), captions: -1}
 	var out []string
 	from := "sent nothing"
 	switch {
@@ -807,6 +811,7 @@ func (j *trJob) finalizeOne(w *trWin) bool {
 		out, from = pieces[pick], fmt.Sprintf("sent session %d's text", cands[pick].s.no)
 	case trHasText(capText):
 		out, from = splitSentences(capText), "sent the captions' text"
+		tally.captionsSent = true
 	}
 	sentences := spreadSentences(out, speech, trSeconds(w.from), trSeconds(w.to))
 	j.emit(sentences)
@@ -819,6 +824,7 @@ func (j *trJob) finalizeOne(w *trWin) bool {
 		switch {
 		case dropped[i]:
 			d += " (dropped)"
+			tally.dropped++
 			if !quietWin {
 				c.sl.drops++
 			}
@@ -829,10 +835,12 @@ func (j *trJob) finalizeOne(w *trWin) bool {
 	}
 	captions := "no captions"
 	if caption != nil {
-		captions = fmt.Sprintf("captions %d characters", runeLen(capText))
+		tally.captions = runeLen(capText)
+		captions = fmt.Sprintf("captions %d characters", tally.captions)
 	}
+	j.live = append(j.live, tally)
 	j.logf("window %d [%.1f-%.1f s, %.1f s of speech]: %s; %s; %s, %d sentences%s", w.n, trSeconds(w.from), trSeconds(w.to),
-		j.vad.speechIn(w.from, w.to), captions, firstNonEmpty(strings.Join(dist, ", "), "no verbatim session"), from, len(sentences),
+		tally.speech, captions, firstNonEmpty(strings.Join(dist, ", "), "no verbatim session"), from, len(sentences),
 		behindNote(behind+late))
 	if behind+late > 0 && now.Sub(j.behindAt) >= trBehindEvery {
 		j.behindAt = now

@@ -31,7 +31,7 @@ func TestRestoredScheduledRetryLoadsPendingWake(t *testing.T) {
 	first, node, w := newDelayedRetryFixture(t, st)
 	wakeAt := time.Now().Add(time.Minute)
 	first.putWork(ctx, db.SessionWork{MachineID: "server", SessionID: "s1", TurnAt: w.Retry.LimitTurn, WakeAt: &wakeAt,
-		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, TurnAt: w.Retry.LimitTurn, WakeAt: &wakeAt}})
+		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, TurnAt: w.Retry.LimitTurn, WakeAt: wakeAt}})
 
 	next := newServiceOn(t, node, st)
 	if !next.restoreDelayedWaits(ctx) {

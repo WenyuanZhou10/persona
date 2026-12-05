@@ -92,6 +92,9 @@ func (s *Recordings) recordingRoutes(engine func(http.ResponseWriter, *http.Requ
 		if put.AttendanceProblem != "" {
 			out["attendance_problem"] = put.AttendanceProblem
 		}
+		if put.Stopped { // the hub ended this meeting (meeting_stop.go): the recorder stops now
+			out["stop"] = true
+		}
 		// The transcription mode in effect (meeting_transcribe.go): on every meeting upload, and on another kind that
 		// asked for the hub (not_meeting); only an older manager leaves it out, and the phone then stays on the device.
 		if meeting || put.TranscriptionProblem != "" {

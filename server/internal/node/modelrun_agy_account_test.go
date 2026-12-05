@@ -79,7 +79,10 @@ func TestModelRunAgyWarmDropsWorkerAfterAccountError(t *testing.T) {
 func TestAgyAccountTroubleLine(t *testing.T) {
 	for _, text := range []string{
 		"⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 118h.",
+		"⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached.\nResets in 118h.",
+		"⚠ RESOURCE_EXHAUSTED: Individual quota reached.",
 		"\n⚠ UNAUTHENTICATED (code 401): Please sign in.\n",
+		"⚠ UNAUTHENTICATED: Please sign in.",
 		"⚠ FAILED_PRECONDITION (code 400): The quota for this project is used up.",
 	} {
 		if !agyAccountTrouble(text) {
@@ -91,6 +94,7 @@ func TestAgyAccountTroubleLine(t *testing.T) {
 		"Here is the answer about quota planning.",
 		"⚠ FAILED_PRECONDITION (code 400): The request is not supported here.",
 		"Done.\n⚠ RESOURCE_EXHAUSTED (code 429): Slow down.",
+		"⚠ Careful: quota planning is important.",
 	} {
 		if agyAccountTrouble(text) {
 			t.Errorf("not an account error: %q", text)

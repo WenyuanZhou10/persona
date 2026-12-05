@@ -12,7 +12,7 @@ import {
 import { Button, IconButton, Menu, toast, useMenu } from "../../../ui/atoms";
 import { Group, Row, SettingsHint, settingsInputClass, Switch } from "../SettingsParts";
 import { DisclosureRow } from "./primitives";
-import { IntegrationReadProblem } from "./projectedDetail";
+import { IntegrationReadProblem } from "./detailModel";
 
 type ErrorScope = "main" | "groups" | "people" | "requests" | "tools" | "blocked";
 type Save = (change: (p: GroupAccessPolicy) => GroupAccessPolicy, scope?: ErrorScope) => Promise<boolean>;

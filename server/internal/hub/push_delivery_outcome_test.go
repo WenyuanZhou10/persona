@@ -215,6 +215,7 @@ func TestPushSentOutcomeWritebackPostgres(t *testing.T) {
 		res := env.notify(t, assistantwire.Notification{
 			ID:         "ntf_all_ok",
 			Kind:       assistantwire.NotifyPush,
+			Level:      "P0", // push grading is on by default (#22529): an unleveled push is P1 and held
 			Title:      "Build green",
 			Body:       "All checks passed.",
 			RelatedKey: "rk:all-accepted",
@@ -240,6 +241,7 @@ func TestPushSentOutcomeWritebackPostgres(t *testing.T) {
 		res := env.notify(t, assistantwire.Notification{
 			ID:         "ntf_partial",
 			Kind:       assistantwire.NotifyPush,
+			Level:      "P0", // push grading is on by default (#22529): an unleveled push is P1 and held
 			Title:      "Build notice",
 			Body:       "One device is unregistered.",
 			RelatedKey: "rk:partial-refusal",
@@ -268,6 +270,7 @@ func TestPushSentOutcomeWritebackPostgres(t *testing.T) {
 		res := env.notify(t, assistantwire.Notification{
 			ID:         "ntf_all_refused",
 			Kind:       assistantwire.NotifyPush,
+			Level:      "P0", // push grading is on by default (#22529): an unleveled push is P1 and held
 			Title:      "Urgent notice",
 			Body:       "Every token is gone.",
 			RelatedKey: "rk:all-refused",
@@ -302,6 +305,7 @@ func TestPushSentOutcomeWritebackPostgres(t *testing.T) {
 		res := env.notify(t, assistantwire.Notification{
 			ID:         "ntf_timeout",
 			Kind:       assistantwire.NotifyPush,
+			Level:      "P0", // push grading is on by default (#22529): an unleveled push is P1 and held
 			Title:      "Timeout test",
 			Body:       "APNs timed out.",
 			RelatedKey: "rk:all-timeout",
@@ -388,6 +392,7 @@ func TestPushSentOutcomeWritebackPostgres(t *testing.T) {
 		res := env.notify(t, assistantwire.Notification{
 			ID:         "ntf_relay_refused",
 			Kind:       assistantwire.NotifyPush,
+			Level:      "P0", // push grading is on by default (#22529): an unleveled push is P1 and held
 			Title:      "Relay alert",
 			Body:       "Both relay devices refused.",
 			RelatedKey: "rk:relay-refused",
@@ -424,6 +429,7 @@ func TestPushDeliveryFailedSuppressedByLiveWSOrWebPush(t *testing.T) {
 		env.notify(t, assistantwire.Notification{
 			ID:         "ntf_live_ws",
 			Kind:       assistantwire.NotifyPush,
+			Level:      "P0", // push grading is on by default (#22529): an unleveled push is P1 and held
 			Title:      "Live WS delivered",
 			Body:       "APNs failed, WS took it.",
 			RelatedKey: "rk:live-ws",
@@ -473,6 +479,7 @@ func TestPushDeliveryFailedSuppressedByLiveWSOrWebPush(t *testing.T) {
 		env.notify(t, assistantwire.Notification{
 			ID:         "ntf_web_push",
 			Kind:       assistantwire.NotifyPush,
+			Level:      "P0", // push grading is on by default (#22529): an unleveled push is P1 and held
 			Title:      "Web Push delivered",
 			Body:       "APNs failed, Web Push took it.",
 			RelatedKey: "rk:web-push",
@@ -506,6 +513,7 @@ func TestPushDeliveryFailedSuppressedByLiveWSOrWebPush(t *testing.T) {
 		res := env.notify(t, assistantwire.Notification{
 			ID:         "ntf_ring_only",
 			Kind:       assistantwire.NotifyPush,
+			Level:      "P0", // push grading is on by default (#22529): an unleveled push is P1 and held
 			Title:      "Offline ring only",
 			Body:       "APNs refused, WS offline.",
 			RelatedKey: "rk:ring-only",
@@ -548,6 +556,7 @@ func TestPushSentOutcomeWritebackInMemory(t *testing.T) {
 		}
 		h := &Hub{push: p}
 		h.push.quiesce = &h.quiesce
+		disablePushGradingForTest(t, h.push)
 		return h, store, failures
 	}
 

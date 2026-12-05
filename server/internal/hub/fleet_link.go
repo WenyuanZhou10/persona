@@ -1160,6 +1160,34 @@ func relatedTodoID(key string, allowAsk bool) string {
 	return ""
 }
 
+// mutedPushRef applies the session and space mute rules to the same full or session-only references
+// ownsRef accepts. A session-only reference is checked against its recorded machine and every own
+// machine currently listing it; any matching muted session suppresses the push. An Allowed entry is
+// evaluated by mutedAs with that machine's real space, never under an empty machine ID.
+func (h *Hub) mutedPushRef(owner, machineID, sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	if machineID != "" {
+		return h.muted(machineID, sessionID)
+	}
+	if id, view := h.conversation(sessionID); id == owner && view.MachineID != "" {
+		if h.muted(view.MachineID, sessionID) {
+			return true
+		}
+	}
+	for _, m := range h.machinesNow() {
+		s, ok := m.session(sessionID)
+		if !ok || h.machineOwner(m.cfg.ID) != owner {
+			continue
+		}
+		if h.mutedAs(m.cfg.ID, sessionID, s.SpaceName) {
+			return true
+		}
+	}
+	return false
+}
+
 // deliverPushFrom delivers what manager from asks (notify.request): an assistant's push, an agent's finished turn, a
 // card. Only the center has apps and devices. Only about its own (ownership.go): a card's push is for a card it
 // reported that is pending, and the hub pushes its own copy of it; any other push names a machine and session of its
@@ -1167,10 +1195,10 @@ func relatedTodoID(key string, allowAsk bool) string {
 // devices that muted from (NotifyPrefs.MutedManagers) get none of it.
 //
 // It returns where an assistant's push, a finished turn or a card went (nil for a reply reminder or a decision when it
-// was not held; when held, held carries the intercept reason so notify.request reports held/reason consistently): the
-// devices it was handed to, the offline ones that keep it, and the ln-mode reason it was held. A card's outcome lets
-// the manager explain an unanswered card (a secret hand-off's expiry names whether any device could take its push). The assistant's notify_user tool tells the model from it whether the notice reached a
-// device, the briefing or nothing, and counts it as an interruption only when a device took it.
+// was not held): selected device routes, offline devices that keep it, a grading/dedup hold, or a delivery-drop reason.
+// A card's outcome lets the manager explain an unanswered card (a secret hand-off's expiry names whether any device
+// could take its push). The assistant's notify_user tool tells the model whether the notice reached a device route,
+// was held or dropped, and counts it as an interruption only when a device took it.
 func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *pushOutcome, err error) {
 	switch n.Kind {
 	case assistantwire.NotifyInput:
@@ -1191,6 +1219,24 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 	}
 	switch n.Kind {
 	case assistantwire.NotifyPush: // one with an id shows once, sent again however late (a day recap's push)
+		if n.SessionID != "" && h.mutedPushRef(from, n.DeviceID, n.SessionID) {
+			// Match POST /api/v1/notify's mute answer. This is not a grading intercept and spends
+			// no dedup reservation, so notify_user must not describe it as entering Held pushes.
+			return &pushOutcome{dropped: interceptReasonMuted}, nil
+		}
+		if n.Asked && strings.TrimSpace(n.RelatedKey) == "" {
+			// Reserve before grading so concurrent identical keyless alerts cannot all pass. The
+			// deferred settlement keeps the reservation only after a device route was selected;
+			// an error, grading hold, or no-device/filtered outcome releases exactly this token.
+			reservation, ok := h.push.reserveKeylessNotify(keylessNotifyKey(from, n.DeviceID, n.SessionID, n.Title, n.Body))
+			if !ok {
+				return &pushOutcome{dropped: interceptReasonNotifyCooldown}, nil
+			}
+			defer func() {
+				delivered := err == nil && out != nil && out.held == "" && out.dropped == "" && out.devices > 0
+				h.push.settleKeylessNotify(reservation, delivered)
+			}()
+		}
 		if !h.push.claimTodoPushCard(n.RelatedKey, n.CardID) {
 			// The same to-do's or concern's push about the same reason/state rang and still waits on the owner.
 			return &pushOutcome{held: interceptReasonDedup}, nil

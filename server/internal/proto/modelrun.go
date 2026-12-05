@@ -37,16 +37,19 @@ type ModelRunParams struct {
 
 // ModelRunAnswer is the final text, model and usage reported by the CLI.
 type ModelRunAnswer struct {
-	Text  string       `json:"text"`
-	Model string       `json:"model,omitempty"`
-	Usage aiwire.Usage `json:"usage,omitzero"`
+	Text      string       `json:"text"`
+	Model     string       `json:"model,omitempty"`
+	Usage     aiwire.Usage `json:"usage,omitzero"`
+	Truncated bool         `json:"truncated,omitempty"`
+	Refused   bool         `json:"refused,omitempty"`
 }
 
 // A CLI can end a run normally with its own error where the answer would be. agy streams an account or service error
-// as the whole answer, one line ("⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 118h.", the
-// shape the Antigravity runtime reads in integrations/antigravity/lib/errors.js), and the run still ends in success.
-// That line is no answer (#18444): taken as one, a used-up quota counted as an answered call, a JSON purpose then
-// failed with "no JSON object in reply", and the connection test passed with the line as its answer.
+// as the whole answer (e.g. "⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 118h.", a multi-line
+// or code-less "⚠ STATUS: ..." error, or a known stream/execution termination sentinel), and the run still ends in
+// success. That output is no answer (#18444, #22224): taken as one, a used-up quota or broken turn counted as an
+// answered call, a JSON purpose then failed with "no JSON object in reply", and the connection test passed with the
+// error as its answer.
 
 // What a CLI's error line says went wrong (CLIErrorKind).
 const (
@@ -55,25 +58,58 @@ const (
 	CLIErrorOther     = "error"      // any other status the CLI reported in place of an answer
 )
 
-// cliErrorLine is agy's streamed error line: a status name, its code and the service's words. Compiled on first use;
-// a contract depends on the standard library only, so not internal/lazyre.
-var cliErrorLine = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`^⚠ ([A-Z][A-Z_]*) \(code (\d{3})\): ([^\n]+)$`)
-})
+// Compiled on first use; a contract depends on the standard library only, so not internal/lazyre.
+var (
+	// cliErrorStatus matches agy's streamed status error: "⚠ STATUS (code NNN): ..." or "⚠ STATUS: ...",
+	// single-line or multi-line. STATUS is uppercase (2+ chars) so prose warnings such as "⚠ Careful: ..." do not match.
+	cliErrorStatus = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?s)^⚠ ([A-Z][A-Z_]+)(?: \(code (\d{3})\))?: (.+)$`)
+	})
+	// cliErrorPrefix matches agy's non-status warning errors ("⚠ Error: ...", "⚠ API error: ..."), single- or multi-line.
+	cliErrorPrefix = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?is)^⚠ (?:api )?error:\s*(.+)$`)
+	})
+	// cliErrorStreamInterrupted matches agy's known stream-interrupted sentinel strings (with or without a leading "⚠ ").
+	cliErrorStreamInterrupted = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?is)^(?:⚠\s+)?(api error:\s*the stream was interrupted\b.*|the stream was interrupted\.?(?:\s+please continue\b.*)?)$`)
+	})
+	// cliErrorExecTerminated matches agy's execution-terminated sentinel string (with or without a leading "⚠ ").
+	cliErrorExecTerminated = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?is)^(?:⚠\s+)?(agent execution terminated due to error(?:\.?$|:\s*.+$))`)
+	})
+)
 
-// CLIErrorKind says what a run's whole answer reports when it is the CLI's error line instead of an answer, and the
+func classifyCLIError(status, code, words string) (string, string) {
+	words = strings.TrimSpace(words)
+	low := strings.ToLower(words)
+	switch {
+	case status == "RESOURCE_EXHAUSTED", code == "429", strings.Contains(low, "quota"), strings.Contains(low, "resource_exhausted"):
+		return CLIErrorQuota, words
+	case status == "UNAUTHENTICATED", code == "401", strings.Contains(low, "unauthenticated"):
+		return CLIErrorSignedOut, words
+	}
+	return CLIErrorOther, words
+}
+
+// CLIErrorKind says what a run's whole answer reports when it is the CLI's error output instead of an answer, and the
 // words that follow the status in it; kind is "" for an answer. Only the whole text counts: an answer that quotes
 // such a line, or a JSON object holding one, is an answer.
 func CLIErrorKind(text string) (kind, words string) {
-	m := cliErrorLine().FindStringSubmatch(strings.TrimSpace(text))
-	if m == nil {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
 		return "", ""
 	}
-	switch {
-	case m[1] == "RESOURCE_EXHAUSTED", m[2] == "429", strings.Contains(strings.ToLower(m[3]), "quota"):
-		return CLIErrorQuota, m[3]
-	case m[1] == "UNAUTHENTICATED", m[2] == "401":
-		return CLIErrorSignedOut, m[3]
+	if m := cliErrorStatus().FindStringSubmatch(trimmed); m != nil {
+		return classifyCLIError(m[1], m[2], m[3])
 	}
-	return CLIErrorOther, m[3]
+	if m := cliErrorStreamInterrupted().FindStringSubmatch(trimmed); m != nil {
+		return CLIErrorOther, strings.TrimSpace(m[1])
+	}
+	if m := cliErrorExecTerminated().FindStringSubmatch(trimmed); m != nil {
+		return CLIErrorOther, strings.TrimSpace(m[1])
+	}
+	if m := cliErrorPrefix().FindStringSubmatch(trimmed); m != nil {
+		return classifyCLIError("", "", m[1])
+	}
+	return "", ""
 }

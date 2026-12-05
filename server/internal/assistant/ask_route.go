@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,8 +15,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -82,13 +83,24 @@ type askRoute struct {
 	// reach the user (an escalation) without a supervisor's context, it only goes back on the apps (ringAsks).
 	maybeTold       bool
 	delivered       bool      // this rung has actually received the card, rather than merely queued its signal
+	inTurn          time.Time // held when this rung was shown the card in its turn (cardShownInTurn): heldAsks leaves it out
 	standaloneUntil time.Time // when a permission with no open to-do becomes answerable in the app
 	// A card that runs past its last rung goes back to its task's supervisor (reminded) and stays there (parked) until
 	// someone answers or escalates it, reminding the supervisor each askHoldFor, reminders times so far, at most
 	// askRemindMax. None of it is kept over a restart: a restored route starts again from the supervisor.
 	reminded, parked bool
 	reminders        int
+	// onChain: the card climbs the custody chain of the agent that raised it (card_route.go routeOnChain): ladder is
+	// the chain's conversations (custody.Chain's levels), it parks at the main conversation and is never handed to the
+	// user, and work is the agent's open supervised to-do, if any. The chain itself is not kept: its conversations are
+	// exactly the ones it covers (custody.Chain.Covers), so the ladder answers who may decide the card.
+	onChain bool
+	work    string
+	tasks   []string // onChain: per rung, the A2A task an agent rung is asked on ("" for a conversation)
 }
+
+// shownInTurn says the rung the card waits at was shown it in its turn (cardShownInTurn).
+func (r *askRoute) shownInTurn() bool { return !r.inTurn.IsZero() && r.inTurn.Equal(r.held) }
 
 func (r *askRoute) at() string {
 	if r == nil || r.step >= len(r.ladder) {
@@ -324,88 +336,15 @@ func terminalQuestion(ix proto.Interaction) bool {
 	return userScreen(ix) == ""
 }
 
-// supervisedScreen is a terminal dialog of an agent its task's supervisor decides on, as it decides on the agent's
-// tool permissions (#13752): a parsed dialog with a question and options to pick, a command approval Claude Code asks
-// on its own screen (a safety check its hooks never see, "Dangerous rmdir operation…") among them. Unparsed screens,
-// typed values, secrets and forms are not: the supervisor could not read them, so they stay with the user.
-func supervisedScreen(ix proto.Interaction) bool {
-	if !safeScreenDialog(ix) {
-		return false
-	}
-	return slices.ContainsFunc(ix.Dialog.Options, func(o screen.Option) bool { return o.Kind == "" && o.Label != "" })
+// The owner's own cards by what they say: the risk words and tool actions (ownercard).
+func userApproval(ix proto.Interaction) string { return ownercard.Approval(ix) }
+func permissionDecisionClass(ix proto.Interaction) proto.DecisionClass {
+	return ownercard.PermissionClass(ix)
 }
-
-func safeScreenDialog(ix proto.Interaction) bool {
-	return ix.Kind == proto.IxScreen && !ix.Private && !ix.Secret && len(ix.Fields) == 0 &&
-		ix.Dialog != nil && strings.TrimSpace(ix.Dialog.Question) != ""
-}
-
-// userScreen says why supervised terminal dialog ix is the user's to decide, not its supervisor's ("" when the
-// supervisor may pick its option): Claude's startup trust, external imports and Bypass Permissions confirmations,
-// and a command that would send, reply or comment in the user's name, spend money or delete (userApprovalWords).
-// The supervisor hands those to the user with ask_escalate.
-func userScreen(ix proto.Interaction) string {
-	d := ix.Dialog
-	if d == nil {
-		return "is not a dialog a supervisor can read"
-	}
-	for _, o := range d.Options {
-		label := strings.ToLower(strings.TrimSpace(o.Label))
-		trust := label == "yes, i trust this folder" || label == "yes, allow external imports"
-		bypass := label == "yes, i accept" && strings.Contains(d.Detail+" "+d.Question, "Bypass Permissions mode")
-		if trust || bypass {
-			return "authorizes the agent's access, which only the user grants"
-		}
-	}
-	if d.Risk == screen.RiskDelete {
-		return "may delete files (" + clip(oneLine(d.Warning), 80) + ")"
-	}
-	text := strings.ToLower(strings.Join([]string{d.Question, d.Command, d.Description}, "\n"))
-	var hit []string
-	for _, w := range userApprovalWords {
-		if strings.Contains(text, w) {
-			hit = append(hit, w)
-		}
-	}
-	if len(hit) > 0 {
-		return fmt.Sprintf("would send, reply or comment in the user's name, spend money or delete (%s)", strings.Join(hit, ", "))
-	}
-	return ""
-}
-
-// screenDecisionClass classifies a hub-produced terminal screen card (createScreenInteraction) that
-// stays with the owner — either because a supervisor cannot read or answer it (!supervisedScreen: unparsed
-// raw terminal screens, free-text-only prompts, or private screens) or because userScreen reserves the parsed
-// dialog for the owner — into its trusted DecisionClass. Ordinary parsed dialogs supervisors decide on
-// return "" so they keep their supervisor route; secrets and forms return "" so they keep agent_secret_form.
-func screenDecisionClass(ix proto.Interaction) proto.DecisionClass {
-	if ix.Kind != proto.IxScreen || secretOrForm(ix) {
-		return ""
-	}
-	d := ix.Dialog
-	if d == nil {
-		return proto.DecisionInPerson
-	}
-	for _, o := range d.Options {
-		label := strings.ToLower(strings.TrimSpace(o.Label))
-		trust := label == "yes, i trust this folder" || label == "yes, allow external imports"
-		bypass := label == "yes, i accept" && strings.Contains(d.Detail+" "+d.Question, "Bypass Permissions mode")
-		if trust || bypass {
-			return proto.DecisionInPerson
-		}
-	}
-	if d.Risk == screen.RiskDelete {
-		return proto.DecisionIrreversible
-	}
-	text := strings.ToLower(strings.Join([]string{d.Question, d.Command, d.Description}, "\n"))
-	if class := approvalWordsDecisionClass(text); class.Valid() {
-		return class
-	}
-	if !supervisedScreen(ix) {
-		return proto.DecisionInPerson
-	}
-	return ""
-}
+func userScreen(ix proto.Interaction) string                       { return ownercard.Screen(ix) }
+func screenDecisionClass(ix proto.Interaction) proto.DecisionClass { return ownercard.ScreenClass(ix) }
+func supervisedScreen(ix proto.Interaction) bool                   { return ownercard.SupervisedScreen(ix) }
+func safeScreenDialog(ix proto.Interaction) bool                   { return ownercard.SafeScreenDialog(ix) }
 
 // dedicatedTaskWorkspaceCard resolves the Persona to-do owning the dedicated
 // task workspace that ix came from, even when the emitting session is an
@@ -552,27 +491,6 @@ func questionTextsOverlap(a, b []string) bool {
 		}
 	}
 	return false
-}
-
-// approvalWordsDecisionClass maps the owner-decision risk words shared by userScreen and userApproval
-// to their trusted DecisionClass (money, irreversible, or outward), or "" when none match.
-func approvalWordsDecisionClass(text string) proto.DecisionClass {
-	for _, w := range []string{"购买", "付费", "续费", "充值"} { // i18n-ignore: matched against the card
-		if strings.Contains(text, w) {
-			return proto.DecisionMoney
-		}
-	}
-	for _, w := range []string{"删除", "delete"} { // i18n-ignore: matched against the card
-		if strings.Contains(text, w) {
-			return proto.DecisionIrreversible
-		}
-	}
-	for _, w := range []string{"发消息", "回复", "评论", "comment", "send", "发送"} { // i18n-ignore: matched against the card
-		if strings.Contains(text, w) {
-			return proto.DecisionOutward
-		}
-	}
-	return ""
 }
 
 // terminalQuestionText is the question and its choice labels, as plain text in the
@@ -739,14 +657,15 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 		if t.Supervision.assigned() {
 			return []string{lead}, t.ID, homeFor(lead), true // only owner-decision escalations go to main
 		}
-		return []string{lead, cfg.Main}, t.ID, homeFor(lead), true
+		return []string{lead, s.spaceLeadAbove(ctx, lead), cfg.Main}, t.ID, homeFor(lead), true // a space's own supervisor first
 	}
 	own := s.ownSupervisor(cfg)
 	return []string{own}, t.ID, homeFor(own), true
 }
 
 // sideAskSupervisor reports whether lead is a side conversation that can supervise non-screen interaction cards
-// (permission, question, plan) for task t. Archived, deleted, missing, inbox, guest, reporting, non-main-space,
+// (permission, question, plan) for task t. A conversation in a space supervises its own tasks as any other does
+// (custody: the dispatching session is the first rung). Archived, deleted, missing, inbox, guest, reporting,
 // outside-direction, former-main, or supervision-policy-incapable conversations return false so askLadder falls back
 // cleanly to ownSupervisor (main) instead of silently dropping cards. For an assigned side supervisor, a transient
 // home-machine disconnect or incomplete runtime inventory preserves lead instead of prematurely misrouting to main;
@@ -773,7 +692,7 @@ func (s *Service) sideAskSupervisor(ctx context.Context, cfg Settings, t Todo, l
 		return false
 	}
 	if c, ok := s.session(ctx, machine, lead); ok {
-		return c.Assistant && !c.IsDeleted() && !c.Archived && c.Space == "" && !runtimeSessionLacksSupervisionPolicy(c)
+		return c.Assistant && !c.IsDeleted() && !c.Archived && !runtimeSessionLacksSupervisionPolicy(c)
 	}
 	if !t.Supervision.assigned() {
 		return false
@@ -787,7 +706,7 @@ func (s *Service) sideAskSupervisor(ctx context.Context, cfg Settings, t Todo, l
 	}
 	for _, c := range list {
 		if c.SessionID == lead {
-			return c.Assistant && !c.IsDeleted() && !c.Archived && c.Space == "" && !runtimeSessionLacksSupervisionPolicy(c)
+			return c.Assistant && !c.IsDeleted() && !c.Archived && !runtimeSessionLacksSupervisionPolicy(c)
 		}
 	}
 	if _, deleted, err := s.deletedConversation(ctx, machine, lead); err == nil && deleted {
@@ -887,8 +806,20 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 	return true
 }
 
-// signalAsk tells conversation to that task todo's card ix (step: the rung it reached) waits for it.
+// signalAsk tells conversation to that task todo's card ix (step: the rung it reached) waits for it: in its turn at its
+// next tool call (a2aAttachInTurn), as a chain card is (relayChainCard), or else in a supervision entry once idle.
 func (s *Service) signalAsk(todo, to string, ix proto.Interaction, step int) {
+	held := time.Time{}
+	s.fleet.mu.Lock()
+	if p := s.fleet.interactions[ix.ID]; p != nil && p.route != nil && p.route.at() == to {
+		held = p.route.held
+	}
+	s.fleet.mu.Unlock()
+	if !held.IsZero() {
+		ctx := context.Background()
+		text := routedCardRelay(ix, s.inputCardSource(ix, false), held, prompts.RoutedCard{Language: string(s.lang(ctx)), Supervisory: true}).Text
+		s.a2aInTurn.Hold(to, "card:"+ix.ID, time.Now(), inTurnNote{card: ix.ID, at: held, text: text})
+	}
 	if s.askAlreadyQueued(todo, to) {
 		return
 	}
@@ -919,7 +850,7 @@ func (s *Service) heldAsks(todo, to string) []prompts.SuperviseAsk {
 	var list []held
 	s.fleet.mu.Lock()
 	for _, p := range s.fleet.interactions {
-		if r := p.route; r != nil && !p.claimed && r.todo == todo && r.at() == to {
+		if r := p.route; r != nil && !p.claimed && r.todo == todo && r.at() == to && !r.shownInTurn() {
 			list = append(list, held{p.ix, r.step, r.reminded})
 		}
 	}
@@ -978,7 +909,18 @@ func (s *Service) routedTo(id, self string, main bool) (string, bool) {
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	p := s.fleet.interactions[id]
-	if p == nil || p.route == nil || p.claimed || self == p.ix.SessionID || p.route.step >= len(p.route.ladder) || !main && !slices.Contains(p.route.ladder[p.route.step:], self) {
+	if p == nil || p.route == nil || p.claimed || self == p.ix.SessionID || p.route.step >= len(p.route.ladder) {
+		return "", false
+	}
+	if r := p.route; r.onChain {
+		// Custody decides who answers: the conversation that dispatched the agent, the lead of its space and main (the
+		// chain's levels, which are what custody.Chain.Covers covers), whichever rung the card waits at, and no one else.
+		if main || slices.Contains(r.ladder, self) {
+			return cmp.Or(r.todo, r.work), true
+		}
+		return "", false
+	}
+	if !main && !slices.Contains(p.route.ladder[p.route.step:], self) {
 		return "", false
 	}
 	return p.route.todo, true
@@ -1002,6 +944,7 @@ func (s *Service) askTick(now time.Time) {
 		reason   string
 	}
 	var ups, reminds []up
+	var chained []chainUp
 	var standalone, rehand []proto.Interaction
 	toUser := map[string][]string{}
 	s.fleet.mu.Lock()
@@ -1031,13 +974,23 @@ func (s *Service) askTick(now time.Time) {
 		ownerOnly := p.ix.Kind == proto.IxPermission || p.ix.Kind == proto.IxPlan
 		release := ownerOnly && !r.parked && r.step+1 < len(r.ladder) && r.needsYouLocked(s)
 		if !release {
-			if r.busyLocked(s) && now.Sub(r.held) < askBusyMax {
-				r.since = now // its conversation is on a turn: the hold starts again once the turn ends
+			// A rung holds a card from when it was shown there: a chain card's in its turn or after it (chainCardDelivered,
+			// cardShownInTurn); a to-do's card in its turn (cardShownInTurn), or else once its turn ends.
+			if (r.onChain && !r.delivered || !r.onChain && !r.shownInTurn() && r.busyLocked(s)) && now.Sub(r.held) < askBusyMax {
+				r.since = now
 				continue
 			}
 			if now.Sub(r.since) < askHoldFor {
 				continue
 			}
+		}
+		if r.onChain {
+			// A chain card climbs one conversation; at the main conversation it waits there. Never the user.
+			from := r.at()
+			if to, machine, step := s.climbChainCardLocked(r, now); to != "" {
+				chained = append(chained, chainUp{ix: p.ix, from: from, to: to, machine: machine, step: step, held: r.held})
+			}
+			continue
 		}
 		if r.parked {
 			r.since, r.held = now, now
@@ -1048,7 +1001,7 @@ func (s *Service) askTick(now time.Time) {
 			continue
 		}
 		r.step++
-		r.since, r.held = now, now
+		r.since, r.held, r.delivered = now, now, false
 		if to := r.at(); to != "" {
 			reason := fmt.Sprintf("not handled in %v", askHoldFor)
 			if release {
@@ -1069,6 +1022,7 @@ func (s *Service) askTick(now time.Time) {
 	for _, u := range reminds {
 		s.quietRemind(u.todo, u.to, u.ix, u.step)
 	}
+	s.climbChainCards(chained)
 	for todo, ids := range toUser {
 		s.logf("asks %v of task %s: no supervisor holds them, to the user", ids, todo)
 		s.ringAsks(todo, ids, nil, escalation{})
@@ -1329,6 +1283,9 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	if len(ids) == 0 {
 		return "", fmt.Errorf("task %s has no card waiting that the user has not been told of", t.ID)
 	}
+	if !main && !terminalOnly && a.WhyOwner == "" && s.conversationSpaces(ctx, []string{self})[self].space != "" {
+		return s.climbTaskAsks(ctx, t.ID, self, ids, d) // M4: a space's conversation hands them up its chain, not to the owner
+	}
 	rung := s.ringAsks(t.ID, ids, &d, esc)
 	if len(rung) == 0 {
 		return "", fmt.Errorf("task %s has no card waiting any more", t.ID)
@@ -1372,6 +1329,9 @@ func (s *Service) escalateStandaloneAsk(ctx context.Context, self, id string, d 
 	if todo := p.route.todo; todo != "" {
 		s.fleet.mu.Unlock()
 		return "", fmt.Errorf("interaction %s belongs to a task; escalate with todo_id %s", id, todo)
+	}
+	if text, handled, err := s.escalateChainAskLocked(ctx, p, self, esc); handled {
+		return text, err // a chain card climbs its custody chain; it stops at the main conversation (card_route.go)
 	}
 	route := *p.route
 	ix := p.ix
@@ -1453,107 +1413,6 @@ func (s *Service) askAnswered(ctx context.Context, todo, self string, ix proto.I
 	if wrote {
 		s.decisionsChanged(ctx, todo, at)
 	}
-}
-
-// userApprovalWords are the riskyWords (agents_work_turns.go) that make an approval the user's own rather than its
-// supervisor's: what goes out in their name (a message, a reply, a comment), spending money, and deleting. Pushing,
-// merging and deploying are not among them: those are the supervisor's within the task the user asked for.
-var userApprovalWords = []string{"发消息", "回复", "评论", "comment", "send", "发送", "删除", "delete", "购买", "付费", "续费", "充值"} // i18n-ignore: matched against the card
-
-// userApprovalActionVerbs are tool-name verbs, normalized by connector.WriteVerb, that delete or spend even when the
-// payload has no risk word. Outward verbs use the connector gate's existing list (outboundVerbs in card_layers.go).
-var userApprovalActionVerbs = []string{"delete", "remove", "destroy", "erase", "purge", "trash", "buy", "purchase", "pay", "charge"}
-
-// localFileEditPermission reports whether ix's payload is local file data. Antigravity's ACP permission
-// callback passes the display title to mapToolCall, so a local write arrives as "File <path>" with the
-// original raw input instead of map.js's canonical Write/Edit name. Recognize that display shape only
-// with a known string write/edit field; a path-like title alone never suppresses action classification.
-func localFileEditPermission(ix proto.Interaction) bool {
-	switch ix.ToolName {
-	case "Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch":
-		return true
-	}
-	path, ok := strings.CutPrefix(ix.ToolName, "File ")
-	if !ok || strings.TrimSpace(path) == "" {
-		return false
-	}
-	var input map[string]json.RawMessage
-	if json.Unmarshal(ix.ToolInput, &input) != nil {
-		return false
-	}
-	for _, key := range [...]string{
-		"CodeContent", "Content", "content",
-		"TargetContent", "Target", "old_string",
-		"ReplacementContent", "Replacement", "new_string",
-	} {
-		raw, exists := input[key]
-		if !exists {
-			continue
-		}
-		var content string
-		if json.Unmarshal(raw, &content) == nil {
-			return true
-		}
-	}
-	return false
-}
-
-// userApproval says why permission or plan card ix is the user's to allow, not its supervisor's ("" when the
-// supervisor may allow it; either may always deny it): it asks for a form or a secret, it is an owner-action proposal
-// or a secret hand-off, or its actual action goes out in the user's name, spends money or deletes. A local file edit's
-// payload is data, not an outward or destructive action; known tool actions are classified structurally before the
-// remaining text falls back to userApprovalWords.
-func userApproval(ix proto.Interaction) string {
-	switch {
-	case len(ix.Fields) > 0, ix.Secret, ix.Elicitation != nil:
-		return "asks for a form or a secret, which only the user fills in"
-	case ix.OwnerProposal, ix.ApprovalBatchID != "", ix.ToolName == proto.SecretHandoffTool:
-		return "is an owner action"
-	}
-	if ix.Kind == proto.IxPermission && (ix.ToolName == "Skill" || localFileEditPermission(ix)) {
-		// Skill only loads instructions; later tool calls are classified on their own.
-		return ""
-	}
-	if verb := connector.WriteVerb(ix.ToolName); slices.Contains(outboundVerbs, verb) || slices.Contains(userApprovalActionVerbs, verb) {
-		return fmt.Sprintf("would send, reply or comment in the user's name, spend money or delete (tool action %s)", verb)
-	}
-	text := strings.ToLower(strings.Join([]string{ix.ToolName, ix.ToolTitle, ix.Summary, ix.Reason, ix.Plan, ix.EditableText,
-		string(ix.ToolInput)}, "\n"))
-	var hit []string
-	for _, w := range userApprovalWords {
-		if strings.Contains(text, w) {
-			hit = append(hit, w)
-		}
-	}
-	if len(hit) > 0 {
-		return fmt.Sprintf("would send, reply or comment in the user's name, spend money or delete (%s)", strings.Join(hit, ", "))
-	}
-	return ""
-}
-
-// permissionDecisionClass classifies a node- or Codex-originated permission card that userApproval
-// reserves for the owner (by tool action verb or owner-decision risk word) into its trusted six-class
-// DecisionClass. Ordinary execution permissions, local file edits, Skill loads, secrets/forms, and
-// already-marked OutwardWrite/OwnerProposal cards return "" so routing and existing sources stay unchanged.
-func permissionDecisionClass(ix proto.Interaction) proto.DecisionClass {
-	if ix.Kind != proto.IxPermission || secretOrForm(ix) || ix.OutwardWrite ||
-		ix.OwnerProposal || ix.ApprovalBatchID != "" || ix.ToolName == proto.SecretHandoffTool {
-		return ""
-	}
-	if ix.Elicitation != nil {
-		return proto.DecisionInPerson
-	}
-	if ix.ToolName == "Skill" || localFileEditPermission(ix) {
-		return ""
-	}
-	if verb := connector.WriteVerb(ix.ToolName); slices.Contains(outboundVerbs, verb) || slices.Contains(userApprovalActionVerbs, verb) {
-		if class := proto.ConnectorVerbDecisionClass(verb); class.Valid() {
-			return class
-		}
-	}
-	text := strings.ToLower(strings.Join([]string{ix.ToolName, ix.ToolTitle, ix.Summary, ix.Reason, ix.Plan, ix.EditableText,
-		string(ix.ToolInput)}, "\n"))
-	return approvalWordsDecisionClass(text)
 }
 
 // answeredApproval allows (or denies) permission or plan card ix of task todo for its supervisor, conversation self,

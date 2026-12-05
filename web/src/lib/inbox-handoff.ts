@@ -109,6 +109,7 @@ export interface HandOffJob<I = unknown> {
   /** The item's key (itemKey): one waiting hand-off per item, as the iPhone's bar. */
   key: string;
   item: I;
+  page?: I;
   target: HandOffTarget;
   /** What the toast names: the ask's chip, or the words typed. */
   label: string;
@@ -150,7 +151,7 @@ export class HandOffQueue<I = unknown> {
   private jobs: HandOffJob<I>[] = [];
   private timers = new Map<number, Timer>();
   private held = new Set<number>();
-  private opensWhenSent = new Set<number>();
+  private opensWhenSent = new Map<number, () => boolean>();
   private listeners = new Set<() => void>();
   private next = 0;
   private deps: HandOffQueueDeps<I>;
@@ -198,7 +199,7 @@ export class HandOffQueue<I = unknown> {
   }
 
   /** View: a waiting one goes now and opens once it went; one sending opens when it went; a sent one opens. */
-  view(id: number) {
+  view(id: number, stillHere = () => true) {
     const job = this.jobs.find((j) => j.id === id);
     if (!job) return;
     if (job.phase === "sent") {
@@ -206,8 +207,18 @@ export class HandOffQueue<I = unknown> {
       this.drop(id);
       return;
     }
-    this.opensWhenSent.add(id);
+    this.opensWhenSent.set(id, stillHere);
     if (job.phase === "queued") void this.fire(id);
+  }
+
+  /** A known destination can open on admission while the turn is still queued. */
+  openAccepted(id: number): boolean {
+    const job = this.jobs.find((j) => j.id === id);
+    const allowed = this.opensWhenSent.get(id);
+    if (!job || !allowed?.()) return false;
+    this.opensWhenSent.delete(id);
+    this.deps.open(job);
+    return true;
   }
 
   /** Retry of a failed one: it goes again, the same hand-off (`deliver` keeps what made it one). */
@@ -293,11 +304,11 @@ export class HandOffQueue<I = unknown> {
     }
     const sent = this.patch(id, { phase: "sent" });
     if (!sent) return;
-    if (this.opensWhenSent.delete(id)) {
-      this.deps.open(sent);
+    if (this.openAccepted(id)) {
       this.drop(id);
       return;
     }
+    this.opensWhenSent.delete(id);
     this.start(id, this.deps.sentMs ?? HANDOFF_UNDO_MS, () => this.drop(id));
   }
 

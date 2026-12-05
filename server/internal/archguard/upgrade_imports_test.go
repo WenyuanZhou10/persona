@@ -13,7 +13,7 @@ import (
 
 func TestUpgradeImportsStayAtInstallationEntryPoints(t *testing.T) {
 	const upgrade = "internal/upgrade"
-	for _, file := range scanGoFiles(t, filepath.Join("..", "..")) {
+	for _, file := range serverGoFiles(t) {
 		if under(file.pkg, upgrade) {
 			continue
 		}
@@ -41,7 +41,7 @@ func TestUpgradeImportsStayAtInstallationEntryPoints(t *testing.T) {
 
 func TestControlledMigrationMayOnlyBeInvokedByUpgrade(t *testing.T) {
 	root := filepath.Join("..", "..")
-	for _, file := range scanGoFiles(t, root) {
+	for _, file := range serverGoFiles(t) {
 		if file.pkg != "internal/db" && !slices.Contains(file.imports, modulePath+"internal/db") {
 			continue
 		}

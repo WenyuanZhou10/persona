@@ -8,6 +8,21 @@ import { Tokens } from '../design/Tokens';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
+class RenderedTaskLine {
+  readonly key: string;
+  readonly isSession: boolean;
+  readonly row: ResourceRow;
+  readonly depth: number;
+  readonly line?: AgentTaskLine;
+  constructor(key: string, isSession: boolean, row: ResourceRow, depth: number, line?: AgentTaskLine) {
+    this.key = key;
+    this.isSession = isSession;
+    this.row = row;
+    this.depth = depth;
+    this.line = line;
+  }
+}
+
 @ComponentV2
 export struct AgentTaskGroupRows {
   @Require @Param section: AgentTaskSection;
@@ -15,6 +30,7 @@ export struct AgentTaskGroupRows {
   @Param phone: boolean = false;
   @Event onOpen: (row: ResourceRow) => void = () => {};
   @Event onOpenTodo: (row: ResourceRow) => void = () => {};
+  @Param hasSessionRow: ((key: string) => boolean) | undefined = undefined;
   @BuilderParam rowContent: (row: ResourceRow, depth: number) => void;
   @Local tip: string = '';
   @Local environment: NativeEnvironment = nativeEnvironment;
@@ -102,6 +118,30 @@ export struct AgentTaskGroupRows {
     }
   }
 
+  @Computed get visibleTaskLines(): RenderedTaskLine[] {
+    const out: RenderedTaskLine[] = [];
+    for (let i = 0; i < this.section.lines.length; i++) {
+      const line = this.section.lines[i];
+      if (line.kind === 'session') {
+        const parentKey = line.row.key();
+        if (!this.hasSessionRow || this.hasSessionRow(parentKey)) {
+          out.push(new RenderedTaskLine('session:' + parentKey, true, line.row, line.depth, line));
+        }
+        const children = this.workspace.expandedChildren(line.row);
+        for (let c = 0; c < children.length; c++) {
+          const child = children[c];
+          const childKey = child.key();
+          if (!this.hasSessionRow || this.hasSessionRow(childKey)) {
+            out.push(new RenderedTaskLine('child:' + parentKey + ':' + childKey, true, child, line.depth + 1));
+          }
+        }
+      } else {
+        out.push(new RenderedTaskLine(line.kind + ':' + line.row.key(), false, line.row, line.depth, line));
+      }
+    }
+    return out;
+  }
+
   build() {
     ListItemGroup({header:() => this.header(this.section)}) {
       if (!this.folded(this.section)) {
@@ -111,15 +151,18 @@ export struct AgentTaskGroupRows {
               .width('100%').padding({left:16,right:16,top:8,bottom:8}).backgroundColor(Colors.surface)
           }.id('agents.group.empty.' + this.section.key)
         }
-        Repeat<AgentTaskLine>(this.section.lines).each((entry: RepeatItem<AgentTaskLine>) => {
-          if (entry.item.kind === 'session') {
-            this.rowContent(entry.item.row,entry.item.depth)
-            ForEach(this.workspace.expandedChildren(entry.item.row), (child: ResourceRow) => {
-              this.rowContent(child,entry.item.depth + 1)
-            }, (child: ResourceRow) => child.key())
+        Repeat<RenderedTaskLine>(this.visibleTaskLines).each((entry: RepeatItem<RenderedTaskLine>) => {
+          if (entry.item.isSession) {
+            this.rowContent(entry.item.row, entry.item.depth)
+          } else if (entry.item.line) {
+            this.taskOrTree(entry.item.line)
           }
-          else this.taskOrTree(entry.item)
-        }).key((line: AgentTaskLine) => line.kind + line.row.key())
+        }).key((line: RenderedTaskLine) => line.key)
+          .virtualScroll({
+            totalCount: this.visibleTaskLines.length,
+            reusable: false,
+            memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+          })
       }
     }.margin({left:this.phone ? 4 : 0,right:this.phone ? 4 : 0})
       .onAreaChange((_old: Area, area: Area) => {

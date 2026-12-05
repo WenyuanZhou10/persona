@@ -1,5 +1,6 @@
 import type { NextStepChoice, NextStepProposal } from '../core/Domain';
 import { Colors } from '../design/Colors';
+import { ButtonStyles } from '../design/Controls';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
@@ -25,6 +26,7 @@ export struct NextStepCard {
         Button({type:ButtonType.Circle,buttonStyle:ButtonStyleMode.TEXTUAL}) {
           SymbolGlyph($r('sys.symbol.xmark')).fontSize('14vp').fontColor([Colors.secondary])
         }.width(40).height(40).padding(0).backgroundColor(Color.Transparent)
+          .responseRegion(ButtonStyles.touchRegion(40))
           .accessibilityText(tr('dismiss')).onClick(() => this.dismiss()).id('chat.next.dismiss')
       }.alignItems(VerticalAlign.Top).width('100%')
       if (this.proposal.recap) {

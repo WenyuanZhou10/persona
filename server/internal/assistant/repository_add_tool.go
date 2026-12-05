@@ -24,7 +24,7 @@ func (s *Service) toolRepositoryAdd(ctx context.Context, machine, self string, r
 }
 
 func (s *Service) proposeRepositoryAdd(ctx context.Context, machine, self, tool string, in repositorySaveRequest) (string, error) {
-	binding, err := s.repositorySaveBinding(withProviderBudget(ctx), in, "")
+	binding, err := s.repositorySaveBinding(withProviderBudget(ctx), in, "", false)
 	if err != nil {
 		return "", repositoryAddNotApplied(s.repositoryToolError(ctx, err))
 	}
@@ -87,7 +87,7 @@ func (s *Service) proposeRepositoryAdd(ctx context.Context, machine, self, tool 
 // repositoryAddCard shows the normalized proposal the owner is being asked to save.
 func repositoryAddCard(binding RepositoryBinding, mode string) json.RawMessage {
 	cloneURL := binding.CloneURL
-	if repository.IsExtensionProvider(binding.Provider) {
+	if repository.IsCustomProvider(binding.Provider) {
 		cloneURL = cmp.Or(cloneURL, binding.CanonicalURL)
 	}
 	shown, _ := json.Marshal(struct {
@@ -123,7 +123,7 @@ func (s *Service) repositoryToolError(ctx context.Context, err error) error {
 		code = check.Code
 	} else if errors.As(err, &provider) {
 		code = providerCode(provider)
-		return fmt.Errorf("repository_%s: %s", code, i18n.T(s.lang(ctx), "assistant-repositories."+code, providerArgs(provider)))
+		return fmt.Errorf("repository_%s: %s", code, i18n.T(s.lang(ctx), "assistant-repositories."+providerMessageCode(provider, code), providerArgs(provider)))
 	}
 	return fmt.Errorf("repository_%s: %s", code, i18n.T(s.lang(ctx), "assistant-repositories."+code))
 }

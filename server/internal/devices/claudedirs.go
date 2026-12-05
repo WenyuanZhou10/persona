@@ -145,14 +145,17 @@ func (m *Machine) usageWindows() bool { return m.cfg.UsageWindows == nil || *m.c
 // hub is the hub's part (devices.connected: Codex settings, the sends it remembers; nil while it is not
 // connected: it is done again when it is), then, when own, the manager's own (Options.NodeCalls: the managed launchers
 // with their keys; not on a machine the hub says is another manager's now).
-func (m *Machine) configureNode(ctx context.Context, peer *rpc.Peer, hub *devicewire.ConnectedReply, own bool) {
+func (m *Machine) configureNode(ctx context.Context, peer *rpc.Peer, hub *devicewire.ConnectedReply, own bool) error {
 	dirs, configured := m.claudeDirsParams(ctx)
-	params := map[string]any{"machine_id": m.cfg.ID, "claude_dirs": dirs, "claude_config_dirs": configured,
+	params := map[string]any{"machine_id": m.cfg.ID, "manager_id": nil, "claude_dirs": dirs, "claude_config_dirs": configured,
 		"claude_dirs_blocked": m.blockedClaudeDirsParam(ctx), "agent_dirs_blocked": m.blockedAgentDirsParam(ctx),
 		"herdr_sessions_blocked": m.blockedHerdrSessionsParam(ctx),
 		"botmux":                 m.botmux(ctx), "claude_start_dir": m.cfg.ClaudeStartDir,
 		"herdr_autostart": m.herdrAutostart(ctx), "herdr_autoinstall": m.cfg.HerdrAutoinstall, "claude_global_hooks": m.cfg.ClaudeGlobalHooks,
 		"usage_windows": m.usageWindows(), "claude_live_replies": m.liveReplies(ctx), "extra_path": m.extraPath()}
+	if own {
+		params["manager_id"] = m.d.opts.ManagerID
+	}
 	if m.d.config().PrivateNetwork {
 		params["private_network"] = true // office network mode: the node stops its tailcat endpoint (node/tailcat.go)
 	}
@@ -176,7 +179,7 @@ func (m *Machine) configureNode(ctx context.Context, peer *rpc.Peer, hub *device
 	if _, ok := params["hub_features"]; !ok {
 		params["hub_features"] = []string{}
 	}
-	m.configureWithPersonaSessionFilter(ctx, peer, params)
+	cfgErr := m.configureWithPersonaSessionFilter(ctx, peer, params)
 	var calls []devicewire.NodeCall
 	if hub != nil {
 		calls = hub.Calls
@@ -189,17 +192,20 @@ func (m *Machine) configureNode(ctx context.Context, peer *rpc.Peer, hub *device
 		if len(p) == 0 {
 			p = json.RawMessage(`{}`)
 		}
-		err := peer.Call(ctx, c.Method, p, nil)
+		cctx, cancel := context.WithTimeout(ctx, initialNodeCallWait)
+		err := peer.Call(cctx, c.Method, p, nil)
 		if f := c.Fallback; err != nil && f != nil && strings.Contains(err.Error(), "unknown method") {
 			if len(f.Params) == 0 {
 				f.Params = json.RawMessage(`{}`)
 			}
-			err = peer.Call(ctx, f.Method, f.Params, nil)
+			err = peer.Call(cctx, f.Method, f.Params, nil)
 		}
-		if err != nil {
+		cancel()
+		if err != nil && ctx.Err() == nil {
 			m.d.logf("[%s] %s: %v", m.cfg.ID, c.Method, err)
 		}
 	}
+	return cfgErr
 }
 
 // rememberClaudeDirs stores the directories the node found (claude.dirs event), added to what was known; blocked ones

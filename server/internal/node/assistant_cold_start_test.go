@@ -12,11 +12,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // A real interactive shell takes twelve seconds before it can invoke the CLI.
 // The CLI then takes four seconds to ACK: the old deadline killed it at 15s.
 func TestAssistantColdStartSlowShell(t *testing.T) {
+	testkit.Slow(t, "a shell that takes 12 s to start and a CLI that takes 4 s to answer")
 	f := cliTest(t)
 	writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), `if [[ "$ZSH_EXECUTION_STRING" = *'__PERSONA_ASSISTANT_SHELL_READY__'* ]]; then echo 'shell plugin initialization' >&2; sleep 12; fi`+"\n")
 	script := strings.Replace(fakeCLI, "while IFS= read -r line; do", "sleep 4\nwhile IFS= read -r line; do", 1)
@@ -113,6 +115,7 @@ fi
 }
 
 func TestAssistantColdStartTimeoutStages(t *testing.T) {
+	testkit.Slow(t, "waits out the start-up and control timeouts twice per stage")
 	for _, stage := range []string{"shell_start_timeout", "assistant_ready_timeout", "control_response_timeout"} {
 		t.Run(stage, func(t *testing.T) {
 			f := cliTest(t)

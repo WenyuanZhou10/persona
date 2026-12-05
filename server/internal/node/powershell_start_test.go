@@ -154,12 +154,12 @@ func TestWindowsPaneShellDecision(t *testing.T) {
 		{"host cmd keeps main behavior", false, "cmd.exe", nil, "", []string{"cmd.exe"}},
 		{"nonclassic unnamed keeps main fallback", false, "", nil, "", []string{""}},
 		{"foreground PowerShell wins over config", true, "", []string{`C:\Program Files\PowerShell\7\pwsh.exe`}, bash, []string{windowsPowerShellPane}},
-		{"foreground innermost Bash keeps direct main bytes", true, "", []string{"powershell.exe", bash}, "cmd.exe", []string{""}},
+		{"foreground innermost Bash wins over config", true, "", []string{"powershell.exe", bash}, "cmd.exe", []string{windowsGitBashShell}},
 		{"foreground POSIX shell keeps direct main bytes", true, "", []string{"zsh"}, "powershell.exe", []string{""}},
 		{"foreground cmd", true, "", []string{"powershell.exe", `C:\Windows\System32\CMD.EXE`}, bash, []string{windowsCmdPane}},
-		{"foreground error falls through to config", true, "", nil, bash, []string{""}},
+		{"foreground error falls through to config", true, "", nil, bash, []string{windowsGitBashShell}},
 		{"empty foreground falls through to config", true, "", []string{}, "powershell.exe", []string{windowsPowerShellPane}},
-		{"unknown foreground falls through to config", true, "", []string{"powershell.exe", "node.exe"}, bash, []string{""}},
+		{"unknown foreground falls through to config", true, "", []string{"powershell.exe", "node.exe"}, bash, []string{windowsGitBashShell}},
 		{"config PowerShell", true, "", nil, "PWSh.ExE", []string{windowsPowerShellPane}},
 		{"config cmd", true, "", nil, `C:\Windows\System32\cmd.exe`, []string{windowsCmdPane}},
 		{"unknown config keeps direct main bytes", true, "", nil, "unknown-program.exe", []string{""}},
@@ -175,12 +175,19 @@ func TestWindowsPaneShellDecision(t *testing.T) {
 
 func TestWindowsPaneShellDecisionGitBashNames(t *testing.T) {
 	for _, shell := range []string{
-		"bash", "BASH.EXE", "-bash.exe",
+		"bash", "BASH.EXE", "-bash.exe", "sh", "sh.exe",
 		`C:\Program Files\Git\bin\bash.exe`,
 		`C:/Program Files/Git/BIN/BaSh.ExE`,
+		`C:\Program Files\Git\usr\bin\sh.exe`,
+		`/usr/bin/sh`,
 	} {
-		if got := windowsPaneShellDecision(true, "", nil, shell); !reflect.DeepEqual(got, []string{""}) {
-			t.Errorf("%q: decision = %q, want main's unnamed-shell direct behavior", shell, got)
+		for _, got := range [][]string{
+			windowsPaneShellDecision(true, "", []string{shell}, ""),
+			windowsPaneShellDecision(true, "", nil, shell),
+		} {
+			if !reflect.DeepEqual(got, []string{windowsGitBashShell}) {
+				t.Errorf("%q: decision = %q, want Git Bash", shell, got)
+			}
 		}
 	}
 }
@@ -203,7 +210,7 @@ unset PERSONA_ASSISTANT JARVIS_ASSISTANT PERSONA_ASSISTANT_BIN JARVIS_ASSISTANT_
 func TestWindowsUnchangedDirectStartsUseMainBytes(t *testing.T) {
 	n := &Node{dir: `C:\node dir`}
 	direct := n.claudeCommandLine(claudeLaunch{Launcher: "claude", Settings: `C:\Users\u\settings.json`}, "--session-id "+startID, shellQuote)
-	bash := `C:\Program Files\Git\bin\bash.exe`
+	want := strings.Replace(r3MainDirect, shellQuote(n.dir+"/mcp.json"), shellQuote(filepath.Join(n.dir, "mcp.json")), 1)
 	for _, tc := range []struct {
 		name       string
 		classic    bool
@@ -212,8 +219,6 @@ func TestWindowsUnchangedDirectStartsUseMainBytes(t *testing.T) {
 		config     string
 		launch     host.Launcher
 	}{
-		{"classic foreground Git Bash", true, "", []string{"powershell.exe", bash}, "", &herdrHost{}},
-		{"classic config Git Bash", true, "", nil, bash, &herdrHost{}},
 		{"classic foreground POSIX shell", true, "", []string{"zsh"}, "", &herdrHost{}},
 		{"host-named unknown", false, "unknown-program.exe", nil, "", &herdrHost{}},
 		{"host-named cmd", false, "cmd.exe", nil, "", &herdrHost{}},
@@ -232,13 +237,104 @@ func TestWindowsUnchangedDirectStartsUseMainBytes(t *testing.T) {
 				t.Fatal("main's direct start moved to a start file")
 			}
 			cmd := n.agentStartCommand(direct, shellQuote, shells...)
-			if cmd != r3MainDirect {
-				t.Fatalf("payload = %q, want main %q", cmd, r3MainDirect)
+			if cmd != want {
+				t.Fatalf("payload = %q, want %q", cmd, want)
 			}
-			if got := startLineChoice(cmd, r3MainStartPath, r3MainAnchor, powerShellTestBash, useStartFile, shells...); got != r3MainDirect {
-				t.Fatalf("typed = %q, want main %q", got, r3MainDirect)
+			if got := startLineChoice(cmd, r3MainStartPath, r3MainAnchor, powerShellTestBash, useStartFile, shells...); got != want {
+				t.Fatalf("typed = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+func TestWindowsClassicGitBashUsesShortStartFile(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		foreground []string
+		config     string
+	}{
+		{"foreground", []string{powerShellTestBash}, "cmd.exe"},
+		{"config", nil, `C:/Program Files/Git/usr/bin/sh.exe`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, f, _ := herdrNode(t)
+			n.dir = filepath.Join(t.TempDir(), "node's dir \u96ea")
+			launch := n.hosts.Get(host.Herdr).(*herdrHost)
+			created := &host.Created{Pane: host.PaneRef{Kind: host.Herdr, ID: "w1:p2"}, SpaceID: "w1"}
+			shells := windowsPaneShellDecision(true, "", tc.foreground, tc.config)
+			raw := n.claudeCommandLine(claudeLaunch{Launcher: "claude"}, "--session-id "+startID+" "+strings.Repeat("x", 1000), shellQuote)
+			cmd := withHerdrAgent(typedHerdrAgent(launch, "claude", shells...), n.agentStartCommand(raw, shellQuote, shells...))
+			if cmd != raw || cdThen("work dir", cmd, shells...) != "cd 'work dir' && "+raw {
+				t.Fatal("Git Bash changed the command or cd syntax")
+			}
+			ctx := context.Background()
+			typed, err := n.typeStart(ctx, launch, created, "w1", startID, cmd, shells...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer typed.done()
+			quoted := shellQuote(typed.path)
+			if strings.Contains(typed.path, `\`) || !strings.Contains(quoted, `node'\''s dir `+"\u96ea") ||
+				typed.line != ". "+quoted+" && true "+shellQuote(startID) || len(typed.line) >= len(cmd)/3 {
+				t.Fatalf("typed %d bytes: %q", len(typed.line), typed.line)
+			}
+			body, err := os.ReadFile(typed.path)
+			if err != nil || string(body) != "command rm -f -- "+quoted+"\n"+raw+"\n" {
+				t.Fatalf("start file = %q, %v", body, err)
+			}
+			if err := typed.again(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := sent(f, "w1:p2"); len(got) != 2 || got[0] != typed.line || got[1] != typed.line {
+				t.Fatalf("sent %q", got)
+			}
+			typed.done()
+			if name, content := typed.preserveScript(); name != typed.path || string(content) != string(body) {
+				t.Fatalf("preserved script = %q, %q; want %q, %q", name, content, typed.path, body)
+			}
+			if err := typed.again(ctx); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("retried a missing start file: %v", err)
+			}
+		})
+	}
+	if (&Node{}).typesStartFile(&herdrHost{}, windowsGitBashShell) {
+		t.Fatal("planned a start file without a node directory")
+	}
+}
+
+func TestWindowsGitBashStartFilePreservesWorkAgentPrompt(t *testing.T) {
+	const prompt = "first\r\n```sh\nprintf '%s' value\n```\rlast"
+	for _, launcher := range []string{"pi", "cursor-agent", traexAgent} {
+		t.Run(launcher, func(t *testing.T) {
+			n, f, _ := herdrNode(t)
+			n.dir = t.TempDir()
+			shells := windowsPaneShellDecision(true, "", []string{powerShellTestBash}, "")
+			launch := n.hosts.Get(host.Herdr).(*herdrHost)
+			created := &host.Created{Pane: host.PaneRef{Kind: host.Herdr, ID: "w1:p2"}}
+			cmd := otherAgentCommand(launcher, "", prompt, shells...)
+			typed, err := n.typeStart(context.Background(), launch, created, "w1", "", cmd, shells...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer typed.done()
+			body, err := os.ReadFile(typed.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := launcher + " " + shellQuote(prompt) + "\n"; !strings.HasSuffix(string(body), want) {
+				t.Fatalf("start file changed the prompt: %q, want command %q", body, want)
+			}
+			if inputs := sent(f, "w1:p2"); len(inputs) != 1 || inputs[0] != ". "+shellQuote(typed.path) || strings.ContainsAny(inputs[0], "\r\n") {
+				t.Fatalf("pane received more than the source line: %q", inputs)
+			}
+		})
+	}
+}
+
+func TestWindowsGitBashStartLineQuotesWindowsPath(t *testing.T) {
+	got := startLine(`C:\node's dir `+"\u96ea"+`\agent-start.sh`, "session id", windowsGitBashShell)
+	if want := `. 'C:/node'\''s dir ` + "\u96ea" + `/agent-start.sh' && true 'session id'`; got != want {
+		t.Fatalf("start line = %q, want %q", got, want)
 	}
 }
 
@@ -518,8 +614,9 @@ func TestWindowsHerdrRestoreUsesMainBytes(t *testing.T) {
 	t.Cleanup(func() { herdrPaneShell = old })
 	n := &Node{dir: `C:\node dir`}
 	argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", Settings: `C:\Users\u\settings.json`}, startID)
-	if !ok || !reflect.DeepEqual(argv, []string{"eval", r3MainResume}) {
-		t.Fatalf("resume_argv = %q, %v, want main %q", argv, ok, []string{"eval", r3MainResume})
+	want := []string{"eval", strings.Replace(r3MainResume, dquote(n.dir+"/mcp.json"), dquote(filepath.Join(n.dir, "mcp.json")), 1)}
+	if !ok || !reflect.DeepEqual(argv, want) {
+		t.Fatalf("resume_argv = %q, %v, want %q", argv, ok, want)
 	}
 }
 
@@ -553,7 +650,7 @@ func TestWindowsOrcaUnnamedShellUsesMainBytes(t *testing.T) {
 }
 
 // The existing Unix choices stay byte-identical: direct commands are unchanged, and POSIX start files keep their
-// source operator, quoting and && anchor. The PowerShell choice is the only new one.
+// source operator, quoting and && anchor.
 func TestStartLineChoiceKeepsPosixBytes(t *testing.T) {
 	const cmd = "claude --session-id 0e000000-0000-4000-8000-0000000000aa"
 	if got := startLineChoice(cmd, "unused", "anchor", powerShellTestBash, false, "/bin/zsh"); got != cmd {

@@ -73,10 +73,14 @@ func readCodexRewindTurns(ctx context.Context, c *codexConn, id string) ([]codex
 		if codexMethodMissing(err) && cursor == "" {
 			var old struct {
 				Thread struct {
+					ID    string            `json:"id"`
 					Turns []codexRewindTurn `json:"turns"`
 				} `json:"thread"`
 			}
 			err = c.call(ctx, "thread/read", map[string]any{"threadId": id, "includeTurns": true}, &old)
+			if err == nil && old.Thread.ID != "" && old.Thread.ID != id {
+				return nil, rewindError(rewindMismatch, "The Codex conversation changed.")
+			}
 			return old.Thread.Turns, err
 		}
 		if err != nil {

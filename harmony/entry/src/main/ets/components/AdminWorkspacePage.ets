@@ -52,15 +52,43 @@ export struct AdminWorkspacePage {
   @Local private cardEditCategory: string = '';
   @Local private cardEditBody: string = '';
   private routeRevision: number = 0;
+  private stopObservingEvents: (() => void) | undefined = undefined;
+  private eventOwner: ClientModel | undefined = undefined;
 
-  aboutToAppear(): void { this.syncRoute(); }
-  aboutToDisappear(): void { this.activePage = false; this.cardSheetOpen = false; this.routeRevision++; this.workspace.hide(); }
+  aboutToAppear(): void { this.attachEventObserver(); this.syncRoute(); }
+  aboutToDisappear(): void {
+    this.activePage = false; this.cardSheetOpen = false; this.routeRevision++;
+    this.detachEventObserver();
+    this.workspace.hide();
+  }
+
+  private attachEventObserver(): void {
+    if (this.eventOwner === this.model && this.stopObservingEvents) return;
+    this.detachEventObserver();
+    const owner = this.model;
+    this.eventOwner = owner;
+    this.stopObservingEvents = owner.observeEvents((_payload: string, type: string) => {
+      if (!this.activePage || this.page !== 'hub_update') return;
+      if (type === 'hub_update' || type === 'hello') {
+        this.workspace.refresh().catch(() => undefined);
+      }
+    });
+  }
+
+  private detachEventObserver(): void {
+    if (this.stopObservingEvents) {
+      this.stopObservingEvents();
+      this.stopObservingEvents = undefined;
+    }
+    this.eventOwner = undefined;
+  }
 
   @Monitor('refreshRevision') refreshChanged(): void { if (this.activePage) this.workspace.refresh().catch(() => undefined); }
-  @Monitor('active') activeChanged(): void { this.syncRoute(); }
+  @Monitor('active') activeChanged(): void { this.attachEventObserver(); this.syncRoute(); }
   @Monitor('page') pageChanged(): void { if (this.activePage) this.syncRoute(); }
   @Monitor('row') rowChanged(): void { if (this.activePage) this.syncRoute(); }
   @Monitor('model.profile') profileChanged(): void { if (this.activePage) this.syncRoute(); }
+  @Monitor('model') modelChanged(): void { this.attachEventObserver(); if (this.activePage) this.syncRoute(); }
   @Monitor('model.connected') connectionChanged(): void {
     if (this.activePage && this.model.connected) this.syncRoute();
   }
@@ -1687,11 +1715,23 @@ export struct AdminWorkspacePage {
             Toggle({ type: ToggleType.Switch, isOn: Wire.bool(this.workspace.hubUpdate, 'auto_update_nodes') }).enabled(this.writeAllowed() && !this.workspace.hubUpdateWorking())
               .onChange((value: boolean) => { Haptics.selection(); this.confirmHubSetting('auto_update_nodes', value); }).id('admin.hub_update.auto_nodes')
           }.width('100%').constraintSize({ minHeight: Tokens.touch })
-        } else if (!this.workspace.loading) Text(this.workspace.unsupported ? tr('admin_unsupported') : tr('admin_hub_no_status'))
-          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('secondary'))
-          .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor(Colors.secondary).width('100%')
+        } else if (!this.workspace.loading) {
+          Column({ space: Tokens.gap }) {
+            Text(this.workspace.unsupported ? tr('admin_unsupported') : tr('admin_hub_no_status'))
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.secondary).width('100%')
+            Button(tr('retry'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+              .fontColor(Colors.link)
+              .onClick(() => { Haptics.tap(); this.workspace.refresh().catch(() => undefined); })
+              .id('admin.hub_update.retry')
+          }.width('100%').alignItems(HorizontalAlign.Start)
+        }
       }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.spaceL)
         .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })

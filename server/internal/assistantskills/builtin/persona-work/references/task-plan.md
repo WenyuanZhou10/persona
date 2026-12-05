@@ -13,7 +13,7 @@
 - `pool` is a pool id or alias; it picks the computer. `machine_policy` is `fixed` (default) or `flexible` (health-based moves for portable work).
 - `cwd` is an absolute or `~/` directory; omit it for scratch, backend or container workspaces.
 - `launcher` is a listed launcher; omit it for the Coding default. `host` is `agy` (companion) or an enabled engine.
-- `tier` is an Agent preset from 模型档位; an explicit `launcher`, `model`, `effort` or `speed` overrides it. `model` is a model id or alias (empty: launcher default). `model_aliases` sets Claude Code IDs: `sonnet_model`, `haiku_model`, `opus_model`, `fable_model`, `subagent_model`. `effort`: omit for the tier or purpose default. `speed` applies to a new start: `standard`/omitted is the default; Codex takes `fast`/`ultrafast`, Claude Code `fast`.
+- `tier` is a preset shortcut; an explicit `launcher`, `model`, `effort` or `speed` overrides it. `model` is a model id or alias (empty: launcher default). `model_aliases` sets Claude Code IDs: `sonnet_model`, `haiku_model`, `opus_model`, `fable_model`, `subagent_model`. `effort`: omit for the tier or purpose default. `speed` applies to a new start: `standard`/omitted is the default; Codex takes `fast`/`ultrafast`, Claude Code `fast`.
 - `permission` (`default`, `acceptEdits`, `plan`, `auto`, `bypassPermissions`); empty is the writable default; TRAE and omp take none.
 
 ## Leads and supervision
@@ -21,12 +21,14 @@
 - Leads own their tasks and escalate `needs_user` to main. Main picks leads; `agent_transfer` persists the choice. `supervisor` is an optional leader id (`assistant.leaders`) chosen by main; omitted, the planning lead or main supervises. Use `supervision_policy` for incompatible leads.
 - `role`: `worker`, or `leader` when its Agent starts and reviews direct workers. A leader can plan and review its direct workers.
 - `ultracode`: large tasks only (Claude Code 2.1.284+ multi-agent); false for small ones; never mention it in the prompt or title.
+- `agy_mode`: Antigravity (`agy`) execution mode (`""`, `boost`, `goal`, `teamwork`), injected as a byte-0 slash command (`/boost `, `/goal `, `/teamwork `) on the first prompt for `agy` starts only; pass `""` to opt out of a `start_defaults` rule. Never applies to non-`agy` engines, `origin:inbox` or guest sessions; `start_defaults` never auto-enables `teamwork` on read-only or lightweight tasks.
 - `multi_issue_report`: only for a report investigating several issues; the task needs a findings list before it can be parked or closed.
 
 ## Read-only and edits
 
 - Edits need `readonly=false` and write permission. `readonly: true` adds 「本任务只读：不改项目文件、不提交、不对外写入」 to the brief.
 - With `readonly`, Claude and agy run with `bypassPermissions`, Codex uses `plan` unless `assistant.readonly_mode=prompt`, and pi and cursor refuse.
+- On `continues`, a `plan` predecessor stays `plan` for read-only work (even in prompt mode); when `permission` is omitted, `bypassPermissions` carries over only to an allow-all target (Claude/agy), while Codex keeps `plan` (or `default` in prompt mode).
 - `work_mode` (new task only): `execute`, `research` or `coordinate`; defaults to `research` for read-only and `execute` otherwise.
 - Respect an organization's read-only refusals.
 

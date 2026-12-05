@@ -5,7 +5,6 @@ package larkcli
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -224,10 +223,6 @@ func (c *Connector) chats(ctx context.Context, args json.RawMessage) (string, er
 		}
 		return marshal(page, err)
 	case "at_me":
-		if c.replyVisibilityEnabled() {
-			// ListChatsAtMe is implemented by a body-returning message search, not a metadata chat-list endpoint.
-			return "", errReplyVisibilityDenied
-		}
 		page, err := c.runner.ListChatsAtMe(ctx, a.Limit)
 		if err == nil {
 			page = c.filterReplyChats(page)
@@ -275,14 +270,11 @@ func (c *Connector) search(ctx context.Context, args json.RawMessage) (string, e
 	if strings.TrimSpace(a.Query) == "" {
 		return "", fmt.Errorf("query is required")
 	}
-	if c.replyVisibilityEnabled() && (a.Kind == "" || a.Kind == "messages" || a.Kind == "chats") {
-		return "", errors.New("lark-cli: global chat and message search is unavailable while private-chat visibility controls are enabled")
-	}
 	raw, err := c.runner.Search(ctx, a.Kind, a.Query)
 	if err != nil {
 		return "", err
 	}
-	return string(raw), nil
+	return c.filterReplySearch(a.Kind, raw)
 }
 
 func marshal(value any, err error) (string, error) {

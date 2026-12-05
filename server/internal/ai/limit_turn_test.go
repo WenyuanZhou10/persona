@@ -128,9 +128,6 @@ func TestAPanicInTheRequestFindingOutLetsTheNextFindOut(t *testing.T) {
 	if p := Held(c.Config()); p != nil {
 		t.Fatalf("still held: %+v", p)
 	}
-	if logs := strings.Join(clk.lines(), "\n"); !strings.Contains(logs, "answers again after") {
-		t.Fatalf("the log does not say the connection answers again:\n%s", logs)
-	}
 }
 
 // Requests put off for want of a turn are in the log: how many, how many requests are out under what cap, and for

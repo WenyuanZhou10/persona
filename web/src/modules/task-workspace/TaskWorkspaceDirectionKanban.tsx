@@ -1,10 +1,21 @@
 // Multi-column Direction Kanban board + right slide-over Quick-Peek Drawer for Global Workspace Overview
-// (#19908 P4-14d / P4-16b).
+// (#19908 P4-14d / P4-16b / P4-19b).
+// Reversible rollout (`docs/design/PRINCIPLES.md`, "Reversible rollout for existing UI interaction changes"):
+// the entire `task-workspace` module is already gated behind the off-by-default Assistant Labs switch
+// (`tasks_kernel` / `module.task-workspace`; see `module.ts` and `views/settings/TasksKernelModules.tsx`),
+// so default primary screens stay 100% pixel-identical when Labs is off (`npm run build:core-only` verifies
+// zero module chunks or strings load). Inside the opted-in module, `"auto"` nesting mode is paired with an
+// immediate, persisted one-click toolbar switch (`persona.taskWorkspace.kanbanNestingMode`: `"auto"` <->
+// `"grouped"`) and preserves full view + cross-direction move affordances on the lifted umbrella header bar.
+//
 // Domain rule: task phases (needs_you / working / waiting / pending_review / done) are read-only live
 // projections from Agent execution and gates. Columns are ALWAYS grouped by Direction with Uncategorized
 // pinned first as the triage inbox, empty direction columns hidden by default behind a toolbar toggle
-// (while card move menus always list every direction), and active child tasks converged inside their
-// parent card when both live in the same column. Never shown in single-direction workspace mode.
+// (while card and umbrella move menus always list every direction). In default "auto" nesting mode, a named
+// direction column with a single top-level umbrella parent and >= 1 active subtasks automatically lifts that
+// umbrella into a compact clickable header bar (with a quick menu for View details and Move to direction,
+// preserving full subtree move semantics) and flattens its direct active subtasks into standalone cards
+// (keeping deeper grandchildren converged inside their parent card). Never shown in single-direction mode.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createTask, getCachedTaskDetail, type TaskSummary } from "../../features/tasks";
 import { formatDate, t } from "../../i18n";
@@ -30,6 +41,36 @@ import {
 
 const DRAG_MIME = "application/x-persona-task-id";
 const MAX_INLINE_SUBTASKS = 3;
+
+export type DirectionKanbanNestingMode = "auto" | "grouped";
+export const KANBAN_NESTING_MODE_STORAGE_KEY = "persona.taskWorkspace.kanbanNestingMode";
+
+export function readKanbanNestingModePref(): DirectionKanbanNestingMode {
+  try {
+    return localStorage.getItem(KANBAN_NESTING_MODE_STORAGE_KEY) === "grouped" ? "grouped" : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+export function writeKanbanNestingModePref(mode: DirectionKanbanNestingMode): void {
+  try {
+    localStorage.setItem(KANBAN_NESTING_MODE_STORAGE_KEY, mode);
+  } catch {
+    // ignore storage failures in private browsing
+  }
+}
+
+export interface DirectionKanbanUmbrellaModel {
+  id: string;
+  title: string;
+  bucket: TodoBoardSectionKey;
+  manager?: string;
+  childProgress: { done: number; total: number; needsYou: number };
+  hasPendingDecision: boolean;
+  /** Real direction ID (`""` for Uncategorized). */
+  directionId: string;
+}
 
 export interface DirectionKanbanSubtaskModel {
   id: string;
@@ -63,8 +104,10 @@ export interface DirectionKanbanColumnModel {
   label: string;
   uncategorized: boolean;
   doneCount: number;
-  /** Total active tasks in this column (top-level cards + converged active subtasks). */
+  /** Total active tasks in this column (umbrella parent if lifted + top-level cards + converged active subtasks). */
   activeTaskCount: number;
+  /** Non-null when "auto" mode lifts a single umbrella parent shell to the column header bar. */
+  umbrellaParent: DirectionKanbanUmbrellaModel | null;
   cards: DirectionKanbanCardModel[];
 }
 
@@ -134,17 +177,25 @@ interface BuildColumnsInput {
   uncategorizedLabel: string;
   optimisticMoves: Readonly<Record<string, string>>;
   optimisticCreated: readonly DirectionKanbanCardModel[];
+  nestingMode?: DirectionKanbanNestingMode;
 }
 
 /**
  * Converges open child tasks inside their top-level parent card when both reside in the same
- * column, guarding against cycles so no task ever disappears.
+ * column, guarding against cycles so no task ever disappears. When `allowSingleUmbrellaFlatten`
+ * is true and the column has exactly 1 top-level task with >= 1 active descendant, lifts that
+ * umbrella parent into a compact column header bar and flattens its direct children into
+ * standalone cards (while still converging grandchildren beneath each child card).
  */
-function convergeColumnCards(rawCards: readonly DirectionKanbanCardModel[]): {
+function convergeColumnCards(
+  rawCards: readonly DirectionKanbanCardModel[],
+  allowSingleUmbrellaFlatten = false,
+): {
   cards: DirectionKanbanCardModel[];
+  umbrellaParent: DirectionKanbanUmbrellaModel | null;
   activeTaskCount: number;
 } {
-  if (rawCards.length === 0) return { cards: [], activeTaskCount: 0 };
+  if (rawCards.length === 0) return { cards: [], umbrellaParent: null, activeTaskCount: 0 };
 
   const byId = new Map<string, DirectionKanbanCardModel>();
   for (const card of rawCards) {
@@ -188,6 +239,42 @@ function convergeColumnCards(rawCards: readonly DirectionKanbanCardModel[]): {
     }
   }
 
+  if (allowSingleUmbrellaFlatten && topLevelCards.length === 1 && rawCards.length > 1) {
+    const umbrella = topLevelCards[0]!;
+    const remainingCards = rawCards.filter((card) => card.id !== umbrella.id);
+    if (remainingCards.length > 0) {
+      const nestedNeedsYou = remainingCards.filter((item) => item.bucket === "needs_you").length;
+      const prev = umbrella.childProgress;
+      const childProgress = prev
+        ? {
+            done: prev.done,
+            total: Math.max(prev.total, prev.done + remainingCards.length),
+            needsYou: Math.max(prev.needsYou, nestedNeedsYou),
+          }
+        : {
+            done: 0,
+            total: remainingCards.length,
+            needsYou: nestedNeedsYou,
+          };
+      // Flatten one level only: direct children become standalone cards, while deeper grandchildren
+      // still converge cleanly inside their direct parent card.
+      const flattened = convergeColumnCards(remainingCards, false);
+      return {
+        cards: flattened.cards,
+        umbrellaParent: {
+          id: umbrella.id,
+          title: umbrella.title,
+          bucket: umbrella.bucket,
+          manager: umbrella.manager,
+          childProgress,
+          hasPendingDecision: umbrella.hasPendingDecision,
+          directionId: umbrella.directionId,
+        },
+        activeTaskCount: rawCards.length,
+      };
+    }
+  }
+
   const cards = topLevelCards.map((card) => {
     const nested = subtasksByRoot.get(card.id) ?? [];
     if (nested.length === 0) return card;
@@ -212,7 +299,7 @@ function convergeColumnCards(rawCards: readonly DirectionKanbanCardModel[]): {
     };
   });
 
-  return { cards, activeTaskCount: rawCards.length };
+  return { cards, umbrellaParent: null, activeTaskCount: rawCards.length };
 }
 
 /**
@@ -277,6 +364,7 @@ export function buildDirectionKanbanColumns({
   uncategorizedLabel,
   optimisticMoves,
   optimisticCreated,
+  nestingMode = "auto",
 }: BuildColumnsInput): DirectionKanbanColumnModel[] {
   const columnsById = new Map<string, DirectionKanbanColumnModel>();
   const columnOrder: string[] = [];
@@ -295,6 +383,7 @@ export function buildDirectionKanbanColumns({
       uncategorized: false,
       doneCount,
       activeTaskCount: 0,
+      umbrellaParent: null,
       cards: [],
     };
     columnsById.set(dirId, col);
@@ -327,6 +416,7 @@ export function buildDirectionKanbanColumns({
     uncategorized: true,
     doneCount: uncategorizedDoneCount,
     activeTaskCount: 0,
+    umbrellaParent: null,
     cards: [],
   };
 
@@ -401,10 +491,11 @@ export function buildDirectionKanbanColumns({
 
   // Uncategorized is pinned first as the inbound triage column, followed by named directions.
   return [uncategorizedCol, ...orderedNamed].map((col) => {
-    const converged = convergeColumnCards(col.cards);
+    const converged = convergeColumnCards(col.cards, nestingMode === "auto" && !col.uncategorized);
     return {
       ...col,
       cards: converged.cards,
+      umbrellaParent: converged.umbrellaParent,
       activeTaskCount: converged.activeTaskCount,
     };
   });
@@ -423,6 +514,7 @@ export interface TaskWorkspaceDirectionKanbanProps {
   directionLabelById?: ReadonlyMap<string, string>;
   resolveTitle: (id: string) => string;
   showEmptyDirections?: boolean;
+  nestingMode?: DirectionKanbanNestingMode;
   onEmptyCountChange?: (count: number) => void;
   onSelectDirection: (directionId: string) => void;
   onSelectTask: (id: string, manager?: string) => void;
@@ -442,6 +534,7 @@ export function TaskWorkspaceDirectionKanban({
   directionLabelById,
   resolveTitle,
   showEmptyDirections = false,
+  nestingMode = "auto",
   onEmptyCountChange,
   onSelectDirection,
   onSelectTask,
@@ -462,9 +555,15 @@ export function TaskWorkspaceDirectionKanban({
   const [addDraft, setAddDraft] = useState("");
   const [addSubmitting, setAddSubmitting] = useState(false);
 
-  // Accessible "Move to direction" card menu state
+  // Accessible "Move to direction" quick menu state (shared by cards and lifted umbrella header bars)
   const moveMenu = useMenu();
-  const [moveMenuCard, setMoveMenuCard] = useState<DirectionKanbanCardModel | null>(null);
+  const [moveMenuTarget, setMoveMenuTarget] = useState<{
+    id: string;
+    title: string;
+    manager?: string;
+    directionId: string;
+    includeViewDetails?: boolean;
+  } | null>(null);
 
   const inFlightMovesRef = useRef<Set<string>>(new Set());
   const draggingIdRef = useRef<string | null>(null);
@@ -550,6 +649,7 @@ export function TaskWorkspaceDirectionKanban({
         uncategorizedLabel,
         optimisticMoves,
         optimisticCreated,
+        nestingMode,
       }),
     [
       board,
@@ -564,6 +664,7 @@ export function TaskWorkspaceDirectionKanban({
       uncategorizedLabel,
       optimisticMoves,
       optimisticCreated,
+      nestingMode,
     ],
   );
 
@@ -622,6 +723,16 @@ export function TaskWorkspaceDirectionKanban({
     return map;
   }, [columns]);
 
+  const umbrellaById = useMemo(() => {
+    const map = new Map<string, DirectionKanbanUmbrellaModel>();
+    for (const col of columns) {
+      if (col.umbrellaParent) {
+        map.set(col.umbrellaParent.id, col.umbrellaParent);
+      }
+    }
+    return map;
+  }, [columns]);
+
   const directionNameFor = useCallback(
     (dirId: string): string => {
       if (!dirId) return uncategorizedLabel;
@@ -635,14 +746,17 @@ export function TaskWorkspaceDirectionKanban({
     async (taskId: string, targetDirectionId: string) => {
       if (!canWrite) return;
       const currentCard = cardById.get(taskId);
-      const currentDirId = currentCard?.directionId ?? directionByTask.get(taskId)?.id ?? "";
+      const currentUmbrella = umbrellaById.get(taskId);
+      const currentDirId =
+        currentCard?.directionId ??
+        currentUmbrella?.directionId ??
+        directionByTask.get(taskId)?.id ??
+        "";
       if (currentDirId === targetDirectionId) return;
 
       const convergedSubtasks = currentCard?.activeSubtasks ?? [];
-      const includeChildren = convergedSubtasks.length > 0;
-      const descendantIds = includeChildren
-        ? collectSubtreeDescendantIds(board, optimisticCreated, taskId, convergedSubtasks)
-        : [];
+      const descendantIds = collectSubtreeDescendantIds(board, optimisticCreated, taskId, convergedSubtasks);
+      const includeChildren = descendantIds.length > 0;
       const affectedIds = [taskId, ...descendantIds];
       const prevOptimistic: Record<string, string | undefined> = {};
       for (const id of affectedIds) {
@@ -699,6 +813,7 @@ export function TaskWorkspaceDirectionKanban({
       board,
       optimisticCreated,
       cardById,
+      umbrellaById,
       directionByTask,
       optimisticMoves,
       manager,
@@ -774,31 +889,44 @@ export function TaskWorkspaceDirectionKanban({
     }
   };
 
-  // Always list ALL directions (including hidden empty ones) in card move menus.
+  // Always list ALL directions (including hidden empty ones) in card and umbrella move menus.
   const moveMenuItems: MenuItem[] = useMemo(() => {
-    if (!moveMenuCard) return [];
-    return [
-      {
+    if (!moveMenuTarget) return [];
+    const items: MenuItem[] = [];
+    if (moveMenuTarget.includeViewDetails) {
+      items.push({
+        key: "tw-umbrella-view-details",
+        label: t("task-workspace.kanban_view_details"),
+        icon: "eye",
+        onSelect: () => {
+          setDrawerTask({ id: moveMenuTarget.id, manager: moveMenuTarget.manager });
+        },
+      });
+    }
+    if (canWrite) {
+      items.push({
         key: "tw-move-heading",
         label: t("task-workspace.kanban_move_to"),
         heading: true,
+        divider: items.length > 0,
         onSelect: () => {},
-      },
-      ...columns.map(
-        (col): MenuItem => ({
+      });
+      for (const col of columns) {
+        items.push({
           key: `tw-move-to-${col.key}`,
           label: col.label,
           icon: col.uncategorized ? "inbox" : "target",
-          checked: moveMenuCard.directionId === col.directionId,
+          checked: moveMenuTarget.directionId === col.directionId,
           radio: true,
-          disabled: moveMenuCard.directionId === col.directionId,
+          disabled: moveMenuTarget.directionId === col.directionId,
           onSelect: () => {
-            void moveTaskToDirection(moveMenuCard.id, col.directionId);
+            void moveTaskToDirection(moveMenuTarget.id, col.directionId);
           },
-        }),
-      ),
-    ];
-  }, [moveMenuCard, columns, moveTaskToDirection]);
+        });
+      }
+    }
+    return items;
+  }, [moveMenuTarget, canWrite, columns, moveTaskToDirection]);
 
   const handleCardDragStart = (e: React.DragEvent, taskId: string) => {
     if (!canWrite) return;
@@ -845,7 +973,7 @@ export function TaskWorkspaceDirectionKanban({
   };
 
   return (
-    <div className="tw-kanban-shell" data-testid="tw-direction-kanban">
+    <div className="tw-kanban-shell" data-testid="tw-direction-kanban" data-nesting-mode={nestingMode}>
       <div
         className="tw-kanban-lanes-wrap"
         data-testid="tw-kanban-lanes-wrap"
@@ -872,6 +1000,7 @@ export function TaskWorkspaceDirectionKanban({
                 data-testid="tw-kanban-column"
                 data-direction-id={col.directionId}
                 data-uncategorized={col.uncategorized ? "true" : "false"}
+                data-flattened={col.umbrellaParent ? "true" : "false"}
                 data-drop-target={isDropTarget ? "true" : "false"}
                 aria-label={col.label}
                 onDragOver={(e) => handleColumnDragOver(e, col.key)}
@@ -917,6 +1046,108 @@ export function TaskWorkspaceDirectionKanban({
                   )}
                 </header>
 
+                {col.umbrellaParent && (() => {
+                  const umbrella = col.umbrellaParent;
+                  const isUmbrellaSelected = drawerTask?.id === umbrella.id;
+                  const isUmbrellaDragging = draggingId === umbrella.id;
+                  const isUmbrellaMenuOpen = Boolean(moveMenu.anchor && moveMenuTarget?.id === umbrella.id);
+                  const progressText = t("task-workspace.child_progress", {
+                    done: umbrella.childProgress.done,
+                    total: umbrella.childProgress.total,
+                  });
+                  return (
+                    <div className="tw-kanban-umbrella-wrap">
+                      <div
+                        className="tw-kanban-umbrella-bar"
+                        draggable={canWrite}
+                        onDragStart={(e) => handleCardDragStart(e, umbrella.id)}
+                        onDragEnd={handleCardDragEnd}
+                        data-testid="tw-kanban-umbrella-bar"
+                        data-task-id={umbrella.id}
+                        data-direction-id={col.directionId}
+                        data-selected={isUmbrellaSelected ? "true" : "false"}
+                        data-dragging={isUmbrellaDragging ? "true" : "false"}
+                        onClick={(e) => {
+                          if ((e.target as HTMLElement).closest("button[data-tw-card-action]")) return;
+                          setDrawerTask({ id: umbrella.id, manager: umbrella.manager });
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="tw-kanban-umbrella-hit"
+                          data-testid="tw-kanban-umbrella-hit"
+                          title={`${umbrella.title} (${progressText})`}
+                          aria-label={t("task-workspace.kanban_umbrella_open_label", {
+                            title: umbrella.title,
+                            done: umbrella.childProgress.done,
+                            total: umbrella.childProgress.total,
+                          })}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDrawerTask({ id: umbrella.id, manager: umbrella.manager });
+                          }}
+                        />
+                        <div className="tw-kanban-umbrella-content">
+                          <Icon
+                            name="layers"
+                            size={12}
+                            stroke={1.9}
+                            className="tw-kanban-umbrella-icon shrink-0"
+                          />
+                          <span
+                            className="tw-kanban-umbrella-title min-w-0 flex-1 truncate"
+                            title={umbrella.title}
+                          >
+                            {umbrella.title}
+                          </span>
+                          <span
+                            className="tw-kanban-umbrella-progress shrink-0 tabular-nums"
+                            data-testid="tw-kanban-umbrella-progress"
+                          >
+                            {progressText}
+                          </span>
+                          <button
+                            type="button"
+                            draggable={false}
+                            data-tw-card-action="true"
+                            data-testid={`tw-kanban-umbrella-menu-btn-${umbrella.id}`}
+                            aria-label={
+                              canWrite
+                                ? t("task-workspace.kanban_move_to_label", { title: umbrella.title })
+                                : t("task-workspace.kanban_view_details")
+                            }
+                            title={
+                              canWrite
+                                ? t("task-workspace.kanban_move_to")
+                                : t("task-workspace.kanban_view_details")
+                            }
+                            aria-haspopup="menu"
+                            aria-expanded={isUmbrellaMenuOpen}
+                            onDragStart={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setMoveMenuTarget({
+                                id: umbrella.id,
+                                title: umbrella.title,
+                                manager: umbrella.manager,
+                                directionId: umbrella.directionId,
+                                includeViewDetails: true,
+                              });
+                              moveMenu.open(e);
+                            }}
+                            className="tw-kanban-umbrella-menu-btn touch-hit"
+                          >
+                            <Icon name="more" size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div className="tw-kanban-col-body" role="list">
                   {col.cards.length === 0 ? (
                     <div className="tw-kanban-empty" data-testid="tw-kanban-col-empty">
@@ -933,6 +1164,9 @@ export function TaskWorkspaceDirectionKanban({
                         ? card.activeSubtasks
                         : card.activeSubtasks.slice(0, MAX_INLINE_SUBTASKS);
                       const hiddenSubtaskCount = Math.max(0, card.activeSubtasks.length - shownSubtasks.length);
+                      const hideUmbrellaParentChip = Boolean(
+                        col.umbrellaParent && card.partOf === col.umbrellaParent.id,
+                      );
 
                       return (
                         <div
@@ -981,10 +1215,15 @@ export function TaskWorkspaceDirectionKanban({
                                   aria-label={t("task-workspace.kanban_move_to_label", { title: card.title })}
                                   title={t("task-workspace.kanban_move_to")}
                                   aria-haspopup="menu"
-                                  aria-expanded={Boolean(moveMenu.anchor && moveMenuCard?.id === card.id)}
+                                  aria-expanded={Boolean(moveMenu.anchor && moveMenuTarget?.id === card.id)}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    setMoveMenuCard(card);
+                                    setMoveMenuTarget({
+                                      id: card.id,
+                                      title: card.title,
+                                      manager: card.manager,
+                                      directionId: card.directionId,
+                                    });
                                     moveMenu.open(e);
                                   }}
                                   className="tw-kanban-move-btn touch-hit"
@@ -993,6 +1232,16 @@ export function TaskWorkspaceDirectionKanban({
                                 </button>
                               )}
                             </div>
+
+                            {card.waitReason && (
+                              <p
+                                className="tw-kanban-wait-reason"
+                                title={card.waitReason}
+                                data-testid="tw-kanban-wait-reason"
+                              >
+                                {card.waitReason}
+                              </p>
+                            )}
 
                             <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 pl-3.5 text-submeta text-ink-3">
                               <span className={cx("whitespace-nowrap", phaseTextToneClass(card.bucket))}>
@@ -1017,8 +1266,11 @@ export function TaskWorkspaceDirectionKanban({
                                 </span>
                               )}
 
-                              {!card.hasPendingDecision && card.parentTitle && (
-                                <span className="inline-flex min-w-0 max-w-32 items-center gap-1 truncate text-ink-3">
+                              {!card.hasPendingDecision && card.parentTitle && !hideUmbrellaParentChip && (
+                                <span
+                                  className="inline-flex min-w-0 max-w-32 items-center gap-1 truncate text-ink-3"
+                                  data-testid="tw-kanban-parent-chip"
+                                >
                                   <Icon name="layers" size={10} className="shrink-0" />
                                   <span className="truncate">{card.parentTitle}</span>
                                 </span>
@@ -1178,12 +1430,12 @@ export function TaskWorkspaceDirectionKanban({
         </div>
       </div>
 
-      {moveMenu.anchor && moveMenuCard && (
+      {moveMenu.anchor && moveMenuTarget && (
         <Menu
           anchor={moveMenu.anchor}
           onClose={() => {
             moveMenu.close();
-            setMoveMenuCard(null);
+            setMoveMenuTarget(null);
           }}
           align="right"
           width={216}

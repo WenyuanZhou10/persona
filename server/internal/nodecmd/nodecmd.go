@@ -1,5 +1,5 @@
 // Package nodecmd is the device's command line: what a computer runs for its node and its Agents (`node --stdio`,
-// `node --attach`, `hook`, `mcp`, `ask`, `notify`, `create-direction`, `write-progress`, `launch`, …). The device's own
+// `node --attach`, `hook`, `mcp`, `ask`, `notify`, `create-direction`, `write-progress`, `file-session`, `quiet-send`, `launch`, …). The device's own
 // program `persona-node` is this alone;
 // `personad` dispatches the same commands here and adds the hub's and the manager's. It must
 // not link the hub, the manager or the database (cmd/persona-node/main_test.go guards that).
@@ -67,6 +67,8 @@ const deviceUsage = `  personad resource status [resource]  shared runner status
   personad claude-plugin status|install|uninstall|on|off
                            the Persona plugin for Claude Code on this computer, as JSON (persona-link plugin says it in
                            words; docs/operations/link.md "Claude Code plugin")
+  personad agy [agy args…]  agy with a token for its language server, so a message from the phone reaches it in any
+                           terminal (alias agy='personad agy'; docs/integrations/runtimes.md "agy in your own terminal")
   personad codex-start <file>
                            run the Codex launcher in file (written by the node, removed once read) with the first
                            message as its last argument, no shell in between (docs/integrations/codex.md "Starting from the phone")
@@ -101,6 +103,10 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		os.Exit(netCommand(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "hook":
 		nodeclient.RunHook(ctx, rest, os.Stdin, os.Stdout)
+	case "agy": // agy with a language-server token the node can read, for a terminal no engine runs (agy.go)
+		return true, runAgy(stop, rest)
+	case node.CodexHookCommand:
+		node.RunCodexHook(ctx, rest, os.Stdin, os.Getenv)
 	case "launch": // a launcher kept in Settings › Models: its settings from the local node, then claude (docs/integrations/launchers.md)
 		ticket, rest, err := launchTicket(rest) // --ticket: a hand-off's values too (node/secretenv.go)
 		if err != nil || len(rest) < 1 {
@@ -128,6 +134,10 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		os.Exit(scriptcli.CreateDirection(ctx, rest, os.Stdout, os.Stderr))
 	case "write-progress":
 		os.Exit(scriptcli.WriteProgress(ctx, rest, os.Stdout, os.Stderr))
+	case "file-session":
+		os.Exit(scriptcli.FileSession(ctx, rest, os.Stdout, os.Stderr))
+	case "quiet-send":
+		os.Exit(scriptcli.QuietSend(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "decision":
 		os.Exit(scriptcli.Decision(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "ops":
@@ -144,6 +154,7 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		return true, json.NewEncoder(os.Stdout).Encode(nodeupdate.Check{
 			Version: b.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Program: b.Program,
 			ResidentHandover: node.ResidentHandoverSupported, SocketHandover: node.SocketHandoverSupported, AdoptionMarker: true,
+			PTYHandover: node.PTYHandoverSupported,
 		})
 	case "node-update-watch":
 		return true, runNodeUpdateWatch(ctx, rest)

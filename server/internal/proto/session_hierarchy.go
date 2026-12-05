@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentviewwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // IsCodexSubagent identifies delegated tasks from source metadata, even when
@@ -151,6 +152,46 @@ type SessionHierarchy struct {
 	ArchiveSource *ArchiveSource `json:"archive_source,omitempty"`
 	// AgentIntroduced marks Agent-introduced sessions (#19545); encoded as top-level "agent_introduced" when true.
 	AgentIntroduced bool `json:"agent_introduced,omitempty"`
+	// TopicSummary carries the lightweight Conversation Topics rollup on assistant conversation list rows when a
+	// durable board exists (#18847 Phase 2). Stored here so ordinary Session rows stay inside their 1,536-byte
+	// allocation size class; encoded as top-level "topic_summary" only when non-nil. Use Session.TopicSummary /
+	// SetTopicSummary.
+	TopicSummary *ConversationTopicSummary `json:"topic_summary,omitempty"`
+	// ExecutionMachineID is the physical computer running a logical conversation's active segment when it differs from
+	// MachineID (cross-machine switch or automatic failover). Empty when running on MachineID or not a switched logical
+	// conversation. Stored here so ordinary Session rows stay inside their 1,536-byte allocation size class; encoded as
+	// top-level "execution_machine_id" only when set. Use Session.ExecutionMachineID / SetExecutionMachineID.
+	ExecutionMachineID wireids.MachineID `json:"execution_machine_id,omitempty"`
+}
+
+// ConversationTopicSummary is the lightweight Conversation Topics rollup attached to an assistant conversation row
+// when a durable review board exists for that logical conversation (#18847 Phase 2). Omitted when no board exists or
+// when the manager/store cannot provide topic summaries, so ordinary short chats stay quiet and unknown/older peers
+// are never misreported as having zero needs_action topics.
+type ConversationTopicSummary struct {
+	NeedsAction int    `json:"needs_action"`
+	HandedOff   int    `json:"handed_off,omitempty"`
+	Resolved    int    `json:"resolved,omitempty"`
+	Total       int    `json:"total"`
+	Freshness   string `json:"freshness"`
+	Version     int64  `json:"version,omitempty"`
+}
+
+// Clone returns an independent copy of c, or nil when c is nil.
+func (c *ConversationTopicSummary) Clone() *ConversationTopicSummary {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
+}
+
+// Equal reports whether c and other describe the same topic summary.
+func (c *ConversationTopicSummary) Equal(other *ConversationTopicSummary) bool {
+	if c == nil || other == nil {
+		return c == other
+	}
+	return *c == *other
 }
 
 // View is the session's five-phase view, nil from a hub that does not send one (FeatureAgentView) and on a row the
@@ -266,7 +307,7 @@ func (h *SessionHierarchy) empty() bool {
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
 		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
-		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && h.ArchiveSource == nil && !h.AgentIntroduced
+		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && h.TopicSummary == nil && h.ExecutionMachineID == ""
 }
 
 // OutputTokensValue is the cumulative generated output recorded for the row.
@@ -362,6 +403,7 @@ func (s *Session) hierarchy() SessionHierarchy {
 	h.Routes = slices.Clone(h.Routes)
 	h.RouteLease = h.RouteLease.Clone()
 	h.ArchiveSource = h.ArchiveSource.Clone()
+	h.TopicSummary = h.TopicSummary.Clone()
 	return h
 }
 
@@ -734,4 +776,43 @@ func (s *Session) IsAgentIntroduced() bool {
 	return s != nil && (s.AgentIntroduced() || s.IsSubagent || s.IsCodexSubagent() ||
 		s.ParentSessionID != "" || s.AskingParentSessionID() != "" ||
 		s.SubagentOrigin() != "" || (s.RootSessionID != "" && s.RootSessionID != s.SessionID))
+}
+
+// TopicSummary returns the lightweight Conversation Topics rollup for an assistant conversation row, or nil when no
+// durable board exists or topic summaries are unavailable. Shared with other copies of the row: do not mutate in place.
+func (s *Session) TopicSummary() *ConversationTopicSummary {
+	if s.Hierarchy == nil {
+		return nil
+	}
+	return s.Hierarchy.TopicSummary
+}
+
+// SetTopicSummary replaces the sparse Conversation Topics summary without mutating shared copies of the row.
+func (s *Session) SetTopicSummary(summary *ConversationTopicSummary) {
+	if s.TopicSummary().Equal(summary) {
+		return
+	}
+	h := s.hierarchy()
+	h.TopicSummary = summary.Clone()
+	s.setHierarchy(h)
+}
+
+// ExecutionMachineID is the physical computer running a logical conversation's active segment when it differs from
+// MachineID (SessionHierarchy.ExecutionMachineID); "" when running on MachineID or not switched across computers.
+func (s *Session) ExecutionMachineID() wireids.MachineID {
+	if s.Hierarchy == nil {
+		return ""
+	}
+	return s.Hierarchy.ExecutionMachineID
+}
+
+// SetExecutionMachineID records the active segment's physical computer when it differs from MachineID ("" to clear),
+// using copy-on-write so shared Session copies are never mutated in place.
+func (s *Session) SetExecutionMachineID(id wireids.MachineID) {
+	if s.ExecutionMachineID() == id {
+		return
+	}
+	h := s.hierarchy()
+	h.ExecutionMachineID = id
+	s.setHierarchy(h)
 }

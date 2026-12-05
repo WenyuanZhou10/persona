@@ -56,13 +56,19 @@ func reconcileConversationTopicsWithRemovals(current, proposed []db.AssistantCon
 		currentAt[current[i].ID] = i
 	}
 	proposedSet := make(map[string]bool, len(proposed))
+	newProposed := 0
 	for _, candidate := range proposed {
 		if proposedSet[candidate.ID] {
 			return conversationTopicReconcileResult{}, errors.New("duplicate proposed conversation topic")
 		}
 		proposedSet[candidate.ID] = true
+		if _, exists := currentAt[candidate.ID]; !exists {
+			newProposed++
+		}
 	}
-	if len(proposed) > db.AssistantConversationTopicsMost {
+	// A full-board proposal may echo pre-existing topics alongside newly discovered ones; cap brand-new topics early
+	// and let the live-count eviction pass below converge echoed full-board proposals back within the limit.
+	if newProposed > db.AssistantConversationTopicsMost {
 		return conversationTopicReconcileResult{}, db.ErrAssistantConversationTopicLimit
 	}
 

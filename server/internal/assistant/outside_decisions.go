@@ -69,7 +69,7 @@ func outsideErr(status int, code string, err error) error {
 var errOutsideNotFound = errors.New("decision not found")
 var errOutsideClosed = errors.New("the decision is already answered")
 var errOutsideStore = errors.New("the decision could not be saved")
-var errOutsideDecisionPending = errors.New("answer or withdraw the pending outside decision first")
+var errOutsideDecisionPending = i18n.Err("assistant-todos.outside_decision_pending")
 
 func copyAcceptAsk(a *acceptAsk) acceptAsk {
 	if a == nil {
@@ -547,12 +547,69 @@ func (s *Service) recordOutsideDecision(ctx context.Context, id string, a *accep
 	}
 }
 
-// outsideBackingPending keeps an ordinary to-do close/delete from making the
-// owner card unanswerable while its caller still sees a pending decision. The
-// answer and withdrawal paths close the backing row only after recording state.
+// outsideBackingPending keeps an ordinary non-owner to-do close/delete from
+// making the owner card unanswerable while its caller still sees a pending
+// decision. Direct owner close/delete routes withdraw first via
+// withdrawOutsideForOwnerBacking; the answer and withdrawal paths close the
+// backing row only after recording durable state.
 func (s *Service) outsideBackingPending(id string) bool {
 	a, ok := s.askCopy(id)
 	return ok && a.OutsideID != "" && a.AcceptedAt.IsZero() && a.WithdrawnAt.IsZero()
+}
+
+// withdrawOutsideForOwnerBacking lets a direct owner to-do close or delete
+// dismiss a pending outside decision instead of trapping the owner behind a
+// caller-only withdrawal. The durable decision moves atomically to withdrawn
+// with no answer before the backing row closes or is deleted, so polling
+// callers see a terminal non-approving state and never stay stranded in pending.
+func (s *Service) withdrawOutsideForOwnerBacking(ctx context.Context, id string) error {
+	ask, readable, ok := s.askCopyReadable(id)
+	if readable && (!ok || ask.OutsideID == "" || !ask.AcceptedAt.IsZero() || !ask.WithdrawnAt.IsZero()) {
+		return nil
+	}
+	if !readable && !strings.HasPrefix(id, "todo_od_") {
+		return nil
+	}
+	b := &s.accept
+	b.writing.Lock()
+	s.reviewDismissals.actions.acquire(id)
+	b.mu.Lock()
+	if !s.loadAcceptLocked(ctx) {
+		b.mu.Unlock()
+		s.reviewDismissals.actions.release(id)
+		b.writing.Unlock()
+		return errAcceptStore
+	}
+	a := b.asks[id]
+	if a == nil || a.OutsideID == "" || !a.AcceptedAt.IsZero() || !a.WithdrawnAt.IsZero() {
+		b.mu.Unlock()
+		s.reviewDismissals.actions.release(id)
+		b.writing.Unlock()
+		return nil
+	}
+	now := time.Now().UTC()
+	previous := copyAcceptAsk(a)
+	a.AcceptedAt, a.WithdrawnAt = now, now
+	if err := s.saveAcceptErrLocked(ctx); err != nil {
+		*a = previous
+		b.mu.Unlock()
+		s.reviewDismissals.actions.release(id)
+		b.writing.Unlock()
+		return errors.Join(errOutsideStore, err)
+	}
+	cp := copyAcceptAsk(a)
+	caller, ref := "", ""
+	if rec := b.outside[cp.OutsideID]; rec != nil {
+		caller, ref = rec.Caller, rec.Ref
+	}
+	b.mu.Unlock()
+	s.reviewDismissals.actions.release(id)
+	b.writing.Unlock()
+	s.askChanged(ctx)
+	s.updateAskCards(ctx, id, cp)
+	s.todoPushOver(id)
+	s.handoffDecided(ctx, caller, ref, "")
+	return nil
 }
 
 func (s *Service) closeOutsideBacking(ctx context.Context, id string) {

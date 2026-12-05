@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -213,14 +214,23 @@ func TestOutsideDecisionReplayAfterParentClosed(t *testing.T) {
 func TestOutsideDecisionPendingBackingCannotEnd(t *testing.T) {
 	e := newTodoEnv(t, nil)
 	d := raiseOutside(t, e, "nightly", outsideFixture())
-	for _, tc := range []struct{ method, body string }{{"PATCH", `{"done":true}`}, {"DELETE", ""}} {
-		w := e.do(tc.method, "/api/v1/todos/"+string(d.AskTodoID), tc.body)
-		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "outside_decision_pending") {
-			t.Fatalf("%s pending backing row: %d %s", tc.method, w.Code, w.Body)
-		}
+	// Non-owner callers (extensions and internal/assistant tool calls) must not bypass the owner's decision.
+	if w := e.doExt("nightly", "PATCH", "/api/v1/todos/"+string(d.AskTodoID), `{"done":true}`); w.Code != http.StatusConflict ||
+		!strings.Contains(w.Body.String(), "outside_decision_pending") {
+		t.Fatalf("extension PATCH pending backing row: %d %s", w.Code, w.Body)
+	}
+	done := true
+	if _, err := e.s.editTodo(t.Context(), string(d.AskTodoID), todoDoneEdit(done)); !errors.Is(err, errOutsideDecisionPending) {
+		t.Fatalf("direct editTodo pending backing row: %v, want errOutsideDecisionPending", err)
+	}
+	if err := e.s.deleteTodo(t.Context(), string(d.AskTodoID)); !errors.Is(err, errOutsideDecisionPending) {
+		t.Fatalf("direct deleteTodo pending backing row: %v, want errOutsideDecisionPending", err)
+	}
+	if got := i18n.T(i18n.En, "assistant-todos.outside_decision_pending"); got == "" || strings.Contains(got, "outside decision") {
+		t.Fatalf("localized English outside_decision_pending copy should be user-facing, got %q", got)
 	}
 	if got := pollOutside(t, e, "nightly", d.ID); got.State != assistantwire.OutsideDecisionPending || listedAsk(t, e.s, string(d.AskTodoID)) == nil {
-		t.Fatalf("pending decision after refused close/delete: %+v", got)
+		t.Fatalf("pending decision after refused non-owner close/delete: %+v", got)
 	}
 	code, withdrawn := outsideCall(t, e, "nightly", "POST", "/api/v1/decisions/"+string(d.ID)+"/withdraw", nil)
 	if code != http.StatusOK || withdrawn.Decision == nil || withdrawn.Decision.State != assistantwire.OutsideDecisionWithdrawn {
@@ -232,6 +242,111 @@ func TestOutsideDecisionPendingBackingCannotEnd(t *testing.T) {
 	if got := pollOutside(t, e, "nightly", d.ID); got.State != assistantwire.OutsideDecisionWithdrawn {
 		t.Fatalf("withdrawn history after deleting its row: %+v", got)
 	}
+}
+
+func TestOutsideDecisionOwnerCloseAndDeleteWithdraws(t *testing.T) {
+	t.Run("owner close withdraws irreversible decision", func(t *testing.T) {
+		st := &memStore{}
+		e := newTodoEnv(t, st)
+		in := outsideFixture()
+		in.WhyOwner, in.Reversible, in.AllowDefault = whyVisible, outsideBool(false), outsideBool(false)
+		d := raiseOutside(t, e, "nightly", in)
+
+		if w := e.do("PATCH", "/api/v1/todos/"+string(d.AskTodoID), `{"done":true}`); w.Code != http.StatusOK {
+			t.Fatalf("owner PATCH done: %d %s", w.Code, w.Body)
+		}
+		if backing := todoNow(e.s, string(d.AskTodoID)); backing.DoneAt == nil {
+			t.Fatal("the backing row was not closed")
+		}
+		got := pollOutside(t, e, "nightly", d.ID)
+		if got.State != assistantwire.OutsideDecisionWithdrawn || got.WithdrawnAt.IsZero() || got.Answer != nil {
+			t.Fatalf("decision after owner close: %+v", got)
+		}
+		if listedAsk(t, e.s, string(d.AskTodoID)) != nil {
+			t.Fatal("withdrawn decision remains in Needs you")
+		}
+		if !toldResolved(e.f, assistantwire.TodoAskCardID(string(d.AskTodoID))) {
+			t.Fatalf("owner close did not emit EventFleetResolved %s", assistantwire.TodoAskCardID(string(d.AskTodoID)))
+		}
+		if rec := answerAsk(e.s, string(d.AskTodoID), map[string]string{"option": "Hold"}); rec.Code != http.StatusConflict {
+			t.Fatalf("answer after owner close: %d %s", rec.Code, rec.Body)
+		}
+		if code, again := outsideCall(t, e, "nightly", "POST", "/api/v1/decisions/"+string(d.ID)+"/withdraw", nil); code != http.StatusOK ||
+			again.Decision == nil || again.Decision.State != assistantwire.OutsideDecisionWithdrawn {
+			t.Fatalf("caller repeat withdraw after owner close: %d %+v", code, again)
+		}
+		restarted := newServiceOn(t, e.f, st)
+		persisted := pollOutside(t, &todoEnv{t: t, s: restarted, f: e.f}, "nightly", d.ID)
+		if persisted.State != assistantwire.OutsideDecisionWithdrawn || persisted.Answer != nil {
+			t.Fatalf("persisted state after restart: %+v", persisted)
+		}
+	})
+
+	t.Run("owner delete withdraws and keeps durable history", func(t *testing.T) {
+		st := &memStore{}
+		e := newTodoEnv(t, st)
+		d := raiseOutside(t, e, "nightly", outsideFixture())
+
+		if w := e.do("DELETE", "/api/v1/todos/"+string(d.AskTodoID), ""); w.Code != http.StatusOK {
+			t.Fatalf("owner DELETE: %d %s", w.Code, w.Body)
+		}
+		if _, ok := e.s.todoNow(string(d.AskTodoID)); ok {
+			t.Fatal("deleted backing row still exists")
+		}
+		got := pollOutside(t, e, "nightly", d.ID)
+		if got.State != assistantwire.OutsideDecisionWithdrawn || got.WithdrawnAt.IsZero() || got.Answer != nil {
+			t.Fatalf("decision after owner delete: %+v", got)
+		}
+		if _, ok := listedTodos(t, e.s)[string(d.AskTodoID)]; ok {
+			t.Fatal("deleted outside decision remains listed")
+		}
+		if !toldResolved(e.f, assistantwire.TodoAskCardID(string(d.AskTodoID))) {
+			t.Fatalf("owner delete did not emit EventFleetResolved %s", assistantwire.TodoAskCardID(string(d.AskTodoID)))
+		}
+		if rec := answerAsk(e.s, string(d.AskTodoID), map[string]string{"option": "Hold"}); rec.Code != http.StatusConflict {
+			t.Fatalf("answer after owner delete: %d %s", rec.Code, rec.Body)
+		}
+		restarted := newServiceOn(t, e.f, st)
+		persisted := pollOutside(t, &todoEnv{t: t, s: restarted, f: e.f}, "nightly", d.ID)
+		if persisted.State != assistantwire.OutsideDecisionWithdrawn || persisted.Answer != nil {
+			t.Fatalf("persisted state after delete + restart: %+v", persisted)
+		}
+	})
+
+	t.Run("owner delete after answer keeps answered state", func(t *testing.T) {
+		e := newTodoEnv(t, nil)
+		d := raiseOutside(t, e, "nightly", outsideFixture())
+		if rec := answerAsk(e.s, string(d.AskTodoID), map[string]string{"option": "Hold"}); rec.Code != http.StatusOK {
+			t.Fatalf("answer: %d %s", rec.Code, rec.Body)
+		}
+		if w := e.do("DELETE", "/api/v1/todos/"+string(d.AskTodoID), ""); w.Code != http.StatusOK {
+			t.Fatalf("owner DELETE answered row: %d %s", w.Code, w.Body)
+		}
+		got := pollOutside(t, e, "nightly", d.ID)
+		if got.State != assistantwire.OutsideDecisionAnswered || got.Answer == nil || got.Answer.Option != "Hold" {
+			t.Fatalf("answered history after owner delete: %+v", got)
+		}
+	})
+
+	t.Run("store failure fails closed without closing or deleting backing row", func(t *testing.T) {
+		st := &downStore{memStore: &memStore{}}
+		e := newTodoEnv(t, st)
+		d := raiseOutside(t, e, "nightly", outsideFixture())
+		st.failing(true)
+		for _, tc := range []struct{ method, body string }{{"PATCH", `{"done":true}`}, {"DELETE", ""}} {
+			w := e.do(tc.method, "/api/v1/todos/"+string(d.AskTodoID), tc.body)
+			if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "store_unavailable") {
+				t.Fatalf("%s with store down: %d %s", tc.method, w.Code, w.Body)
+			}
+		}
+		st.failing(false)
+		if backing, ok := e.s.todoNow(string(d.AskTodoID)); !ok || backing.DoneAt != nil {
+			t.Fatalf("backing row mutated despite store failure: ok=%v %+v", ok, backing)
+		}
+		if got := pollOutside(t, e, "nightly", d.ID); got.State != assistantwire.OutsideDecisionPending {
+			t.Fatalf("decision mutated despite store failure: %+v", got)
+		}
+	})
 }
 
 func TestOutsideDecisionStandaloneHonorsMainMute(t *testing.T) {

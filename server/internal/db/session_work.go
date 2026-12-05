@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"time"
@@ -29,6 +30,30 @@ type sessionWorkJSON struct {
 	proto.WorkState
 	RateLimitRetries  int    `json:"rate_limit_retries,omitempty"`
 	RateLimitLauncher string `json:"rate_limit_launcher,omitempty"`
+}
+
+// UnmarshalJSON decodes both the embedded WorkState and the manager-only retry metadata.
+// Without this method, proto.WorkState's promoted UnmarshalJSON drops the outer fields.
+func (s *sessionWorkJSON) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	if err := json.Unmarshal(data, &s.WorkState); err != nil {
+		return err
+	}
+	extra := struct {
+		RateLimitRetries  int    `json:"rate_limit_retries,omitempty"`
+		RateLimitLauncher string `json:"rate_limit_launcher,omitempty"`
+	}{
+		RateLimitRetries:  s.RateLimitRetries,
+		RateLimitLauncher: s.RateLimitLauncher,
+	}
+	if err := json.Unmarshal(data, &extra); err != nil {
+		return err
+	}
+	s.RateLimitRetries = extra.RateLimitRetries
+	s.RateLimitLauncher = extra.RateLimitLauncher
+	return nil
 }
 
 // PutSessionWork stores a session's work state, replacing what was there.

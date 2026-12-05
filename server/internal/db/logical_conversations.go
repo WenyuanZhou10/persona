@@ -1142,6 +1142,28 @@ func (d *DB) ConversationInputPending(ctx context.Context, machine, session stri
 	return conversationInputPending(ctx, d.pool, machine, session)
 }
 
+// ConversationsWithPendingInput is every logical conversation, by machine and session, for which ConversationInputPending
+// is true, in one read (the conversation_inputs_undelivered index covers it) instead of one for each conversation (#22290).
+func (d *DB) ConversationsWithPendingInput(ctx context.Context) (map[[2]string]bool, error) {
+	out := map[[2]string]bool{}
+	if d.sets&ManagerSet == 0 {
+		return out, nil
+	}
+	rows, err := d.pool.Query(ctx, `SELECT DISTINCT logical_machine,logical_session FROM conversation_inputs WHERE state IN ('queued','sending','in_doubt')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k [2]string
+		if err := rows.Scan(&k[0], &k[1]); err != nil {
+			return nil, err
+		}
+		out[k] = true
+	}
+	return out, rows.Err()
+}
+
 // MarkConversationSegmentDispatched records durable dispatch evidence on segment
 // before any physical send RPC is attempted on a non-root segment.
 func (d *DB) MarkConversationSegmentDispatched(ctx context.Context, machine, session, segment string) error {

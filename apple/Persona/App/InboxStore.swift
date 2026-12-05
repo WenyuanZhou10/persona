@@ -729,7 +729,7 @@ final class InboxStore {
     /// seconds); a failure puts the item back and keeps the text for the reply sheet. `card`: sent from that message card.
     @discardableResult
     func send(_ item: InboxItem, text: String, changes: [InboxItem.DocChange] = [], card: String? = nil,
-              api injected: APIClient? = nil) async -> Bool {
+              selectedSender: String? = nil, api injected: APIClient? = nil) async -> Bool {
         let key = item.key
         guard let api = injected ?? AppModel.shared.api?.manager(AppModel.shared.itemManager(item.manager)), !sending.contains(key) else { return false }
         let visit = hubVisit
@@ -744,7 +744,7 @@ final class InboxStore {
         unsentReplies[key] = nil
         Haptics.tap()
         do {
-            try await api.inboxReply(item.id, text: text, changes: changes, card: card)
+            try await api.inboxReply(item.id, text: text, changes: changes, card: card, selectedSender: selectedSender)
             guard visit == hubVisit else { return false }
             marks.settle(key, token: token, taken: true)
             Haptics.success()
@@ -758,7 +758,10 @@ final class InboxStore {
                 items[i].doneBy = before.doneBy
             }
             if !text.isEmpty { unsentReplies[key] = text }
-            if let shown = error.shown {
+            if OutboundSenderError.isSenderInvalidationError(error) {
+                OutboundSendersCache.shared.invalidateInbox(scope: api.outboundSenderScope, itemID: item.id)
+            }
+            if let shown = OutboundSenderError.localizedMessage(for: error) ?? error.shown {
                 AppModel.shared.toast = Toast(String(localized: "Reply not sent: \(shown)"), style: .error)
                 Haptics.error()
             }

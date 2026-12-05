@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 func writeFakeClaudeTranscript(t *testing.T, n *Node, id string) {
@@ -687,6 +688,7 @@ func TestAssistantCodexPersistedModelNotFoundClearsSessionState(t *testing.T) {
 }
 
 func TestAssistantSameEngineFollowUpAndExplicitModelPickUnaffected(t *testing.T) {
+	testkit.Slow(t, "reruns the login shell probe for about ten starts")
 	t.Run("same-engine follow-up preserves valid persisted model", func(t *testing.T) {
 		t.Setenv("CLAUDE_CONFIG_DIR", "")
 		f := cliTest(t)

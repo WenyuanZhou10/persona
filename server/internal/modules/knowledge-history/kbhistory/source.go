@@ -32,7 +32,11 @@ func (d *historyDriver) historyBlock(src assistantwire.KBHistorySource, info *as
 	case sel.Stopgap(): // what the selection reads is not known now: it waits, the approval kept
 		return "selection_unavailable", p
 	}
-	if n, unlisted := p.widened(sel, ret); n > 0 || unlisted {
+	w, err := widening(*p, sel, ret)
+	if err != nil {
+		return "plan_unreadable", nil
+	}
+	if w.Changed {
 		return "widened", p
 	}
 	if d.finished(src.Name, p, info, e, sel, ret) {
@@ -45,14 +49,14 @@ func (d *historyDriver) historyBlock(src assistantwire.KBHistorySource, info *as
 // that can search, its anchors are gathered (they may add chats) and reach far enough back unless no chat is read by them.
 func (d *historyDriver) finished(source string, p *Plan, info *assistantwire.ArchiveSource, e *kb.Engine, sel *kb.Selection, ret kb.Retention) bool {
 	personal := false
-	for _, r := range p.reading(sel, ret) {
-		if !historyChatDone(d.data, kb.ChatID(r.chat.Filing(source), r.chat.ID), r.need) {
+	for _, r := range planReading(*p, sel, ret) {
+		if !historyChatDone(d.data, kb.ChatID(r.chat.FiledAs, r.chat.ID), r.need) {
 			return false
 		}
 		personal = personal || !r.need.Whole
 	}
 	if info != nil && info.HistoryAnchors {
-		u := Need(sel, ret, source, PlanChat{Kind: Unlisted})
+		u := unlistedNeed(sel, ret, source)
 		if personal || u.Read {
 			cache, err := loadHistoryAnchors(d.data, source)
 			if err != nil || !cache.Done || (u.Read && u.Days > 0 && e != nil && !cache.covers(e.CutoffFor(u.Days))) {
@@ -83,15 +87,20 @@ func (d *historyDriver) revokeWidened(source string, sel *kb.Selection, ret kb.R
 	if err != nil || !ok {
 		return 0, err
 	}
-	n, unlisted := p.widened(sel, ret)
-	if n == 0 && !unlisted {
+	w, err := widening(*p, sel, ret)
+	if err != nil {
+		return 0, err
+	}
+	if !w.Changed {
 		return 0, nil
 	}
-	p.revoke()
+	if err := revokePlan(p); err != nil {
+		return 0, err
+	}
 	if err := SavePlan(d.data, p); err != nil {
 		return 0, err
 	}
-	return max(n, 1), nil
+	return max(w.Count, 1), nil
 }
 
 // runOnce runs the sources that can run now, one after another under one lock and one backup, until none can.
@@ -247,7 +256,7 @@ func (d *historyDriver) stopAll(ctx context.Context, why historyReason) {
 
 // historyWork is a chat the run imports, with what the selection reads of it (as of the step).
 type historyWork struct {
-	chat PlanChat
+	chat planChat
 	id   string // the knowledge-base chat id
 	need kb.ReadPlan
 }
@@ -296,8 +305,8 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 	}
 	sel, ret := Selection(e)
 	var work []historyWork
-	for _, r := range p.reading(sel, ret) {
-		w := historyWork{chat: r.chat, id: kb.ChatID(r.chat.Filing(src.Name), r.chat.ID), need: r.need}
+	for _, r := range planReading(*p, sel, ret) {
+		w := historyWork{chat: r.chat, id: kb.ChatID(r.chat.FiledAs, r.chat.ID), need: r.need}
 		if historyChatDone(d.data, w.id, w.need) {
 			continue
 		}
@@ -335,15 +344,15 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 }
 
 // chatNeed is the plan's chat and what the selection reads of it now; false when the plan no longer has it.
-func (d *historyDriver) chatNeed(ctx context.Context, id string) (PlanChat, kb.ReadPlan, bool) {
+func (d *historyDriver) chatNeed(ctx context.Context, id string) (planChat, kb.ReadPlan, bool) {
 	p, ok, err := LoadPlan(d.data, d.source)
 	if err != nil || !ok {
-		return PlanChat{}, kb.ReadPlan{}, false
+		return planChat{}, kb.ReadPlan{}, false
 	}
-	c := p.chat(id)
+	c := chatOf(p, id)
 	e, err := d.eng(ctx)
 	if c == nil || err != nil {
-		return PlanChat{}, kb.ReadPlan{}, false
+		return planChat{}, kb.ReadPlan{}, false
 	}
 	sel, ret := Selection(e)
 	return *c, Need(sel, ret, d.source, *c), true

@@ -19,8 +19,19 @@ class SettingsSearchAliasesTest {
         val entries = listOf(
             Triple(SettingsPage.ModelConfig, R.string.settings_home_models, listOf(R.string.settings_providers_title, R.string.settings_src_model_title)),
             Triple(SettingsPage.AgentSettings, R.string.settings_home_agents, listOf(R.string.settings_row_claude, R.string.settings_row_codex, R.string.settings_row_agy, R.string.settings_triage_title)),
-            Triple(SettingsPage.NotificationBackground, R.string.settings_notification_background_title,
-                listOf(R.string.settings_ready_notifications, R.string.settings_capsule_title, R.string.settings_row_background, R.string.settings_desktops_mute)),
+            Triple(
+                SettingsPage.NotificationBackground,
+                R.string.settings_notification_background_title,
+                listOf(
+                    R.string.settings_ready_notifications,
+                    R.string.settings_capsule_title,
+                    R.string.settings_row_background,
+                    R.string.settings_desktops_mute,
+                    R.string.settings_notify_low_distraction,
+                    R.string.settings_push_grading_held_entry,
+                    R.string.settings_push_grading_attention_title,
+                ),
+            ),
             Triple(SettingsPage.Diagnostics, R.string.settings_home_connection, listOf(R.string.settings_diag_title, R.string.settings_hub_address, R.string.settings_row_pairing)),
             Triple(SettingsPage.About, R.string.settings_home_about, listOf(R.string.settings_about_persona, R.string.settings_update_check)),
             Triple(SettingsPage.Integrations, R.string.settings_home_integrations, listOf(R.string.settings_src_channels_title, R.string.settings_section_connectors, R.string.settings_inbox_sources, R.string.settings_section_extensions, R.string.settings_ext_market)),

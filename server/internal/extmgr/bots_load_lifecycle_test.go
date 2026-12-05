@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/lark"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 type botBlockedReadStore struct {
@@ -45,6 +46,7 @@ func (s *botBlockedReadStore) Setting(ctx context.Context, key string, out any) 
 }
 
 func TestBotLoadTransportReadIsBounded(t *testing.T) {
+	testkit.Slow(t, "waits out the 5 s bot settings read timeout")
 	needsLarkModule(t)
 	w := newBotLoadWorld(t, true, true)
 	st := &botBlockedReadStore{Store: w.store, entered: make(chan bool, 1), release: make(chan struct{})}

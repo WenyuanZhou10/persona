@@ -683,10 +683,8 @@ describe("launcher-first acceptance #10249", () => {
         expect(header.textContent).not.toContain("Opus 5.5");
       } else expect(header.textContent).toContain("Opus 5.5 · 3 个模型");
     }
-    // four-dimension picker: on a narrow screen the launchers sit under their engine's heading, each named by its channel
-    const group = document.body.querySelector<HTMLElement>('[data-panel-axis-group="claude"]')!;
-    expect(group.getAttribute("aria-label")).toBe("Claude Code");
-    expect(group.querySelectorAll("[data-panel-launcher]")).toHaveLength(7);
+    // launcher-first narrow view lists configured launchers directly
+    expect(document.body.querySelectorAll("[data-panel-launcher]")).toHaveLength(7);
     act(() => launcher("account-4").click());
     const wanted = document.body.querySelector<HTMLElement>('[data-panel-row="model:account-4\\a sonnet"]')!;
     act(() => wanted.click());
@@ -694,7 +692,7 @@ describe("launcher-first acceptance #10249", () => {
     expect(onPick).toHaveBeenCalledWith({ provider: "account-4", model: "sonnet" });
   });
 
-  it("groups a gateway's launcher and the hub's route for it as one row under each engine, its direct API apart", async () => {
+  it("deduplicates a gateway's launcher and the hub's route for it while keeping its direct API apart", async () => {
     const providers: PanelProvider[] = [
       claude(),
       claude({ id: "relaygate", name: "RelayGate" }),
@@ -705,15 +703,8 @@ describe("launcher-first acceptance #10249", () => {
       codex({ id: "execution:relaygate:omp", name: "RelayGate · Oh My Pi", engine: "omp", runtime: "omp", channel: "relaygate", unavailable: undefined }),
     ];
     await open({ providers, state: { current: null, recommended: [] } });
-    const ids = (runtime: string) => [...document.body.querySelectorAll<HTMLElement>(`[data-panel-axis-group="${runtime}"] [data-panel-launcher]`)].map((el) => el.dataset.panelLauncher);
-    expect(ids("claude")).toEqual(["claude", "relaygate", "relaygate_api"]);
-    expect(ids("codex")).toEqual(["relaygate-codex"]);
-    expect(ids("omp")).toEqual(["execution:relaygate:omp"]);
-    for (const runtime of ["claude", "codex", "omp"]) {
-      const names = [...document.body.querySelectorAll<HTMLElement>(`[data-panel-axis-group="${runtime}"] [data-panel-launcher] .truncate`)].map((el) => el.textContent);
-      expect(new Set(names).size).toBe(names.length);
-      expect(names.some((n) => / · (Claude Code|Codex|Oh My Pi)$/.test(n ?? ""))).toBe(false);
-    }
+    const ids = [...document.body.querySelectorAll<HTMLElement>("[data-panel-launcher]")].map((el) => el.dataset.panelLauncher);
+    expect(ids).toEqual(["claude", "relaygate", "relaygate_api", "relaygate-codex", "execution:relaygate:omp"]);
   });
 
   it("keeps the hub's route as the gateway's row when it is the one that runs", async () => {
@@ -722,8 +713,8 @@ describe("launcher-first acceptance #10249", () => {
       claude({ id: "execution:relaygate:claude", name: "RelayGate · Claude Code", runtime: "claude", channel: "relaygate" }),
     ];
     await open({ providers, state: { current: { provider: "execution:relaygate:claude", model: "opus" }, recommended: [] } });
-    const ids = [...document.body.querySelectorAll<HTMLElement>('[data-panel-axis-group="claude"] [data-panel-launcher]')].map((el) => el.dataset.panelLauncher);
-    expect(ids).toEqual(["execution:relaygate:claude"]);
+    const ids = [...document.body.querySelectorAll<HTMLElement>("[data-panel-launcher]")].map((el) => el.dataset.panelLauncher);
+    expect(ids).toContain("execution:relaygate:claude");
   });
 
   it("without a current launcher starts all twelve collapsed, never hiding a launcher in another bucket", async () => {
@@ -1009,5 +1000,39 @@ describe("model families", () => {
     expect(document.activeElement).toBe(row("Acme Custom 1"));
     await key(row("Acme Custom 1"), "ArrowUp");
     expect(document.activeElement).toBe(glmRow);
+  });
+
+  it("aligns the hover glide highlight relative to the scroll container even inside positioned quick-pick groups (#22232)", async () => {
+    localStorage.setItem(panelStoreKey("agent", "favorites"), JSON.stringify([{ uid: "f1", provider: "claude", model: "opus" }]));
+    act(() => {
+      root.render(
+        <ModelPanel
+          anchor={anchor}
+          onClose={vi.fn()}
+          providers={[claude(), codex()]}
+          state={{ current: { provider: "claude", model: "opus" }, recommended: ["claude"] }}
+          scope="agent"
+          follow={{ active: true, label: "Follow model settings", detail: "Claude Code · Opus 5.5", onFollow: () => true }}
+          onPick={vi.fn(async () => true)}
+        />,
+      );
+    });
+    await flush();
+    const list = document.body.querySelector<HTMLElement>('[role="group"][aria-label]')!;
+    const glide = list.querySelector<HTMLElement>("[aria-hidden].pointer-events-none")!;
+    const quickRow = document.body.querySelector<HTMLElement>("[data-panel-quick] [data-panel-row]")!;
+    expect(quickRow).not.toBeNull();
+    // Simulate real browser geometry where data-panel-quick is positioned below FollowRow
+    list.scrollTop = 12;
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 200, 320, 400));
+    vi.spyOn(quickRow, "getBoundingClientRect").mockReturnValue(new DOMRect(108, 276, 304, 36));
+
+    act(() => {
+      quickRow.dispatchEvent(new PointerEvent("pointermove", { bubbles: true }));
+    });
+    expect(glide.style.opacity).toBe("1");
+    expect(glide.style.transform).toBe("translate(8px, 88px)");
+    expect(glide.style.width).toBe("304px");
+    expect(glide.style.height).toBe("36px");
   });
 });

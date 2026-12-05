@@ -1,4 +1,4 @@
-Preview switches. `fresh_segment` needs idle (else `busy`); busy chats wait. Returns batch/restore IDs.{{template "shared/mcp_language" .}}
+Preview switches. `fresh_segment` needs idle (else `busy`); busy chats wait. Returns batch/restore IDs. Handoff switches run asynchronously: `switching`/`queued` (`settled: false`) is not done—poll `batch_id` until `outcome: "switched"` (`settled: true`, `phase: "accepted"`); report `refused` (`phase: "rejected"`) with `reason`.{{template "shared/mcp_language" .}}
 
 ```json
 {

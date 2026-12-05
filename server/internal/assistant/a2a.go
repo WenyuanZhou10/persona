@@ -404,13 +404,17 @@ func a2aValidText(text string) bool {
 }
 
 func a2aCleanText(text string) string {
+	return clip(a2aReplyText(text), 2800)
+}
+
+func a2aReplyText(text string) string {
 	text = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
 			return -1
 		}
 		return r
 	}, text)
-	return clip(strings.TrimSpace(text), 2800)
+	return strings.TrimSpace(text)
 }
 
 func (s *Service) a2aSave(ctx context.Context, st a2aStore, t *a2aTask) error {
@@ -787,4 +791,22 @@ func a2aCancel(t *a2aTask) (bool, error) {
 		return true, nil
 	}
 	return false, errA2ACancel
+}
+
+// a2aCancelReleased marks a running or waiting A2A task canceled after custody.Release(stop) stopped its target
+// session (design section 3.3.4 / G2). Already terminal tasks are left unchanged.
+func a2aCancelReleased(t *a2aTask) (bool, error) {
+	if t.State == a2aCanceled {
+		return false, nil
+	}
+	if a2aTerminal(t.State) {
+		return false, errA2ACancel
+	}
+	for i := range t.Events {
+		if t.Events[i].Delivery == a2aQueued {
+			t.Events[i].Delivery = a2aDiscarded
+		}
+	}
+	t.append(a2aEvent{ID: randomHex(16), Kind: "status", State: a2aCanceled})
+	return true, nil
 }

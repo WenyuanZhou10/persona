@@ -431,7 +431,7 @@ func agentState(sess proto.Session, seenAt time.Time) string {
 		return proto.StateWorking
 	case proto.StatusDone:
 		// The transcript stops changing when the turn ends, so updated_at is when it finished.
-		if !seenAt.IsZero() && !seenAt.Before(sess.UpdatedAt.Add(-2*time.Second)) {
+		if seenFinishedTurn(sess.UpdatedAt, seenAt) {
 			return proto.StateIdle
 		}
 		return proto.StateUnread
@@ -441,6 +441,25 @@ func agentState(sess proto.Session, seenAt time.Time) string {
 		return proto.StateOffline
 	}
 	return proto.StateUnknown
+}
+
+func seenFinishedTurn(updated, seen time.Time) bool {
+	return !seen.IsZero() && !seen.Before(updated.Add(-2*time.Second))
+}
+
+// A pending card can outlive its turn. Inspect the node's reply before the primary
+// needs-you state masks its turn error. A blocked tool may still carry earlier text.
+func (s *Service) pendingUnseenResult(sess *proto.Session, quiet map[string]quietMark) bool {
+	if sess.PendingInteractions == 0 || sess.Status != proto.StatusDone || sess.UpdatedAt.IsZero() ||
+		seenFinishedTurn(sess.UpdatedAt, sess.SeenAt) || sess.Starting || sess.StartError != "" ||
+		sess.StartErrorCode != "" || sess.TurnErrorCode != "" || strings.TrimSpace(assistantwire.FinishedText(*sess)) == "" {
+		return false
+	}
+	if mark, ok := quiet[sess.SessionID]; ok && mark.holds(*sess) {
+		return false
+	}
+	return assistantwire.NormalFinish(*sess) && backgroundState(proto.StateUnread, *sess) == proto.StateUnread &&
+		!(sess.Assistant && s.quietRuns.holds(*sess))
 }
 
 // backgroundState is an agent's state once its background work counts (#2228): a Claude whose turn ended while its

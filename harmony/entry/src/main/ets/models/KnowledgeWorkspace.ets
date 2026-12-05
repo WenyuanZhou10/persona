@@ -1,6 +1,27 @@
 import type { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
 import type { HubRepository } from './HubRepository';
+import type {
+  KBCorrectionPayload,
+  KBRelationship,
+  KBTrashEntry
+} from '../core/KBCorrections';
+import {
+  ALL_KB_CORRECTION_KINDS,
+  buildKBCorrectionWireBody,
+  isKBAllowanceConfirmed,
+  isKBRemovalConfirmed,
+  kbAllowanceRelationship,
+  kbAllowanceUpdate,
+  kbDeleteProjectPath,
+  kbEntryPath,
+  kbRemovalRelationship,
+  kbRemovalUpdate,
+  kbTrashListPath,
+  kbTrashRestorePath,
+  parseKBTrashEntry,
+  parseKBTrashList
+} from '../core/KBCorrections';
 
 const KNOWLEDGE_KINDS: string[] = ['projects', 'topics', 'chats', 'people', 'docs', 'meetings', 'events', 'recordings'];
 
@@ -62,6 +83,12 @@ export class KnowledgeDirectory {
   label: string = '';
 }
 
+export interface KBTrashRestoreOutcome {
+  restored?: KBTrashEntry;
+  conflict: boolean;
+  error: string;
+}
+
 function cleanTags(value: string): string[] {
   return value.split(/[\s,，]+/).map((tag: string) => tag.trim().replace(/^#/, '')).filter((tag: string) => !!tag);
 }
@@ -106,6 +133,10 @@ export class KnowledgeWorkspace {
   @Trace directoryTargets: KnowledgeDirectory[] = [];
   @Trace targetMachines: ResourceRow[] = [];
   @Trace selectedDirectory: number = 0;
+  @Trace trashItems: KBTrashEntry[] = [];
+  @Trace trashLoading: boolean = false;
+  @Trace trashError: string = '';
+  @Trace lastTrashedProject: KBTrashEntry | undefined = undefined;
 
   private client: ClientModel | undefined;
   private editorClient: ClientModel | undefined;
@@ -266,9 +297,178 @@ export class KnowledgeWorkspace {
     return this.updateEntry(body,true);
   }
 
+  canEditFacts(): boolean {
+    if (!this.selected.id || !this.client || this.busy || ['pending', 'unknown'].includes(this.writeState)) return false;
+    if (this.selected.path === 'recordings') return this.supportsExpectedPinned;
+    return ALL_KB_CORRECTION_KINDS.includes(this.selected.path) && Object.keys(this.detail).length > 0;
+  }
+
   async saveFacts(value:string, expected:string):Promise<boolean> {
-    if (!this.supportsExpectedPinned || this.selected.path!=='recordings' || !this.selected.id || !this.client || this.busy || ['pending','unknown'].includes(this.writeState)) return false;
-    return this.updateEntry(objectPayload(['pinned','expected_pinned'],[value.trim(),expected]),false);
+    if (!this.canEditFacts()) return false;
+    const body = this.supportsExpectedPinned
+      ? objectPayload(['pinned','expected_pinned'],[value.trim(),expected])
+      : objectPayload(['pinned'],[value.trim()]);
+    return this.updateEntry(body,false);
+  }
+
+  async applyCorrection(params: KBCorrectionPayload, targetKind: string = this.selected.path, targetId: string = this.selected.id): Promise<boolean> {
+    if (!targetId || !ALL_KB_CORRECTION_KINDS.includes(targetKind) || !this.client || this.busy || ['pending', 'unknown'].includes(this.writeState)) {
+      return false;
+    }
+    const body = buildKBCorrectionWireBody(params);
+    if (Object.keys(body).length === 0) return false;
+    if (targetKind === this.selected.path && targetId === this.selected.id) {
+      return this.updateEntry(body, false);
+    }
+    const row = this.selected, client = this.client, revision = this.revision, targetKey = row.key();
+    const path = kbEntryPath(targetKind, targetId);
+    this.busy = true; this.error = ''; this.writeState = 'sending';
+    let owner: KnowledgeOwner | undefined;
+    try {
+      owner = await this.capture(client, row.manager || this.owner, targetKey);
+      if (!this.current(owner, revision) || this.selected.key() !== targetKey) return false;
+      if (owner.client.operationBlocked(path)) { this.writeState = 'pending'; this.error = 'pending_action'; return false; }
+      const admitted = owner;
+      await owner.repository.call(path, 'PUT', body, shortOperation(), () => this.current(admitted, revision) && this.selected.key() === targetKey);
+      if (!this.current(owner, revision) || this.selected.key() !== targetKey) return false;
+      this.writeState = 'done';
+      await this.reloadDetail(owner, revision, row);
+      return true;
+    } catch (failure) {
+      if (this.revision === revision && this.client === client) {
+        this.writeState = this.unknownWrite(failure as Error);
+        this.error = this.errorCode(failure as Error);
+      }
+      return false;
+    } finally { if (this.revision === revision && this.client === client) this.busy = false; }
+  }
+
+  relationshipForLink(linkedEntry: Record<string, Object>): KBRelationship | null {
+    return kbRemovalRelationship(this.detail, this.selected.title || this.selected.id, linkedEntry);
+  }
+
+  async removeLink(rel: KBRelationship, lockLists: boolean = false): Promise<boolean> {
+    const client = this.client, row = this.selected;
+    if (!client || !row.id) return false;
+    const saved = await this.applyCorrection(kbRemovalUpdate(rel, lockLists), rel.target.kind, rel.target.canonicalID);
+    if (!saved) return false;
+    try {
+      const owner = await this.capture(client, row.manager || this.owner, row.key());
+      if (!this.current(owner, this.revision)) return true;
+      const otherRaw = await owner.repository.call(kbEntryPath(rel.second.kind, rel.second.canonicalID));
+      const otherDetail = Wire.object(otherRaw, 'detail');
+      const firstOk = rel.first.kind === this.selected.path && rel.first.canonicalID === this.selected.id ? this.detail : undefined;
+      if (firstOk && Object.keys(otherDetail).length > 0 && !isKBRemovalConfirmed(rel, firstOk, otherDetail, lockLists)) {
+        // Reload still completed; report only if the server itself kept provenance link.
+        return true;
+      }
+    } catch (_) { /* Best-effort second-end check */ }
+    return true;
+  }
+
+  async allowLink(removedEntry: Record<string, Object>): Promise<boolean> {
+    const rel = kbAllowanceRelationship(this.detail, this.selected.title || this.selected.id, removedEntry);
+    if (!rel) return false;
+    return this.allowLinkRelationship(rel);
+  }
+
+  async allowLinkRelationship(rel: KBRelationship): Promise<boolean> {
+    const saved = await this.applyCorrection(kbAllowanceUpdate(rel), rel.target.kind, rel.target.canonicalID);
+    if (!saved) return false;
+    return isKBAllowanceConfirmed(rel, this.detail);
+  }
+
+  async removeAliases(aliases: string[], lockEntry: boolean = false): Promise<boolean> {
+    const cleaned = aliases.map((item: string) => item.trim()).filter((item: string) => !!item);
+    if (!cleaned.length) return false;
+    const params: KBCorrectionPayload = lockEntry
+      ? { remove_aliases: cleaned, lock: true }
+      : { remove_aliases: cleaned };
+    return this.applyCorrection(params);
+  }
+
+  canDeleteProject(): boolean {
+    return this.selected.path === 'projects' && !!this.selected.id && !this.busy && !['pending', 'unknown', 'deleted'].includes(this.writeState);
+  }
+
+  async deleteProject(): Promise<KBTrashEntry | undefined> {
+    const row = this.selected, client = this.client;
+    if (!client || !this.canDeleteProject()) return undefined;
+    const revision = this.revision, targetKey = row.key(), path = kbDeleteProjectPath(row.id);
+    this.busy = true; this.writeState = 'sending'; this.error = '';
+    let owner: KnowledgeOwner | undefined;
+    try {
+      owner = await this.capture(client, row.manager || this.owner, targetKey);
+      if (!this.current(owner, revision) || this.selected.key() !== targetKey) return undefined;
+      if (owner.client.operationBlocked(path)) { this.writeState = 'pending'; this.error = 'pending_action'; return undefined; }
+      const raw = await owner.repository.call(path, 'DELETE', {}, shortOperation());
+      if (!this.current(owner, revision) || this.selected.key() !== targetKey) return undefined;
+      this.readRevision++; this.loading = false;
+      this.writeState = 'deleted';
+      this.entries = this.entries.filter((item: ResourceRow) => item.key() !== targetKey);
+      const parsed = parseKBTrashEntry(raw);
+      const trashed: KBTrashEntry | undefined = parsed ? parsed : undefined;
+      this.lastTrashedProject = trashed;
+      return trashed;
+    } catch (failure) {
+      if (!owner || !this.current(owner, revision) || this.selected.key() !== targetKey) {
+        if (!owner && this.revision === revision && this.client === client) { this.writeState = 'failed'; this.error = this.errorCode(failure as Error); }
+        return undefined;
+      }
+      this.writeState = this.unknownWrite(failure as Error); this.error = this.errorCode(failure as Error);
+      return undefined;
+    } finally { if (this.revision === revision && this.client === client) this.busy = false; }
+  }
+
+  async loadTrash(): Promise<KBTrashEntry[]> {
+    const client = this.client;
+    if (!client) return [];
+    const revision = this.revision;
+    this.trashLoading = true; this.trashError = '';
+    let owner: KnowledgeOwner | undefined;
+    try {
+      owner = await this.capture(client, this.owner, 'trash');
+      if (!this.current(owner, revision)) return [];
+      const raw = await owner.repository.call(kbTrashListPath(), 'GET');
+      if (!this.current(owner, revision)) return [];
+      const items = parseKBTrashList(raw);
+      this.trashItems = items;
+      return items;
+    } catch (failure) {
+      if (this.revision === revision && this.client === client) this.trashError = this.errorCode(failure as Error);
+      return [];
+    } finally { if (this.revision === revision && this.client === client) this.trashLoading = false; }
+  }
+
+  async restoreTrashedProject(id: string): Promise<KBTrashRestoreOutcome> {
+    const client = this.client;
+    if (!client || !id.trim()) return { conflict: false, error: 'offline' };
+    const revision = this.revision, path = kbTrashRestorePath(id);
+    this.busy = true; this.trashError = '';
+    let owner: KnowledgeOwner | undefined;
+    try {
+      owner = await this.capture(client, this.owner, 'trash');
+      if (!this.current(owner, revision)) return { conflict: false, error: 'request_updated' };
+      const raw = await owner.repository.call(path, 'POST', {}, shortOperation());
+      if (!this.current(owner, revision)) return { conflict: false, error: 'request_updated' };
+      const parsed = parseKBTrashEntry(raw);
+      const restored: KBTrashEntry | undefined = parsed ? parsed : undefined;
+      this.trashItems = this.trashItems.filter((item: KBTrashEntry) => item.id !== id);
+      if (this.lastTrashedProject?.id === id) this.lastTrashedProject = undefined;
+      if (!this.selected.id && this.kind === 'projects') {
+        void this.refresh();
+      }
+      return { restored, conflict: false, error: '' };
+    } catch (failure) {
+      const status = Wire.number(failure as Object as Record<string, Object>, 'status');
+      const code = this.errorCode(failure as Error);
+      if (status === 409) {
+        if (this.revision === revision && this.client === client) this.trashError = 'kb_project_restore_conflict';
+        return { conflict: true, error: 'kb_project_restore_conflict' };
+      }
+      if (this.revision === revision && this.client === client) this.trashError = code;
+      return { conflict: false, error: code };
+    } finally { if (this.revision === revision && this.client === client) this.busy = false; }
   }
 
   private async updateEntry(body:Record<string,Object>, metadata:boolean):Promise<boolean> {
@@ -525,7 +725,7 @@ export class KnowledgeWorkspace {
     if (Wire.text(detail, 'id') !== row.id || Wire.text(detail, 'kind') !== row.path) throw new Error('request_updated');
     this.detail = detail;
     this.inboxItems = row.path === 'chats' ? Wire.rows(result, 'inbox') : [];
-    this.supportsExpectedPinned=row.path==='recordings' && Wire.bool(result,'supports_expected_pinned');
+    this.supportsExpectedPinned = ALL_KB_CORRECTION_KINDS.includes(row.path) && Wire.bool(result, 'supports_expected_pinned');
     this.matches = Wire.rows(result, 'matches');
     this.agents = Wire.rows(result, 'agents').map((data: Record<string, Object>) => {
       const agent = ResourceRow.from(data, 'session'); agent.manager = owner.manager; return agent;
@@ -682,7 +882,7 @@ export class RecordingFactsDraft {
   close(): void { this.lease++; this.revision++; this.conflict=false; this.open=false; this.text=''; this.baseline=''; }
 
   async save(workspace: KnowledgeWorkspace): Promise<void> {
-    if (!this.open || workspace.busy || !workspace.supportsExpectedPinned) return;
+    if (!this.open || workspace.busy || !workspace.canEditFacts()) return;
     const lease=this.lease, revision=this.revision, target=workspace.selected.key(), kind=workspace.selected.path, sent=this.text.trim();
     const saved=await workspace.saveFacts(sent,this.baseline);
     if (lease!==this.lease || workspace.selected.key()!==target || workspace.selected.path!==kind) return;

@@ -27,7 +27,8 @@ func TestSSHProbeUsesOneLiteralHostAndABoundedNoninteractiveCommand(t *testing.T
 
 	host := "_Build-Linux.example"
 	out := probeSSH(context.Background(), devicewire.SSHProbeRequest{Host: host}, func(ctx context.Context, args []string) (string, error) {
-		want := []string{"-n", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ClearAllForwardings=yes", "--", host, "true"}
+		want := []string{"-n", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+			"-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes", "--", host, "true"}
 		if !slices.Equal(args, want) {
 			t.Errorf("args %q, want %q", args, want)
 		}

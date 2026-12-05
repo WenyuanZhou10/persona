@@ -566,7 +566,7 @@ func pageOwnerTitle(raw string) (string, string) {
 // apps' sidebars name them (scripts/test/test_dashboards_reserved_names.py keeps them together).
 var reservedPlaces = []string{"agents", "agents_2", "assistant", "computers", "dashboards", "health", "history", "inbox", "inbox_2",
 	"knowledge", "machines", "main_chat", "main_conversation", "meetings", "messages", "needs_you", "overview", "persona",
-	"scheduled_tasks", "settings", "starred", "starred_messages", "todos", "workflow_board"}
+	"resources", "scheduled_tasks", "settings", "starred", "starred_messages", "todos", "workflow_board"}
 
 // reservedPageNames are the app's own places' names in every language the hub speaks.
 func reservedPageNames() []string {

@@ -111,6 +111,7 @@
   "scope_transcription": "Turn its own audio into text with the transcription you chose for meetings (never the key, never other audio)",
   "scope_market_refresh_own": "Refresh the extension marketplace it was installed from",
   "scope_assistant_events": "Tell your Persona main chat what it observes (events it can pass on to you; it cannot start or change chats)",
+  "scope_conversations_quiet_write": "Leave quiet bookkeeping notes in your Persona chats without waking them (never starts or reads chats, never private spaces)",
   "scope_lark_messages_read": "Receive newly synced Lark message metadata events (binding, chat ID, message ID, sender open ID, time and type; no message bodies)",
   "scope_call": "Call the API of extension “{id}”",
   "slot_nav_page": "Entry in the main navigation",
@@ -162,5 +163,18 @@
   "web_shells_detail": "Offers {names} as optional Web/Desktop UI shells on the hub origin. Nothing switches automatically on install; when selected, its scripts run on your hub origin and you can always return to the built-in interface via ?shell=builtin",
   "skills_agents_title": "Give skills to the Agents on all your computers",
   "skills_agents_more_title": "Give more skills to the Agents on all your computers",
-  "skills_agents_detail": "The Agents Persona starts on each of your computers also get {names}, beside Persona's own skills. Only a package from the official marketplace does this"
+  "skills_agents_detail": "The Agents Persona starts on each of your computers also get {names}, beside Persona's own skills. Only a package from the official marketplace does this",
+  "mcp_tools_title": "Add tools to your assistant",
+  "mcp_tools_more_title": "Add more tools to your assistant",
+  "mcp_tools_detail": "{tools}",
+  "mcp_tools_write_detail": "{tools}. These act on your behalf, and Persona asks you before each use: {writes}",
+  "mcp_tools_agents_title": "Let the Agents on your computers use tools too",
+  "mcp_tools_agents_more_title": "Let the Agents on your computers use more tools",
+  "mcp_tools_agents_detail": "{tools}. Only a package from the official marketplace gives tools to Agents",
+  "prompt_sections_title": "Add to your assistant's instructions",
+  "prompt_sections_detail": "While it is on, a few short notes from it go into what your assistant reads",
+  "schedules_title": "Runs on a schedule",
+  "schedules_more_title": "Runs on a new schedule",
+  "schedule_item": "{title} ({rule})",
+  "notification_categories_title": "Sends these kinds of alerts"
 }

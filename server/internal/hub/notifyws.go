@@ -41,11 +41,13 @@ func (h *Hub) notifyDone(owner, kind, machineID, machine, sessionID, title, text
 
 // pushOutcome is where one push went: the devices it was handed to now (a push route, a ws_notify connection or a
 // browser's Web Push), the devices that could take this kind before their settings decided, the offline devices that
-// keep it for their next connection (notifyring.go), and the ln-mode reason the push was held ("" when it was not).
-// None of these is a delivery receipt.
+// keep it for their next connection (notifyring.go), and why it did not go out. held is a grading, attention or
+// structured-dedup hold; dropped is a user mute or keyless cooldown, which creates no held-push intercept. Neither is
+// a delivery receipt.
 type pushOutcome struct {
 	devices, reachable, kept int
 	held                     string
+	dropped                  string
 }
 
 // reason is why nothing took the push now ("" when a device did): "no_device" when no device could take it,

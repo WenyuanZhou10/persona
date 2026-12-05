@@ -64,6 +64,22 @@ type AssistantConversationTopicSnapshot struct {
 	Topics []AssistantConversationTopicRow    `json:"topics"`
 }
 
+// AssistantConversationTopicSummaryRow is the lightweight per-board rollup for conversation lists.
+// Only durable boards belonging to non-deleted logical conversations are returned; conversations without a board
+// produce no row so callers never confuse "no board" with "0 needs_action".
+type AssistantConversationTopicSummaryRow struct {
+	LogicalConversationID string
+	MachineID             string
+	Space                 string
+	Version               int64
+	Freshness             string
+	NeedsAction           int
+	HandedOff             int
+	Resolved              int
+	Total                 int
+	UpdatedAt             time.Time
+}
+
 const assistantConversationTopicBoardColumns = `logical_conversation_id,machine_id,space,goal,version,covered_through_item_id,covered_through_seq,history,epoch,projection_version,freshness,last_error,updated_at`
 
 func validAssistantConversationTopicKey(key AssistantConversationTopicKey) bool {
@@ -141,6 +157,54 @@ func (d *DB) AssistantConversationTopics(ctx context.Context, key AssistantConve
 		return err
 	})
 	return out, err
+}
+
+// AssistantConversationTopicSummaries loads lightweight per-board topic counts and freshness in a single batched
+// read for the requested machines, space, and logical conversation IDs. Conversations with no board, deleted logical
+// conversations, and boards belonging to another machine or space are omitted; tombstoned topics are excluded from
+// all counts.
+func (d *DB) AssistantConversationTopicSummaries(ctx context.Context, machineIDs []string, space string, conversationIDs []string) ([]AssistantConversationTopicSummaryRow, error) {
+	if d.sets&ManagerSet == 0 || len(machineIDs) == 0 || len(conversationIDs) == 0 || utf8.RuneCountInString(space) > 512 {
+		return nil, nil
+	}
+	rows, err := d.pool.Query(ctx, `SELECT
+		b.logical_conversation_id,
+		b.machine_id,
+		b.space,
+		b.version,
+		b.freshness,
+		COUNT(t.id) FILTER (WHERE t.deleted_at IS NULL AND t.status = 'needs_action')::int,
+		COUNT(t.id) FILTER (WHERE t.deleted_at IS NULL AND t.status = 'handed_off')::int,
+		COUNT(t.id) FILTER (WHERE t.deleted_at IS NULL AND t.status = 'resolved')::int,
+		COUNT(t.id) FILTER (WHERE t.deleted_at IS NULL)::int,
+		b.updated_at
+	FROM assistant_conversation_topic_boards b
+	JOIN logical_conversations c
+		ON c.machine_id = b.machine_id
+		AND c.session_id = b.logical_conversation_id
+		AND c.deleted_at IS NULL
+	LEFT JOIN assistant_conversation_topics t
+		ON t.logical_conversation_id = b.logical_conversation_id
+		AND t.deleted_at IS NULL
+	WHERE b.machine_id = ANY($1)
+		AND b.space = $2
+		AND b.logical_conversation_id = ANY($3)
+	GROUP BY b.logical_conversation_id, b.machine_id, b.space, b.version, b.freshness, b.updated_at
+	ORDER BY b.logical_conversation_id`, machineIDs, space, conversationIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AssistantConversationTopicSummaryRow
+	for rows.Next() {
+		var r AssistantConversationTopicSummaryRow
+		if err := rows.Scan(&r.LogicalConversationID, &r.MachineID, &r.Space, &r.Version, &r.Freshness,
+			&r.NeedsAction, &r.HandedOff, &r.Resolved, &r.Total, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 func assistantConversationTopicTransaction(ctx context.Context, d *DB, key AssistantConversationTopicKey, expected int64,
@@ -455,17 +519,17 @@ func (d *DB) ApplyAssistantConversationTopicUserPatch(ctx context.Context, key A
 	return out, nil
 }
 
-// MarkAssistantConversationTopicsStale fences in-flight organization as soon as a new runtime item arrives.
+// MarkAssistantConversationTopicsStale fences in-flight organization as soon as a new runtime item arrives. The
+// transition also clears a stale last_error diagnostic, so a board that moves back to stale no longer carries the
+// previous failure (clients treat a stale empty board as zero presence).
 func (d *DB) MarkAssistantConversationTopicsStale(ctx context.Context, key AssistantConversationTopicKey, expected int64,
 	at time.Time) (out *AssistantConversationTopicSnapshot, result error) {
 	if expected == 0 || at.IsZero() {
 		return nil, ErrAssistantConversationTopicNotFound
 	}
 	result = assistantConversationTopicTransaction(ctx, d, key, expected, func(ctx context.Context, tx pgx.Tx, current *AssistantConversationTopicBoardRow) error {
-		if current.Freshness != "stale" {
-			board := *current
-			board.Freshness = "stale"
-			board.UpdatedAt = at
+		if assistantConversationTopicStaleNeedsWrite(current) {
+			board := assistantConversationTopicStaleBoard(*current, at)
 			if err := updateAssistantConversationTopicBoardTx(ctx, tx, key, expected, board); err != nil {
 				return err
 			}
@@ -478,4 +542,20 @@ func (d *DB) MarkAssistantConversationTopicsStale(ctx context.Context, key Assis
 		return nil, result
 	}
 	return out, nil
+}
+
+// assistantConversationTopicStaleNeedsWrite reports whether marking the board stale must issue an update: either
+// its freshness is not already stale, or a leftover last_error still has to be cleared.
+func assistantConversationTopicStaleNeedsWrite(current *AssistantConversationTopicBoardRow) bool {
+	return current != nil && (current.Freshness != "stale" || current.LastError != "")
+}
+
+// assistantConversationTopicStaleBoard returns the board row written by the stale transition: freshness stale, the
+// error diagnostic cleared, and the update timestamp advanced; all coverage and goal fields are preserved.
+func assistantConversationTopicStaleBoard(current AssistantConversationTopicBoardRow, at time.Time) AssistantConversationTopicBoardRow {
+	board := current
+	board.Freshness = "stale"
+	board.LastError = ""
+	board.UpdatedAt = at
+	return board
 }

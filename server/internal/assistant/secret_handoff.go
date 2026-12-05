@@ -139,8 +139,7 @@ func (s *Service) handoffPrepare(ctx context.Context, machine, machineName strin
 		return nil, fmt.Errorf("%s is not connected by this manager: secrets can be handed only to an Agent on one of its own computers", machineName)
 	}
 	if !nodes.NodeAnnounced(machine, nodeproto.SecretEnv) {
-		return nil, fmt.Errorf("%s cannot take secrets now: its node is offline, older than secret hand-offs, or not resident "+
-			"(Persona Link or personad node --attach); on Windows not yet", machineName)
+		return nil, s.secretNodeMissing(ctx, machine, nodes, "handed to an Agent")
 	}
 	launcher, _ := params["launcher"].(string)
 	launcher = s.startLauncher(ctx, launcher)

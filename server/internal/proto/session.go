@@ -274,6 +274,8 @@ type Session struct {
 	// bypassPermissions or explicitly chooses bypassPermissions; never set for native/default bypassPermissions.
 	// Kept here, in the flags' padding, so Session keeps its 1,528-byte size class.
 	AutoDegraded bool `json:"auto_degraded,omitempty"`
+	// UnseenResult: a pending card takes precedence over an unread, completed reply from this session.
+	UnseenResult bool `json:"unseen_result,omitempty"`
 	// BackgroundStalledSince (#13744, #16418): the time since which this session's background commands have used no CPU
 	// and written no output, set while the turn is over once that lasted the node's grace (ten minutes for a known
 	// worker such as a build, tests or a download; three for a process it does not know or a command moved from the
@@ -283,6 +285,11 @@ type Session struct {
 	// seconds in a uint32, in the padding before Ultracode: a Session stays in its allocation size class
 	// (TestSessionFitsItsSizeClass).
 	BackgroundStalledSince UnixTime32 `json:"background_stalled_since,omitempty"`
+	// ForegroundStalledSince is the start of a stretch without visible pane or transcript progress. The node only
+	// sets it once an eligible working pane has been quiet for its full grace period. Zero otherwise. This is
+	// supervision evidence for an alert, with no effect on session state or timeout policy.
+	// It fills the remaining four bytes before Ultracode, keeping the same Session allocation size.
+	ForegroundStalledSince UnixTime32 `json:"foreground_stalled_since,omitempty"`
 	// Ultracode is Claude Code's independent session-only workflow switch: nil means unknown.
 	// UltracodePending (beside AsksRead) means a requested change waits for an idle input box; LostAt asks the client
 	// to offer reopening after a resumed process reset an enabled switch. Reopening or dismissing the notice clears
@@ -710,6 +717,11 @@ const CodeTurnOverBackground = "turn_over_background"
 // #4754): nothing was typed, and it takes no message until it is resumed (the user's Resume on its terminal page).
 const CodeAgentStopped = "agent_stopped"
 
+// CodeForkResumeFailed is what session.send refuses a branch's first message with when the branch could not be
+// started (node/fork.go, #22976): nothing was typed, and data.detail says why (Claude Code exited at once, no
+// conversation under that id in the profile it ran in…), so the branch's chat says so instead of a generic failure.
+const CodeForkResumeFailed = "fork_resume_failed"
+
 // CodeResumeUnknown is what session.start refuses a resume with when the computer has nothing of the conversation to
 // resume (no transcript, start or record of the id), and, for a resume carrying resume_outside_health, also when what
 // it has started or was recorded in a health space or an Agent folder kept out of Persona (#10941): a new
@@ -773,6 +785,15 @@ const (
 	// agent works, waits for the user, is starting or has background work a quit would end. Nothing was typed and the
 	// switch was dropped.
 	CodeSwitchBusy = "switch_busy"
+)
+
+// Refusals from session.clear.
+const (
+	CodeClearUnsupported   = "clear_unsupported"
+	CodeClearBusy          = "clear_busy"
+	CodeClearNotStopped    = "clear_not_stopped"
+	CodeClearFailed        = "clear_failed"
+	CodeClearFailedStopped = "clear_failed_stopped"
 )
 
 // TodoRef names a session's associated todo; Session.Todo is active, CompletedTodo() is display-only history.

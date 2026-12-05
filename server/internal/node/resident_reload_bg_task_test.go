@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -67,12 +68,12 @@ func TestResidentReloadLongRunningBackgroundTaskDoesNotWedgeNode(t *testing.T) {
 		n.procs[blockingID] = p
 		n.state.put(blockingID, sessionState{
 			Launcher: "claude",
-			Cwd:      "/home/u/.persona/assistant",
+			Cwd:      identity.AssistantDir(n.home),
 			Tasks:    []string{"long-running watch"},
 		})
 		n.state.put(otherID, sessionState{
 			Launcher: "claude",
-			Cwd:      "/home/u/.persona/assistant",
+			Cwd:      identity.AssistantDir(n.home),
 		})
 		liveAssistants.Store(p, struct{}{})
 		t.Cleanup(func() { liveAssistants.Delete(p) })

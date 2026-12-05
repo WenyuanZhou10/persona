@@ -19,7 +19,7 @@ func probeSSH(ctx context.Context, in devicewire.SSHProbeRequest, run sshProbeRu
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	diagnostic, err := run(ctx, []string{"-n", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-		"-o", "ClearAllForwardings=yes", "--", in.Host, "true"})
+		"-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes", "--", in.Host, "true"})
 	if ctx.Err() != nil {
 		return devicewire.SSHProbeTimeout
 	}

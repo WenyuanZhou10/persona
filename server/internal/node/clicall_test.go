@@ -426,7 +426,7 @@ func TestCLICallAgentToolsGoAsThePaneAgent(t *testing.T) {
 	n.mu.Unlock()
 	ask, refused := mcpRelayChecked(t, n, hub)
 	for _, name := range callerTools {
-		if assistantwire.IsA2ATool(name) || name == "secret_store" || isOnePasswordReadTool(name) || strings.HasPrefix(name, "resource_") {
+		if assistantwire.IsA2ATool(name) || name == assistantwire.ExpandEventTool || name == "secret_store" || isOnePasswordReadTool(name) || strings.HasPrefix(name, "resource_") {
 			continue // bound to the calling process, not to the pane a request names (TestCLICallAgentToolsRefuseUnknownCallers)
 		}
 		got := ask(map[string]any{"kind": "cli.call", "name": name, "args": map[string]any{"tasks": []any{}}, "pane": "w1:p1",
@@ -499,7 +499,8 @@ func TestCLICallAgentToolsRefuseUnknownCallers(t *testing.T) {
 		refused(name+" naming an Agent's session", sockRequest{Name: name, Pane: "w1:p1", SessionID: "sess-live"}, "A2A requires a verified local session")
 		refused(name+" naming a known Codex thread", sockRequest{Name: name, CodexThreadID: thread}, "A2A requires a verified local session")
 	}
-	for _, name := range []string{"secret_store", "resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", "onepassword_vaults", "onepassword_search", "onepassword_item"} {
+	// expand_event reads a payload kept for the calling conversation (#21933), bound to the calling process the same way.
+	for _, name := range []string{assistantwire.ExpandEventTool, "secret_store", "resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", "onepassword_vaults", "onepassword_search", "onepassword_item"} {
 		want := name + " requires a verified local Persona session"
 		refused(name+" naming an Agent's pane", sockRequest{Name: name, Pane: "w1:p1"}, want)
 		refused(name+" naming an Agent's session", sockRequest{Name: name, Pane: "w1:p1", SessionID: "sess-live"}, want)

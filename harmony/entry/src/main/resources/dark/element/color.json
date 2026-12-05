@@ -759,6 +759,78 @@
     {
       "name": "persona_brand_claude",
       "value": "#D97757"
+    },
+    {
+      "name": "export_card_light_danger",
+      "value": "#BA1A1A"
+    },
+    {
+      "name": "export_card_light_code_keyword",
+      "value": "#5A41A2"
+    },
+    {
+      "name": "export_card_light_code_string",
+      "value": "#126554"
+    },
+    {
+      "name": "export_card_light_code_literal",
+      "value": "#934B10"
+    },
+    {
+      "name": "export_card_dark_danger",
+      "value": "#FF6961"
+    },
+    {
+      "name": "export_card_dark_code_keyword",
+      "value": "#C4ADFF"
+    },
+    {
+      "name": "export_card_dark_code_string",
+      "value": "#88D8B5"
+    },
+    {
+      "name": "export_card_dark_code_literal",
+      "value": "#F0B27B"
+    },
+    {
+      "name": "persona_clay_top_highlight",
+      "value": "#1EFFFFFF"
+    },
+    {
+      "name": "persona_clay_rim",
+      "value": "#24FFFFFF"
+    },
+    {
+      "name": "persona_beautiful_ambient_shadow",
+      "value": "#33000000"
+    },
+    {
+      "name": "persona_beautiful_key_shadow",
+      "value": "#4D000000"
+    },
+    {
+      "name": "persona_beautiful_card_ring",
+      "value": "#1CFFFFFF"
+    },
+    {
+      "name": "persona_beautiful_raised_ring",
+      "value": "#22FFFFFF"
+    },
+    {
+      "name": "persona_beautiful_specular_top",
+      "value": "#26FFFFFF"
+    },
+    {
+      "name": "persona_beautiful_capsule_specular",
+      "value": "#24FFFFFF"
+    },
+    {
+      "name": "persona_skeleton_base",
+      "value": "#2A2A2E"
+    },
+    {
+      "name": "persona_skeleton_shimmer",
+      "value": "#2EFFFFFF"
     }
   ]
 }

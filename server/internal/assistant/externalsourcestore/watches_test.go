@@ -177,3 +177,66 @@ func TestExternalWatchReleaseRestoresOneShotAndAllowsRetry(t *testing.T) {
 		t.Fatalf("retry claim failed: %+v ok=%v err=%v", retried, ok, err)
 	}
 }
+
+func TestListAllExternalWatchesAcrossSpaces(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	base := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+
+	mainWatch, err := d.CreateExternalWatch(ctx, "watch_all_main", w.ExternalWatchInput{
+		Title:       "Main mail",
+		ExternalRef: ref{Provider: "mail", Channel: "work"},
+		OnMatch:     w.ExternalWatchActionNotify,
+	}, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteExternalWatch(t.Context(), mainWatch.ID) })
+	spaceWatch, err := d.CreateExternalWatch(ctx, "watch_all_space", w.ExternalWatchInput{
+		Title:       "Health watch",
+		ExternalRef: ref{Provider: "subscription", Container: node{Kind: "source", ID: "sub_1"}},
+		OnMatch:     w.ExternalWatchActionWake,
+		Space:       "health",
+	}, base.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteExternalWatch(t.Context(), spaceWatch.ID) })
+	if _, err := d.SetExternalWatchStatus(ctx, mainWatch.ID, w.ExternalWatchPaused, base.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	all, err := d.ListAllExternalWatches(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spaceIdx, mainIdx := -1, -1
+	for i, item := range all {
+		switch item.ID {
+		case spaceWatch.ID:
+			spaceIdx = i
+		case mainWatch.ID:
+			mainIdx = i
+		}
+	}
+	if spaceIdx < 0 || mainIdx < 0 || spaceIdx >= mainIdx {
+		t.Fatalf("ListAllExternalWatches missing or misordered: spaceIdx=%d mainIdx=%d all=%+v", spaceIdx, mainIdx, all)
+	}
+
+	pausedOnly, err := d.ListAllExternalWatches(ctx, w.ExternalWatchPaused)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundMain := false
+	for _, item := range pausedOnly {
+		if item.ID == spaceWatch.ID {
+			t.Fatalf("active watch returned in paused filter: %+v", pausedOnly)
+		}
+		if item.ID == mainWatch.ID {
+			foundMain = true
+		}
+	}
+	if !foundMain {
+		t.Fatalf("ListAllExternalWatches paused missing %s: %+v", mainWatch.ID, pausedOnly)
+	}
+}

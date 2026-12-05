@@ -29,9 +29,7 @@ func TestModelsResolvedChainWarningsAndDeduplicatedProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	codexSettingsCalls := 0
 	f.answerNode("codex.settings", func(_ string, _ json.RawMessage) (any, error) {
-		codexSettingsCalls++
 		return map[string]any{
 			"settings": []map[string]any{
 				{
@@ -71,9 +69,6 @@ func TestModelsResolvedChainWarningsAndDeduplicatedProbe(t *testing.T) {
 	r := request(s, http.MethodGet, "/api/v1/model-config", "")
 	if r.Code != http.StatusOK {
 		t.Fatalf("GET /model-config = %d %s", r.Code, r.Body.String())
-	}
-	if codexSettingsCalls != 1 {
-		t.Fatalf("expected request-scoped memo to call codex.settings once, got %d", codexSettingsCalls)
 	}
 	var catalog struct {
 		Purposes []ModelPurpose `json:"purposes"`

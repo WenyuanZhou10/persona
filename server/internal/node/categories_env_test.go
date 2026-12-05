@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -471,19 +472,12 @@ done
 func TestCodexAppServerCategoriesStaleRestartsAndRefusesBusy(t *testing.T) {
 	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
-	fakeCodexHome(t, testThread)
-	rolloutDir := filepath.Join(os.Getenv("HOME"), ".codex", "sessions", "2026", "11", "24")
-	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
+	n, trace := offlineCodexProcessTest(t, testThread)
+	n.configureCodex(proto.CodexConfig{})
+	t.Setenv("CODEX_HOME", n.legacyCodexHome())
+	if err := os.MkdirAll(n.dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	rollout := filepath.Join(rolloutDir, "rollout-2026-11-24T00-00-00-"+testThread+".jsonl")
-	if err := os.WriteFile(rollout, []byte("{}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PERSONA_FAKE_CODEX_PATH", rollout)
-	t.Setenv("PERSONA_FAKE_CODEX_COMPLETE", "1")
-	n := codexTestNode(t)
-	withFakeHub(t, n)
 	cwd := prepareCategoriesDir(t, n, ".persona/assistant", []string{})
 	ctx := context.Background()
 	waitIdle := func(id string) {
@@ -541,6 +535,7 @@ func TestCodexAppServerCategoriesStaleRestartsAndRefusesBusy(t *testing.T) {
 	if p3 == p1 {
 		t.Fatal("sensitive categories reused the live codex app-server that still had PERSONA_CATEGORIES=")
 	}
+	requireOfflineCodexFrame(t, trace, "thread-resume", map[string]string{"threadId": testThread})
 	if val, ok := envCategories(p3.cmd.Env); !ok || val != "emotion,finance" {
 		t.Fatalf("codex turn 3 env: ok=%v val=%q, want emotion,finance", ok, val)
 	}

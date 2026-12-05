@@ -1,17 +1,15 @@
 // One folded execution summary while running or completed; manual expansion reveals its complete trace (#2602): with
 // intermediate narration and flat action groups, with one rail and one latest-text slot (#10247).
-import { lazy, memo, type RefObject, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { lazy, memo, type RefObject, Suspense, useEffect, useMemo, useState } from "react";
 import { childMachineOf, childSessionOf, isChildSessionStep } from "../../lib/child-cards";
 import { useSessionLive } from "../../lib/live";
-import { useStore } from "../../lib/store";
 import type { Item } from "../../lib/types";
-import { actionSummary, groupTitle, isThinkingOnlyGroup, thinkingOnlyTitle, nestedLineDefault, togglesLiveOverride, workLineOpen, workLineOpens, isAgentStep, isPlanStep, isRowStep, isWorkflowStep, planTodos, workDuration, type AgentStatus, type ToolStep, type WorkGroupNode, type WorkLineStyle, type WorkNode } from "../../lib/work-groups";
+import { actionSummary, groupTitle, isThinkingOnlyGroup, thinkingOnlyTitle, nestedLineDefault, togglesLiveOverride, workLineOpen, workLineOpens, isAgentStep, isPlanStep, isRowStep, isWorkflowStep, planTodos, type AgentStatus, type ToolStep, type WorkGroupNode, type WorkLineStyle, type WorkNode } from "../../lib/work-groups";
 import type { WorkflowCalls } from "../../lib/workflows";
 import type { Step } from "../../lib/turns";
-import { Collapse, cx, Spinner, useNow } from "../../ui/atoms";
+import { Collapse, cx, Spinner } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { ActionRow } from "./ActionRow";
-import { LiveClockContext } from "./chat-context";
 import { useFreshWords } from "./fresh-words";
 import { inOpenedFold, openFoldRange, useExpanded, useLiveOverride } from "./expanded";
 import { useReveal } from "./search-reveal";
@@ -62,9 +60,6 @@ export interface WorkProps {
   /** The step that draws the exchange's plan card (work-groups.ts planCardStep; "" for none): its other plan updates are
    *  rows. Unset: every plan update draws a card. */
   plan?: string;
-  /** The dock RunningStatusBar already shows this foreground turn's elapsed clock, so the stream header keeps its
-   *  expandable summary without rendering a second competing timer (#12380). */
-  hideClock?: boolean;
   /** The outermost group's fold fetch failed and is waiting for manual retry: suppress the fold loading spinner. */
   foldFailed?: boolean;
   /** Semantic stage label for a live foreground turn header, passed from ChatView's current RunStep. */
@@ -244,9 +239,7 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [foldKey, expandFold, attempt]);
   const compactHeader = !p.nested && !g.live;
-  const hasLiveClock = !p.nested && g.live && g.startedAt !== undefined;
-  const inlineElapsed = hasLiveClock && !p.hideClock;
-  const chevron = <Icon name="chevronRight" size={14} stroke={2.2} className="shrink-0 text-tool-ink transition-transform duration-150 motion-reduce:transition-none" style={{ transform: open ? "rotate(90deg)" : "none" }} />;
+  const chevron = <Icon name="chevronRight" size={14} stroke={2.2} className={cx("shrink-0 transition-transform duration-150 motion-reduce:transition-none", p.nested ? "text-ink-3" : "text-tool-ink")} style={{ transform: open ? "rotate(90deg)" : "none" }} />;
   const disclosure = opens && chevron;
   const leadingIcon = p.nested && actions?.text && actions.icon
     ? <Icon name={actions.icon} size={14} />
@@ -254,33 +247,23 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
       ? <Spinner size={14} />
       : null;
   const titleText = p.nested && actions?.text ? actions.text : g.clock ? t(g.clock === "run" ? "chat-workgroup.run_clock" : "chat-workgroup.exchange_clock") : undefined;
-  const liveHasMeta = loading || inlineElapsed;
   return (
     <div className="flex w-full min-w-0 flex-col" data-work-group={g.live ? "live" : "done"} data-group-id={g.id}>
       {topLiveCapsule ? (
-        <>
-          {p.hideClock && <LiveClockPresence />}
-          <TurnStatusCapsule
-            mode={style === "assistant" ? "assistant" : "agents"}
-            phase="working"
-            tone="warm"
-            label={heading}
-            liveGroup={g}
-            meta={liveHasMeta ? (
-              <>
-                {loading && <Spinner size={11} />}
-                {inlineElapsed && <Elapsed since={g.startedAt!} alignCapsule />}
-              </>
-            ) : undefined}
-            metaDivider
-            metaOpen={liveHasMeta}
-            disclosure={disclosure || chevron}
-            opens={opens}
-            open={open}
-            onClick={toggle}
-            title={titleText}
-          />
-        </>
+        <TurnStatusCapsule
+          mode={style === "assistant" ? "assistant" : "agents"}
+          phase="working"
+          tone="warm"
+          label={heading}
+          liveGroup={g}
+          meta={loading ? <Spinner size={11} /> : undefined}
+          metaDivider
+          disclosure={disclosure || chevron}
+          opens={opens}
+          open={open}
+          onClick={toggle}
+          title={titleText}
+        />
       ) : (
         <button
           type="button"
@@ -292,7 +275,7 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
           className={cx("flex w-full min-w-0 items-center gap-1.5 py-[2px] text-left select-none [@media(pointer:coarse)]:-my-[7.5px] [@media(pointer:coarse)]:min-h-10", compactHeader && "motion-safe:animate-[fade-in_220ms_var(--ease-out-strong)_both]", opens ? "cursor-pointer transition-opacity hover:opacity-80" : "cursor-default")}
         >
           {!compactHeader && leadingIcon && <span className="inline-flex h-[1lh] shrink-0 items-center text-tool-ink">{leadingIcon}</span>}
-          <span className={cx("translate-y-[1px] text-[length:var(--chat-secondary)] text-tool-ink", compactHeader ? "min-w-0 truncate" : "shrink-0")}>{heading}</span>
+          <span className={cx("translate-y-[1px] text-[length:var(--chat-secondary)]", p.nested ? "shrink-0 font-medium text-work-step-ink" : compactHeader ? "min-w-0 truncate text-tool-ink" : "shrink-0 text-tool-ink")}>{heading}</span>
           {compactHeader && disclosure}
           {loading && <Spinner size={11} />}
           {!compactHeader && disclosure}
@@ -473,37 +456,3 @@ export const StepView = memo(function StepView({ step, p, live, fade }: { step: 
       );
   }
 });
-
-/** Reports a live group's presence to LiveClockContext without rendering a duplicate elapsed clock (#12380). */
-function LiveClockPresence() {
-  const count = useContext(LiveClockContext);
-  useLayoutEffect(() => {
-    count?.(1);
-    return () => count?.(-1);
-  }, [count]);
-  return null;
-}
-
-/** A live group's clock, every 500 ms; its own leaf, so the ticking redraws nothing else. While it shows, the running
- *  bar shows no time of its own (#3534). */
-function Elapsed({ since, alignCapsule = false }: { since: number; alignCapsule?: boolean }) {
-  // stands still with the hub out of reach (the running bar says so): nothing can be known to go on
-  const now = useNow(500, useStore((s) => s.conn === "online"));
-  const count = useContext(LiveClockContext);
-  // before paint: the bar's time goes in the same frame this one comes in
-  useLayoutEffect(() => {
-    count?.(1);
-    return () => count?.(-1);
-  }, [count]);
-  return (
-    <span
-      data-work-elapsed
-      className={cx(
-        "shrink-0 font-mono text-[12px] text-tool-ink tabular-nums",
-        alignCapsule ? "turn-capsule-line h-[1lh]" : "translate-y-[1px]",
-      )}
-    >
-      {workDuration(Math.max(0, now - since))}
-    </span>
-  );
-}

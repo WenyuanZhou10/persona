@@ -72,9 +72,27 @@ nonisolated enum Answered {
             return [AnswerLine(label: "", answer: String(localized: "Send Back [Notification Actions a20f13]"))]
         case .permission:
             if r.allow == true {
-                return [AnswerLine(label: "", answer: r.always == true ? String(localized: "Always Allow") : String(localized: "Allow [Notification Actions ce7ef2]"))]
+                let edited = !(r.editedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                let base: String
+                if r.always == true {
+                    base = String(localized: "Always Allow")
+                } else if edited {
+                    base = String(localized: "Allowed (edited)")
+                } else {
+                    base = String(localized: "Allow [Notification Actions ce7ef2]")
+                }
+                let senderKey = (r.selectedSender?.isEmpty == false ? r.selectedSender : ix.defaultSender)
+                if let senderKey,
+                   let senderLabel = ix.senderOptions?.first(where: { $0.key == senderKey })?.label.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !senderLabel.isEmpty {
+                    return [AnswerLine(label: "", answer: "\(base) · \(senderLabel)")]
+                }
+                return [AnswerLine(label: "", answer: base)]
             }
             if r.allow == false {
+                if let msg = r.message?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty {
+                    return [AnswerLine(label: "", answer: String(localized: "Denied: \(msg)"))]
+                }
                 return [AnswerLine(label: "", answer: String(localized: "Deny"))]
             }
             return [AnswerLine(label: "", answer: String(localized: "Done [Inbox View 59f6c8]"))]

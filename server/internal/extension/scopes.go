@@ -51,13 +51,14 @@ const (
 	ScopeLarkMessagesRead        = extwire.ScopeLarkMessagesRead
 	ScopeHealthArchiveRead       = extwire.ScopeHealthArchiveRead
 	ScopeAgentsAttention         = extwire.ScopeAgentsAttention
+	ScopeConversationsQuietWrite = extwire.ScopeConversationsQuietWrite
 )
 
 // HubScopes are the scopes, in the order the install screen lists them.
 var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeKBImportStatus, ScopeSentRead, ScopeInboxRead, ScopeInboxWrite, ScopeAgentsRead, ScopeAgentsAttention, ScopeAgentsControl,
 	ScopeAgentsArchiveIdle, ScopeAgentsPermissionMode, ScopeMachinesRead, ScopeMachinesPair, ScopeLaunchersRead, ScopeBrowserRun, ScopeNotify, ScopePushGrading, ScopeAssistantAsk, ScopeSpaces, ScopeAssistantRead, ScopeAssistantMemoryRead, ScopeAssistantEntriesRead, ScopeAssistantEntriesWrite,
 	ScopeTodosRead, ScopeTodosWrite, ScopeTasksSchedule, ScopeDecisionsRaise, ScopeBotsFeishuIdentity, ScopeBotsFeishuHandoff, ScopeLeadersRead, ScopeLeadersWrite, ScopeAssistantDispatchPolicy, ScopeAssistantStartDefaults, ScopeDispatchGuard, ScopeModels,
-	ScopeTranscription, ScopeMarketRefreshOwn, ScopeAssistantEvents, ScopeLarkMessagesRead, ScopeHealthArchiveRead}
+	ScopeTranscription, ScopeMarketRefreshOwn, ScopeAssistantEvents, ScopeConversationsQuietWrite, ScopeLarkMessagesRead, ScopeHealthArchiveRead}
 
 // InEveryScope says whether a token of every scope (an extension granted the hub's full token the old way, hub_api,
 // that gets one of every scope instead) has scope s. Scopes whose authority must be agreed to by name are left out:
@@ -73,11 +74,12 @@ var HubScopes = []string{ScopeKBRead, ScopeKBWrite, ScopeKBImportStatus, ScopeSe
 // lark.messages.read (which receives newly synced Lark message metadata events), and
 // bots.feishu.handoff (which makes the bot write in a group and can interrupt the owner), and
 // health.archive.read (which reads the owner's Apple Health records), and
-// assistant.entries.write (which writes managed rulebook rules the owner's conversations follow).
+// assistant.entries.write (which writes managed rulebook rules the owner's conversations follow), and
+// conversations.quiet_write (which leaves quiet bookkeeping notes in non-private assistant conversations).
 // bots.feishu.identity stays in every scope: it names the bot and holds no secret. agents.attention stays too: it is
 // event-only (opens no route) and tells less than agents.read, which every scope has.
 func InEveryScope(s string) bool {
-	return s != ScopeKBImportStatus && s != ScopeAgentsArchiveIdle && s != ScopeAgentsPermissionMode && s != ScopePushGrading && s != ScopeAssistantStartDefaults && s != ScopeDecisionsRaise && s != ScopeDispatchGuard && s != ScopeMachinesPair && s != ScopeLaunchersRead && s != ScopeBrowserRun && s != ScopeMarketRefreshOwn && s != ScopeSpaces && s != ScopeTasksSchedule && s != ScopeLarkMessagesRead && s != ScopeBotsFeishuHandoff && s != ScopeHealthArchiveRead && s != ScopeAssistantEntriesWrite
+	return s != ScopeKBImportStatus && s != ScopeAgentsArchiveIdle && s != ScopeAgentsPermissionMode && s != ScopePushGrading && s != ScopeAssistantStartDefaults && s != ScopeDecisionsRaise && s != ScopeDispatchGuard && s != ScopeMachinesPair && s != ScopeLaunchersRead && s != ScopeBrowserRun && s != ScopeMarketRefreshOwn && s != ScopeSpaces && s != ScopeTasksSchedule && s != ScopeLarkMessagesRead && s != ScopeBotsFeishuHandoff && s != ScopeHealthArchiveRead && s != ScopeAssistantEntriesWrite && s != ScopeConversationsQuietWrite
 }
 
 // EveryScope is the scopes of a token of every scope (InEveryScope), in HubScopes' order.
@@ -124,6 +126,7 @@ var scopeTitles = map[string]string{
 	ScopeTranscription:           "scope_transcription",
 	ScopeMarketRefreshOwn:        "scope_market_refresh_own",
 	ScopeAssistantEvents:         "scope_assistant_events",
+	ScopeConversationsQuietWrite: "scope_conversations_quiet_write",
 	ScopeLarkMessagesRead:        "scope_lark_messages_read",
 	ScopeHealthArchiveRead:       "scope_health_archive_read",
 }

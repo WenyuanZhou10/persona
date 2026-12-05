@@ -531,21 +531,29 @@ final class TasksStore {
 
     // MARK: Actions
 
+    func feedAPI(for conversation: String) -> APIClient? {
+        feedAPIs[conversation] ?? AppModel.shared.api
+    }
+
+    func inboxItem(for itemID: String, conversation: String) -> InboxItem? {
+        cardItem(itemID, conversation: conversation)
+    }
+
     /// Send and dismiss admit only one operation per displayed card, before their first suspension.
-    func sendMessage(_ card: FeedItem, itemID: String, text: String, api injected: APIClient? = nil) async {
+    func sendMessage(_ card: FeedItem, itemID: String, text: String, selectedSender: String? = nil, api injected: APIClient? = nil) async {
         guard messageState(card, itemID: itemID) == .open, !busyMessages.contains(card.id),
               let api = injected ?? feedAPIs[card.conversation] else { return }
         let ticket = beginMessage(card.id)
         defer { endMessage(card.id, generation: ticket) }
         // Keep the Inbox's optimistic filing, saved failed reply and item-wide Send lock on the existing path.
         if injected == nil, let item = cardItem(itemID, conversation: card.conversation) {
-            let sent = await InboxStore.shared.send(item, text: text, card: card.id, api: api)
+            let sent = await InboxStore.shared.send(item, text: text, card: card.id, selectedSender: selectedSender, api: api)
             guard generation == ticket else { return }
             if sent { sentMessages.insert(card.id) } else { InboxStore.shared.reload() }
             return
         }
         do {
-            try await api.inboxReply(itemID, text: text, card: card.id)
+            try await api.inboxReply(itemID, text: text, card: card.id, selectedSender: selectedSender)
             guard generation == ticket else { return }
             sentMessages.insert(card.id)
             Haptics.success()
@@ -556,7 +564,11 @@ final class TasksStore {
             InboxStore.shared.reload()
         } catch {
             guard generation == ticket else { return }
-            showToast(Toast(String(localized: "Reply not sent: \(error.localizedDescription)"), style: .error))
+            if OutboundSenderError.isSenderInvalidationError(error) {
+                OutboundSendersCache.shared.invalidateInbox(scope: api.outboundSenderScope, itemID: itemID)
+            }
+            let message = OutboundSenderError.localizedMessage(for: error) ?? error.localizedDescription
+            showToast(Toast(String(localized: "Reply not sent: \(message)"), style: .error))
         }
     }
 

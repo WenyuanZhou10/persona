@@ -75,7 +75,6 @@ func TestPluginChannelCrashReplaysTopicInOrder(t *testing.T) {
 
 	after, f, node := admissionChannelService(t, true, store)
 	close(node.release)
-	setIntegrationsV2(t, after, true)
 	var notes []string
 	var notesMu sync.Mutex
 	f.answerApp(AppChannels, ChannelsSend, func(raw json.RawMessage) (any, error) {
@@ -162,10 +161,8 @@ func TestPluginChannelAdmissionCrashHelper(t *testing.T) {
 		return
 	}
 	s, _, node := admissionChannelService(t, true, openChannelDB(t, dsn))
-	setIntegrationsV2(t, s, false)
 	receiveDBAdmission(t, s, channel.Message{ID: "first", Thread: testLegacyThreadKey, Text: "First request."})
 	waitChannelTestSignal(t, node.entered)
-	setIntegrationsV2(t, s, true)
 	m := testDualThreadMessage()
 	m.ID, m.Text = "bridge", "Bridge request."
 	receiveDBAdmission(t, s, m)

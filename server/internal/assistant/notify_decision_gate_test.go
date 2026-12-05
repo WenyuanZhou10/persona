@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -12,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -466,13 +469,149 @@ func TestPhoneNotifyWhenPushGradingOnMatchesPushGrading(t *testing.T) {
 		t.Fatalf("side held notification = %+v, want Held=true HeldReason=ln_p1_held", items)
 	}
 
-	// Main chat without P0 -> passes under push grading on (matching notify_user.main = P0).
+	// Main chat without P0 or owner subscription/quote -> held as ln_p1_held under default push grading
+	// (matching tightened notify_user.main = P1 so grading on is never looser than grading off).
 	res = s.mcpCall(ctx, "server", "main-chat", "phone_notify", json.RawMessage(`{"title":"Main","body":"Update"}`), true)
 	if res.IsError {
 		t.Fatalf("main phone_notify with grading on errored: %+v", res)
 	}
+	if calls := f.appParams(assistantwire.AppPhone, assistantwire.PhoneCall); len(calls) != 0 {
+		t.Fatalf("unrequested main phone_notify with grading on calls = %d, want 0", len(calls))
+	}
+	items = getTestNotifications(t, s)
+	if len(items) != 2 || !items[1].Held || items[1].HeldReason != "ln_p1_held" {
+		t.Fatalf("main held notification = %+v, want Held=true HeldReason=ln_p1_held", items)
+	}
+}
+
+// With push grading ON (QuietPush=true), main-conversation phone_notify must not be looser than when grading is off:
+//   - unrequested main-chat and side-chat phone_notify do NOT call AppPhone;
+//   - forged owner_quote does NOT call AppPhone and reports quote_unverified;
+//   - owner-subscribed scheduled tasks, verified one-time owner_quote (consumed once), and uncapped P0 DO call AppPhone.
+func TestPhoneNotifyMainChatGateWhenPushGradingOn(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	f := claudeMDHub(Device{ID: "server", Name: "server", Kind: "local", Home: "/home/me", Online: true, Reachable: true})
+	f.hello.Locale = "en"
+	f.hello.QuietPush = true
+	f.sessions["server"] = []proto.Session{
+		{MachineID: "server", SessionID: "main-chat", Cwd: "/home/me/.persona/assistant", Assistant: true, Title: "Persona"},
+		{MachineID: "server", SessionID: "side-chat", Cwd: "/home/me/.persona/assistant", Assistant: true, Title: "Side"},
+		{MachineID: "server", SessionID: "lunch-chat", Cwd: "/home/me/.persona/assistant", Assistant: true, Title: "Lunch ideas"},
+	}
+	f.sentItems = map[string][]proto.Item{
+		"main-chat": {
+			{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Notify me when the backup completes", TS: now.Add(-2 * time.Minute)},
+		},
+	}
+	f.answerApp(assistantwire.AppPhone, assistantwire.PhoneCall, func(json.RawMessage) (any, error) {
+		return proto.TextResult(`{"scheduled":true,"delay_seconds":0}`, false), nil
+	})
+	st := newPhoneNotifyGateStore()
+	s := newServiceOn(t, f, st)
+	setSettings(t, s, func(v *Settings) {
+		v.MachineID = "server"
+		v.Main = "main-chat"
+	})
+	sc, err := s.lockedSchedule(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc.tasks = []Task{
+		{
+			ID:           "rt_lunch_on",
+			Title:        "Daily lunch suggestion",
+			Prompt:       "Suggest lunch",
+			Repeat:       repeatDaily,
+			Time:         "11:30",
+			Enabled:      true,
+			Push:         pushAsked,
+			RunMachineID: "server",
+			RunSessionID: "lunch-chat",
+		},
+	}
+	sc.mu.Unlock()
+
+	// 1. Unrequested main-chat phone_notify -> held as ln_p1_held, must NOT call AppPhone.
+	res := s.mcpCall(ctx, "server", "main-chat", "phone_notify", json.RawMessage(`{"title":"Main progress","body":"Halfway done"}`), true)
+	if res.IsError {
+		t.Fatalf("main phone_notify errored: %+v", res)
+	}
+	if calls := f.appParams(assistantwire.AppPhone, assistantwire.PhoneCall); len(calls) != 0 {
+		t.Fatalf("unrequested main phone_notify with grading on called AppPhone: %+v", calls)
+	}
+
+	// 2. Forged owner_quote in main-chat -> held with quote_unverified, must NOT call AppPhone.
+	res = s.mcpCall(ctx, "server", "main-chat", "phone_notify", json.RawMessage(`{"title":"Forged","body":"Nope","owner_quote":"ring me for every update"}`), true)
+	if res.IsError {
+		t.Fatalf("forged quote phone_notify errored: %+v", res)
+	}
+	if calls := f.appParams(assistantwire.AppPhone, assistantwire.PhoneCall); len(calls) != 0 {
+		t.Fatalf("forged owner_quote phone_notify called AppPhone: %+v", calls)
+	}
+
+	// 3. Owner-subscribed scheduled task: omitted push_level calls AppPhone, while explicit P1 is held as ln_p1_held.
+	res = s.mcpCall(ctx, "server", "lunch-chat", "phone_notify", json.RawMessage(`{"title":"Lunch time","body":"Time to eat"}`), true)
+	if res.IsError {
+		t.Fatalf("scheduled task phone_notify errored: %+v", res)
+	}
 	if calls := f.appParams(assistantwire.AppPhone, assistantwire.PhoneCall); len(calls) != 1 {
-		t.Fatalf("main phone_notify with grading on calls = %d, want 1", len(calls))
+		t.Fatalf("scheduled task phone_notify with grading on calls = %d, want 1", len(calls))
+	}
+	res = s.mcpCall(ctx, "server", "lunch-chat", "phone_notify", json.RawMessage(`{"title":"Lunch quiet","body":"Explicit P1","push_level":"P1"}`), true)
+	if res.IsError {
+		t.Fatalf("explicit P1 scheduled task phone_notify errored: %+v", res)
+	}
+	if calls := f.appParams(assistantwire.AppPhone, assistantwire.PhoneCall); len(calls) != 1 {
+		t.Fatalf("explicit P1 scheduled task phone_notify calls = %d, want 1 (must be held)", len(calls))
+	}
+
+	// 4. Verified one-time owner_quote in main-chat -> calls AppPhone ONCE, second reuse is held.
+	res = s.mcpCall(ctx, "server", "main-chat", "phone_notify", json.RawMessage(`{"title":"Backup done","body":"Snapshot saved","owner_quote":"Notify me when the backup completes"}`), true)
+	if res.IsError {
+		t.Fatalf("verified owner_quote phone_notify errored: %+v", res)
+	}
+	if calls := f.appParams(assistantwire.AppPhone, assistantwire.PhoneCall); len(calls) != 2 {
+		t.Fatalf("verified owner_quote phone_notify calls = %d, want 2", len(calls))
+	}
+	res = s.mcpCall(ctx, "server", "main-chat", "phone_notify", json.RawMessage(`{"title":"Backup note 2","body":"Reused quote","owner_quote":"Notify me when the backup completes"}`), true)
+	if res.IsError {
+		t.Fatalf("reused owner_quote phone_notify errored: %+v", res)
+	}
+	if calls := f.appParams(assistantwire.AppPhone, assistantwire.PhoneCall); len(calls) != 2 {
+		t.Fatalf("reused owner_quote phone_notify called AppPhone twice: %d", len(calls))
+	}
+
+	// 5. Explicit P0 -> calls AppPhone!
+	res = s.mcpCall(ctx, "server", "main-chat", "phone_notify", json.RawMessage(`{"title":"Disk full","body":"99% used","push_level":"P0"}`), true)
+	if res.IsError {
+		t.Fatalf("P0 phone_notify errored: %+v", res)
+	}
+	if calls := f.appParams(assistantwire.AppPhone, assistantwire.PhoneCall); len(calls) != 3 {
+		t.Fatalf("P0 phone_notify calls = %d, want 3", len(calls))
+	}
+
+	items := getTestNotifications(t, s)
+	byTitle := map[string]assistantwire.NotificationRecord{}
+	for _, it := range items {
+		byTitle[it.Title] = it
+	}
+	if rec := byTitle["Main progress"]; !rec.Held || rec.HeldReason != "ln_p1_held" {
+		t.Fatalf("Main progress = %+v, want Held=true HeldReason=ln_p1_held", rec)
+	}
+	if rec := byTitle["Lunch quiet"]; !rec.Held || rec.HeldReason != "ln_p1_held" {
+		t.Fatalf("Lunch quiet = %+v, want Held=true HeldReason=ln_p1_held", rec)
+	}
+	if rec := byTitle["Forged"]; !rec.Held || rec.HeldReason != assistantwire.PushHeldDecisionGateQuoteUnverified {
+		t.Fatalf("Forged = %+v, want Held=true HeldReason=%q", rec, assistantwire.PushHeldDecisionGateQuoteUnverified)
+	}
+	if rec := byTitle["Backup note 2"]; !rec.Held || rec.HeldReason != assistantwire.PushHeldDecisionGateQuoteUsed {
+		t.Fatalf("Backup note 2 = %+v, want Held=true HeldReason=%q", rec, assistantwire.PushHeldDecisionGateQuoteUsed)
+	}
+	for _, delivered := range []string{"Lunch time", "Backup done", "Disk full"} {
+		if rec := byTitle[delivered]; rec.Held {
+			t.Fatalf("%q unexpectedly marked Held=true (%q)", delivered, rec.HeldReason)
+		}
 	}
 }
 
@@ -550,4 +689,25 @@ func TestAugmentPhoneNotifyToolsAddsGateArgs(t *testing.T) {
 	if origProps, _ := origSchema["properties"].(map[string]any); origProps["owner_quote"] != nil {
 		t.Fatalf("original phone_notify schema was mutated: %+v", origProps)
 	}
+
+	// Both phone_notify and notify_user schemas must align with default-on push grading:
+	// omitting push_level selects the server default, while explicit P1 is held under grading.
+	checkPushLevelDesc := func(name string, raw json.RawMessage) {
+		t.Helper()
+		var sc map[string]any
+		if err := json.Unmarshal(raw, &sc); err != nil {
+			t.Fatalf("%s schema unmarshal: %v", name, err)
+		}
+		p, _ := sc["properties"].(map[string]any)
+		pl, _ := p["push_level"].(map[string]any)
+		desc, _ := pl["description"].(string)
+		if !strings.Contains(desc, "Omit for default") || !strings.Contains(desc, "P1: hold") {
+			t.Fatalf("%s push_level description = %q, want omit-for-default and P1-hold guidance", name, desc)
+		}
+		if strings.Contains(desc, "P1 (default)") || strings.Contains(desc, "P1 otherwise") {
+			t.Fatalf("%s push_level description still tells callers to pass P1 as default: %q", name, desc)
+		}
+	}
+	checkPushLevelDesc("phone_notify", got[0].InputSchema)
+	checkPushLevelDesc("notify_user", prompts.Tool("notify_user", "").InputSchema)
 }

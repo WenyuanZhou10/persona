@@ -96,7 +96,7 @@ export struct FloatingToastOverlay {
       } else if (this.reconnecting) {
         Row({ space: Tokens.spaceS }) {
           WorkingArcSpinner({ diameter: 14, tint: Colors.working, surface: Color.Transparent, showCoreDot: false })
-          Text(tr('connecting'))
+          Text(tr('work_live_reconnecting'))
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))

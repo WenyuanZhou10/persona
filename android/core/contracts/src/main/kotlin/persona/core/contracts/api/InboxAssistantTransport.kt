@@ -1,5 +1,6 @@
 package persona.core.contracts.api
 
+import persona.core.contracts.MessagingOutboundRequest
 import persona.core.contracts.SessionKey
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.JsonObject
@@ -71,6 +72,32 @@ interface InboxAssistantTransport {
         require(mentions.isEmpty()) { "Lark mentions unavailable" }
         return reply(itemId, feedId, text, clientId)
     }
+    /** Reply with an optional explicit outbound sender (`selected_sender` on `POST /api/v1/inbox/{id}/reply`). */
+    suspend fun reply(
+        itemId: String?,
+        feedId: String?,
+        text: String,
+        clientId: String,
+        mentions: List<LarkMention>,
+        selectedSender: String?,
+    ): JsonObject = reply(itemId, feedId, text, clientId, mentions)
+    /** Selectable outbound senders for an inbox item (`GET /api/v1/inbox/{id}/senders[?version=]`). */
+    suspend fun inboxSenders(itemId: String, version: Long? = null): JsonObject =
+        throw UnsupportedOperationException("Inbox senders unavailable")
+    /** Selectable outbound senders for a messaging conversation (`GET /api/v1/messaging/{source}/conversations/{id}/senders`). */
+    suspend fun messagingSenders(
+        source: String,
+        conversationId: String,
+        account: String? = null,
+        replyTo: String? = null,
+        thread: Boolean = false,
+    ): JsonObject = throw UnsupportedOperationException("Messaging senders unavailable")
+    /** Explicit outbound send (`POST /api/v1/messaging/{source}/conversations/{id}/outbound`). */
+    suspend fun sendMessagingOutbound(
+        source: String,
+        conversationId: String,
+        request: MessagingOutboundRequest,
+    ): JsonObject = throw UnsupportedOperationException("Messaging outbound unavailable")
     /** Hands an item to its manager's main chat (`POST /api/v1/inbox/{id}/handoff`), answering `{item, session}`. */
     suspend fun handOff(itemId: String, text: String, clientId: String): JsonObject =
         throw UnsupportedOperationException("Inbox hand-off route unavailable")
@@ -87,6 +114,15 @@ interface InboxAssistantTransport {
      */
     suspend fun suggestion(itemId: String, version: Long, action: String, text: String?, clientId: String): JsonObject =
         throw UnsupportedOperationException("Inbox suggestions unavailable")
+    /** [suggestion] with an optional explicit outbound sender (`selected_sender`, sent only on `confirm`). */
+    suspend fun suggestion(
+        itemId: String,
+        version: Long,
+        action: String,
+        text: String?,
+        clientId: String,
+        selectedSender: String?,
+    ): JsonObject = suggestion(itemId, version, action, text, clientId)
     /** An item's ancestors and direct children (`GET /api/v1/inbox/tree/{kind}/{id...}`). */
     suspend fun tree(kind: String, id: String): JsonObject = throw UnsupportedOperationException("Inbox tree unavailable")
     /** Sets [itemId]'s parent, or clears it when [parent] is null (`PUT /api/v1/inbox/{id}/parent`). */

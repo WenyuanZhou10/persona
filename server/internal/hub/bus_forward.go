@@ -214,6 +214,10 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	if err != nil {
 		var coded *rpc.Error
 		switch {
+		case !send && errors.Is(r.Context().Err(), context.Canceled):
+			// Client closed the request before an answer arrived: record 499 rather than a server 502 (#22224),
+			// keeping send write-in-doubt semantics intact below.
+			w.WriteHeader(statusClientClosedRequest)
 		case send && (errors.Is(err, errBusDropped) || errors.Is(err, context.DeadlineExceeded)):
 			body := errorBody(http.StatusBadGateway, assistantwire.CodeAssistantInDoubt, errSendInDoubt)
 			body["error"] = i18n.Localize(errSendInDoubt, h.requestLang(r))

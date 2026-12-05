@@ -27,6 +27,7 @@ import { Icon, type IconName } from "../../ui/icons";
 import { Pill } from "../settings/SettingsParts";
 import { Empty, IconTile, SectionTitle, Switch } from "./parts";
 import { lazyOverlay } from "../LazyOverlay";
+import { ExternalWatchesSection } from "./ExternalWatches";
 import { RunLine } from "./RunLine";
 import { ScenarioTemplateDialog } from "./ScenarioTemplateDialog";
 import { t } from "../../i18n";
@@ -93,6 +94,7 @@ function RoutinesPage({ scope, viewKey, onToggleSidebar }: { scope: number; view
   const changingSkip = useRef(false);
   const [skipBusy, setSkipBusy] = useState(false);
   const [skipError, setSkipError] = useState("");
+  const [watchRefresh, setWatchRefresh] = useState(0);
   // A touch screen sends no right click (iOS Safari has no contextmenu on long press): the footer names it only where it exists.
   const noHover = useMedia(NO_HOVER);
   const nowMs = useNow(30_000);
@@ -306,7 +308,7 @@ function RoutinesPage({ scope, viewKey, onToggleSidebar }: { scope: number; view
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         <IconButton icon="sidebar" label={t("assistant-routines.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <h1 className="min-w-0 flex-1 truncate text-[14px] font-semibold text-ink">{t("assistant-routines.title")}</h1>
-        <IconButton icon="retry" label={t("assistant-routines.refresh")} onClick={() => void load()} />
+        <IconButton icon="retry" label={t("assistant-routines.refresh")} onClick={() => { void load(); setWatchRefresh((n) => n + 1); }} />
         <span className="inline-flex" onClick={menu.open}>
           <Button tone="primary" icon="plus">{t("assistant-routines.new")}</Button>
         </span>
@@ -363,6 +365,14 @@ function RoutinesPage({ scope, viewKey, onToggleSidebar }: { scope: number; view
                 <p className="mt-1.5 px-1 text-[11.5px] leading-relaxed text-ink-3">{noHover ? t("assistant-routines.follow_ups_footer") : t("assistant-routines.follow_ups_footer_pointer")}</p>
               </section>
             )}
+            <ExternalWatchesSection
+              viewKey={viewKey}
+              originManager={origin.manager}
+              readOptions={readOptions}
+              current={current}
+              now={now}
+              refreshSignal={watchRefresh}
+            />
           </div>
 
           <aside className="w-full shrink-0 lg:sticky lg:top-6 lg:w-[340px]">
@@ -394,8 +404,8 @@ function RoutinesPage({ scope, viewKey, onToggleSidebar }: { scope: number; view
                   {runs && runs.length > 0 && <span className="text-submeta text-ink-3 tabular-nums">{t("assistant-routines.run_count", { count: runs.length })}</span>}
                   <a
                     data-routines-notifications-link
-                    href={href({ name: "notifications" })}
-                    onClick={(e) => onLinkClick(e, { name: "notifications" })}
+                    href={href({ name: "inbox", view: "history" })}
+                    onClick={(e) => onLinkClick(e, { name: "inbox", view: "history" })}
                     className="inline-flex items-center gap-1 text-submeta font-medium text-ink-2 transition-colors hover:text-ink"
                   >
                     <span>{t("notifications.entry_link")}</span>

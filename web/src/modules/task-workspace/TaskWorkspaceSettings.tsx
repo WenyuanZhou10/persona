@@ -200,7 +200,7 @@ function TaskWorkspaceSettingsForManager({
   if (stateError === "unavailable") {
     return (
       <div data-task-workspace-settings="" data-manager={manager} data-state="unavailable">
-        <Group title={t("task-workspace.title")}>
+        <Group title={t("task-workspace.settings_workspace_group")}>
           <div className="space-y-3 px-4 py-4">
             <p className="text-meta font-medium text-ink">{t("task-workspace.settings_unavailable_title")}</p>
             <p className="text-label leading-relaxed text-ink-2">{t("task-workspace.settings_unavailable_body")}</p>
@@ -218,7 +218,7 @@ function TaskWorkspaceSettingsForManager({
   if (stateError === "offline" || stateError === "error") {
     return (
       <div data-task-workspace-settings="" data-manager={manager} data-state={stateError}>
-        <Group title={t("task-workspace.title")}>
+        <Group title={t("task-workspace.settings_workspace_group")}>
           <div className="space-y-3 px-4 py-4">
             <p className="text-meta font-medium text-ink">
               {t(stateError === "offline" ? "task-workspace.settings_offline_title" : "task-workspace.load_error_title")}

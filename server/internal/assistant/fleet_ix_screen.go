@@ -486,13 +486,16 @@ func (s *Service) screenDialog(ctx context.Context, machine, session string) (st
 	return scr.Text, d, nil
 }
 
+// screenCardCodexWait and screenCardHookWait are screenCardWait's head starts (TestMain shortens them).
+var screenCardCodexWait, screenCardHookWait = 3 * time.Second, 1500 * time.Millisecond
+
 // screenCardWait is how long a blocked session's screen card waits for a card its agent asks for itself.
 func screenCardWait(sess proto.Session, hooks bool) time.Duration {
 	switch {
 	case sess.Agent == "codex" || sess.Agent == "traex":
-		return 3 * time.Second
+		return screenCardCodexWait
 	case hooks:
-		return 1500 * time.Millisecond
+		return screenCardHookWait
 	}
 	return 0
 }

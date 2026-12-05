@@ -102,34 +102,93 @@ nonisolated enum QuestionDockLogic {
     static func opensSourceInOtherChat(sessionID: String, conversation: String) -> Bool {
         !sessionID.isEmpty && sessionID != conversation
     }
+
+    /// Distance scrolled up from the newest end (pt) before an expanded dock auto-collapses (#22140).
+    static let scrollCollapseThreshold: CGFloat = 60
+    /// Distance from the newest end (pt) within which a scroll-collapsed dock auto-re-expands (hysteresis below 60 pt).
+    static let scrollExpandThreshold: CGFloat = 24
+    /// Additional upward scroll distance (pt) required to auto-collapse a dock that was manually reopened while scrolled up.
+    static let scrollReopenCollapseDelta: CGFloat = 24
+    /// Anti-oscillation window (seconds) ignoring layout-induced scroll shifts right after expanding or collapsing the dock.
+    static let transitionGuardDuration: TimeInterval = 0.45
 }
 
 /// What the To Decide entry and its pager share in one conversation: collapsed or not, and the card shown. A class, so the
 /// pager and the entry (in the action bar) read the same one.
 @Observable final class QuestionDockState {
+    /// Why the pager was collapsed; nil while expanded (#22140).
+    nonisolated enum CollapseReason: Equatable, Sendable {
+        /// Explicitly folded by tapping the collapse chevron or To Decide toggle.
+        case manual
+        /// Automatically folded because the user scrolled away from the bottom to read.
+        case scroll
+    }
+
+    /// Transition returned by `evaluateScroll(...)` so callers animate only actual state changes.
+    nonisolated enum ScrollAction: Equatable, Sendable {
+        case collapse([String])
+        case expand
+    }
+
+    /// Why the pager is currently collapsed (nil while open).
+    private(set) var collapseReason: CollapseReason? = nil
     /// The owner collapsed the pager, with these in it (`QuestionDockLogic.collapsed`).
-    var folded = false
+    var folded: Bool {
+        get { collapseReason != nil }
+        set {
+            collapseReason = newValue ? (collapseReason ?? .manual) : nil
+            refreshVisibility()
+        }
+    }
     var seen: Set<String> = []
     /// The card the owner is on, and where it stood.
     var current: String?
     var index = 0
     /// A tray of the action bar is open over the entries: the pager steps aside, one of them at a time.
-    var trayOpen = false
+    var trayOpen = false {
+        didSet { refreshVisibility() }
+    }
+    /// True while a dock card is actively shown over the composer; read by `ChatView.underFooter` so the transcript
+    /// bottom and `↓` button are never pulled behind or occluded by the card (#22140) without observing `TasksStore` (P5).
+    private(set) var isShowingCard = false
+    @ObservationIgnored private var knownIDs: [String] = []
+    @ObservationIgnored private var inCall = false
+    @ObservationIgnored private var transitionGuardUntil: TimeInterval = 0
+    @ObservationIgnored private var lastGap: CGFloat = 0
+    @ObservationIgnored private var awayDragAnchor: CGFloat? = nil
+
+    /// Synchronizes the current card IDs from `QuestionDockSync` (outside `ChatView.body`).
+    func syncCards(_ ids: [String], inCall: Bool = false) {
+        knownIDs = ids
+        self.inCall = inCall
+        if collapseReason != nil, !QuestionDockLogic.collapsed(ids, folded: true, seen: seen) {
+            collapseReason = nil
+            seen = []
+            awayDragAnchor = nil
+        }
+        refreshVisibility()
+    }
 
     /// Opens the pager, on `id` when given.
-    func show(_ id: String? = nil) {
-        folded = false
+    func show(_ id: String? = nil, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        collapseReason = nil
         seen = []
         if let id { current = id }
+        transitionGuardUntil = now + QuestionDockLogic.transitionGuardDuration
+        awayDragAnchor = lastGap > QuestionDockLogic.scrollCollapseThreshold ? lastGap : nil
+        refreshVisibility()
     }
 
-    /// Collapses it into the entry.
-    func fold(_ ids: [String]) {
-        folded = true
+    /// Collapses it into the entry (`reason` defaults to `.manual`).
+    func fold(_ ids: [String], reason: CollapseReason = .manual, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        collapseReason = reason
         seen = Set(ids)
+        transitionGuardUntil = now + QuestionDockLogic.transitionGuardDuration
+        awayDragAnchor = nil
+        refreshVisibility()
     }
 
-    func collapsed(_ ids: [String]) -> Bool { QuestionDockLogic.collapsed(ids, folded: folded, seen: seen) }
+    func collapsed(_ ids: [String]) -> Bool { QuestionDockLogic.collapsed(ids, folded: collapseReason != nil, seen: seen) }
 
     /// The pager shows: something in it, not collapsed, no tray open over the entries.
     func showing(_ ids: [String]) -> Bool { !ids.isEmpty && !trayOpen && !collapsed(ids) }
@@ -138,6 +197,85 @@ nonisolated enum QuestionDockLogic {
         guard ids.indices.contains(at) else { return }
         current = ids[at]
         index = at
+    }
+
+    /// Evaluates a scroll geometry update and returns an action only when the dock should auto-collapse or auto-expand.
+    /// Does not mutate observed state; callers apply non-nil actions inside `withAnimation`.
+    func evaluateScroll(gap: CGFloat, userDragging: Bool, heightChanged: Bool = false,
+                        now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> ScrollAction? {
+        let clamped = max(0, gap)
+        let previous = lastGap
+        lastGap = clamped
+        if heightChanged {
+            if awayDragAnchor != nil { awayDragAnchor = clamped }
+            return nil
+        }
+        if now < transitionGuardUntil {
+            if awayDragAnchor != nil { awayDragAnchor = max(awayDragAnchor ?? clamped, clamped) }
+            return nil
+        }
+        guard !knownIDs.isEmpty, !inCall, !trayOpen else { return nil }
+
+        if !collapsed(knownIDs) {
+            if clamped <= QuestionDockLogic.scrollExpandThreshold {
+                awayDragAnchor = nil
+                return nil
+            }
+            guard userDragging, clamped > previous else { return nil }
+            let threshold = awayDragAnchor.map { $0 + QuestionDockLogic.scrollReopenCollapseDelta }
+                ?? QuestionDockLogic.scrollCollapseThreshold
+            if clamped > threshold {
+                return .collapse(knownIDs)
+            }
+            return nil
+        }
+
+        // Return-to-bottom auto-expand only when collapsed by scroll, never overriding a manual collapse.
+        if collapseReason == .scroll, clamped <= QuestionDockLogic.scrollExpandThreshold {
+            return .expand
+        }
+        return nil
+    }
+
+    /// Applies an action produced by `evaluateScroll(...)`.
+    func apply(_ action: ScrollAction, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        switch action {
+        case .collapse(let ids):
+            fold(ids, reason: .scroll, now: now)
+        case .expand:
+            show(now: now)
+        }
+    }
+
+    /// Evaluates and applies a scroll update immediately. Returns `true` if visibility changed.
+    @discardableResult
+    func handleScroll(gap: CGFloat, userDragging: Bool, heightChanged: Bool = false,
+                      now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard let action = evaluateScroll(gap: gap, userDragging: userDragging, heightChanged: heightChanged, now: now) else {
+            return false
+        }
+        apply(action, now: now)
+        return true
+    }
+
+    /// Whether tapping Jump to Latest (`↓`) should auto-re-expand a scroll-collapsed dock.
+    var canReexpandOnJumpToBottom: Bool {
+        !knownIDs.isEmpty && !inCall && !trayOpen && collapseReason == .scroll && collapsed(knownIDs)
+    }
+
+    /// Handles an explicit Jump to Latest (`↓`) tap: re-expands only when collapsed by `.scroll` (never `.manual`).
+    @discardableResult
+    func handleJumpToBottom(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lastGap = 0
+        awayDragAnchor = nil
+        guard canReexpandOnJumpToBottom else { return false }
+        show(now: now)
+        return true
+    }
+
+    private func refreshVisibility() {
+        let next = !knownIDs.isEmpty && (inCall || showing(knownIDs))
+        if isShowingCard != next { isShowingCard = next }
     }
 }
 
@@ -230,6 +368,7 @@ struct QuestionDock: View {
             }
             // Where it stands, so a card answered elsewhere leaves the next in its place.
             .onChange(of: card.id, initial: true) { _, id in
+                state.syncCards(ids, inCall: inCall)
                 state.current = id
                 state.index = ids.firstIndex(of: id) ?? at
             }

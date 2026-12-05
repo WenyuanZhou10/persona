@@ -20,9 +20,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -167,7 +169,7 @@ type fakeHub struct {
 	blocking map[string]bool // app methods whose answer runs outside the lock (answerAppBlocking)
 	appCalls []AppCall
 
-	inbox *fakeInbox // the inbox's sources (inbox_fake_test.go); nil: the hub has none
+	inbox *fakeInbox // the inbox's sources (testkit_inbox_test.go); nil: the hub has none
 	// The Agents business's models (agents_*.go): the triage's answer ("": it fails) and the tab names', what they
 	// were asked; the sessions whose pushes are off, by machine.
 	triage      string
@@ -255,6 +257,8 @@ type fakeHub struct {
 	authHold chan struct{}
 	// nodes answer node methods on any machine, by method, before the answers below (answerNode).
 	nodes map[string]nodeAnswer
+	// assistantSendHangs: assistant.send to a conversation is never answered and ends with the call's context.
+	assistantSendHangs bool
 }
 
 type modelCall struct{ System, User string }
@@ -384,11 +388,15 @@ func (f *fakeHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 	}
 	if p.Method == DeviceAssistantSend {
 		f.mu.Lock()
-		hook := f.beforeAssistantSend
+		hook, hangs := f.beforeAssistantSend, f.assistantSendHangs
 		f.beforeAssistantSend = nil
 		f.mu.Unlock()
 		if hook != nil {
 			hook()
+		}
+		if hangs {
+			<-ctx.Done()
+			return nil, ctx.Err()
 		}
 	}
 	if p.Method != DeviceSessionItems {
@@ -557,6 +565,19 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 			}
 		}
 		return json.Marshal(map[string]any{"ok": false})
+	case devicewire.MethodSessionsExists:
+		if f.offline[p.Device] || f.down[p.Device] {
+			return nil, fmt.Errorf("%s: %w", p.Device, apierr.ErrOffline)
+		}
+		sid, _ := a["session_id"].(string)
+		exists := false
+		for _, s := range list {
+			if sessionNamesID(s, sid) {
+				exists = true
+				break
+			}
+		}
+		return json.Marshal(map[string]any{"exists": exists})
 	case DeviceSessionItems:
 		if after, ok := a["after_seq"].(float64); ok && f.itemsPage > 0 {
 			page := []proto.Item{}
@@ -1294,17 +1315,6 @@ func (m *memStore) PutPlacement(ctx context.Context, p db.PlacementRow) error {
 	return nil
 }
 
-func (m *memStore) placementRow(id string) (db.PlacementRow, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	row, ok := m.placements[id]
-	if !ok {
-		return db.PlacementRow{}, false
-	}
-	row.Decision = slices.Clone(row.Decision)
-	return row, true
-}
-
 func (m *memStore) ConfirmPendingPlacement(ctx context.Context, taskID, machine, sessionID string) (bool, error) {
 	if taskID == "" || machine == "" || sessionID == "" {
 		return false, nil
@@ -1376,7 +1386,8 @@ func (noPlans) CreateTaskPlan(context.Context, db.TaskPlanRow) error {
 func (noPlans) TaskPlan(context.Context, string) (*db.TaskPlanRow, error) {
 	return nil, errors.New("no task_plans here")
 }
-func (noPlans) TaskPlans(context.Context, string) ([]db.TaskPlanRow, error) {
+func (noPlans) TaskPlans(context.Context, string) ([]db.TaskPlanRow, error) { return nil, nil }
+func (noPlans) TaskPlansMadeSince(context.Context, time.Time) ([]db.TaskPlanRow, error) {
 	return nil, nil
 }
 func (noPlans) TaskPlansByID(context.Context, []string) ([]db.TaskPlanRow, error) {
@@ -1615,8 +1626,8 @@ func newKBService(t *testing.T, f *fakeHub) *Service {
 		f.hello.KB = &KBSettings{}
 	}
 	f.mu.Unlock()
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), KB: &KBOptions{Dir: t.TempDir()}}))
-	t.Cleanup(s.kbEnd)
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), KB: &knowledge.Options{Dir: t.TempDir()}}))
+	t.Cleanup(s.knowledge.End)
 	return s
 }
 
@@ -1628,15 +1639,15 @@ func newKBServiceOn(t *testing.T, f *fakeHub, st Store) *Service {
 		f.hello.KB = &KBSettings{}
 	}
 	f.mu.Unlock()
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), KB: &KBOptions{Dir: t.TempDir()}}))
-	t.Cleanup(s.kbEnd)
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), KB: &knowledge.Options{Dir: t.TempDir()}}))
+	t.Cleanup(s.knowledge.End)
 	return s
 }
 
 // kbEng is s's knowledge base, open now.
 func kbEng(t *testing.T, s *Service) *kb.Engine {
 	t.Helper()
-	e, err := s.kbGet(context.Background())
+	e, err := s.knowledge.Get(context.Background())
 	if err != nil {
 		t.Fatalf("the knowledge base did not open: %v", err)
 	}

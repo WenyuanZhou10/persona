@@ -66,7 +66,7 @@ func UpdateFields(u Update) []string {
 		"name": u.Name != "", "project_kind": u.Kind != "", "status": u.Status != "", "goal": u.Goal != "", "my_role": u.MyRole != "", "note": u.Note != "", "summary": u.Summary != "",
 		"importance": u.Importance != "", "relevance": u.Relevance != nil, "tags": u.Tags != nil, "dirs": len(u.Dirs) > 0,
 		"aliases": len(u.Aliases)+len(u.RemoveAliases) > 0, "chats": len(u.Chats)+len(u.RemoveChats) > 0, "people": len(u.People)+len(u.RemovePeople) > 0, "projects": len(u.Projects)+len(u.RemoveProjects) > 0,
-		"pinned": u.Pinned != nil,
+		"pinned": u.Pinned != nil, "communication_style": u.CommunicationStyle != nil,
 	} {
 		if set {
 			fields = append(fields, key)
@@ -77,7 +77,7 @@ func UpdateFields(u Update) []string {
 }
 
 // lockableFields are the fields an extension may name in unlock.
-var lockableFields = []string{"aliases", "chats", "dirs", "goal", "importance", "items", "my_role", "name", "note", "people",
+var lockableFields = []string{"aliases", "chats", "communication_style", "dirs", "goal", "importance", "items", "my_role", "name", "note", "people",
 	"pinned", "project_kind", "projects", "relevance", "status", "summary", "tags"}
 
 // LockableField reports whether field can be held (and so handed back).

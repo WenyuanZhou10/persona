@@ -510,6 +510,9 @@ type Doc struct {
 	BodyHash string      `json:"body_hash,omitempty"`
 	At       time.Time   `json:"at"` // last edited
 	Sources  []SourceRef `json:"sources,omitempty"`
+	// Signals are why the document concerns the owner (kbwire.Signal*), normalized with kbwire.CanonicalSignals.
+	// Omitted for meetings (minutes).
+	Signals []string `json:"signals,omitempty"`
 }
 
 // ResourceError is one resource a run could not read: its cursor did not move.

@@ -129,14 +129,14 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
   const own = providers.find((p) => p.id === setup.provider);
   const row = own?.models && !isExecutionProviderId(setup.provider) ? currentModelRow(listOf(setup.provider).list?.models ?? [], setup.model) : undefined;
   const launcherModel = explicitLauncherModel(launchers.find((l) => l.name === setup.provider)?.model);
-  const model = row?.id ?? setup.model ?? (launcherModel && validModelId(launcherModel) ? launcherModel : undefined);
+  const model = (setup.runtime || setup.channel ? setup.model : undefined) ?? row?.id ?? setup.model ?? (launcherModel && validModelId(launcherModel) ? launcherModel : undefined);
   if (o.speeds?.length && model && own?.models) own.models = own.models.map((m) => (m.id === model ? { ...m, speeds: o.speeds } : m));
   const startSpeeds = o.starting ? own?.models?.find((m) => m.id === model)?.speeds : undefined;
   const speed = o.starting ? startSpeeds && (startSpeeds.some(({ id }) => id === setup.speed) ? setup.speed : "standard") : setup.speed;
   const state: PanelState = {
     // a running effort-suffixed id is its row at the level it carries, so the effort picker starts there and a new level
     // picks the row's id with that level (the hub sends the level's id)
-    current: model ? cleanSetup({ provider: setup.provider, model, effort: effortOfModel(row, setup.model) ?? setup.effort, speed }) : null,
+    current: model ? cleanSetup({ provider: setup.provider, runtime: setup.runtime, channel: setup.channel, model, effort: effortOfModel(row, setup.model) ?? setup.effort, speed }) : null,
     recommended: own && !own.unavailable ? [setup.provider] : [],
   };
   return { providers, state };

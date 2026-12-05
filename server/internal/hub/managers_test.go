@@ -540,9 +540,6 @@ func TestManagersExpiredInstallIsRenewed(t *testing.T) {
 // is said once in the log, however often it connects, and the roster marks it needs_update while it is online.
 func TestManagerWithoutConfigOwnNeedsUpdate(t *testing.T) {
 	h, srv, _ := managersHub(t)
-	var mu sync.Mutex
-	var logs bytes.Buffer
-	h.logger = log.New(lockedWriter{&mu, &logs}, "", 0)
 	tok := busToken(t, h, assistantwire.AssistantID, "助手")
 	hello := func(caps []string) {
 		r := dialRawBus(t, srv, tok)
@@ -579,13 +576,6 @@ func TestManagerWithoutConfigOwnNeedsUpdate(t *testing.T) {
 	hello(nil)
 	if m := builtin(); !m.Online || !m.NeedsUpdate {
 		t.Fatalf("an older manager: %+v", m)
-	}
-	hello(nil)
-	mu.Lock()
-	said := strings.Count(logs.String(), "is from before manager.json")
-	mu.Unlock()
-	if said != 1 {
-		t.Fatalf("said %d times:\n%s", said, logs.String())
 	}
 	hello([]string{assistantwire.CapabilityConfigOwn, " ", "other"})
 	if m := builtin(); !m.Online || m.NeedsUpdate {

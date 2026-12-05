@@ -155,10 +155,11 @@ export function evaluateRewindEdit(input: RewindEditEligibilityInput): RewindEdi
   if (it.retired_segment) return editAsNew("retired_segment", imageOnly);
   if (it.before_compact) return editAsNew("before_compact", imageOnly);
 
-  if (s.state === "offline" || s.starting) return transientBlocked("offline", imageOnly);
+  // Idle Assistant conversations at rest are reported as state="offline" while headless processes are released (#22457).
+  if (!s.assistant && (s.state === "offline" || s.starting)) return transientBlocked("offline", imageOnly);
   if (s.switching) return transientBlocked("switching", imageOnly);
   if (s.state === "needs_you" || (s.pending_interactions ?? 0) > 0) return transientBlocked("needs_you", imageOnly);
-  if (s.state === "working" || s.local_sending) return transientBlocked("working", imageOnly);
+  if (s.state === "working" || s.local_sending || (s.assistant && s.starting)) return transientBlocked("working", imageOnly);
   if (s.has_queued_messages || s.has_pending_input) return transientBlocked("queued", imageOnly);
 
   let canCode = false;
@@ -385,10 +386,12 @@ export function lastEditableInPlaceMessage(
       state: activityOf(session),
       starting: session.starting,
       pending_interactions: session.pending_interactions,
-      has_queued_messages: (session.queued?.length ?? 0) > (session.queued_relayed ?? 0),
+      has_queued_messages:
+        (session.queued?.length ?? 0) > (session.queued_relayed ?? 0) ||
+        Boolean(session.undelivered?.some((m) => m.state === "waiting")),
       has_pending_input: session.pending_input,
       switching: session.switching,
-      local_sending: opts?.localSending,
+      local_sending: Boolean(opts?.localSending || session.compaction?.state === "running"),
       capabilities: session.capabilities ?? null,
     },
     item: {

@@ -9,6 +9,8 @@ import { deduplicateAgentPlace } from '../core/FoldPosture';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { ProjectAgentPlaceLine } from './ProjectAgentPlaceLine';
 import { NeedsYouPulseDot, SessionWorkingDot, WorkingArcSpinner } from './StatusMotionMarks';
+import type { SideUnreadSummary } from '../core/SideFold';
+import { SideUnreadLine } from './SideSessionsViews';
 
 @ComponentV2
 export struct AgentDirectoryRowContent {
@@ -36,6 +38,8 @@ export struct AgentDirectoryRowContent {
   @Param useHerdrTabName: boolean = false;
   @Param renaming: boolean = false;
   @Param subordinate: boolean = false;
+  @Param sideUnread: SideUnreadSummary | undefined = undefined;
+  @Event onOpenUnreadSide: (sideKey: string) => void = () => {};
   @Local private rowWidthVp: number = 0;
 
   @Computed get isCompact(): boolean {
@@ -119,6 +123,12 @@ export struct AgentDirectoryRowContent {
   private displayPlace(): string {
     return deduplicateAgentPlace(this.displayTitle(), this.place);
   }
+  private showUnreadSideLine(): boolean {
+    return !!this.sideUnread && !this.subordinate;
+  }
+  private showPreviewText(): boolean {
+    return !!this.agent.preview && !(this.showUnreadSideLine() && this.sideUnread!.replacesPreview);
+  }
   @Builder avatarRow() {
     Row({space:12}) {
       this.agentMark(this.agent)
@@ -132,14 +142,17 @@ export struct AgentDirectoryRowContent {
             .constraintSize({maxWidth:'100%'}).flexGrow(1).maxLines(this.narrow ? 4 : 1).textOverflow({overflow:TextOverflow.Ellipsis})
           if (this.age) Text(this.age).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).maxLines(1)
         }.width('100%')
-        if (this.agent.preview) Row({space:8}) {
+        if (this.showUnreadSideLine()) {
+          SideUnreadLine({ summary: this.sideUnread!, fontScale: this.fontScale, onOpenSide: (sideKey: string) => this.onOpenUnreadSide(sideKey) })
+        }
+        if (this.showPreviewText()) Row({space:8}) {
           Text(this.agent.preview).maxLines(this.previewRow && this.avatarTimeBelow && this.agent.state==='needs_you' ? 1 : this.narrow ? 4 : 2)
             .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
             .punctuationOverflow(this.previewRow).lineSpacing(this.previewLeading(),{onlyBetweenLines:true})
             .layoutWeight(1).textOverflow({overflow:TextOverflow.Ellipsis})
           if (this.agent.state === 'needs_you' && !this.stackNeedsReply()) this.needsReply()
         }.width('100%').alignItems(VerticalAlign.Top)
-        if (this.agent.state === 'needs_you' && (!this.agent.preview || this.stackNeedsReply())) this.needsReply()
+        if (this.agent.state === 'needs_you' && (!this.showPreviewText() || this.stackNeedsReply())) this.needsReply()
         ProjectAgentPlaceLine({place:this.displayPlace(),modelName:this.agent.model,showsSource:this.showsSource,sourceTitle:this.sourceTitle,
           todoTitle:this.agent.todoTitle,sessionId:this.agent.row.id,starter:this.starter,fontScale:this.fontScale})
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
@@ -198,15 +211,22 @@ export struct AgentDirectoryRowContent {
       this.dot()
       Column({space:2}){
         this.topLine()
-        Row({space:4}){
-          if(this.agent.state==='needs_you' && !this.hideState && !this.muted)this.needsReply()
-          Text(this.compactPreview()).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-          if(this.muted)this.mutedMark()
-          if(this.showsSource)
-            Text(this.sourceTitle || tr('terminal')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.ai)
-              .maxLines(1).padding({left:5,right:5,top:1,bottom:1}).backgroundColor(Colors.subtle).borderRadius(7)
-        }.width('100%')
+        if (this.showUnreadSideLine()) {
+          SideUnreadLine({ summary: this.sideUnread!, fontScale: this.fontScale, onOpenSide: (sideKey: string) => this.onOpenUnreadSide(sideKey) })
+        }
+        if (!(this.showUnreadSideLine() && this.sideUnread!.replacesPreview) || (this.agent.state==='needs_you' && !this.hideState && !this.muted) || this.muted || this.showsSource) {
+          Row({space:4}){
+            if(this.agent.state==='needs_you' && !this.hideState && !this.muted)this.needsReply()
+            if (!(this.showUnreadSideLine() && this.sideUnread!.replacesPreview)) {
+              Text(this.compactPreview()).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
+            }
+            if(this.muted)this.mutedMark()
+            if(this.showsSource)
+              Text(this.sourceTitle || tr('terminal')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.ai)
+                .maxLines(1).padding({left:5,right:5,top:1,bottom:1}).backgroundColor(Colors.subtle).borderRadius(7)
+          }.width('100%')
+        }
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
     }.width('100%').alignItems(VerticalAlign.Top).constraintSize({minHeight:this.previewRow?0:44})
       .padding({left:this.previewRow?0:this.leftInset,right:this.previewRow?0:20,top:this.previewRow?2:16,bottom:this.previewRow?2:17})
@@ -215,7 +235,10 @@ export struct AgentDirectoryRowContent {
     Stack({alignContent:Alignment.Start}){
       Column({space:4}){
         this.topLine()
-        if(this.agent.preview)Text(this.agent.preview).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
+        if (this.showUnreadSideLine()) {
+          SideUnreadLine({ summary: this.sideUnread!, fontScale: this.fontScale, onOpenSide: (sideKey: string) => this.onOpenUnreadSide(sideKey) })
+        }
+        if(this.showPreviewText())Text(this.agent.preview).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
           .width('100%').maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
         Row({space:8}){
           if(!this.hideState && !this.muted && this.agent.state!=='unknown' && (this.agent.state!=='idle' || !!this.reviewWord()))
@@ -234,19 +257,24 @@ export struct AgentDirectoryRowContent {
       .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark)).id('agents.display.card')
   }
   @Builder singleLine() {
-    Row({space:8}){
-      this.tinyBrand()
-      Stack(){ this.dot() }.width(16*this.controlScale)
-      Text(this.displayTitle()).fontSize(Tokens.typeSize(this.subordinate ? 'secondary' : 'bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale(this.subordinate ? 'secondary' : 'bodyUi')).maxFontScale(Tokens.typeMaxScale(this.subordinate ? 'secondary' : 'bodyUi'))
-        .fontWeight(this.agent.state==='unread'?600:FontWeight.Regular).fontColor(Colors.ink)
-        .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-      if(this.starter)Text(tr('session_space_starter')).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).maxLines(1)
-      if(this.displayPlace())Text(this.displayPlace()).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary)
-        .constraintSize({maxWidth:'26%'}).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-      if(this.agent.todoTitle)SymbolGlyph($r('sys.symbol.list_checkmark')).fontSize(Tokens.interfaceFontVp(14,this.fontScale)).fontColor([Colors.link]).accessibilityText(this.agent.todoTitle)
-      if(this.reviewWord())Text(this.reviewWord()).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium).fontColor(this.tint).maxLines(1)
-      if(this.muted)this.mutedMark()
-      this.stamp()
+    Column({ space: 2 }) {
+      Row({space:8}){
+        this.tinyBrand()
+        Stack(){ this.dot() }.width(16*this.controlScale)
+        Text(this.displayTitle()).fontSize(Tokens.typeSize(this.subordinate ? 'secondary' : 'bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale(this.subordinate ? 'secondary' : 'bodyUi')).maxFontScale(Tokens.typeMaxScale(this.subordinate ? 'secondary' : 'bodyUi'))
+          .fontWeight(this.agent.state==='unread'?600:FontWeight.Regular).fontColor(Colors.ink)
+          .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
+        if(this.starter)Text(tr('session_space_starter')).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).maxLines(1)
+        if(this.displayPlace())Text(this.displayPlace()).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary)
+          .constraintSize({maxWidth:'26%'}).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+        if(this.agent.todoTitle)SymbolGlyph($r('sys.symbol.list_checkmark')).fontSize(Tokens.interfaceFontVp(14,this.fontScale)).fontColor([Colors.link]).accessibilityText(this.agent.todoTitle)
+        if(this.reviewWord())Text(this.reviewWord()).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium).fontColor(this.tint).maxLines(1)
+        if(this.muted)this.mutedMark()
+        this.stamp()
+      }.width('100%')
+      if (this.showUnreadSideLine()) {
+        SideUnreadLine({ summary: this.sideUnread!, fontScale: this.fontScale, onOpenSide: (sideKey: string) => this.onOpenUnreadSide(sideKey) })
+      }
     }.width('100%').constraintSize({minHeight:this.previewRow?0:44})
       .padding({left:this.previewRow?0:Math.max(0,this.leftInset-6),right:this.previewRow?0:10,top:this.previewRow?0:8,bottom:this.previewRow?0:8})
   }
@@ -257,7 +285,10 @@ export struct AgentDirectoryRowContent {
       Column({space:2}){
         Text(this.displayTitle()).fontSize(Tokens.typeSize('caption', this.isCompact)).fontWeight(FontWeight.Medium)
           .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.ink).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
-        if(this.agent.preview)Text(this.agent.preview).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary)
+        if (this.showUnreadSideLine()) {
+          SideUnreadLine({ summary: this.sideUnread!, fontScale: this.fontScale, onOpenSide: (sideKey: string) => this.onOpenUnreadSide(sideKey) })
+        }
+        if(this.showPreviewText())Text(this.agent.preview).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary)
           .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         Text([this.agent.runtime,this.displayPlace(),this.agent.todoTitle].filter((part:string)=>!!part).join(' · '))
           .fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.tertiary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})

@@ -69,7 +69,7 @@
   "island_failed": "Couldn't change it: {error}",
   "low_distraction": "Push grading",
   "low_distraction_hint": "Only what needs you notifies you; the rest waits for the briefing",
-  "low_distraction_footer": "For all your devices. When on, questions, approvals, decisions only you can make, your reminders and the main conversation's notices still notify you; task results, “Please verify” requests and other conversations' notices wait for the briefing and Held pushes, and finished agents stay silent.",
+  "low_distraction_footer": "For all your devices (on by default). Questions, approvals, decisions only you can make, reminders you asked for and urgent alerts notify you; routine progress, task results and “Please verify” requests wait for the briefing and Held pushes, and finished agents stay silent.",
   "low_distraction_load_failed": "Couldn't load push grading",
   "low_distraction_unsupported": "This hub doesn't support push grading yet. Update the hub to turn it on here.",
   "urgent_title": "Urgent Calls",

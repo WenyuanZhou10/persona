@@ -256,6 +256,10 @@ func parkedAnswerForPolicy(id string, p Parked, loc *time.Location, modelLed boo
 	if p.Evidence != nil && p.Evidence.Kind == "watch" {
 		activity = "Agent replies do not satisfy the watched condition; the command watch continues until its condition, stop, deadline or a new review."
 	}
+	watchHint := ""
+	if p.WaitingOn == parkExternalEvent && (p.Evidence == nil || p.Evidence.Watch == nil) {
+		watchHint = " If the status is queryable, add evidence.watch to wake you as soon as a change is detected."
+	}
 	again := fmt.Sprintf("It can be parked again %d more time(s) with no agent turn in between.", left)
 	if left <= 0 {
 		again = "It cannot be parked again unless its agent works in between: next time, decide or close it."
@@ -272,7 +276,7 @@ func parkedAnswerForPolicy(id string, p Parked, loc *time.Location, modelLed boo
 	return fmt.Sprintf("Task %s is parked until %s (waiting_on %s; parked %d time(s) in a row). It stays open; %s, and "+
 		"no stalled, idle, orphaned or overdue signal is raised for it meanwhile.%s At that time a supervision message (parked_due) brings it "+
 		"back to you: decide, park it again with a new reason, or close it. %s%s %s", id, p.Until.In(loc).Format(toolTimeLayout), p.WaitingOn,
-		p.Count, asked, owner, activity, decided, again)
+		p.Count, asked, owner, activity, decided, again) + watchHint
 }
 
 // parkedDueSignal: supervised open task t is parked and its time came, and no supervision message carried that yet

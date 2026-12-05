@@ -146,6 +146,7 @@ func (h *Hub) meshLocalCall(ctx context.Context, from, method string, params jso
 		if err != nil {
 			return nil, err
 		}
+		h.revokePeerAuth(keep)
 		for _, id := range ids {
 			h.revoked(id)
 		}

@@ -366,7 +366,7 @@ func TestScheduledProviderRecoveryPendingTransientWakeNeverReplays(t *testing.T)
 
 		wakeAt := now.Add(2 * time.Minute)
 		s.putWork(context.Background(), db.SessionWork{MachineID: "server", SessionID: "s1", TurnAt: now, WakeAt: &wakeAt,
-			Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, TurnAt: now, At: now, WakeAt: &wakeAt}})
+			Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, TurnAt: now, At: now, WakeAt: wakeAt}})
 
 		f.items = []proto.Item{{ID: "err-1", Role: "assistant", Kind: proto.KindText, Text: errText}}
 		f.setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Status: proto.StatusDone, State: proto.StateUnread,
@@ -414,7 +414,7 @@ func TestScheduledProviderRecoveryPendingTransientWakeNeverReplays(t *testing.T)
 		s, n, w := newDelayedRetryFixture(t, withDelayedWaitCAS(&memStore{}))
 		wakeAt := time.Now().UTC().Add(time.Minute)
 		s.putWork(context.Background(), db.SessionWork{MachineID: "server", SessionID: "s1", TurnAt: w.Retry.LimitTurn, WakeAt: &wakeAt,
-			Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, TurnAt: w.Retry.LimitTurn, At: w.Retry.LimitTurn, WakeAt: &wakeAt}})
+			Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, TurnAt: w.Retry.LimitTurn, At: w.Retry.LimitTurn, WakeAt: wakeAt}})
 		s.runScheduledLimitRetry(context.Background(), w, true)
 		if got := n.sent(); got != 0 {
 			t.Fatalf("persisted retry dispatched %d times despite pending transient wake", got)

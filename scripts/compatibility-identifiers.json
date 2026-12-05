@@ -472,6 +472,7 @@
         ".jarvis.invalid",
         "JARVIS_",
         "JARVIS_PI_HOST",
+        "Jarvis",
         "JarvisActivityAttributes",
         "X-Jarvis-CSRF",
         "X-Jarvis-Client",
@@ -978,6 +979,7 @@
     "scripts/test/test_server_test_env.py": {
       "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
       "tokens": [
+        "JARVIS_SLOW_TESTS",
         "JARVIS_TEST_DATABASE_URL",
         "jarvis",
         "jarvis_test"
@@ -1177,6 +1179,7 @@
         ".jarvis-update.lock",
         ".jarvis.invalid",
         "JARVIS_",
+        "Jarvis",
         "JarvisActivityAttributes",
         "X-Jarvis-",
         "_jarvis-hub._tcp",
@@ -1686,6 +1689,22 @@
       "reason": "Personal To-dos hand-off test asserts the session context marker matches both the current and previous product runtime tag forms.",
       "tokens": [
         "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/assistant/notified_snapshot_test.go": {
+      "reason": "The notified-snapshot title-injection test uses the previous product runtime context tag as a hostile fixture and asserts it stays inside the quoted snapshot structure.",
+      "tokens": [
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/node/assistant_context_test.go": {
+      "reason": "The recently-notified context delta test uses the previous product runtime context tag as a hostile title fixture and asserts the block keeps one opening and closing tag.",
+      "tokens": [
+        "jarvis-context"
       ],
       "path_tokens": [],
       "external_refs": []

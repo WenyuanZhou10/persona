@@ -2,16 +2,10 @@ import { t } from "../../../i18n";
 import {
   INTEGRATION_STATES, type IntegrationDetail, type IntegrationKind, type IntegrationSection, type IntegrationSectionKind,
 } from "../../../lib/integrations-projection-wire";
-import { Button } from "../../../ui/atoms";
-import { Group, SettingsHint } from "../SettingsParts";
+import { readProjectedConnectors } from "../../../lib/integrations-projection";
+import type { IntegrationDetailModel } from "./detailModel";
 import type { IntegrationTarget } from "./model";
-import { capabilityLabel, projectionSourceErrors } from "./projectedCatalog";
-
-export interface ProjectedDetail {
-  detail: IntegrationDetail;
-  refresh: () => void;
-  loading: boolean;
-}
+import { capabilityLabel, projectedCatalogItem, projectionSourceErrors, projectionStatus } from "./projectedCatalog";
 
 function readable(section: IntegrationSection) {
   return INTEGRATION_STATES.includes(section.availability.state) && section.availability.state !== "module_off" &&
@@ -23,21 +17,38 @@ export function editableSection(section: IntegrationSection): boolean {
   return readable(section) && section.edit === "settings" && section.availability.state !== "read_only";
 }
 
-export function projectedSections(projection: ProjectedDetail | undefined, kind: IntegrationSectionKind, resource?: IntegrationKind) {
-  return projection?.detail.sections.filter((section) => section.kind === kind &&
-    (!resource || section.ref.kind === resource) && readable(section)) ?? [];
+export function projectedIntegrationTarget(model: IntegrationDetailModel, requestedChannel?: string): IntegrationTarget | null {
+  const { kind, id, manager } = model.ref;
+  const name = model.item?.name;
+  if (kind === "push_source" || kind === "subscription") return null;
+  const channels = model.relatedIds("conversation_and_push", "channel", []);
+  const channelId = requestedChannel && channels.includes(requestedChannel) ? requestedChannel : channels[0];
+  if (kind === "extension") return { kind, id, manager, name, channelId };
+  const connectorId = kind === "service" && (id === "mail" || id === "lark") ? null
+    : model.relatedIds("connection", "connector", [])[0] ?? null;
+  return { kind: "builtin", id, manager, name, channelId, connectorId };
 }
 
-export function projectedIntegrationTarget(projection: ProjectedDetail): IntegrationTarget | null {
-  const { ref, name } = projection.detail.item;
-  const target = { id: ref.id, manager: ref.manager, name };
-  if (ref.kind === "extension") return { kind: "extension", ...target };
-  if (ref.kind === "push_source" || ref.kind === "subscription") return null;
+export function projectedDetailModel(detail: IntegrationDetail, refresh: () => void, loading: boolean): IntegrationDetailModel {
+  const { item, sections } = detail;
+  const matching = (kind: IntegrationSectionKind, resource?: IntegrationKind) =>
+    sections.filter((section) => section.kind === kind && (!resource || section.ref.kind === resource) && readable(section));
   return {
-    kind: "builtin",
-    ...target,
-    channelId: projectedSections(projection, "conversation_and_push", "channel")[0]?.ref.id,
-    connectorId: projectedSections(projection, "connection", "connector")[0]?.ref.id ?? null,
+    ref: item.ref,
+    item: projectedCatalogItem(item),
+    moduleOff: item.availability.state === "module_off",
+    status: projectionStatus(item.availability, item.ref),
+    canShow: (kind, resource) => matching(kind, resource).length > 0,
+    canEdit: (kind, resource, id) => matching(kind, resource).some((s) => (!id || s.ref.id === id) && editableSection(s)),
+    relatedIds: (kind, resource) => matching(kind, resource).map(({ ref }) => ref.id),
+    externalSources: (_, resource) => matching("external_sources", resource).filter(editableSection).map(({ ref }) => ref.id),
+    configurationGroups: matching("extension_configuration", "extension").filter((s) => s.ref.id === item.ref.id && editableSection(s))
+      .flatMap((s) => s.configuration_groups ?? []),
+    configurationUnavailable: sections.some((s) => s.kind === "extension_configuration" && s.availability.reason === "read_failed"),
+    credentialsReadOnly: matching("connection", "service")[0]?.credentials_read_only,
+    readConnectors: readProjectedConnectors,
+    issue: detailIssue(detail),
+    refresh, loading,
   };
 }
 
@@ -51,20 +62,7 @@ const sectionLabels: Record<IntegrationSectionKind, string> = {
   lifecycle: "settings-integrations.section_management",
 };
 
-export function IntegrationReadProblem({ text, retry, title, busy }: { text: string; retry: () => void; title?: string; busy?: boolean }) {
-  return (
-    <Group title={title}>
-      <SettingsHint alert>{text}</SettingsHint>
-      <div className="px-4 py-2.5">
-        <Button className="min-h-11" onClick={retry} busy={busy}>{t("sidebar.retry")}</Button>
-      </div>
-    </Group>
-  );
-}
-
-export function ProjectionDetailIssues({ projection }: { projection?: ProjectedDetail }) {
-  if (!projection) return null;
-  const { detail, refresh, loading } = projection;
+function detailIssue(detail: IntegrationDetail): IntegrationDetailModel["issue"] {
   const sections = detail.sections.filter(({ availability }) => availability.reason === "read_failed");
   const capabilities = detail.item.capability_availability?.filter(({ availability }) => availability.reason === "read_failed") ?? [];
   const labels = new Set([
@@ -72,10 +70,9 @@ export function ProjectionDetailIssues({ projection }: { projection?: ProjectedD
     ...capabilities.map(({ capability }) => t(capabilityLabel[capability])),
     ...projectionSourceErrors(detail.availability),
   ]);
-  if (!labels.size && detail.item.availability.reason !== "read_failed") return null;
-
-  return (
-    <IntegrationReadProblem title={labels.size > 0 ? [...labels].join(" · ") : undefined}
-      text={t("settings-integrations.projection_section_error")} retry={refresh} busy={loading} />
-  );
+  if (!labels.size && detail.item.availability.reason !== "read_failed") return;
+  return {
+    title: labels.size ? [...labels].join(" · ") : undefined,
+    text: t("settings-integrations.projection_section_error"),
+  };
 }

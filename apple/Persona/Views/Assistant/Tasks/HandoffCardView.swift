@@ -15,6 +15,7 @@ struct HandoffCardView: View {
     /// The item read by id when neither the list nor the history has it (an older, done one).
     @State private var fetched: InboxItem?
     @State private var model: InboxSuggestionModel?
+    @State private var senderState = OutboundSenderSelectionState()
     @Environment(\.chatPin) private var pin
     private var inbox: InboxStore { .shared }
     private var tasks: TasksStore { .shared }
@@ -39,8 +40,15 @@ struct HandoffCardView: View {
         }
     }
 
+    private func eligibleSenders(for state: HandoffCardState) -> Bool {
+        guard state == .live, card.isReply, let it = inboxItem else { return false }
+        return OutboundSenderRules.isEligibleInboxItem(it) && (it.suggestion?.changes ?? []).isEmpty
+    }
+
     private func full(_ state: HandoffCardState) -> some View {
         let resolved = state != .live && state != .unknown
+        let showSenders = eligibleSenders(for: state)
+        let senderTaskKey = "\(itemID)|\(card.version)|\(inboxItem?.manager ?? "")|\(showSenders)|\(OutboundSendersCache.shared.revision)"
         return VStack(alignment: .leading, spacing: Theme.Space.s) {
             HStack(spacing: Theme.Space.s) {
                 ThemedIcon(card.source == "mail" ? Theme.Icon.mail : Theme.Icon.inbox)
@@ -85,13 +93,18 @@ struct HandoffCardView: View {
             if let note = card.note, !note.isEmpty, !resolved {
                 Text(note).font(Theme.Font.caption).foregroundStyle(.secondary)
             }
+            if showSenders {
+                OutboundSenderPickerView(selection: senderState, style: .card, forApproval: false, busy: model?.busy != nil) {
+                    senderState.select($0)
+                }
+            }
             if let error = model?.error ?? model?.notice {
                 Text(error).font(Theme.Font.caption).foregroundStyle(model?.error != nil ? Theme.danger : .secondary)
             }
             if state == .live, let it = inboxItem, let s = it.suggestion {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: Theme.Space.s) { buttons(it, s) }
-                    VStack(spacing: Theme.Space.s) { buttons(it, s) }
+                    HStack(spacing: Theme.Space.s) { buttons(it, s, showSenders: showSenders) }
+                    VStack(spacing: Theme.Space.s) { buttons(it, s, showSenders: showSenders) }
                 }
                 .disabled(model?.busy != nil)
             }
@@ -102,16 +115,18 @@ struct HandoffCardView: View {
         .animation(Theme.Motion.state, value: state)
         .chatPinned(pinKey)
         .task(id: itemID) { await fetchIfMissing() }
+        .task(id: senderTaskKey) { await loadSenders(enabled: showSenders) }
     }
 
-    @ViewBuilder private func buttons(_ it: InboxItem, _ s: InboxItem.Suggestion) -> some View {
+    @ViewBuilder private func buttons(_ it: InboxItem, _ s: InboxItem.Suggestion, showSenders: Bool) -> some View {
         Button {
-            Task { await confirm(it, s) }
+            Task { await confirm(it, s, selectedSender: showSenders ? senderState.effectiveSelected : nil) }
         } label: {
             Text(card.isReply ? String(localized: "Send") : String(localized: "Got It"))
                 .lineLimit(1).fixedSize(horizontal: true, vertical: false).frame(maxWidth: .infinity)
         }
         .draftDecisionButton(prominent: true)
+        .disabled(showSenders && !senderState.canSend)
         .accessibilityIdentifier("handoffCard.confirm")
         if card.isReply {
             Button {
@@ -147,11 +162,29 @@ struct HandoffCardView: View {
         .accessibilityIdentifier("handoffCard.later")
     }
 
-    private func confirm(_ it: InboxItem, _ s: InboxItem.Suggestion) async {
+    private func loadSenders(enabled: Bool) async {
+        let scope = "\(itemID)#\(card.version)"
+        guard enabled, let it = inboxItem else {
+            senderState.update(scopeKey: scope, options: [], defaultSender: nil, loading: false)
+            return
+        }
+        let api = AppModel.shared.api?.manager(AppModel.shared.itemManager(it.manager))
+        if let hit = OutboundSenderLoader.cachedInbox(api: api, itemID: it.id, version: card.version) {
+            senderState.update(scopeKey: scope, options: hit.options, defaultSender: hit.defaultSender, loading: false)
+            return
+        }
+        let keep = senderState.scopeKey == scope
+        senderState.update(scopeKey: scope, options: keep ? senderState.options : [], defaultSender: keep ? senderState.defaultSender : nil, loading: true)
+        let response = await OutboundSenderLoader.fetchInbox(api: api, itemID: it.id, version: card.version)
+        guard !Task.isCancelled else { return }
+        senderState.update(scopeKey: scope, options: response.options, defaultSender: response.defaultSender, loading: false)
+    }
+
+    private func confirm(_ it: InboxItem, _ s: InboxItem.Suggestion, selectedSender: String?) async {
         let m = model ?? InboxSuggestionModel.live(itemID, manager: it.manager)
         model = m
         let edited = editing && !text.isEmpty && text != card.text ? text : nil
-        if case .done? = await m.confirm(s, text: edited) { editing = false }
+        if case .done? = await m.confirm(s, text: edited, selectedSender: selectedSender) { editing = false }
     }
 
     private func fetchIfMissing() async {

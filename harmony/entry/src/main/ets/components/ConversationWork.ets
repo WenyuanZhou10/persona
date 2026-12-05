@@ -1,9 +1,13 @@
 import type { AnimatorResult } from '@kit.ArkUI';
-import type { ToolInspectionStep, ToolTurnProjection, WorkInspectionStep } from '../core/Domain';
+import type { NarrationInspectionStep, ToolInspectionStep, ToolTurnProjection, WorkInspectionStep } from '../core/Domain';
 import { activityHeading, activityKind, ActivityKind, workToolName, recordedAction, ActivityHeading, toolMotion, accessibleToolState, workRowExcerpt, hasWorkDetails, InspectedTool, workStatusFailed, workToolStatus, workTarget, workKind, WorkKind, workMetrics } from '../core/WorkPresentation';
 import { agentEventDisplay, eventClock, recordedDuration } from '../core/AgentEvents';
+import { BeautifulThinkingRail, BeautifulToolChipGroup } from './BeautifulUI';
 import { MarkdownText } from './MarkdownText';
+import { MapsRouteCard } from './MapsRouteCard';
 import { ToolDetailSheet } from './ToolDetailSheet';
+import type { MapsRouteCardModel } from '../core/MapsRoutePresenter';
+import { parseMapsToolResult } from '../core/MapsRoutePresenter';
 import { RunningToolTitle } from './RunningToolTitle';
 import { AgentEventLine } from './AgentEventLine';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
@@ -101,8 +105,10 @@ export struct ConversationWork {
   @Param joinsNext: boolean = false;
   @Param ready: boolean = true;
   @Param active: boolean = true;
+  @Param beautifulStyle: boolean = false;
   @Local visible: boolean = false;
   @Local now: number = 0;
+  @Local private thinkingManualOpen: number = -1;
   private clockTimer: number = -1;
   @Event hold: (change: () => void) => void = (change: () => void): void => change();
   @Event onToggle: () => void = () => {};
@@ -186,8 +192,47 @@ export struct ConversationWork {
   }
 
   @Computed get group(): ActivityHeading { return activityHeading(this.work, tr); }
-  private inspectTool(step: ToolInspectionStep): void {
-    if (!this.active || !this.expanded) return;
+  @Computed get mapsCards(): MapsRouteCardModel[] {
+    const cards: MapsRouteCardModel[] = [];
+    for (const step of this.work.inspectionSteps) {
+      if (step.kind !== 'tool' || step.running || step.failed || !step.result) continue;
+      const toolName = workToolName(step.use);
+      const parsed = parseMapsToolResult(step.id, toolName, step.result.text || '', step.failed);
+      if (parsed) cards.push(parsed);
+    }
+    return cards;
+  }
+  @Computed get beautifulThinkingSteps(): NarrationInspectionStep[] {
+    const out: NarrationInspectionStep[] = [];
+    for (const step of this.work.inspectionSteps) {
+      if (step.kind === 'narration' && step.role === 'thinking' && (step.item.text || '').trim().length > 0) {
+        out.push(step);
+      }
+    }
+    return out;
+  }
+  @Computed get beautifulToolSteps(): ToolInspectionStep[] {
+    const out: ToolInspectionStep[] = [];
+    for (const step of this.work.inspectionSteps) {
+      if (step.kind === 'tool') out.push(step);
+    }
+    return out;
+  }
+  @Computed get beautifulThinkingExpanded(): boolean {
+    if (this.thinkingManualOpen === 1) return true;
+    if (this.thinkingManualOpen === 0) return false;
+    return this.work.running && this.beautifulThinkingSteps.length > 0;
+  }
+  @Computed get hasBeautifulSupplementalSteps(): boolean {
+    if (this.providerRetry) return true;
+    for (const step of this.work.inspectionSteps) {
+      if (step.kind === 'fold') return true;
+      if (step.kind === 'narration' && step.role !== 'thinking') return true;
+    }
+    return false;
+  }
+  private inspectTool(step: ToolInspectionStep, fromBeautifulChip: boolean = false): void {
+    if (!this.active || (!this.expanded && !fromBeautifulChip)) return;
     this.detailOwner = JSON.stringify([this.ownerTarget, this.work.workKey]);
     this.selection = new BoundRow<InspectedTool>(step.id, { step, live: this.work.running });
     this.detailOpen = true;
@@ -199,7 +244,7 @@ export struct ConversationWork {
     const selection = this.selection;
     if (!this.detailOpen || !selection) return;
     const step = this.work.inspectionSteps.find(item => item.kind === 'tool' && item.id === selection.identity);
-    if (!this.expanded || !this.active || this.detailOwner !== JSON.stringify([this.ownerTarget, this.work.workKey]) || step?.kind !== 'tool') {
+    if ((!this.expanded && !this.beautifulStyle) || !this.active || this.detailOwner !== JSON.stringify([this.ownerTarget, this.work.workKey]) || step?.kind !== 'tool') {
       this.dismissInspector(); return;
     }
     if (selection.value.step !== step || selection.value.live !== this.work.running)
@@ -288,7 +333,36 @@ export struct ConversationWork {
   }
   build() {
     Column() {
-      if (!this.continuation && this.work.inspectionSteps.length) {
+      if (this.beautifulStyle && !this.continuation && (this.beautifulThinkingSteps.length > 0 || this.beautifulToolSteps.length > 0)) {
+        if (this.beautifulThinkingSteps.length > 0) {
+          BeautifulThinkingRail({
+            steps: this.beautifulThinkingSteps,
+            working: this.work.running,
+            expanded: this.beautifulThinkingExpanded,
+            identity: 'chat.bui.thinking.' + this.work.workKey,
+            onToggle: () => {
+              this.thinkingManualOpen = this.beautifulThinkingExpanded ? 0 : 1;
+            }
+          })
+        }
+        if (this.beautifulToolSteps.length > 0) {
+          BeautifulToolChipGroup({
+            tools: this.beautifulToolSteps,
+            live: this.work.running,
+            expanded: this.expanded,
+            identity: 'chat.bui.tools.' + this.work.workKey,
+            onInspect: (step: ToolInspectionStep) => this.inspectTool(step, true),
+            onToggleExpand: () => this.hold(() => { this.userToggled = true; this.onToggle(); })
+          })
+        } else if (this.hasBeautifulSupplementalSteps) {
+          Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) { this.header() }
+            .width('100%').height('auto').constraintSize({ minHeight: nativeEnvironment.fontScale <= largeToolFontScale ? 32 : 44 }).padding(0).backgroundColor(Color.Transparent)
+            .enabled(this.ready).accessibilityText([this.liveSummary, this.group.title, this.liveSummary && !this.group.active ? tr('work_live_active') : accessibleToolState(this.group.status,tr), this.tally, this.elapsed,
+              this.group.failures ? tr('work_failure_count').replace('{n}',String(this.group.failures)) : ''].filter(Boolean).join(' · '))
+            .accessibilityStateDescription(tr(this.expanded ? 'work_expanded' : 'work_collapsed'))
+            .onClick(() => this.hold(() => { this.userToggled = true; this.onToggle(); })).id('chat.work.' + this.work.workKey)
+        }
+      } else if (!this.continuation && this.work.inspectionSteps.length) {
         Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) { this.header() }
           .width('100%').height('auto').constraintSize({ minHeight: nativeEnvironment.fontScale <= largeToolFontScale ? 32 : 44 }).padding(0).backgroundColor(Color.Transparent)
           .enabled(this.ready).accessibilityText([this.liveSummary, this.group.title, this.liveSummary && !this.group.active ? tr('work_live_active') : accessibleToolState(this.group.status,tr), this.tally, this.elapsed,
@@ -297,6 +371,15 @@ export struct ConversationWork {
           .onClick(() => this.hold(() => { this.userToggled = true; this.onToggle(); })).id('chat.work.' + this.work.workKey)
       } else if (!this.continuation) {
         this.header()
+      }
+      if (!this.continuation && this.mapsCards.length > 0) {
+        ForEach(
+          this.mapsCards,
+          (card: MapsRouteCardModel) => {
+            MapsRouteCard({ card: card })
+          },
+          (card: MapsRouteCardModel) => [card.callId, card.kind, String(card.places.length), String(card.line.length)].join('|')
+        )
       }
       if (this.continuation) {
         Column() { this.detailRows() }.width('100%').padding({ left:7, bottom:this.joinsNext ? 0 : 5 })

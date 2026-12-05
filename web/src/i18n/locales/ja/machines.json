@@ -66,7 +66,7 @@
   "res_now": "現在 {tokens}",
   "res_projected_end": "見込み {tokens}",
   "res_usual_end": "普段 {tokens}",
-  "res_chart_label": "本日これまでのトークンと、見込み・普段の推移",
+  "res_chart_label": "本日これまでの使用量と、見込み・普段の推移",
   "res_per_minute": "毎分（現在）",
   "res_hits": "キャッシュヒット",
   "res_requests": "リクエスト",

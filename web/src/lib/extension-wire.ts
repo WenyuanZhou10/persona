@@ -23,6 +23,8 @@ export interface Manifest {
    * instead.
    */
   tags?: string[];
+  /** Client platforms this extension's UI supports. Omitted means all platforms. */
+  clients?: Platform[];
   engines?: Engines;
   runtime?: Runtime;
   node?: NodeRuntime;
@@ -409,6 +411,8 @@ export interface Contributes {
   api?: APIItem[];
   assistant?: AssistantItem[];
   mcp_servers?: MCPServerItem[];
+  mcp_tools?: MCPToolItem[];
+  prompt_sections?: PromptSectionItem[];
   ui?: UIItem[];
   track_kinds?: TrackKindItem[];
   agent_sources?: AgentSourceItem[];
@@ -423,6 +427,8 @@ export interface Contributes {
   agent_filters?: AgentFilterItem[];
   tunnels?: TunnelItem[];
   routine_facts?: RoutineFactsItem[];
+  schedules?: ScheduleItem[];
+  notification_categories?: NotificationCategoryItem[];
   inbox_scopes?: InboxScopeItem[];
   error_reports?: ErrorReportsItem[];
   auth_relay?: AuthRelayItem[];
@@ -924,6 +930,85 @@ export interface RoutineFactsItem {
 }
 
 /**
+ * Identifies one scheduled job within its extension.
+ */
+export type ScheduleContributionID = string & { readonly __brand: "ScheduleContributionID" };
+/** A ScheduleContributionID from its raw string. */
+export function scheduleContributionID(raw: string): ScheduleContributionID {
+  return raw as ScheduleContributionID;
+}
+
+/**
+ * A job the extension host runs on a schedule through schedule.run (#13402). Exactly one of every_minutes and cron
+ * must be given: every_minutes is 5 to 10080 minutes; cron is a standard 5-field rule (or an alias) read in the
+ * owner's time zone with runs at least 5 minutes apart. Requires an RPC runtime. At most 8 jobs per manifest.
+ */
+export interface ScheduleItem {
+  id: ScheduleContributionID;
+  /** Shown to the owner and translated with l10n/<lang>.json schedules.<id>. */
+  title: string;
+  /** Run every N minutes, 5 to 10080 (at most once a week). */
+  every_minutes?: number;
+  /**
+   * A 5-field cron rule or an alias (@hourly, @daily, @midnight, @weekly, @monthly, @yearly, @annually), in the
+   * owner's time zone; runs at least 5 minutes apart. @every, a seconds field and TZ= are refused.
+   */
+  cron?: string;
+  /**
+   * When true, an occurrence that ended interrupted or unavailable is retried (same run id, at most 3 attempts).
+   * Defaults to false.
+   */
+  durable?: boolean;
+}
+
+/**
+ * Identifies one notification category within its extension.
+ */
+export type NotificationCategoryID = string & { readonly __brand: "NotificationCategoryID" };
+/** A NotificationCategoryID from its raw string. */
+export function notificationCategoryID(raw: string): NotificationCategoryID {
+  return raw as NotificationCategoryID;
+}
+
+/**
+ * The category's default alert priority, with the same meaning as POST /api/v1/notify push_level: P0 must interrupt,
+ * P1 is the default (worth knowing), P2 is background news. The manifest default is P1; an alert without an explicit
+ * push level takes its category's priority. Closed: a newer value is decoded as unknown and the alert keeps its own
+ * level.
+ */
+export type NotificationPriority = "P0" | "P1" | "P2";
+export const NOTIFICATION_PRIORITIES: readonly NotificationPriority[] = ["P0", "P1", "P2"];
+
+/** A NotificationPriority this app does not know, kept as it came. */
+export interface UnknownNotificationPriority {
+  unknown: string;
+}
+
+/** A raw NotificationPriority: one this app knows, or UnknownNotificationPriority with the raw value. */
+export function parseNotificationPriority(raw: string): NotificationPriority | UnknownNotificationPriority {
+  const known = NOTIFICATION_PRIORITIES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownNotificationPriority = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A kind of alert the extension sends with contributes.notification_categories (#13402): an id, a 1 to 40 character
+ * title and a default priority. The extension needs the notify scope (permissions.hub: [notify]) or hub_api. At most
+ * 16 categories per manifest. Categories are shown at install but not agreed to; each appears as a contribution whose
+ * switch later becomes the owner's mute. Alerts are not categorized yet in this slice.
+ */
+export interface NotificationCategoryItem {
+  id: NotificationCategoryID;
+  /** Shown to the owner and translated with l10n/<lang>.json notification_categories.<id>. */
+  title: string;
+  /** Default push grading urgency P0/P1/P2; omitted reads as P1. */
+  priority?: NotificationPriority;
+}
+
+/**
  * Identifies one Inbox scope provider within its extension.
  */
 export type InboxScopeContributionID = string & { readonly __brand: "InboxScopeContributionID" };
@@ -1224,12 +1309,89 @@ export interface MCPServerItem {
 }
 
 /**
+ * The tool's name, starting with the extension id without '-' and then '_' (example-notes: examplenotes_find); a
+ * letter first, a-z0-9_ only, at most 64 characters.
+ */
+export type MCPToolName = string & { readonly __brand: "MCPToolName" };
+/** A MCPToolName from its raw string. */
+export function mCPToolName(raw: string): MCPToolName {
+  return raw as MCPToolName;
+}
+
+/**
+ * What an assistant tool does: read only reads; write acts on the user's behalf (sends, changes, deletes).
+ */
+export type MCPToolAccess = "read" | "write" | (string & {});
+export const MCPTOOL_ACCESSES = ["read", "write"] as const;
+
+/**
+ * The tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the stricter model APIs
+ * refuse. Opaque JSON: A JSON Schema shown to the model; the hub checks its shape at install and never reads its
+ * values.
+ */
+export type MCPToolInputSchema = unknown;
+
+/**
+ * A tool the extension gives the assistant, declared in the manifest so the hub reads and checks it at install
+ * (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)"). Its id is the tool's name; the program
+ * speaks the protocol. Serving the tools comes in later #13401 PRs.
+ */
+export interface MCPToolItem {
+  id: MCPToolName;
+  /** What the tool does, for the model; translated in l10n's mcp_tools.<name>.description. */
+  description: string;
+  input_schema: MCPToolInputSchema;
+  access: MCPToolAccess;
+  /**
+   * The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or
+   * one under extension dev. Without it only the assistant's conversations get it.
+   */
+  agents?: boolean;
+}
+
+/**
+ * Identifies one prompt section within its extension.
+ */
+export type PromptSectionContributionID = string & { readonly __brand: "PromptSectionContributionID" };
+/** A PromptSectionContributionID from its raw string. */
+export function promptSectionContributionID(raw: string): PromptSectionContributionID {
+  return raw as PromptSectionContributionID;
+}
+
+/**
+ * A section of the assistant's instructions, static Markdown in one package file per language
+ * (docs/extensions/extensions.md "Assistant prompt sections (`prompt_sections`, #13401)"). At most 3 per extension;
+ * the manifest and its files are checked at install, and rendering into the assistant's instructions comes in a
+ * following #13401 PR.
+ */
+export interface PromptSectionItem {
+  id: PromptSectionContributionID;
+  /**
+   * The section's .md file in the package by language (zh-Hans, en, ja); zh-Hans or en is required. Each file is a
+   * regular UTF-8 file inside the package and at most 6 KB.
+   */
+  files: Record<string, string>;
+  /**
+   * Tools of this extension's mcp_tools the section is about: the section is included only while all of them are
+   * switched on. Every name must be one of this manifest's mcp_tools.
+   */
+  tools?: MCPToolName[];
+}
+
+/**
  * A place in the apps the extension draws (docs "UI slots").
  */
 export interface UIItem {
   id: string;
   title: string;
   placement: Placement;
+  /**
+   * Client platforms this UI supports. Omitted inherits the extension's clients; an explicit list can only narrow
+   * them.
+   */
+  clients?: Platform[];
+  /** Full pages only. Another declarative full page in this extension to open when this page is unsupported. */
+  fallback_ui?: string;
   /** launcher_section only. */
   hosts?: string[];
   /** nav_page only. */
@@ -1252,6 +1414,57 @@ export interface UIItem {
    * l10n's groups.
    */
   group?: UIGroup;
+  /** An optional custom Web page for a full-page placement. A static-only page needs no RPC runtime. */
+  web_bundle?: WebBundle;
+}
+
+/**
+ * Static pages have no action bridge. Privileged pages may declare named extension actions.
+ */
+export type WebBundleTier = "static" | "privileged";
+export const WEB_BUNDLE_TIERS: readonly WebBundleTier[] = ["static", "privileged"];
+
+/** A WebBundleTier this app does not know, kept as it came. */
+export interface UnknownWebBundleTier {
+  unknown: string;
+}
+
+/** A raw WebBundleTier: one this app knows, or UnknownWebBundleTier with the raw value. */
+export function parseWebBundleTier(raw: string): WebBundleTier | UnknownWebBundleTier {
+  const known = WEB_BUNDLE_TIERS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownWebBundleTier = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Verified files for a full page, contained in web/<tier>/<page id>/ within the extension package.
+ */
+export interface WebBundle {
+  tier: WebBundleTier;
+  /** A listed .html or .htm entry relative to the page directory. */
+  entry: string;
+  /** Every file in the page directory, in ascending path order with each path listed once. */
+  files: WebBundleFile[];
+  /** Privileged only. Exact extension action names that the page may request. */
+  allowed_actions?: string[];
+  /** Privileged only. Optional confirmation requirements keyed by allowed action name. */
+  action_metadata?: Record<string, WebBundleActionMetadata>;
+}
+
+export interface WebBundleActionMetadata {
+  /** Persona asks the user for confirmation before invoking the action. */
+  confirm?: boolean;
+  /** Persona asks for destructive confirmation before invoking the action. */
+  destructive?: boolean;
+}
+
+export interface WebBundleFile {
+  path: string;
+  sha256: string;
+  bytes: number;
 }
 
 /**
@@ -2172,6 +2385,12 @@ export interface ExtensionNotification {
   ui?: string;
   state?: string;
   actions?: NotifyAction[];
+  /**
+   * The extension's notification category id (one of its manifest notification_categories), when the alert named one
+   * (#13402). Older hubs omit it and older apps ignore it. Declared after actions so the generated positional
+   * constructors keep the historical (extension, ui, state, actions) parameter order.
+   */
+  category?: NotificationCategoryID;
 }
 
 /**

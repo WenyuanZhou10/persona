@@ -341,6 +341,7 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 	for i := range plans {
 		plan := &plans[i]
 		plan.next = r.fromRow(plan.row)
+		plan.next.webBundles = plan.preview.webBundles
 		if plan.preview.builtinHandoff || r.yielding(r.extensions[plan.row.ID]) {
 			r.yielded[plan.row.ID] = r.extensions[plan.row.ID]
 		}
@@ -413,7 +414,7 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			return nil, err
 		}
 		if pv.source.Kind != "remote" {
-			fingerprint, err := packageFingerprint(pv.root)
+			fingerprint, err := packageFingerprint(pv.root, pv.webBundles)
 			if err != nil {
 				return nil, err
 			}
@@ -522,6 +523,7 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		}
 		// Overwrite on every install/upgrade, including a return to unsigned code.
 		row.MarketKey = pv.verifiedMarketKey
+		row.WebBundleLineage = nextWebBundleLineage(old, row.MarketKey, pv.webBundles)
 		row.Manifest, _ = json.Marshal(m)
 		if pv.source.Kind == "remote" {
 			row.Remote = &Remote{RPCSocket: pv.source.RPCSocket, HTTPSocket: pv.source.HTTPSocket}
@@ -586,6 +588,9 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 	for _, plan := range plans {
 		m := plan.preview.Manifest
 		if errs := claimClashes(m, owners); len(errs) > 0 {
+			return nil, errors.Join(errs...)
+		}
+		if errs := r.mcpToolFamilyClashes(m); len(errs) > 0 {
 			return nil, errors.Join(errs...)
 		}
 		for point, ids := range m.Contributions() {

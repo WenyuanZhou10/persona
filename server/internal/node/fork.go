@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -181,10 +183,14 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 		next.Origin, next.OriginKnown = st.Origin, st.OriginKnown
 		next.SupervisionInstructions = st.SupervisionInstructions
 		next.FollowsSetting = st.FollowsSetting
-	} else if (!live || next.ConfigDir != "") && cwd != "" && profile != "" {
+	} else if (!live || next.Launcher == "" || next.ConfigDir != "") && cwd != "" && profile != "" {
+		// A session Persona did not start (typed in one of its terminals, or elsewhere) has no launcher on record, running
+		// or not: the branch takes the one the node infers for it, the launcher its row shows, with what that launcher
+		// sets (a gateway, IS_SANDBOX for a root account…), so it resumes where the original ran rather than on plain
+		// claude (#22976).
 		launcher, _ := n.resumeLauncher(st, id, sendOpts{})
 		next.Launcher, _ = terminalLauncher(launcher, newID)
-		next.Cwd, next.ConfigDir = cwd, profile
+		next.Cwd, next.ConfigDir = cwd, n.branchProfile(profile, st.ConfigDir)
 		next.Model = firstNonEmpty(st.Model, m.model)
 		next.AppMode, next.AppEffort = n.currentModes(id, m)
 		next.AppModeExplicit = next.AppMode != ""
@@ -194,6 +200,56 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 	n.state.put(newID, next)
 	n.forkMade(newID, dst)
 	return newID, false, nil
+}
+
+// branchProfile is the Claude profile a branch resumes in: its transcript's (profile), named so the resume finds it
+// whatever the shell's default is. Claude Code's own default (~/.claude) stays unnamed unless the original's start
+// named it (recorded): named, it is a second .claude.json inside ~/.claude and, on a Mac, another keychain login, so
+// the branch would start signed out or at the first-run screens (docs/lessons/agents.md, plugins from a folder).
+func (n *Node) branchProfile(profile, recorded string) string {
+	if recorded == "" && sameScopePath(profile, filepath.Join(n.home, ".claude")) {
+		return ""
+	}
+	return profile
+}
+
+// forkResumeFailed is err, the start of a branch its first message could not make, as that message's refusal
+// (#22976): nothing was typed, and the reason goes with it (data.detail, proto.CodeForkResumeFailed) so the branch's
+// chat says why, not the generic "the computer could not do it". A refusal the hub words already (a launcher the
+// terminal does not have, a terminal not ready…), one that may have been typed, and a call given up keep their own.
+func forkResumeFailed(ctx context.Context, id string, err error) error {
+	var re *rpc.Error
+	if ctx.Err() != nil || maybeDelivered(err) || errors.As(err, &re) && re.Code != "" && re.Code != "internal" {
+		return err
+	}
+	reason := startFailureReason(err.Error(), id)
+	log.Printf("send %s: the branch could not be resumed, nothing typed: %s", id, strings.ReplaceAll(reason, "\n", " | "))
+	return refusal(proto.CodeForkResumeFailed, i18n.T(i18n.From(ctx), "rpc-errors.fork_resume_failed", i18n.Args{"detail": reason}),
+		map[string]any{"detail": reason})
+}
+
+// forkResumeReasonMax bounds the reason a failed branch start reports, in runes: a few screen lines.
+const forkResumeReasonMax = 600
+
+// startFailureReason is what a failed start said (text: its error, often the last lines of its terminal) without the
+// shell's echo of Persona's own start command (the start file, the session id it is anchored by, wrapped or not) and
+// repeated lines.
+func startFailureReason(text, id string) string {
+	var lines []string
+	seen := map[string]bool{}
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || seen[line] || strings.Contains(line, startScriptPrefix) || id != "" && strings.Contains(id, line) {
+			continue
+		}
+		seen[line] = true
+		lines = append(lines, line)
+	}
+	reason := strings.Join(lines, "\n")
+	if r := []rune(reason); len(r) > forkResumeReasonMax {
+		reason = string(r[:forkResumeReasonMax]) + "…"
+	}
+	return reason
 }
 
 // Terminal-profile forks continue with the managed terminal even when the machine's default engine is a runtime.
@@ -320,6 +376,14 @@ func (n *Node) forkMade(newID, dst string) {
 	}
 	n.freshForks[newID] = true // its first message starts it (stopped.go)
 	n.mu.Unlock()
+	// and so after a node restart too: the mark goes with the branch's state (#23004). An assistant conversation's
+	// branch is its manager's to resume and is never taken for a stopped Agent: no mark to keep there.
+	if !n.isAssistantSession(newID) {
+		n.state.update(newID, func(v *sessionState) bool {
+			v.FreshFork = true
+			return true
+		})
+	}
 	offlineCache.Lock()
 	offlineCache.at = time.Time{} // listed at once, not with the next scan
 	offlineCache.Unlock()
@@ -349,6 +413,8 @@ func forkTitle(title, first string) string {
 // end of the turn the line with uuid is in: the line before the next prompt the user typed. An empty uuid copies every
 // line. A title adds a custom-title line, the name /rename would give it. whole: the copy ran to the end of src (the
 // turn may still be going on). Lines are copied as they are, only the id swapped, so nothing else in them changes.
+// Input queued after the turn's last reply that nothing answered (a /rename's reminder…) is the next interaction's,
+// not the branch's: the copy ends before it (queuedAfterReply).
 func copyTranscriptUntil(src, dst, oldID, newID, uuid, title string, snapshot os.FileInfo, settledOnly bool) (whole bool, err error) {
 	in, err := os.Open(src)
 	if err != nil {
@@ -382,6 +448,8 @@ func copyTranscriptUntil(src, dst, oldID, newID, uuid, title string, snapshot os
 	found := uuid == ""
 	var offset, settled, targetEnd int64
 	var hasPrompt bool
+	// queued: where meta input written after the turn's last reply starts, -1 while there is none (#23005)
+	queued, replied := int64(-1), false
 	oldKey := regexp.MustCompile(`("sessionId"[ \t]*:[ \t]*)"` + regexp.QuoteMeta(oldID) + `"`)
 	newKey := []byte(`${1}"` + newID + `"`)
 	whole = true
@@ -412,11 +480,13 @@ func copyTranscriptUntil(src, dst, oldID, newID, uuid, title string, snapshot os
 			}
 			hasPrompt = true
 		}
+		before := offset
 		n, err := w.Write(oldKey.ReplaceAll(line, newKey))
 		if err != nil {
 			return false, err
 		}
 		offset += int64(n)
+		queued, replied = queuedAfterReply(e, before, queued, replied)
 		if match {
 			targetEnd = offset
 		}
@@ -430,20 +500,26 @@ func copyTranscriptUntil(src, dst, oldID, newID, uuid, title string, snapshot os
 	if offset == 0 {
 		return false, errors.New("the conversation is empty")
 	}
+	cut := offset
 	if settledOnly && whole && settled < offset {
 		if settled == 0 || targetEnd > settled {
 			return false, refusal("fork_turn_running", i18n.Err("claude-takeover.fork_turn_running").Error(), nil)
 		}
+		cut, whole = settled, false
+	}
+	if queued > 0 && queued >= targetEnd && queued < cut {
+		cut = queued
+	}
+	if cut < offset {
 		if err := w.Flush(); err != nil {
 			return false, err
 		}
-		if err := out.Truncate(settled); err != nil {
+		if err := out.Truncate(cut); err != nil {
 			return false, err
 		}
-		if _, err := out.Seek(settled, io.SeekStart); err != nil {
+		if _, err := out.Seek(cut, io.SeekStart); err != nil {
 			return false, err
 		}
-		whole = false
 	}
 	if title != "" {
 		b, _ := json.Marshal(map[string]string{"type": "custom-title", "customTitle": title, "sessionId": newID})
@@ -459,6 +535,31 @@ func copyTranscriptUntil(src, dst, oldID, newID, uuid, title string, snapshot os
 	}
 	ok = true
 	return whole, nil
+}
+
+// queuedAfterReply follows the copy line by line (e, written at offset at): queued is where meta input that came after
+// the last reply starts (-1: none), replied whether a reply is the last thing said. A conversation copied up to such
+// input ends on a user line, and Claude Code, resuming it, writes a reply of its own ("No response requested.",
+// model <synthetic>) in the branch before anything the user sends there (#23005). That input (the reminder a /rename
+// queued during the turn leaves, and the bookkeeping chained after it) was queued for the next interaction, which
+// the branch does not have. Meta input before the reply is the prompt's context and stays; so does anything after a
+// prompt or a tool's result, which a reply would answer.
+func queuedAfterReply(e map[string]json.RawMessage, at, queued int64, replied bool) (int64, bool) {
+	if string(e["isSidechain"]) == "true" {
+		return queued, replied
+	}
+	switch string(e["type"]) {
+	case `"assistant"`:
+		return -1, true
+	case `"user"`:
+		if string(e["isMeta"]) != "true" {
+			return -1, false
+		}
+		if replied && queued < 0 {
+			return at, true
+		}
+	}
+	return queued, replied
 }
 
 func claudeForkTurnClosed(e map[string]json.RawMessage) bool {

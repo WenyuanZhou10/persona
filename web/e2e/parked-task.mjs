@@ -3,7 +3,7 @@
 // Also checks the To-dos list and All board, all three languages, both themes and the largest app text size.
 // node web/e2e/parked-task.mjs <web URL> --shots <directory> [--chromium <executable>]
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 
@@ -61,6 +61,7 @@ async function run(browser, size, theme, language, textSize = "standard") {
     state: t.id === "demo-writing" ? "working" : t.id === "demo-icons" ? "unread" : "idle",
     status: t.id === "demo-writing" ? "working" : t.id === "demo-icons" ? "unread" : "idle", updated_at: at, state_since: at })));
   const apiReads = [];
+  let todosV2 = false;
   await context.route("**/api/v1/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname.replace(/^\/api\/v1/, "");
@@ -74,7 +75,7 @@ async function run(browser, size, theme, language, textSize = "standard") {
     if (path === "/machines") body = { machines: [{ id: "demo", name: "Example computer", online: true, os: "linux" }] };
     else if (path === "/sessions") body = { sessions: [session, ...agents] };
     else if (path === "/interactions") body = { interactions: [] };
-    else if (path === "/assistant") body = { machine_id: "demo", main: sid, conversations: [session], tasks: [], memory: [] };
+    else if (path === "/assistant") body = { machine_id: "demo", main: sid, conversations: [session], tasks: [], memory: [], todos_v2: todosV2 };
     else if (path === "/todos") body = { todos: list };
     else if (path === "/assistant/repositories") body = { manager: request.headers()["x-persona-manager"] || "assistant", catalog_revision: 0, repositories: [] };
     else if (/^\/todos\/[^/]+\/repositories$/.test(path)) body = { schema_version: 1, manager: request.headers()["x-persona-manager"] || "assistant", todo_id: decodeURIComponent(path.split("/")[2]), revision: 0, repositories: [] };
@@ -169,13 +170,19 @@ async function run(browser, size, theme, language, textSize = "standard") {
     assert.equal(await page.locator('[data-section="pr"]').count(), 0);
     await section.locator('[data-todo="demo-reviews"] [data-wait-toggle]').click();
     assert.equal(await section.locator('a[href="https://github.com/example/demo/pull/42"]').count(), 1);
-    if (size === "wide") {
-      const empty = JSON.parse(readFileSync(new URL(`../src/i18n/locales/${language}/task-repositories.json`, import.meta.url), "utf8")).no_links;
-      await page.locator("[data-todo-repositories]").getByText(empty, { exact: true }).waitFor();
-      assert.equal(await page.locator("[data-todo-repositories] .text-red").count(), 0, "the isolated fixture has a valid empty repository envelope");
-    }
     await noOverflow();
     await page.screenshot({ path: name("list") });
+    if (size === "wide") {
+      todosV2 = true;
+      const [repositoryResponse] = await Promise.all([
+        page.waitForResponse((response) => response.url() === `${origin.origin}/api/v1/todos/demo-icons/repositories` && response.request().method() === "GET"),
+        page.goto(`${base}/todos/demo-icons`),
+      ]);
+      assert(repositoryResponse.ok());
+      assert.equal(await repositoryResponse.finished(), null);
+      const detail = page.locator('[data-testid="todo-detail"][data-detail-template="work_goal"]');
+      await detail.getByTestId("todo-repo-compact-empty").locator('[data-testid="todo-repo-quick-paste-input"]:enabled').waitFor();
+    }
     assert.deepEqual(errors, []);
     readings.push({ size, theme, language, textSize, needsYou: 1, inProgress: 1, parked: 2, boardParked: 2, listParked: 2, feedbackMs: feedback.ms, readyMs, groupApiReads });
     console.log(`PASS ${size} ${theme} ${language} ${textSize}: needs_you=1, in_progress=1, parked=2, board=2, list=2, feedback=${feedback.ms.toFixed(1)}ms, ready=${readyMs.toFixed(1)}ms, group_api_reads=0`);

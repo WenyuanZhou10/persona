@@ -169,20 +169,18 @@ func (s *Service) transferPendingAsks(ctx context.Context, t Todo) error {
 	for _, g := range pending {
 		state.SupervisePending[g.id()] = g
 	}
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, relayKey, state); err != nil {
-			s.fleet.mu.Lock()
-			for id, route := range previous {
-				if p := s.fleet.interactions[id]; p != nil && p.route != nil {
-					*p.route = route
-				}
+	committed, err := s.commitRelayLocked(ctx, state)
+	if err != nil {
+		s.fleet.mu.Lock()
+		for id, route := range previous {
+			if p := s.fleet.interactions[id]; p != nil && p.route != nil {
+				*p.route = route
 			}
-			s.fleet.mu.Unlock()
-			return fmt.Errorf("supervisor saved; pending card checkpoint failed: retry the transfer: %w", err)
 		}
+		s.fleet.mu.Unlock()
+		return fmt.Errorf("supervisor saved; pending card checkpoint failed: retry the transfer: %w", err)
 	}
-	r.st = state
-	b.pending = maps.Clone(state.SupervisePending)
+	b.pending = maps.Clone(committed.SupervisePending)
 	for _, g := range moved {
 		delete(b.sent, g.id())
 	}

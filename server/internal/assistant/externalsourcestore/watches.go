@@ -110,6 +110,31 @@ func (s *Store) ListExternalWatches(ctx context.Context, space string, status as
 	return list, err
 }
 
+// ListAllExternalWatches returns watch rules across all spaces on this manager, optionally filtered by status.
+func (s *Store) ListAllExternalWatches(ctx context.Context, status assistantwire.ExternalWatchStatus) ([]assistantwire.ExternalWatch, error) {
+	list := []assistantwire.ExternalWatch{}
+	err := db.ReadSnapshot(ctx, s.database, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT `+watchSelectColumns+`
+			FROM assistant_external_watches
+			WHERE ($1 = '' OR status = $1)
+			ORDER BY (status = 'active') DESC, updated_at DESC, id`, status)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			row, err := scanWatch(rows)
+			if err != nil {
+				return err
+			}
+			list = append(list, row)
+		}
+		return rows.Err()
+	})
+	return list, err
+}
+
 // SetExternalWatchStatus updates a watch rule's lifecycle status and keeps its paired binding mode in sync.
 func (s *Store) SetExternalWatchStatus(ctx context.Context, id assistantwire.ExternalWatchID, status assistantwire.ExternalWatchStatus, now time.Time) (assistantwire.ExternalWatch, error) {
 	var out assistantwire.ExternalWatch

@@ -56,12 +56,18 @@ func shortHistoryTimeout(t *testing.T, d time.Duration) {
 }
 
 // newFleetTestOn is newFleetTest on the store st.
-func newFleetTestOn(t *testing.T, st Store) *fleetTest {
+func newFleetTestOn(t *testing.T, st Store, mutate ...func(*Options)) *fleetTest {
 	t.Helper()
 	f := newFakeHub()
 	d := newFleetDevs()
 	d.add("mac", "Mac")
-	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: t.Logf, Devices: d})
+	opts := Options{Hub: f, Store: func() Store { return st }, Logf: t.Logf, Devices: d}
+	for _, fn := range mutate {
+		if fn != nil {
+			fn(&opts)
+		}
+	}
+	s := New(opts)
 	runCtx, cancel := context.WithCancel(context.Background())
 	s.running.Store(&runCtx)
 	ft := &fleetTest{t: t, s: s, d: d, f: f, cancel: cancel}

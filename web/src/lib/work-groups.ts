@@ -444,5 +444,3 @@ export function actionSummary(g: WorkGroupNode): { text: string; icon: string | 
   const shown = [...kinds.values()].slice(0, 3);
   return { text: shown.map((k) => (k.key ? t(k.key, { count: k.count }) : k.label)).join(" · "), icon: shown[0]?.icon ?? null };
 }
-
-export { liveActionLabel } from "./live-action";

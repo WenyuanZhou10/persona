@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/lookmedia"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 func solidRect(w, h int, c color.RGBA) *image.RGBA {
@@ -632,6 +633,7 @@ func TestLookUploadsNewRefusalsLocalized(t *testing.T) {
 }
 
 func TestWorstCaseFiveAnimatedStatesStaysUnder16MB(t *testing.T) {
+	testkit.Slow(t, "encodes five worst-case animations to measure their size")
 	rng := rand.New(rand.NewSource(7))
 	noisyFrames := func(n int) []lookmedia.Frame {
 		out := make([]lookmedia.Frame, n)

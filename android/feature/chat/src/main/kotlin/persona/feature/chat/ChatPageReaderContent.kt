@@ -125,10 +125,11 @@ internal fun ChatPageReaderContent(
     val branchHistory = LocalBranchHistory.current
     val inPlaceEdit = LocalInPlaceEdit.current
     val showsBranchBanner = branchView?.banner != null || branchHistory?.loadingBranchId != null || branchHistory?.error != null
+    val showsItemsErrorBanner = snapshot.showsItemsErrorBanner()
     val detachedEdit = inPlaceEdit?.active?.takeIf { inPlaceEdit.hasDetachedOverlay(snapshot.items) }
     val tailDisclosure = branchView?.tailDisclosure
-    // The closeout card or read-only branch banner takes the room under the top bar; the list then starts right below it.
-    val padding = if (closeoutShown != null || showsBranchBanner) PaddingValues(bottom = pagePaddingValues.calculateBottomPadding()) else pagePaddingValues
+    // The closeout card, branch banner, or /items error banner takes the room under the top bar; the list starts below it.
+    val padding = if (closeoutShown != null || showsBranchBanner || showsItemsErrorBanner) PaddingValues(bottom = pagePaddingValues.calculateBottomPadding()) else pagePaddingValues
     val closeoutReplyId = remember(lines, closeoutShown != null) { if (closeoutShown != null) closeoutReplyId(lines) else null }
     val sourceFor = LocalOpeningMessageSource.current
     val externalSource = remember(session, renderStyle, sourceFor) {
@@ -176,6 +177,26 @@ internal fun ChatPageReaderContent(
             CloseoutCard(closeout, closeoutWork?.artifacts.orEmpty(), key.path, Modifier.padding(
                 start = horizontalPadding, end = horizontalPadding,
                 top = (if (showsBranchBanner) Tokens.Space.xs else pagePaddingValues.calculateTopPadding() + Tokens.Space.s)))
+        }
+        if (showsItemsErrorBanner) {
+            val unavailableDetail = snapshot.pageError?.takeIf {
+                snapshot.pageErrorKind == persona.core.contracts.api.ItemsErrorKind.Unavailable &&
+                    it == snapshot.error &&
+                    it != persona.core.contracts.CoreText.of(persona.core.contracts.CoreText.Key.ChatSyncFailed).shown
+            }
+            ItemsLoadErrorBanner(
+                kind = snapshot.pageErrorKind,
+                autoRetryPending = snapshot.autoRetryPending,
+                retrying = snapshot.retrying || snapshot.loading,
+                onRetry = { scope.launch { repository.retryLatest(key) } },
+                modifier = Modifier.padding(
+                    start = horizontalPadding,
+                    end = horizontalPadding,
+                    top = if (showsBranchBanner || closeoutShown != null) Tokens.Space.xs else pagePaddingValues.calculateTopPadding() + Tokens.Space.s,
+                    bottom = Tokens.Space.xs,
+                ),
+                unavailableMessage = unavailableDetail,
+            )
         }
         ChatReaderLayout(
             Modifier.weight(1f).then(if (foldsHeader) Modifier.nestedScroll(headerScroll) else Modifier),
@@ -233,7 +254,9 @@ internal fun ChatPageReaderContent(
                 top = padding.calculateTopPadding() + Tokens.Space.m.dense,
                 bottom = listBottomInset + Tokens.Space.m.dense,
             )) {
-                errorLine?.let { error -> item(key = ERROR_ROW, contentType = ERROR_ROW) { ChatSystemLine(error, failed = true) } }
+                if (!showsItemsErrorBanner) {
+                    errorLine?.let { error -> item(key = ERROR_ROW, contentType = ERROR_ROW) { ChatSystemLine(error, failed = true) } }
+                }
                 readyLine?.let { words ->
                     item(key = READY_ROW, contentType = READY_ROW) {
                         Box(Modifier.fillMaxWidth().animateItem(fadeInSpec = null, placementSpec = listPlacementSpec, fadeOutSpec = null)) {
@@ -367,7 +390,7 @@ internal fun ChatPageReaderContent(
                     bottom = listBottomInset + Tokens.Space.m))
                 else JLoading(Modifier.align(Alignment.Center).padding(readerPadding).padding(horizontal = horizontalPadding))
             }
-            else if (!settling && lines.isEmpty() && messages.isEmpty() && heldRows.isEmpty() && undeliveredRows.isEmpty() && detachedEdit == null && snapshot.error == null && earlierEngines == null)
+            else if (!settling && lines.isEmpty() && messages.isEmpty() && heldRows.isEmpty() && undeliveredRows.isEmpty() && detachedEdit == null && snapshot.error == null && !showsItemsErrorBanner && earlierEngines == null)
                 JEmptyState(stringResource(R.string.chat_screen_empty_title),
                     emptyChatHint(res, session, machineName, readOnly),
                     Modifier.align(Alignment.Center).padding(readerPadding).padding(horizontal = horizontalPadding))

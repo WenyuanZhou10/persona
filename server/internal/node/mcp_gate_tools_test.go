@@ -287,6 +287,10 @@ func newMCPGateProxyRig(t *testing.T, pathPrefix string, rules ...proto.LarkRule
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("no peer process here")
 	}
+	// The fixture's proxy wrapper runs curl with --fail-with-body (curl 7.76, 2021, and newer).
+	if out, err := exec.Command("curl", "--help", "all").Output(); err != nil || !strings.Contains(string(out), "--fail-with-body") {
+		t.Skip("curl here has no --fail-with-body (needs curl 7.76 or newer)")
+	}
 	oldCtx := larkContextFromCLI
 	larkContextFromCLI = func(context.Context, *Node, proto.AssistantLark, larkCall) larkCardContext {
 		return larkCardContext{}

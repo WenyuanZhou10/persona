@@ -50,5 +50,11 @@
   "err_link_direction": "リンクの方向「{direction}」を認識できません。「to」または「from」を指定してください。",
   "err_discovery": "モデル一覧を更新できませんでした。接続設定を確認して再試行してください。",
   "err_channel_not_extension": "チャネル「{channel}」は拡張機能による管理チャネルではありません。",
-  "err_extension_channel_unavailable": "拡張機能チャネル「{channel}」はまだ準備できていません（{reason}）。"
+  "err_extension_channel_unavailable": "拡張機能チャネル「{channel}」はまだ準備できていません（{reason}）。",
+  "bridge_experimental_label": "互換ブリッジ（実験的）",
+  "catalog_more_models": "ほか {count} 件",
+  "refusal_more_models": "ほか {count} 件（a2a_sessions で確認）",
+  "refusal_model_not_found": "モデル {model} はここでは利用できません。利用可能なモデル：{models}。",
+  "refusal_model_ambiguous": "{model} は複数のモデルに一致します：{candidates}。いずれかを選んで再送してください。利用可能なモデル：{models}。",
+  "refusal_alternatives": "他に実行できる組み合わせ：{alternatives}。"
 }

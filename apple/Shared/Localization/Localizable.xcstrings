@@ -25,6 +25,121 @@
       },
       "extractionState": "manual"
     },
+    "%@ holds %@ processes that ended but were never cleaned up.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ holds %2$@ processes that ended but were never cleaned up."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ が、終了したまま回収されていないプロセスを %2$@ 個抱えています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ 留着 %2$@ 个已经结束却没有回收的进程。"
+          }
+        }
+      }
+    },
+    "%@ of %@ [Machine Limits]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ of %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ / %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ / %2$@"
+          }
+        }
+      }
+    },
+    "Disk almost full · %@ free": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disk almost full · %1$@ free"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ディスクがほぼ満杯 · 空き %1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "磁盘快满 · 剩 %1$@"
+          }
+        }
+      }
+    },
+    "Every program the computer's user runs, Agents and their tools included, counts toward a limit set for that user (or for the service Persona runs as). At the limit nothing new can start: Agents fail to start, and commands inside them fail.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Every program the computer's user runs, Agents and their tools included, counts toward a limit set for that user (or for the service Persona runs as). At the limit nothing new can start: Agents fail to start, and commands inside them fail."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターのユーザーが実行するすべてのプログラム（Agent とそのツールを含む）は、そのユーザー（または Persona が動くサービス）に設定された上限に数えられます。上限に達すると何も起動できず、Agent の起動もその中のコマンドも失敗します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台电脑上这个用户跑的每个程序（包括 Agent 和它们用的工具）都算在给这个用户（或 Persona 所在的服务）设的上限里。到了上限就什么都起不来：Agent 启动失败，Agent 里的命令也会失败。"
+          }
+        }
+      }
+    },
+    "Files Persona has open": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Files Persona has open"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona が開いているファイル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 打开的文件"
+          }
+        }
+      }
+    },
     "Fill Passwords Into an App?": {
       "comment": "The hand-off card's title when computer_run fills a sign-in into an app on a Mac (#20352).",
       "localizations": {
@@ -48,6 +163,260 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Fixed Order": {
+      "comment": "Agents list Sort menu: rows in the fixed layout of computers, spaces, tabs and panes (the web's and Android's Fixed Order).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fixed Order"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定順"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定顺序"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "History [Inbox]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "History"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "记录"
+          }
+        }
+      }
+    },
+    "Inbox or History [Inbox]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inbox or History"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受信トレイまたは履歴"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收件箱或记录"
+          }
+        }
+      }
+    },
+    "Nothing here is waiting on you. [Notifications]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing here is waiting on you."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "対応を待っているものはありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这里没有在等你的事。"
+          }
+        }
+      }
+    },
+    "Persona doesn't start new Agents here until this is resolved.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona doesn't start new Agents here until this is resolved."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解決するまで、Persona はここで新しい Agent を起動しません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个问题解决之前，Persona 不会在这里启动新的 Agent。"
+          }
+        }
+      }
+    },
+    "Persona on this computer keeps a file open for every terminal, connection and log, up to a limit. At the limit it can't open more: new Agents and terminals fail.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona on this computer keeps a file open for every terminal, connection and log, up to a limit. At the limit it can't open more: new Agents and terminals fail."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターの Persona は、ターミナル・接続・ログごとにファイルを開いており、それには上限があります。上限に達すると新しく開けず、新しい Agent やターミナルが失敗します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台电脑上的 Persona 给每个终端、连接和日志各开着一个文件，有个上限。到了上限就开不了新的：新的 Agent 和终端都会失败。"
+          }
+        }
+      }
+    },
+    "Processes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Processes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロセス"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进程"
+          }
+        }
+      }
+    },
+    "Quit %@ (or restart the computer) to free its ended processes. If it keeps happening, update %@ or raise the limit for that user or service.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quit %1$@ (or restart the computer) to free its ended processes. If it keeps happening, update %2$@ or raise the limit for that user or service."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ を終了して（またはコンピューターを再起動して）回収されていないプロセスを解放してください。何度も起きる場合は、%2$@ を更新するか、そのユーザーまたはサービスの上限を引き上げてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出 %1$@（或者重启电脑）来释放它没回收的进程。如果经常这样，更新 %2$@，或者调高这个用户或服务的上限。"
+          }
+        }
+      }
+    },
+    "Quit programs you don't need, or restart the computer. If it keeps happening, raise the limit for that user or service.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quit programs you don't need, or restart the computer. If it keeps happening, raise the limit for that user or service."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不要なプログラムを終了するか、コンピューターを再起動してください。何度も起きる場合は、そのユーザーまたはサービスの上限を引き上げてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出不用的程序，或者重启电脑。如果经常这样，调高这个用户或服务的上限。"
+          }
+        }
+      }
+    },
+    "Restart Persona on this computer.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart Persona on this computer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターで Persona を再起動してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在这台电脑上重启 Persona。"
+          }
+        }
+      }
+    },
+    "Shows why and what to do": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows why and what to do"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原因と対処法を表示します"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示原因和处理办法"
+          }
+        }
+      }
     },
     "Start Fresh (/clear)": {
       "extractionState": "manual",
@@ -1347,6 +1716,52 @@
         }
       }
     },
+    "Too many open files": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Too many open files"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開いているファイルが多すぎます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开的文件太多"
+          }
+        }
+      }
+    },
+    "Too many processes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Too many processes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロセスが多すぎます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进程太多"
+          }
+        }
+      }
+    },
     "Weekly Review Meeting": {
       "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
       "extractionState": "manual",
@@ -1371,6 +1786,52 @@
         }
       }
     },
+    "What You Can Do": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What You Can Do"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "できること"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可以怎么做"
+          }
+        }
+      }
+    },
+    "What's Wrong": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What's Wrong"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "何が起きているか"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "出了什么问题"
+          }
+        }
+      }
+    },
     "When you book a time to go through a review, Persona calls your iPhone then. If you miss it, Persona doesn’t call again.": {
       "comment": "Settings › Weekly Review: the review meeting's call (#19127).",
       "extractionState": "manual",
@@ -1391,6 +1852,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "约好时间一起过回顾时，Persona 会在那个时间给你的 iPhone 打电话。没接到也不会再打。"
+          }
+        }
+      }
+    },
+    "Why [Machine Limits]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Why"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原因"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原因"
           }
         }
       }
@@ -66497,6 +66981,121 @@
       },
       "extractionState": "manual"
     },
+    "Close This Terminal Anyway": {
+      "comment": "Stop and Close sheet: the button that closes a stopped Agent's terminal after the computer said it holds something else now (#22965)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close This Terminal Anyway"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "それでもこのターミナルを閉じる"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍然关闭这个终端"
+          }
+        }
+      }
+    },
+    "Closing it anyway ends what runs in that terminal now.": {
+      "comment": "Stop and Close sheet: under the computer's words for what the stopped Agent's terminal holds now, before Close This Terminal Anyway (#22965)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing it anyway ends what runs in that terminal now."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "それでも閉じると、そのターミナルで今動いているものは終了します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍然关闭会结束这个终端里现在运行的东西。"
+          }
+        }
+      }
+    },
+    "Closing it anyway quits that conversation and closes its terminal. Its chat history stays on the computer.": {
+      "comment": "Stop and Close sheet, under the computer's words for what the stopped Agent's terminal holds now: what Close This Terminal Anyway ends (#22965): another conversation",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing it anyway quits that conversation and closes its terminal. Its chat history stays on the computer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "それでも閉じると、その会話を終了してターミナルを閉じます。会話の記録はコンピューターに残ります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍然关闭会退出那个对话并关闭终端，它的对话记录会保留在电脑上。"
+          }
+        }
+      }
+    },
+    "Closing it anyway stops %@ and closes its terminal. Anything it hasn't saved is lost.": {
+      "comment": "Stop and Close sheet, under the computer's words for what the stopped Agent's terminal holds now: what Close This Terminal Anyway ends (#22965): a program the shell runs (vim, a server)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing it anyway stops %1$@ and closes its terminal. Anything it hasn't saved is lost."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "それでも閉じると、%1$@ を止めてターミナルを閉じます。保存していない内容は失われます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍然关闭会停掉 %1$@ 并关闭终端，它没保存的内容会丢失。"
+          }
+        }
+      }
+    },
+    "Closing it anyway closes that idle command line. Nothing runs in it.": {
+      "comment": "Stop and Close sheet, under the computer's words for what the stopped Agent's terminal holds now: what Close This Terminal Anyway ends (#22965): an idle command line",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing it anyway closes that idle command line. Nothing runs in it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "それでも閉じると、その空いたコマンドラインを閉じます。中で動いているものはありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍然关闭只会关掉这个空闲的命令行，里面没有在运行的东西。"
+          }
+        }
+      }
+    },
     "Couldn't stop it. The tab is still open; try again.": {
       "localizations": {
         "en": {
@@ -87170,24 +87769,24 @@
         }
       }
     },
-    "For all your devices. When on, questions, approvals, decisions only you can make, your reminders and the main conversation's notices still notify you; task results, “Please verify” requests and other conversations' notices wait for the briefing and Held Pushes, and finished agents stay silent.": {
+    "For all your devices (on by default). Questions, approvals, decisions only you can make, reminders you asked for and urgent alerts notify you; routine progress, task results and “Please verify” requests wait for the briefing and Notifications, and finished agents stay silent in Notifications.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "For all your devices. When on, questions, approvals, decisions only you can make, your reminders and the main conversation's notices still notify you; task results, “Please verify” requests and other conversations' notices wait for the briefing and Held Pushes, and finished agents stay silent."
+            "value": "For all your devices (on by default). Questions, approvals, decisions only you can make, reminders you asked for and urgent alerts notify you; routine progress, task results and “Please verify” requests wait for the briefing and Notifications, and finished agents stay silent in Notifications."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "すべてのデバイスに適用されます。オンにすると、質問、承認、あなたにしかできない判断、設定したリマインダー、メイン会話からのお知らせは通常どおり通知されます。タスクの結果、「確認してください」の依頼、ほかの会話のお知らせはブリーフィングと「保留された通知」に回り、エージェントの完了は通知されません。"
+            "value": "全デバイスに適用（既定でオン）。質問、承認、あなたにしかできない判断、設定や依頼したリマインダー、緊急通知はそのまま届き、通常の進捗、タスク結果、「確認してください」の依頼はブリーフィングと「通知」に回り、エージェントの完了は鳴動せず「通知」に残ります。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "对你所有的设备生效。开启后，要你回答、批准或拍板的事、你设的提醒和主对话的通知照常提醒；任务结论、「请验收」和其他对话的通知留给简报和「被拦推送」，Agent 做完不再提醒。"
+            "value": "对所有设备生效（默认开启）。开启时，需你回复、批准或决策的事项、你订阅或要求的提醒和紧急告警会推送；常规进度、任务结论和「请验收」请求归入简报与「通知」，Agent 完成不再响铃，也会记在「通知」里。"
           }
         }
       }
@@ -149159,6 +149758,29 @@
         }
       }
     },
+    "Personal [To-dos Scope]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personal"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "個人"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "个人"
+          }
+        }
+      }
+    },
     "Personal information here": {
       "extractionState": "manual",
       "localizations": {
@@ -149452,6 +150074,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "手机操控现在是关着的。打开后，你的电脑才能连到你的 iPhone。"
+          }
+        }
+      }
+    },
+    "Phone control is turned off on the hub machine, so your computers can't operate this iPhone. Your phone data settings stay as they are.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Phone control is turned off on the hub machine, so your computers can't operate this iPhone. Your phone data settings stay as they are."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ハブのマシンで電話操作機能がオフになっているため、お使いのコンピュータからこの iPhone を操作することはできません。電話のデータの設定はそのまま残ります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "hub 所在的机器上已关闭手机操控功能，所以你的电脑无法操作这台 iPhone。手机数据的设置保持不变。"
           }
         }
       }
@@ -216436,6 +217081,29 @@
       },
       "extractionState": "manual"
     },
+    "To-do type [To-dos Scope]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To-do type"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ToDoの種類"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待办类型"
+          }
+        }
+      }
+    },
     "To-dos": {
       "localizations": {
         "en": {
@@ -229770,6 +230438,29 @@
       },
       "extractionState": "manual"
     },
+    "Voice chats with Persona aren't available in the car right now. They're turned off on the hub machine or not part of this app.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice chats with Persona aren't available in the car right now. They're turned off on the hub machine or not part of this app."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "車内での Persona との音声チャットは現在ご利用いただけません。ハブのマシンでオフになっているか、このアプリに含まれていません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在无法在车上和 Persona 语音聊天：hub 所在的机器上已关闭，或这个 App 不包含此功能。"
+          }
+        }
+      }
+    },
     "Voice chats on this device speak with this voice. You can also change it during a chat, under ⋯.": {
       "comment": "Footer under the Voice row on the voice extension's settings page",
       "extractionState": "manual",
@@ -236448,6 +237139,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "仕事用コンピューター"
+          }
+        }
+      }
+    },
+    "Work [To-dos Scope]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Work"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仕事"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作"
           }
         }
       }
@@ -257966,29 +258680,6 @@
         }
       }
     },
-    "Silent and unhandled notifications will appear here. [Notifications]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Silent and unhandled notifications will appear here."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "鳴動しなかった通知や未処理の通知がここに表示されます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "没响铃和未处理的通知会显示在这里。"
-          }
-        }
-      }
-    },
     "No Handled Notifications [Notifications]": {
       "extractionState": "manual",
       "localizations": {
@@ -258219,30 +258910,6 @@
         }
       }
     },
-    "Notifications, %lld unhandled [Notifications]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Notifications, %lld unhandled"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "通知、未処理 %lld 件"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "通知，%lld 条未处理"
-          }
-        }
-      },
-      "comment": "Accessibility label for the Notifications shortcut in the action bar."
-    },
     "Open Link [Notifications]": {
       "extractionState": "manual",
       "localizations": {
@@ -258266,29 +258933,6 @@
         }
       }
     },
-    "For all your devices. When on, questions, approvals, decisions only you can make, your reminders and the main conversation's notices still notify you; task results, “Please verify” requests and other conversations' notices wait for the briefing and Notifications, and finished agents stay silent in Notifications.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "For all your devices. When on, questions, approvals, decisions only you can make, your reminders and the main conversation's notices still notify you; task results, “Please verify” requests and other conversations' notices wait for the briefing and Notifications, and finished agents stay silent in Notifications."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すべてのデバイスに適用されます。オンにすると、質問、承認、あなたにしかできない判断、設定したリマインダー、メイン会話からのお知らせは通常どおり通知されます。タスクの結果、「確認してください」の依頼、ほかの会話のお知らせはブリーフィングと「通知」に回り、エージェントの完了は鳴動せず「通知」に残ります。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "对你所有的设备生效。开启后，要你回答、批准或拍板的事、你设的提醒和主对话的通知照常提醒；任务结论、「请验收」和其他对话的通知留给简报和「通知」，Agent 做完不再响铃，也会记在「通知」里。"
-          }
-        }
-      }
-    },
     "Queued — will send when the current work finishes": {
       "extractionState": "manual",
       "localizations": {
@@ -258308,6 +258952,1658 @@
           "stringUnit": {
             "state": "translated",
             "value": "排队中，等当前工作结束后自动发送"
+          }
+        }
+      }
+    },
+    "Allowed (edited)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allowed (edited)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "許可しました（編集済み）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已允许（已修改）"
+          }
+        }
+      }
+    },
+    "Attachments and encrypted messages can only be sent with your native personal account.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Attachments and encrypted messages can only be sent with your native personal account."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添付ファイルや暗号化メッセージは、自分の個人アカウントでのみ送信できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "附件和加密消息只能用你的个人账号发送。"
+          }
+        }
+      }
+    },
+    "Available senders changed. Choose an available sender and try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Available senders changed. Choose an available sender and try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "利用可能な送信元が変更されました。選び直して再試行してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可用发送身份已变更，请重新选择后再试。"
+          }
+        }
+      }
+    },
+    "Bot DM": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bot DM"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ボットDM"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "机器人私聊"
+          }
+        }
+      }
+    },
+    "Chat history is unavailable right now.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chat history is unavailable right now."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在チャット履歴を読み込めません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前无法加载历史消息。"
+          }
+        }
+      }
+    },
+    "Chat history timed out. Your messages weren't lost.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chat history timed out. Your messages weren't lost."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャット履歴の読み込みがタイムアウトしました。メッセージは失われていません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "历史消息加载超时，聊天记录未丢失。"
+          }
+        }
+      }
+    },
+    "Checking available senders…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking available senders…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "利用可能な送信元を確認中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在检查可用发送身份…"
+          }
+        }
+      }
+    },
+    "Choose an available sender before allowing.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose an available sender before allowing."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "許可する前に利用可能な送信元を選択してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先选择一个可用的发送身份后再允许。"
+          }
+        }
+      }
+    },
+    "Choose an available sender before sending.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose an available sender before sending."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信する前に利用可能な送信元を選択してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先选择一个可用的发送身份后再发送。"
+          }
+        }
+      }
+    },
+    "Choose another available sender to allow.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose another available sender to allow."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "許可する前に別の利用可能な送信元を選択してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请改选其他可用的发送身份后再允许。"
+          }
+        }
+      }
+    },
+    "Choose another available sender to send.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose another available sender to send."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信する前に別の利用可能な送信元を選択してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请改选其他可用的发送身份后再发送。"
+          }
+        }
+      }
+    },
+    "Couldn't load chat history.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't load chat history."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャット履歴を読み込めませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "历史消息加载失败。"
+          }
+        }
+      }
+    },
+    "Denied: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Denied: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拒否：%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已拒绝：%@"
+          }
+        }
+      }
+    },
+    "Edit message before allowing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit message before allowing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "許可する前にメッセージを編集"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许前可修改消息内容"
+          }
+        }
+      }
+    },
+    "Explain why you're denying…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Explain why you're denying…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拒否する理由を入力…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "说明拒绝原因…"
+          }
+        }
+      }
+    },
+    "Message text": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message text"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ本文"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息正文"
+          }
+        }
+      }
+    },
+    "Message text can't be empty.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message text can't be empty."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ本文は空にできません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息正文不能为空。"
+          }
+        }
+      }
+    },
+    "No sender is currently available right now.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No sender is currently available right now."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在利用できる送信元がありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前没有可用的发送身份。"
+          }
+        }
+      }
+    },
+    "No sender is currently available. You can deny this request.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No sender is currently available. You can deny this request."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在利用できる送信元がありません。このリクエストを拒否できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前没有可用的发送身份，你可以拒绝此请求。"
+          }
+        }
+      }
+    },
+    "Open Persona on your iPhone to review and allow": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Persona on your iPhone to review and allow"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone で Persona を開いて送信元を確認して許可してください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在 iPhone 上打开 Persona 选择身份并确认"
+          }
+        }
+      }
+    },
+    "Open Persona to choose a sender and review before allowing.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Persona to choose a sender and review before allowing."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona を開いて送信元を選び、確認してから許可してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请打开 Persona 选择发送身份并确认后再允许。"
+          }
+        }
+      }
+    },
+    "Open Persona to review and allow.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Persona to review and allow."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona を開いて確認してから許可してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请打开 Persona 确认后再允许。"
+          }
+        }
+      }
+    },
+    "Open to Review": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open to Review"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開いて確認"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开确认"
+          }
+        }
+      }
+    },
+    "Personal DM": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personal DM"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "個人DM"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "个人私聊"
+          }
+        }
+      }
+    },
+    "Reset [Permission Edit]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リセット"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重置"
+          }
+        }
+      }
+    },
+    "Retrying automatically…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retrying automatically…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動的に再試行しています…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在自动重试…"
+          }
+        }
+      }
+    },
+    "Send as": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send as"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信元"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送身份"
+          }
+        }
+      }
+    },
+    "That sender is no longer available. Choose an available sender and try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "That sender is no longer available. Choose an available sender and try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "その送信元は現在利用できません。利用可能な送信元を選び直して再試行してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该发送身份当前不可用，请重新选择可用身份后再试。"
+          }
+        }
+      }
+    },
+    "The bot isn't in this chat, so it can't send here. Choose another available sender.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The bot isn't in this chat, so it can't send here. Choose another available sender."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ボットはこのチャットに参加していないため送信できません。別の利用可能な送信元を選択してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "机器人不在该会话中，无法在此发送，请改选其他可用身份。"
+          }
+        }
+      }
+    },
+    "The edited message couldn't be accepted. Check the text and try allowing again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The edited message couldn't be accepted. Check the text and try allowing again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "編集後のメッセージ内容が受理されませんでした。内容を確認してもう一度許可してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修改后的消息内容未通过校验，请检查正文后再试。"
+          }
+        }
+      }
+    },
+    "This sender account is signed out. Sign in again or choose another available sender.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This sender account is signed out. Sign in again or choose another available sender."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この送信アカウントはサインアウトしています。再度サインインするか、別の利用可能な送信元を選択してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该发送账号已退出登录，请重新登录或改选其他可用身份。"
+          }
+        }
+      }
+    },
+    "This sender can't send to this chat. Choose another available sender.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This sender can't send to this chat. Choose another available sender."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この送信元はこのチャットへ送信できません。別の利用可能な送信元を選択してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前身份无法向该会话发送消息，请改选其他可用身份。"
+          }
+        }
+      }
+    },
+    "This sender is unavailable right now. Choose another available sender or try again later.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This sender is unavailable right now. Choose another available sender or try again later."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この送信元は現在利用できません。別の利用可能な送信元を選ぶか、しばらくしてから再試行してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前发送身份暂时不可用，请改选其他可用身份或稍后再试。"
+          }
+        }
+      }
+    },
+    "This will send the message or reply as you.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This will send the message or reply as you."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "あなたの代わりにメッセージや返信を送信します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这会代你发送消息或回复。"
+          }
+        }
+      }
+    },
+    "Mail [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mail"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "邮件"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メール"
+          }
+        }
+      }
+    },
+    "Lark [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lark"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "飞书"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lark"
+          }
+        }
+      }
+    },
+    "GitHub [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GitHub"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GitHub"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GitHub"
+          }
+        }
+      }
+    },
+    "Subscription [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subscription"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "订阅"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "購読"
+          }
+        }
+      }
+    },
+    "From %@ [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "From %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发件人：%@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信元：%@"
+          }
+        }
+      }
+    },
+    "Keywords: %@ [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keywords: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关键词：%@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キーワード：%@"
+          }
+        }
+      }
+    },
+    "Mentions %@ [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mentions %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提及 %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メンション：%@"
+          }
+        }
+      }
+    },
+    "Any new update [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Any new update"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有新动态时"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しい更新があったとき"
+          }
+        }
+      }
+    },
+    "Ask Persona to read and follow up [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask Persona to read and follow up"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "让助手读了再跟进"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アシスタントが確認して対応する"
+          }
+        }
+      }
+    },
+    "Notify me directly [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notify me directly"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接发通知"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接通知する"
+          }
+        }
+      }
+    },
+    "Once [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Once"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只触发一次"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1回のみ"
+          }
+        }
+      }
+    },
+    "Always on until turned off [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Always on until turned off"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一直有效，直到关掉"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オフにするまでずっと有効"
+          }
+        }
+      }
+    },
+    "Paused [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂停"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一時停止"
+          }
+        }
+      }
+    },
+    "Triggered [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Triggered"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已触发"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通知済み"
+          }
+        }
+      }
+    },
+    "Watching [Watching for You status]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watching"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在盯"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "見守り中"
+          }
+        }
+      }
+    },
+    "Not matched yet [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not matched yet"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未命中"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "まだ一致なし"
+          }
+        }
+      }
+    },
+    "Last matched %@ [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last matched %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上次命中：%@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最終一致：%@"
+          }
+        }
+      }
+    },
+    "%lld matches [Watching for You]": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld match"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld matches"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已命中 %lld 次"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld回一致"
+          }
+        }
+      }
+    },
+    "%lld active [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld active"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项进行中"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld件有効"
+          }
+        }
+      }
+    },
+    "%lld paused [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld paused"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项已暂停"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld件一時停止"
+          }
+        }
+      }
+    },
+    "Persona will stop watching “%@” right away. You can ask Persona in chat to watch it again anytime.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona will stop watching “%@” right away. You can ask Persona in chat to watch it again anytime."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除后，Persona 会立刻停止盯「%@」。以后需要时可以随时在对话里重新让它帮你盯。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "削除すると、Personaは「%@」の見守りをすぐに終了します。必要になればチャットでいつでも再度頼めます。"
+          }
+        }
+      }
+    },
+    "This one-time watch has already triggered.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This one-time watch has already triggered."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这条一次性盯事已经触发完成了。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この1回限りの見守りはすでに通知済みです。"
+          }
+        }
+      }
+    },
+    "Couldn't delete “%@”. Persona is still watching it.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't delete “%@”. Persona is still watching it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法删除「%@」，Persona 仍在帮你盯。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」を削除できませんでした。Personaは引き続き見守っています。"
+          }
+        }
+      }
+    },
+    "Nothing being watched": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing being watched"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没有正在盯的事"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "見守っているものはありません"
+          }
+        }
+      }
+    },
+    "Ask Persona in a chat, for example “tell me when Alice emails me” or “let me know if someone mentions billing in this group”, and it shows up here.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask Persona in a chat, for example “tell me when Alice emails me” or “let me know if someone mentions billing in this group”, and it shows up here."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在对话中告诉 Persona，例如「有 Alice 的邮件告诉我」或「群里有人提账单时提醒我」，设置好后就会显示在这里。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャットでPersonaに「Aliceからメールが来たら教えて」「このグループで請求の話題が出たら知らせて」のように伝えると、ここに表示されます。"
+          }
+        }
+      }
+    },
+    "Persona watches incoming mail, chats and updates on its own, and tells you or follows up when something matches. Swipe left on one to delete it.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona watches incoming mail, chats and updates on its own, and tells you or follows up when something matches. Swipe left on one to delete it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 会自动留意新邮件、消息和动态，命中条件时直接通知你，或叫醒助手读了再跟进。向左滑动可删除。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personaがメールやメッセージ、更新を自動で見守り、条件に一致するとすぐ通知するか、確認してフォローアップします。左にスワイプすると削除できます。"
+          }
+        }
+      }
+    },
+    "Needs full access [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Needs full access"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要完整访问权限"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フルアクセスが必要です"
+          }
+        }
+      }
+    },
+    "Only a device with full access can see and change what Persona is watching for you.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only a device with full access can see and change what Persona is watching for you."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只有拥有完整访问权限的设备才能查看和更改 Persona 正在帮你盯的事。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personaが見守っている内容の確認と変更は、フルアクセスのあるデバイスでのみ行えます。"
+          }
+        }
+      }
+    },
+    "Not on this hub yet [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not on this hub yet"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台 hub 还不支持"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このハブではまだ使えません"
+          }
+        }
+      }
+    },
+    "Update Persona on the hub machine to see and manage what it's watching for you here.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Persona on the hub machine to see and manage what it's watching for you here."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新 hub 机器上的 Persona 后，就能在这里查看和管理它正在帮你盯的事。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ハブのマシンのPersonaを更新すると、見守っている内容をここで確認・管理できます。"
+          }
+        }
+      }
+    },
+    "Couldn't load what Persona is watching": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't load what Persona is watching"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法加载正在盯的事"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "見守りリストを読み込めません"
+          }
+        }
+      }
+    },
+    "Watching for You": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watching for You"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在帮你盯的事"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "見守っていること"
+          }
+        }
+      }
+    },
+    "Stop watching?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop watching?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除这项盯事？"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "見守りを削除しますか？"
+          }
+        }
+      }
+    },
+    "Delete [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "削除"
+          }
+        }
+      }
+    },
+    "Delete… [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "削除…"
+          }
+        }
+      }
+    },
+    "Pause [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂停"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一時停止"
+          }
+        }
+      }
+    },
+    "Watch Again [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch Again"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再次盯住"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "もう一度見守る"
+          }
+        }
+      }
+    },
+    "Resume [Watching for You]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再開"
+          }
+        }
+      }
+    },
+    "See what Persona is watching for you in mail, chats and updates, and pause or turn it off.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "See what Persona is watching for you in mail, chats and updates, and pause or turn it off."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看 Persona 正在帮你盯的邮件、消息和动态，随时暂停或关掉。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personaが見守っているメールやメッセージ、更新を確認し、一時停止や削除ができます。"
           }
         }
       }

@@ -29,7 +29,8 @@ func (s *Service) modulePorts() modapi.Ports {
 		DayRecap: briefDayRecapPort{s: s},
 		Prompts:  briefPromptPort{},
 
-		WeeklyReview: weeklyReviewPort{s: s},
+		WeeklyReview:    weeklyReviewPort{s: s},
+		OwnerUtterances: s.ownerWords().Port(),
 	}
 }
 
@@ -369,7 +370,7 @@ func (p briefLaterPort) Rows(ctx context.Context, lang, web string, now time.Tim
 type briefDayRecapPort struct{ s *Service }
 
 func (p briefDayRecapPort) TodaysRecordings(ctx context.Context, now time.Time, loc *time.Location) []modapi.BriefDayRecording {
-	e, err := p.s.kbGet(ctx)
+	e, err := p.s.knowledge.Get(ctx)
 	if err != nil {
 		return nil
 	}
@@ -449,15 +450,51 @@ func (p briefSchedulePort) ClaimFallbackReceipt(ctx context.Context, key string)
 	if _, ok := sc.briefFallbacks[key]; ok {
 		return false
 	}
+	now := time.Now().UTC()
 	next := maps.Clone(sc.briefFallbacks)
 	if next == nil {
 		next = map[string]time.Time{}
 	}
-	next[key] = time.Now().UTC()
+	next[key] = now
 	if st := s.store(); st != nil {
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
+		if cas, ok := st.(settingRevisionCAS); ok {
+			cur := next
+			for range maxSettingCASAttempts {
+				newRev, saved, err := cas.CompareSettingRevision(wctx, briefFallbacksKey, sc.fallbacksRev, cur)
+				if err != nil {
+					s.observeStoreWriteErr(err)
+					s.logf("briefing fallback receipt %s: %v", key, err)
+					return false
+				}
+				if saved {
+					sc.fallbacksRev = newRev
+					sc.briefFallbacks = cur
+					return true
+				}
+				var fresh map[string]time.Time
+				freshRev, _, err := cas.SettingWithRevision(wctx, briefFallbacksKey, &fresh)
+				if err != nil {
+					s.logf("reload briefing fallback receipts after conflict: %v", err)
+					return false
+				}
+				if fresh == nil {
+					fresh = map[string]time.Time{}
+				}
+				sc.fallbacksRev = freshRev
+				if _, exists := fresh[key]; exists {
+					sc.briefFallbacks = fresh
+					return false
+				}
+				cur = maps.Clone(fresh)
+				cur[key] = now
+			}
+			s.logf("briefing fallback receipt %s: %v", key, errScheduleCASConflict)
+			return false
+		}
 		if err := st.PutSetting(wctx, briefFallbacksKey, next); err != nil {
+			s.observeStoreWriteErr(err)
 			s.logf("briefing fallback receipt %s: %v", key, err)
 			return false
 		}

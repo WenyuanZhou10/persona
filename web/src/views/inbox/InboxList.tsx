@@ -5,6 +5,7 @@ import { ConnectorPicture } from "./ConnectorPicture";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { agentDraft, conversationRoute, interactionAsk, interactionTitle, isDone, isLark, itemKey, itemRoute, muteItem, sameItem, matches, reloadInbox, sections, sendReply, setAllDone, setDone, shortTime, TIERS, useInbox, waitingAgents, type InboxItem, type InboxMute, type SectionKey, doneWithHistory, loadOlderDone, loadDoneDays, loadDoneGroup } from "../../lib/inbox";
 import { lineSummary, markdownInSummary, withoutMarks } from "../../lib/inbox-markdown";
+import { canAddInboxTodo, canLinkInboxTask, readPersonalTodoSections, singleManagerOf, useInboxWorkScope } from "../../lib/inbox-work";
 import { agentWorking, connectorSources, KIND_FILTERS, labelIsUrgent, mailAccounts, repeatsSummary, interactionAgentTitle, listInboxMutes, muteLine, muteShortName, muteTitle, policyMenuTitle, unmuteInbox, BULK_CONFIRM_AT, bulkScope, bulkScopeName, mailShort } from "../../lib/inbox-page";
 import { nowText, rowMeta } from "../../lib/inbox-now";
 import { dayGroupCounts, doneGroups, groupByChannel, groupBySource, groupByTime, openAtFirst, sortTimeKeys, timeRange, timeTitle, type Grouping, type InboxGroup } from "../../lib/inbox-groups";
@@ -17,6 +18,7 @@ import { href, navigate, onLinkClick } from "../../lib/router";
 import { openedInInbox, openedItemState } from "../../lib/inbox-nav";
 import { restoreListScroll, useInboxListScroll, useInboxView } from "../../lib/inbox-view-memory";
 import { useInboxSources } from "../../lib/inbox-sources";
+import { integrationHref } from "../../lib/settings-href";
 import { subscriptionsHref, useInboxSourcesShown, useSubscriptionsShown } from "../../lib/subscriptions";
 import { type Manager } from "../../lib/managers";
 import { scoped, useScope, useScoped } from "../../lib/current-assistant";
@@ -26,7 +28,9 @@ import { inboxSourceVisibility, visibleInboxKinds } from "../../lib/inbox-source
 import { directoryVisibleCards } from "../../lib/sessions";
 import type { Interaction } from "../../lib/types";
 import { t } from "../../i18n";
-import { requestRoute } from "../../lib/card-focus";
+import { cardState, requestRoute } from "../../lib/card-focus";
+import { useDirectionName } from "../../lib/direction-names";
+import { resolveInteractionFallbackTitle } from "../../lib/interaction-title";
 import { requestHome, requestHomeMachine } from "../../lib/child-sessions";
 import { Button, Collapse, cx, Dialog, IconButton, Loading, Menu, Spinner, toast, useMenu, type MenuItem } from "../../ui/atoms";
 import { errorText } from "../../lib/api";
@@ -45,6 +49,7 @@ import { EventMark } from "./InboxEvent";
 import { todoForwardLabel } from "./InboxTaskLinks";
 import { canMerge, mergeItems } from "../../lib/inbox-actions";
 import { dueMenu, openTodoDialog } from "./InboxTodoDialog";
+import { openCreateTaskDialog, openLinkTaskDialog, preloadInboxTaskDialogs, taskActionMenu } from "./InboxTaskDialogsHost";
 import { backgroundPreset } from "./InboxHandOff";
 import { queueRowHandOff } from "./handoff-send";
 import { handOffPresets } from "../../lib/inbox-handoff";
@@ -106,6 +111,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   const view = useInboxView();
   // with several assistants the list is the current one's (docs/assistant/managers.md "Clients"); one: every item
   const mine = useScope();
+  const workScope = useInboxWorkScope();
   const all = useScoped(useInbox((s) => s.items));
   // an Inbox scope picked in the header (lib/inbox-scopes.ts, #21259): the rows it names, out of the same list; the
   // folders, the sources to filter by and the whole Inbox's own states still go by every row
@@ -194,6 +200,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   const [editing, setEditing] = useState<InboxItem | null>(null);
   const accounts = useMailAccounts();
   const more = useMenu();
+  const taskBulkMenu = useMenu();
   const [mutesOpen, setMutesOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
   const subscriptionsShown = useSubscriptionsShown();
@@ -417,7 +424,15 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // Merge: the picked rows become one row (undoable); Add to to-dos asks the due time once. Both end selecting when they went through.
   const mergeable = canMerge(chosen);
   const mergeChosen = () => void mergeItems(chosen).then((ok) => ok && onPicked?.(null));
+  const offerTodo = chosen.length
+    ? chosen.every((it) => canAddInboxTodo(workScope(it.manager)))
+    : canAddInboxTodo(workScope(mine.id));
   const todoChosen = () => openTodoDialog(chosen, () => onPicked?.(null));
+  const chosenBatch = singleManagerOf(chosen);
+  const offerTaskLinkBulk = chosen.length
+    ? chosenBatch.ok && canLinkInboxTask(workScope(chosenBatch.manager))
+    : canLinkInboxTask(workScope(mine.id));
+  const clearSelection = () => onPicked?.(null);
   // Clean up all files them as Dismiss (dismiss): the user set them aside, they did not handle them.
   const runBulk = () => {
     if (!openInView.length || bulkHeld) return;
@@ -603,7 +618,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
               // source subscriptions (#2041): every subscription, with the Inbox's other settings
               // with inbox_sources (#5278): every source of the Inbox, Settings' Inbox Sources (one home for them)
               ...(subscriptionsShown ? [{ key: "subscriptions", label: sourcesShown ? t("inbox-inboxlist.sources") : t("inbox-inboxlist.subscriptions"), icon: "loop" as const,
-                onSelect: () => navigate(sourcesShown ? "/settings?tab=sources" : subscriptionsHref()) }] : []),
+                onSelect: () => navigate(sourcesShown ? integrationHref({ kind: "data-flow" }) : subscriptionsHref()) }] : []),
             ]} />
         )}
         {mutesOpen && <MutesDialog onClose={() => setMutesOpen(false)} />}
@@ -682,10 +697,14 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
           const doneCount = exact ? dg.reduce((n, g) => n + g.count, 0) : done.length;
           const moreError = historyError[group] ?? "";
           const isSelected = (it: InboxItem) => !!selected && sameItem(it, selected);
-          const row = (it: InboxItem, off = false) => (
-            <ItemRow key={itemKey(it)} it={it} selected={isSelected(it)} showAccount={chips.length > 1} folder={foldersShown ? folder : undefined} onEdit={setEditing} pick={picking && !off ? pick : undefined} picked={picked?.has(itemKey(it)) ?? false} off={off && picking}
-              startPick={!picking && onPicked && !off ? startPick : undefined} pickMenu={picking && !off ? openPickMenu : undefined} />
-          );
+          const row = (it: InboxItem, off = false) => {
+            const scope = workScope(it.manager);
+            return (
+              <ItemRow key={itemKey(it)} it={it} selected={isSelected(it)} showAccount={chips.length > 1} folder={foldersShown ? folder : undefined} onEdit={setEditing} pick={picking && !off ? pick : undefined} picked={picked?.has(itemKey(it)) ?? false} off={off && picking}
+                startPick={!picking && onPicked && !off ? startPick : undefined} pickMenu={picking && !off ? openPickMenu : undefined}
+                offerTodo={!off && canAddInboxTodo(scope)} offerTaskLink={canLinkInboxTask(scope)} personalTodos={scope.personalTodos} />
+            );
+          };
           const openRow = (it: InboxItem) => row(it);
           const doneRow = (it: InboxItem) => row(it, true);
           const groupOf = (section: string, g: { key: string; title: string; items: InboxItem[] }, body: React.ReactNode, opts: { more?: boolean; pickable?: boolean; count?: number; clear?: GroupClear } = {}) => {
@@ -755,7 +774,11 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
       <Menu anchor={pickMenu.anchor ?? null} point={pickMenu.point} onClose={() => setPickMenu(null)} width={224} items={[
         { key: "done", label: t("inbox-inboxlist.mark_done_title"), icon: "check", onSelect: markChosenDone },
         ...(mergeable ? [{ key: "merge", label: t("inbox-inboxlist.merge"), icon: "merge" as const, onSelect: mergeChosen }] : []),
-        { key: "todo", label: t("inbox-inboxlist.todo_add_short"), icon: "todo", onSelect: todoChosen },
+        ...(offerTaskLinkBulk ? [
+          { key: "link-task", label: t("inbox-task-link.menu_link_existing"), icon: "link" as const, onSelect: () => openLinkTaskDialog(chosen, clearSelection) },
+          { key: "create-task", label: t("inbox-task-link.menu_create_task"), icon: "plus" as const, onSelect: () => openCreateTaskDialog(chosen, clearSelection) },
+        ] : []),
+        ...(offerTodo ? [{ key: "todo", label: t("inbox-inboxlist.todo_add_short"), icon: "todo" as const, onSelect: todoChosen }] : []),
         { key: "stop", label: t("inbox-inboxlist.stop_selecting"), divider: true, onSelect: () => onPicked?.(null) },
       ]} />
     )}
@@ -764,11 +787,52 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
         <div className="mx-auto flex max-w-[760px] items-center gap-2">
           <Button tone="quiet" onClick={pickAll} disabled={!shownOpen.length}>{allChosen ? t("inbox-inboxlist.deselect_all") : t("inbox-inboxlist.select_all")}</Button>
           <span className="min-w-0 flex-1 truncate text-label text-ink-3 tabular-nums" aria-live="polite">{chosenElsewhere ? t("inbox-inboxlist.picked_hidden", { count: chosen.length, hidden: chosenFolded }) : chosenFolded ? t("inbox-inboxlist.picked_folded", { count: chosen.length, folded: chosenFolded }) : t("inbox-inboxlist.selected_count", { count: chosen.length })}</span>
-          {/* Merge and Add to to-dos: a label on a wide bar, only the icon on a phone */}
+          {/* Merge, Link task and Add to to-dos: a label on a wide bar, only the icon on a phone */}
           <Button tone="secondary" icon="merge" disabled={!mergeable} onClick={mergeChosen} className="max-sm:hidden">{t("inbox-inboxlist.merge")}</Button>
           <IconButton icon="merge" label={t("inbox-inboxlist.merge")} disabled={!mergeable} onClick={mergeChosen} size={32} className="sm:hidden" />
-          <Button tone="secondary" icon="todo" disabled={!chosen.length} onClick={todoChosen} className="max-sm:hidden">{t("inbox-inboxlist.todo_add_short")}</Button>
-          <IconButton icon="todo" label={t("inbox-inboxlist.todo_add_short")} disabled={!chosen.length} onClick={todoChosen} size={32} className="sm:hidden" />
+          {offerTaskLinkBulk && <>
+            <Button
+              tone="secondary"
+              icon="link"
+              disabled={!chosen.length}
+              expanded={Boolean(taskBulkMenu.anchor)}
+              testId="inbox-bulk-link-task"
+              onClick={(e) => {
+                preloadInboxTaskDialogs();
+                taskBulkMenu.open(e);
+              }}
+              className="max-sm:hidden"
+            >
+              {t("inbox-task-link.action_short")}
+              <Icon name="chevron" size={11} className="-mr-0.5 text-ink-3" />
+            </Button>
+            <IconButton
+              icon="link"
+              label={t("inbox-task-link.action_short")}
+              disabled={!chosen.length}
+              active={Boolean(taskBulkMenu.anchor)}
+              onClick={(e) => {
+                preloadInboxTaskDialogs();
+                taskBulkMenu.open(e);
+              }}
+              size={32}
+              className="sm:hidden"
+            />
+            {taskBulkMenu.anchor && (
+              <Menu
+                anchor={taskBulkMenu.anchor}
+                onClose={taskBulkMenu.close}
+                side="top"
+                align="right"
+                width={200}
+                items={taskActionMenu(chosen, clearSelection)}
+              />
+            )}
+          </>}
+          {offerTodo && <>
+            <Button tone="secondary" icon="todo" disabled={!chosen.length} onClick={todoChosen} className="max-sm:hidden">{t("inbox-inboxlist.todo_add_short")}</Button>
+            <IconButton icon="todo" label={t("inbox-inboxlist.todo_add_short")} disabled={!chosen.length} onClick={todoChosen} size={32} className="sm:hidden" />
+          </>}
           <Button tone="primary" icon="check" disabled={!chosen.length} onClick={markChosenDone}>{t("inbox-inboxlist.mark_done_title")}</Button>
         </div>
       </div>
@@ -989,7 +1053,7 @@ const ROW = "relative rounded-[8px] after:pointer-events-none after:absolute aft
  * with the count of new messages; the kind's mark, then where, who and what was said last. Without a summary that last
  * line is the second and there is no third.
  */
-const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdit, pick, picked = false, off = false, startPick, pickMenu }: { it: InboxItem; selected: boolean; showAccount: boolean; /** the folder picked; undefined: folders are not shown */ folder?: string; onEdit: (it: InboxItem) => void; pick?: (it: InboxItem) => void; picked?: boolean; off?: boolean; /** "Select" in its menu: selecting starts with it picked */ startPick?: (it: InboxItem) => void; /** selecting: a right click picks it and opens what the bar does */ pickMenu?: (it: InboxItem, at: MenuAt) => void }) {
+const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdit, pick, picked = false, off = false, startPick, pickMenu, offerTodo, offerTaskLink = false, personalTodos = false }: { it: InboxItem; selected: boolean; showAccount: boolean; /** the folder picked; undefined: folders are not shown */ folder?: string; onEdit: (it: InboxItem) => void; pick?: (it: InboxItem) => void; picked?: boolean; off?: boolean; /** "Select" in its menu: selecting starts with it picked */ startPick?: (it: InboxItem) => void; /** selecting: a right click picks it and opens what the bar does */ pickMenu?: (it: InboxItem, at: MenuAt) => void; offerTodo: boolean; offerTaskLink?: boolean; personalTodos?: boolean }) {
   const readOnly = useItemReadOnly(it);
   const to = itemRoute(it);
   const done = isDone(it);
@@ -1099,7 +1163,7 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
             {working && <AgentWorking it={it} />}
             {mark}
             {forward && (
-              <p className={cx("flex min-w-0 items-center gap-1.5 text-submeta", forward.status === "fallback" || forward.status === "failed" ? "text-attention" : "text-ink-2")} data-inbox-forward-badge={forward.status}>
+              <p className={cx("flex min-w-0 items-center gap-1.5 text-submeta", forward.status === "failed" ? "text-red" : "text-ink-2")} data-inbox-forward-badge={forward.status}>
                 <Icon name="todo" size={12} className="shrink-0" />
                 <span className="truncate">{todoForwardLabel(forward.status)}</span>
               </p>
@@ -1110,16 +1174,16 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
       {/* Shown on hover with a mouse, in the time's place; on a touch screen (no hover, #4141) always there beside the
           time, so an item is looked into, made a to-do or marked without opening it, with "Undo" in the toast in case the
           tap was a slip. */}
-      {!picking && <RowActions it={it} done={done} />}
-      {menu && <Menu anchor={menu.anchor ?? null} point={menu.point} onClose={() => setMenu(null)} width={224} items={rowMenu(it, done, folder !== undefined, startPick && !done ? () => startPick(it) : undefined)} />}
+      {!picking && <RowActions it={it} done={done} offerTodo={offerTodo} offerTaskLink={offerTaskLink} personalTodos={personalTodos} />}
+      {menu && <Menu anchor={menu.anchor ?? null} point={menu.point} onClose={() => setMenu(null)} width={224} items={rowMenu(it, done, folder !== undefined, startPick && !done ? () => startPick(it) : undefined, offerTodo, offerTaskLink)} />}
     </div>
   );
 });
 
-/** A row's own buttons (the 2026-12 quick actions): Look into it (handed to where its source went last time, behind a
- *  toast with Undo), Add to to-dos ⌄ (the due times), Done; a done row has Move back. */
-function RowActions({ it, done }: { it: InboxItem; done: boolean }) {
+/** A row's own buttons (the 2026-12 quick actions): Look into it, Link task ⌄, Add to to-dos ⌄, Done; a done row has Move back. */
+function RowActions({ it, done, offerTodo, offerTaskLink, personalTodos }: { it: InboxItem; done: boolean; offerTodo: boolean; offerTaskLink: boolean; personalTodos: boolean }) {
   const due = useMenu();
+  const taskMenu = useMenu();
   const [findingTarget, setFindingTarget] = useState(false);
   const look = it.source !== "assistant" && !done ? backgroundPreset(handOffPresets()) : undefined;
   // borderless, 24px, at the end of the row's first line in the time's place; 4px in from the row's corners, so their
@@ -1135,8 +1199,37 @@ function RowActions({ it, done }: { it: InboxItem; done: boolean }) {
           {findingTarget ? <Spinner size={12} /> : <Icon name="search" size={12} stroke={2.4} />}
         </button>
       )}
-      {!done && (
-        <button type="button" onClick={due.open} aria-haspopup="menu" aria-expanded={Boolean(due.anchor)} aria-label={t("inbox-inboxlist.todo_add_short")} title={t("inbox-inboxlist.todo_add_short")} data-row-action="todo" className={button}>
+      {offerTaskLink && (
+        <button
+          type="button"
+          onClick={(e) => {
+            preloadInboxTaskDialogs();
+            taskMenu.open(e);
+          }}
+          aria-haspopup="menu"
+          aria-expanded={Boolean(taskMenu.anchor)}
+          aria-label={t("inbox-task-link.action_short")}
+          title={t("inbox-task-link.action_short")}
+          data-row-action="task"
+          className={button}
+        >
+          <Icon name="link" size={12} stroke={2.2} />
+        </button>
+      )}
+      {!done && offerTodo && (
+        <button
+          type="button"
+          onClick={(e) => {
+            if (personalTodos) void readPersonalTodoSections(it.manager);
+            due.open(e);
+          }}
+          aria-haspopup="menu"
+          aria-expanded={Boolean(due.anchor)}
+          aria-label={t("inbox-inboxlist.todo_add_short")}
+          title={t("inbox-inboxlist.todo_add_short")}
+          data-row-action="todo"
+          className={button}
+        >
           <Icon name="todo" size={12} stroke={2.2} />
         </button>
       )}
@@ -1144,20 +1237,27 @@ function RowActions({ it, done }: { it: InboxItem; done: boolean }) {
         title={done ? t("inbox-inboxlist.move_back_title") : t("inbox-inboxlist.mark_done_title")} data-row-action={done ? "undone" : "done"} className={button}>
         {done ? <Glyph name="undo" size={12} stroke={2.2} /> : <Icon name="check" size={12} stroke={2.6} />}
       </button>
-      {due.anchor && <Menu anchor={due.anchor} onClose={due.close} align="right" width={200} items={dueMenu([it])} />}
+      {offerTaskLink && taskMenu.anchor && <Menu anchor={taskMenu.anchor} onClose={taskMenu.close} align="right" width={200} items={taskActionMenu([it])} />}
+      {!done && offerTodo && due.anchor && <Menu anchor={due.anchor} onClose={due.close} align="right" width={216} items={dueMenu([it], { personalTodos })} />}
     </div>
   );
 }
 
-/** A row's menu: "Done" (or "Move back"), then "Mute this repository / chat / sender" with the name under it (iOS InboxView.rowMenu),
+/** A row's menu: "Done" (or "Move back"), then task linking / "Add to to-dos", "Mute this repository / chat / sender" with the name under it (iOS InboxView.rowMenu),
  *  and "Move to folder…" when the list shows folders. */
-export function rowMenu(it: InboxItem, done: boolean, folders = false, select?: () => void): MenuItem[] {
+export function rowMenu(it: InboxItem, done: boolean, folders = false, select?: () => void, offerTodo = true, offerTaskLink = false): MenuItem[] {
   const items: MenuItem[] = [
     done
       ? { key: "undone", label: t("inbox-inboxlist.move_back"), icon: "inbox", onSelect: () => void setDone(it, false) }
       : { key: "done", label: t("inbox-inboxlist.done"), icon: "check", onSelect: () => void markFromRow(it, true, true) }, // a menu pick: "Undo" on any screen (#4162)
   ];
-  if (!done) items.splice(1, 0, { key: "todo", label: t("inbox-inboxlist.todo_add_short"), icon: "todo", onSelect: () => openTodoDialog([it]) });
+  if (offerTaskLink) {
+    items.push(
+      { key: "link-task", label: t("inbox-task-link.menu_link_existing"), icon: "link", onSelect: () => openLinkTaskDialog([it]) },
+      { key: "create-task", label: t("inbox-task-link.menu_create_task"), icon: "plus", onSelect: () => openCreateTaskDialog([it]) },
+    );
+  }
+  if (!done && offerTodo) items.push({ key: "todo", label: t("inbox-inboxlist.todo_add_short"), icon: "todo", onSelect: () => openTodoDialog([it]) });
   (it.mutes ?? []).forEach((m, i) => items.push({ key: `mute:${m.tag}:${m.value}`, label: muteTitle(m), detail: muteShortName(m), icon: "bellOff", divider: i === 0, onSelect: () => void muteItem(it, m) }));
   // then a rule for each (docs/assistant/inbox.md "Policies"): the tier its items get, what the AI twin does with them
   (it.mutes ?? []).forEach((m, i) => items.push({ key: `policy:${m.tag}:${m.value}`, label: policyMenuTitle(m), detail: muteShortName(m), icon: "target", divider: i === 0, onSelect: () => openPolicyDialog({ item: it, option: m, source: it.source }) }));
@@ -1280,17 +1380,21 @@ const AgentRow = memo(function AgentRow({ ix, off = false }: { ix: Interaction; 
   const to = useStore((s) => ix.session_id === "" || ix.folded_as === "side" || ix.folded_side ? requestRoute(ix) : conversationRoute(requestHomeMachine(ix), requestHome(ix), s.sessions, s.assistant));
   const persona = to.name === "persona";
   const where = useStore((s) => (persona ? "Persona" : machineWithHub(ix.machine_id, s.machines)));
+  const directionName = useDirectionName(ix.session_id);
+  const fallbackTitle = useStore((s) => resolveInteractionFallbackTitle(ix, {
+    sessions: s.sessions, sessionSummaries: s.sessionSummaries, assistant: s.assistant, todos: s.todos, directionName,
+  }));
   const ask = interactionAsk(ix);
   const glyph = IX_GLYPH[ix.kind];
   return (
     // an item row's treatment (R1, 2026-12): on the list, the hairline under it, its mark as small as an avatar there
-    <a href={href(to)} onClick={(e) => onLinkClick(e, to)} inert={off} className={cx(ROW, "flex gap-2.5 px-2.5 pt-1.5 pb-2 transition-[background-color,opacity] duration-150", off ? "opacity-45" : "hover:bg-hover")}>
+    <a href={href(to)} onClick={(e) => onLinkClick(e, to, to.name === "request" ? null : cardState(ix.id))} inert={off} className={cx(ROW, "flex gap-2.5 px-2.5 pt-1.5 pb-2 transition-[background-color,opacity] duration-150", off ? "opacity-45" : "hover:bg-hover")}>
       <span className="mt-px flex size-7 shrink-0 items-center justify-center rounded-[7px] bg-field text-status-needs-ink">
         {glyph === "list" || glyph === "terminal" ? <Icon name={glyph} size={14} stroke={2} /> : <Glyph name={glyph} size={14} stroke={2} />}
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate text-meta font-semibold text-ink">{interactionAgentTitle(ix)}</span>
+          <span className="truncate text-meta font-semibold text-ink">{interactionAgentTitle(ix, fallbackTitle)}</span>
           <span className="flex-1" />
           <span className="shrink-0 text-submeta text-ink-3 tabular-nums">{shortTime(ix.created_at)}</span>
         </span>

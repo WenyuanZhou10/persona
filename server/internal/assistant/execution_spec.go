@@ -85,7 +85,22 @@ type execDecl struct {
 	claudeOAuthManaged map[string]bool
 	// channelNotLoggedIn tracks (machine -> native channel -> true) for native channels in the neutral not_logged_in
 	// state. Installed runtimes stay in mr.Runtimes so managed channels on the same computer remain 100% allowed.
-	channelNotLoggedIn map[string]map[string]bool
+	channelNotLoggedIn   map[string]map[string]bool
+	modelAliases         map[execModelScope]execModelAliases
+	noAliasContextMarker map[string]bool
+	machineChannels      map[string]map[string]proto.ChannelSupply
+	unhydratedChannels   map[string]proto.ChannelSupply
+	skippedOwnService    map[execModelScope]bool
+}
+
+func (d execDecl) channelOn(channel, machine string) proto.ChannelSupply {
+	ch := d.channels[channel]
+	if local, ok := d.machineChannels[machine][channel]; ok {
+		ch.Models, ch.ModelPolicy = local.Models, local.ModelPolicy
+	} else if base, ok := d.unhydratedChannels[channel]; ok && machine != "" {
+		return base
+	}
+	return ch
 }
 
 // alias is the launcher called name as an alias; false when there is none.
@@ -448,8 +463,13 @@ func protocolList(ps []proto.WireProtocol) string {
 // judge is the verdict of exactly in (every dimension it names; an empty model is the channel's default, an empty
 // effort the model's) on machine ("" judges no readiness). What runs is computed from the declarations alone: the
 // runtime's protocols against the channel's, the channel's model policy, the model's family against the runtime's,
-// and the computer's readiness. No launcher is consulted.
+// and the computer's readiness.
 func (d execDecl) judge(in proto.ExecutionSpec, machine string) execVerdict {
+	return d.judgeOn(in, machine, "", true)
+}
+
+// judgeOn also projects legacy launcher picks and outgoing turns, where the caller checks readiness separately.
+func (d execDecl) judgeOn(in proto.ExecutionSpec, machine, launcher string, readiness bool) execVerdict {
 	s := in.Trimmed()
 	v := execVerdict{spec: s}
 	rc, ok := d.runtimes[s.Runtime]
@@ -457,9 +477,16 @@ func (d execDecl) judge(in proto.ExecutionSpec, machine string) execVerdict {
 		v.add(proto.ReasonRuntimeUnknown, "runtime", i18n.Args{"runtime": s.Runtime})
 		return v
 	}
-	ch, ok := d.channels[s.Channel]
+	declared, ok := d.channels[s.Channel]
 	if !ok {
 		v.add(proto.ReasonChannelUnknown, "channel", i18n.Args{"channel": s.Channel})
+		return v
+	}
+	ch := d.channelOn(s.Channel, machine)
+	launcher = cmp.Or(launcher, d.launcherFor(s.Runtime, s.Channel))
+	label := cmp.Or(ch.DisplayName, ch.Name)
+	if readiness && d.skippedOwnService[execModelScope{machine: machine, launcher: launcher}] {
+		v.add(proto.ReasonChannelOutOfScope, "channel", i18n.Args{"channel": label, "machine": cmp.Or(d.machines[machine].Name, machine)})
 		return v
 	}
 	// "default" is a UI placeholder unless this channel explicitly offers that ID.
@@ -468,8 +495,21 @@ func (d execDecl) judge(in proto.ExecutionSpec, machine string) execVerdict {
 			s.Model, v.spec.Model = "", ""
 		}
 	}
-	label := cmp.Or(ch.DisplayName, ch.Name)
 	m, suffixEffort, listed := findModel(ch, s.Model)
+	if base, ok := d.unhydratedChannels[s.Channel]; ok {
+		declared = base
+	}
+	if _, exact := declared.Model(s.Model); s.Runtime == "claude" && !exact && claudePickAlias(s.Model) != "" {
+		target, conflict := d.modelAlias(machine, launcher, s.Model)
+		if conflict {
+			v.add(proto.ReasonModelNotOffered, "model", i18n.Args{"channel": label, "model": s.Model})
+			return v
+		}
+		if target != "" {
+			m, suffixEffort, listed = findModel(ch, target)
+			v.spec.Model = target
+		}
+	}
 	if listed {
 		v.spec.Model = m.Canonical
 		if v.spec.Effort == "" {
@@ -477,6 +517,7 @@ func (d execDecl) judge(in proto.ExecutionSpec, machine string) execVerdict {
 		}
 	}
 	if s.Model != "" && !listed && proto.EffectiveModelPolicy(ch.ModelPolicy, ch.Models) == proto.ModelPolicyFixed {
+		v.spec.Model = s.Model
 		v.add(proto.ReasonModelNotOffered, "model", i18n.Args{"channel": label, "model": s.Model})
 		return v
 	}
@@ -547,8 +588,8 @@ func (d execDecl) judge(in proto.ExecutionSpec, machine string) execVerdict {
 		// the effort is the model id's suffix: the runtime gets the suffixed id and no effort of its own
 		v.wireModel, v.wireEffort, v.folded = wire.WireModel(v.wireModel, v.wireEffort), "", true
 	}
-	v.launcher = d.launcherFor(v.spec.Runtime, v.spec.Channel)
-	if machine != "" {
+	v.launcher = launcher
+	if readiness && machine != "" {
 		d.judgeMachine(&v, ch, label, machine)
 	}
 	if d.purpose == "assistant" && !v.blocked() {

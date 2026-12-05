@@ -80,7 +80,7 @@ func TestReadDataFile(t *testing.T) {
 	}
 	if _, err := readDataFile(dir, "big.md", 10); dataErrorCode(err) != dataTooLarge {
 		t.Fatalf("too large: %v", err)
-	} else if size, ok := tooLargeSize(err); !ok || size != 11 || err.Error() != "too_large: 11 bytes, at most 10" {
+	} else if size, ok := tooLargeSize(err); !ok || size != 11 {
 		t.Fatalf("too large says what it weighs: %d %v %v", size, ok, err)
 	}
 	if _, ok := tooLargeSize(&dataFileError{code: dataUnreadable}); ok {

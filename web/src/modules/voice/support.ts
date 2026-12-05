@@ -6,6 +6,7 @@ import { useSyncExternalStore } from "react";
 import { api, ApiError, enc } from "../../lib/api";
 import { listOf, extRoot } from "../../lib/extension-api";
 import type { HubExtension } from "../../lib/extensions";
+import { itemHeaders, onDefaultManager, ownedSub } from "../../lib/manager-choice";
 import { onHubEvent } from "../../lib/store";
 import { pickVoice, readInfo, type VoiceInfoState } from "./availability";
 import type { ModelPick } from "./conversation";
@@ -20,6 +21,7 @@ export const PROBE_TTL = 60_000;
 let probe: VoiceProbe = {};
 let askedAt = 0;
 let asking = false;
+let probeGeneration = 0;
 let hello: { public_url?: unknown; endpoints?: unknown } = {};
 const listeners = new Set<() => void>();
 
@@ -31,7 +33,13 @@ function publish(next: VoiceProbe) {
 
 onHubEvent("hello", (msg) => {
   hello = { public_url: msg.public_url, endpoints: msg.endpoints };
+  probeGeneration++;
   askedAt = 0; // a new connection (a hub restart, an upgrade): ask again
+  if (listeners.size) void refreshVoice();
+});
+onDefaultManager(() => {
+  probeGeneration++;
+  askedAt = 0;
   if (listeners.size) void refreshVoice();
 });
 if (typeof document !== "undefined") {
@@ -50,6 +58,7 @@ export async function refreshVoice(now = Date.now()): Promise<void> {
   if (asking) return;
   if (probe.extensions && now - askedAt < PROBE_TTL && probe.info?.kind !== "failed") return;
   asking = true;
+  const gen = probeGeneration;
   try {
     let extensions: HubExtension[];
     try {
@@ -59,17 +68,29 @@ export async function refreshVoice(now = Date.now()): Promise<void> {
       else return;
     }
     const voice = pickVoice(extensions);
-    const info = voice ? await askInfo(voice.id) : undefined;
+    const info = voice ? await askInfo(voice.id, voice.manager) : undefined;
+    if (gen !== probeGeneration) return;
     askedAt = Date.now();
     publish({ extensions, info });
   } finally {
+    const stale = gen !== probeGeneration;
     asking = false;
+    if (stale && listeners.size) void refreshVoice();
   }
 }
 
-async function askInfo(id: string): Promise<VoiceInfoState> {
+/** For tests: clear cached voice probe state so each test starts fresh. */
+export function resetVoiceProbe() {
+  probeGeneration++;
+  probe = {};
+  askedAt = 0;
+  asking = false;
+  hello = {};
+}
+
+async function askInfo(id: string, manager?: string): Promise<VoiceInfoState> {
   try {
-    return { kind: "info", info: readInfo(await api<unknown>(`${extRoot()}/${encodeURIComponent(id)}/info`)) };
+    return { kind: "info", info: readInfo(await api<unknown>(`${extRoot()}/${encodeURIComponent(id)}/info`, { headers: itemHeaders(manager) })) };
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) return { kind: "missing" };
     if (e instanceof ApiError && e.status === 403) return { kind: "forbidden" };
@@ -111,20 +132,24 @@ export function pickModel(choice: { model?: string; status?: string } | null, mo
 
 /** The use `plugin.<id>` and the extension's models, as the call starts. A request that fails here does not stop it
  *  (the extension's default applies, and the socket will say what is wrong). */
-export async function resolveModel(extensionID: string): Promise<ModelPick> {
+export async function resolveModel(extensionID: string, manager?: string): Promise<ModelPick> {
+  const headers = itemHeaders(manager);
   const [choice, models] = await Promise.all([
     // The request itself, not model-config's helper: keep lib/model-config off the first screen (FIRST_SCREEN_BUDGET).
-    api<{ purpose?: { effective?: { model?: string }; status?: string } }>(`/model-config/purposes/${enc(`plugin.${extensionID}`)}`)
+    api<{ purpose?: { effective?: { model?: string }; status?: string } }>(`/model-config/purposes/${enc(`plugin.${extensionID}`)}`, { headers })
       .then((r) => ({ model: r.purpose?.effective?.model, status: r.purpose?.status }), () => null),
-    api<{ models?: { id: string }[] }>(`${extRoot()}/${encodeURIComponent(extensionID)}/models`).catch(() => null),
+    api<{ models?: { id: string }[] }>(`${extRoot()}/${encodeURIComponent(extensionID)}/models`, { headers }).catch(() => null),
   ]);
   return pickModel(choice, models);
 }
 
 /** The voices of `model` (none: the extension's default). */
-export async function listVoices(extensionID: string, model?: string): Promise<{ voices: { id: string; name?: string }[]; default?: string }> {
+export async function listVoices(extensionID: string, model?: string, manager?: string): Promise<{ voices: { id: string; name?: string }[]; default?: string }> {
   try {
-    const r = await api<{ voices?: { id: string; name?: string }[]; default?: string }>(`${extRoot()}/${encodeURIComponent(extensionID)}/voices?model=${encodeURIComponent(model ?? "")}`);
+    const r = await api<{ voices?: { id: string; name?: string }[]; default?: string }>(
+      `${extRoot()}/${encodeURIComponent(extensionID)}/voices?model=${encodeURIComponent(model ?? "")}`,
+      { headers: itemHeaders(manager) },
+    );
     return { voices: Array.isArray(r.voices) ? r.voices.filter((v) => v && typeof v.id === "string") : [], default: r.default };
   } catch {
     return { voices: [] };
@@ -134,18 +159,19 @@ export async function listVoices(extensionID: string, model?: string): Promise<{
 const VOICE_KEY = "persona.voice.timbre.";
 
 /** The voice picked in this browser for an extension. */
-export function chosenVoice(extensionID: string): string | undefined {
+export function chosenVoice(extensionID: string, manager?: string): string | undefined {
   try {
-    return localStorage.getItem(VOICE_KEY + extensionID) || undefined;
+    return localStorage.getItem(VOICE_KEY + ownedSub(extensionID, manager)) || undefined;
   } catch {
     return undefined;
   }
 }
 
-export function chooseVoice(extensionID: string, voice: string | undefined) {
+export function chooseVoice(extensionID: string, voice: string | undefined, manager?: string) {
   try {
-    if (voice) localStorage.setItem(VOICE_KEY + extensionID, voice);
-    else localStorage.removeItem(VOICE_KEY + extensionID);
+    const key = VOICE_KEY + ownedSub(extensionID, manager);
+    if (voice) localStorage.setItem(key, voice);
+    else localStorage.removeItem(key);
   } catch {
     // private mode: the call still uses it, it is just not remembered
   }

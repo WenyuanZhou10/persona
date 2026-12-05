@@ -108,7 +108,7 @@ func TestSessionWork(t *testing.T) {
 	turn := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
 	wake := turn.Add(2 * time.Hour)
 	w := SessionWork{MachineID: "server", SessionID: "s", TurnAt: turn, WakeAt: &wake, Retries: 1, InteractionID: "work_1",
-		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "等部署", WakeAt: &wake}, UpdatedAt: turn}
+		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "等部署", WakeAt: wake}, UpdatedAt: turn}
 	if err := d.PutSessionWork(ctx, w); err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +178,7 @@ func TestSessionWorkRestoresOldCI(t *testing.T) {
 	}
 	retired := cancelled
 	retired.SessionID, retired.UpdatedAt = "retired", now
-	retired.Work = proto.WorkState{RetiredAt: &now}
+	retired.Work = proto.WorkState{RetiredAt: now}
 	if err := d.PutSessionWork(ctx, retired); err != nil {
 		t.Fatal(err)
 	}

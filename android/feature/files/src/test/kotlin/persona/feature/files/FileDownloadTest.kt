@@ -20,10 +20,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -427,7 +429,13 @@ class FileDownloadTest {
                         } finally {
                             // Simulate a cancelled transfer still unwinding cleanup after coordinator.cancel() returned.
                             val _ = firstUnwindingStarted.complete(Unit)
-                            allowFirstToFinishUnwinding.await()
+                            // The release gate must stay parked while the test asserts the job is still unwinding.
+                            // This finally runs inside the cancelled first job, so a plain cancellable
+                            // Deferred.await() resumes with CancellationException immediately under CI load and the
+                            // job completes before the assertion at the call site (issue #22149).
+                            withContext(NonCancellable) {
+                                allowFirstToFinishUnwinding.await()
+                            }
                             // A late progress callback from the cancelled transfer must also be ignored.
                             onProgress(65_536L, 100_000L)
                         }

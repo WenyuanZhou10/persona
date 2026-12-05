@@ -331,6 +331,38 @@ func TestBackgroundStalledSinceWire(t *testing.T) {
 	}
 }
 
+func TestForegroundStalledSinceWire(t *testing.T) {
+	const stamp = "2026-11-23T01:02:03Z"
+	at := UnixTime32Of(time.Date(2026, 11, 23, 1, 2, 3, 0, time.UTC))
+	s := Session{SessionID: "s1", Status: StatusWorking, ForegroundStalledSince: at}
+	b, err := json.Marshal(&s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b, []byte(`"foreground_stalled_since":"`+stamp+`"`)) {
+		t.Fatalf("wrong timestamp on the wire: %s", b)
+	}
+	var old struct {
+		SessionID string `json:"session_id"`
+		Status    string `json:"status"`
+	}
+	if err := json.Unmarshal(b, &old); err != nil || old.SessionID != s.SessionID || old.Status != s.Status {
+		t.Fatalf("an older reader lost session fields: %+v, %v", old, err)
+	}
+	var decoded Session
+	if err := json.Unmarshal(b, &decoded); err != nil || decoded.ForegroundStalledSince != at {
+		t.Fatalf("round trip: %v, %v", decoded.ForegroundStalledSince, err)
+	}
+	var legacy Session
+	if err := json.Unmarshal([]byte(`{"session_id":"s1","status":"working"}`), &legacy); err != nil || legacy.ForegroundStalledSince != 0 {
+		t.Fatalf("new reader lost an older row: %v, %v", legacy.ForegroundStalledSince, err)
+	}
+	b, err = json.Marshal(&Session{SessionID: "s1", Status: StatusWorking})
+	if err != nil || bytes.Contains(b, []byte("foreground_stalled_since")) {
+		t.Fatalf("unset timestamp must be omitted: %s, %v", b, err)
+	}
+}
+
 func TestSessionAgentIntroducedRoundTrip(t *testing.T) {
 	base := Session{SessionID: "s1"}
 	copyRow := base
@@ -347,5 +379,54 @@ func TestSessionAgentIntroducedRoundTrip(t *testing.T) {
 	decoded.SetAgentIntroduced(false)
 	if decoded.Hierarchy != nil || !(&Session{IsSubagent: true}).IsAgentIntroduced() || !(&Session{ParentSessionID: "p1"}).IsAgentIntroduced() {
 		t.Fatal("clear/ancestry check failed")
+	}
+}
+
+func TestSessionTopicSummaryRoundTrip(t *testing.T) {
+	base := Session{SessionID: "conv-1", Assistant: true}
+	if b, err := json.Marshal(base); err != nil || bytes.Contains(b, []byte("topic_summary")) {
+		t.Fatalf("empty session must omit topic_summary: err=%v body=%s", err, b)
+	}
+	copyRow := base
+	want := &ConversationTopicSummary{
+		NeedsAction: 2,
+		HandedOff:   1,
+		Resolved:    3,
+		Total:       6,
+		Freshness:   "fresh",
+		Version:     4,
+	}
+	copyRow.SetTopicSummary(want)
+	want.NeedsAction = 99 // caller mutation must not affect the stored copy
+	if base.TopicSummary() != nil {
+		t.Fatal("copy-on-write SetTopicSummary mutated base row")
+	}
+	if got := copyRow.TopicSummary(); got == nil || got.NeedsAction != 2 || got.Total != 6 || got.Freshness != "fresh" || got.Version != 4 {
+		t.Fatalf("unexpected topic summary on copyRow: %+v", got)
+	}
+	checkWire(t, "topic_summary session", copyRow)
+	b, err := json.Marshal(copyRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Session
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.TopicSummary().Equal(&ConversationTopicSummary{
+		NeedsAction: 2, HandedOff: 1, Resolved: 3, Total: 6, Freshness: "fresh", Version: 4,
+	}) {
+		t.Fatalf("decoded topic_summary = %+v", decoded.TopicSummary())
+	}
+	// Explicit zero needs_action on an existing board must still serialize "needs_action":0 (not omitted).
+	zeroRow := Session{SessionID: "conv-2", Assistant: true}
+	zeroRow.SetTopicSummary(&ConversationTopicSummary{NeedsAction: 0, Resolved: 2, Total: 2, Freshness: "fresh", Version: 2})
+	zb, err := json.Marshal(zeroRow)
+	if err != nil || !bytes.Contains(zb, []byte(`"needs_action":0`)) {
+		t.Fatalf("existing board with 0 needs_action must serialize explicit zero: err=%v body=%s", err, zb)
+	}
+	decoded.SetTopicSummary(nil)
+	if decoded.Hierarchy != nil {
+		t.Fatalf("clearing TopicSummary should release empty Hierarchy: %+v", decoded.Hierarchy)
 	}
 }

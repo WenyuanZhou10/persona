@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"slices"
@@ -96,7 +97,11 @@ func (d execDecl) projectSpec(launcher string, spec proto.ExecutionSpec, machine
 			return projected{spec: spec, launcher: launcher}, nil
 		}
 		if got.Model != "" {
-			got.Model = d.judge(got, "").spec.Model
+			v := d.judgeOn(got, machine, launcher, false)
+			if got.Runtime == "claude" && claudePickAlias(got.Model) != "" && len(v.reasons) != 0 && v.reasons[0].code == proto.ReasonModelNotOffered {
+				return projected{}, v.err()
+			}
+			got.Model = v.spec.Model
 		}
 		return projected{spec: got, launcher: launcher}, nil
 	}
@@ -116,11 +121,22 @@ func (s *Service) projectPick(ctx context.Context, sid, machine string, in proto
 	if proto.IsExternalLauncher(in.Launcher) && strings.TrimSpace(in.Runtime) == "" && strings.TrimSpace(in.Channel) == "" {
 		return in, nil
 	}
-	on := ""
-	if in.Runtime != "" || in.Channel != "" {
-		on = s.logicalExecutionMachine(ctx, s.conversationMachine(ctx, sid, machine), sid)
+	on := s.logicalExecutionMachine(ctx, s.conversationMachine(ctx, sid, machine), sid)
+	d := s.execDecl(withLauncherPurpose(ctx, "assistant"))
+	var launcher string
+	switch {
+	case in.Runtime == "" && in.Channel == "":
+		launcher = in.Launcher
+	case in.Channel != "":
+		runtime := cmp.Or(in.Runtime, d.channels[in.Channel].Runtime)
+		launcher = d.launcherFor(runtime, in.Channel)
 	}
-	p, err := s.execDecl(ctx).projectSpec(in.Launcher, proto.ExecutionSpec{Runtime: in.Runtime, Channel: in.Channel, Model: in.Model, Effort: in.Effort}, on)
+	if d.skippedOwnService[execModelScope{machine: on, launcher: launcher}] {
+		if l, ok := s.managedNamed(ctx, launcher); ok {
+			return in, s.ownServiceErr(ctx, s.lang(ctx), l, on)
+		}
+	}
+	p, err := d.projectSpec(in.Launcher, proto.ExecutionSpec{Runtime: in.Runtime, Channel: in.Channel, Model: in.Model, Effort: in.Effort}, on)
 	if err != nil {
 		return in, err
 	}
@@ -139,11 +155,15 @@ type execOut struct {
 // runtime gets, beside the spec itself (proto.ExecTurn). false when spec names no runtime and channel, no alias runs
 // it, or it no longer runs (the send's own checks then answer): the record's own launcher, model and effort go out.
 func (d execDecl) execTurnOf(spec proto.ExecutionSpec) (execOut, bool) {
+	return d.execTurnOn(spec, "")
+}
+
+func (d execDecl) execTurnOn(spec proto.ExecutionSpec, machine string) (execOut, bool) {
 	spec = spec.Trimmed()
 	if spec.Runtime == "" || spec.Channel == "" {
 		return execOut{}, false
 	}
-	v := d.judge(spec, "")
+	v := d.judgeOn(spec, machine, "", false)
 	launcher := d.launcherFor(spec.Runtime, spec.Channel)
 	if launcher == "" || v.blocked() {
 		return execOut{}, false
@@ -166,9 +186,15 @@ func (s *Service) withExecTurn(ctx context.Context, p map[string]any, pick model
 	}
 	effort, _ := p["effort"].(string)
 	spec := proto.ExecutionSpec{Runtime: pick.Runtime, Channel: pick.Channel, Model: pick.Model, Effort: effort}
-	out, ok := s.execDeclStored(ctx).execTurnOf(spec)
-	if !ok {
-		out, ok = s.execDecl(ctx).execTurnOf(spec) // a computer's own channel: its reported launchers
+	var out execOut
+	var ok bool
+	if spec.Runtime == "claude" && claudePickAlias(spec.Model) != "" && pick.MachineID != "" {
+		out, ok = s.execDecl(withLauncherPurpose(ctx, "assistant")).execTurnOn(spec, pick.MachineID)
+	} else {
+		out, ok = s.execDeclStored(ctx).execTurnOf(spec)
+		if !ok {
+			out, ok = s.execDecl(ctx).execTurnOn(spec, pick.MachineID) // a computer's own channel: its reported launchers
+		}
 	}
 	if !ok {
 		return pick
@@ -244,7 +270,7 @@ func (s *Service) specSwitchRequest(ctx context.Context, p logicalSwitchRequest)
 // withSwitchExec puts the turn a switch's target segment runs into params (assistant.segment.prepare / receipt), as
 // withExecTurn does for a send: "exec", and the upstream's model and effort beside the alias.
 func (s *Service) withSwitchExec(ctx context.Context, params map[string]any, p logicalSwitchRequest) {
-	out, ok := s.execDecl(ctx).execTurnOf(proto.ExecutionSpec{Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort})
+	out, ok := s.execDecl(ctx).execTurnOn(proto.ExecutionSpec{Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort}, p.MachineID)
 	if !ok {
 		return
 	}
@@ -281,7 +307,7 @@ func (d execDecl) verdicts(machine string, lang i18n.Lang) []proto.CombinationVe
 			out = append(out, baseVerdict.wire(lang))
 			continue
 		}
-		models := d.channels[p.channel].Models
+		models := d.channelOn(p.channel, machine).Models
 		if len(models) == 0 {
 			spec := base
 			if a, ok := d.alias(d.launcherFor(p.runtime, p.channel)); ok {

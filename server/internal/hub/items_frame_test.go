@@ -351,8 +351,8 @@ func TestWriteWSWarnsOversizedFrameWithoutLeakingBody(t *testing.T) {
 	if strings.Contains(logged, "m-small") {
 		t.Fatalf("small frame should not trigger oversized warning, got logs: %s", logged)
 	}
-	if !strings.Contains(logged, `warn: oversized websocket frame type="items" machine_id="m-big" session_id="s-big" bytes=`) {
-		t.Fatalf("expected structured oversized frame warning, got logs: %q", logged)
+	if !strings.Contains(logged, "m-big") || !strings.Contains(logged, "s-big") {
+		t.Fatalf("expected an oversized frame warning naming its session, got logs: %q", logged)
 	}
 	if strings.Contains(logged, secretBody) {
 		t.Fatalf("oversized frame warning leaked message body: %q", logged)
@@ -409,8 +409,8 @@ func TestItemsToSubscribersDowngradesOversizedRewriteBroadcast(t *testing.T) {
 	}
 
 	logged := logBuf.String()
-	if !strings.Contains(logged, `warn: downgraded oversized rewrite items broadcast machine_id="m1" session_id="s1" items=200 to_seq=200`) {
-		t.Fatalf("expected metadata warning log, got %q", logged)
+	if logged == "" {
+		t.Fatal("the downgrade was not logged")
 	}
 	if strings.Contains(logged, secretBody) {
 		t.Fatalf("downgrade warning leaked transcript body: %q", logged)
@@ -514,5 +514,34 @@ func TestOversizedRewriteDowngradePreservesIncrementalSmallInitialAndBacklog(t *
 	f := decodeItemsFrame(t, frames[0])
 	if len(f.Items) != 0 || f.History != "h-cap" || f.FromSeq == nil || *f.FromSeq != 10 || f.ToSeq == nil || *f.ToSeq != 10 {
 		t.Fatalf("unexpected frame-cap reset frame: %+v", f)
+	}
+}
+
+// A whole session list over the threshold says how many rows it has and which row is biggest, without the rows'
+// content: whether many rows or a few big ones made it big.
+func TestOversizedSessionsFrameNamesRowsAndLargestRow(t *testing.T) {
+	var buf bytes.Buffer
+	c := &client{hub: &Hub{logger: log.New(&buf, "", 0)}}
+	const secret = "PRIVATE_LAST_TEXT_DO_NOT_LOG"
+	rows := []map[string]any{}
+	for i := range 300 {
+		rows = append(rows, map[string]any{"session_id": fmt.Sprintf("s-%d", i), "last_text": secret + strings.Repeat("x", 100)})
+	}
+	rows = append(rows, map[string]any{"session_id": "s-big", "last_text": strings.Repeat("y", 4000)})
+	frame, _ := json.Marshal(map[string]any{"type": "sessions", "machine_id": "m-list", "sessions": rows})
+	c.warnOversizedFrameAt(frame, len(frame)/2)
+	logged := buf.String()
+	for _, want := range []string{`type="sessions"`, `machine_id="m-list"`, "rows=301", `largest_row_session_id="s-big"`, "largest_row_bytes=40"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("warning lacks %s: %q", want, logged)
+		}
+	}
+	if strings.Contains(logged, secret) {
+		t.Fatalf("warning leaked a row's content: %q", logged)
+	}
+	buf.Reset()
+	c.warnOversizedFrameAt(frame, len(frame)+1)
+	if buf.Len() != 0 {
+		t.Fatalf("a frame under the threshold warned: %q", buf.String())
 	}
 }

@@ -8,6 +8,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import persona.core.contracts.api.SessionGitPull
+import persona.core.contracts.GIT_REVIEW_FEATURE
+import persona.core.contracts.GitReview
+import persona.core.contracts.GitReviewTargetSpec
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.api.*
 import kotlinx.coroutines.CoroutineDispatcher
@@ -69,6 +72,8 @@ class HubSessionFiles internal constructor(
         const val THUMB_TIMEOUT_SECONDS = 35L
         /** Past the hub's 2 minutes for a file change, as iOS waits 130 s for a trash or a restore. */
         const val EDIT_TIMEOUT_SECONDS = 130L
+        /** Past the hub's 75 s node RPC budget for `git/review` (`server/internal/hub/gitreview.go`). */
+        const val REVIEW_TIMEOUT_SECONDS = 80L
         private const val STREAM_BUFFER_BYTES = 64 * 1024
     }
 
@@ -91,6 +96,18 @@ class HubSessionFiles internal constructor(
     override fun comparesVersions(machineId: String) = "git_blob" in features()
     override suspend fun blob(machineId: String, cwd: String, path: String, rev: String) =
         get<SessionGitBlob>(machineId, "git/blob", cwd, "path" to path, "rev" to rev)
+    override fun reviewsChanges(machineId: String) = GIT_REVIEW_FEATURE in features()
+    override suspend fun review(machineId: String, cwd: String, target: GitReviewTargetSpec): GitReview {
+        val params = buildList {
+            add("scope" to target.scope)
+            target.base?.takeIf(String::isNotBlank)?.let { add("base" to it) }
+            target.session?.takeIf(String::isNotBlank)?.let { add("session" to it) }
+            target.target?.takeIf(String::isNotBlank)?.let { add("target" to it) }
+            if (target.live) add("live" to "1")
+            target.paths.forEach { path -> add("path" to path) }
+        }
+        return get(machineId, "git/review", cwd, *params.toTypedArray(), timeout = REVIEW_TIMEOUT_SECONDS)
+    }
 
     override suspend fun pull(machineId: String, cwd: String): SessionGitPull {
         require(machineId.isNotBlank() && cwd.isNotBlank())

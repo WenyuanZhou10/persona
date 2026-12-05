@@ -67,8 +67,8 @@ func (n *Node) oldCodexTranscriptIn(id string, pass *codexListPass) string {
 		paths, ok := n.codices.index.probe(home, deadline, func() []string {
 			var found []string
 			for _, pattern := range []string{
-				filepath.Join(home, "sessions", "*", "*", "*", "rollout-*.jsonl"),
-				filepath.Join(home, "archived_sessions", "rollout-*.jsonl"),
+				filepath.Join(home, "sessions", "*", "*", "*", "rollout-*.jsonl*"),
+				filepath.Join(home, "archived_sessions", "rollout-*.jsonl*"),
 			} {
 				p, err := codexTranscriptGlob(pattern)
 				if err != nil {

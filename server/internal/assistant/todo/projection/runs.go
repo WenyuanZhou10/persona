@@ -78,7 +78,7 @@ func (r run) since() time.Time {
 	return r.s.UpdatedAt
 }
 
-func (r run) reportStatus() string {
+func (r run) reportStatus() proto.CloseoutStatus {
 	if r.s.Work != nil && r.s.Work.Closeout != nil {
 		switch status := r.s.Work.Closeout.Status; status {
 		case proto.CloseoutDone, proto.CloseoutNotDone, proto.CloseoutBlocked:
@@ -193,7 +193,7 @@ func activeRuns(f *Facts, now time.Time) []run {
 			// Every pending card on this run (direct or folded) went to its supervising conversation (or Persona
 			// decides whether to answer it): Persona's work until that conversation passes it up, not the owner's.
 			r.kind = runPersona
-		} else if r.card == nil && r.kind == runAsks && r.s.Work != nil && r.s.Work.InteractionID == parkInteractionID(f, a) {
+		} else if r.card == nil && r.kind == runAsks && r.s.Work != nil && string(r.s.Work.InteractionID) == parkInteractionID(f, a) {
 			// The exact linked card is gone; this is its stale session state, not a new owner question.
 			r.kind = runIdle
 		}
@@ -348,8 +348,9 @@ func usageLimitReset(s proto.Session) *time.Time {
 	if s.TurnErrorResetsAt != nil {
 		return s.TurnErrorResetsAt
 	}
-	if s.Work != nil {
-		return s.Work.ResetsAt
+	if s.Work != nil && !s.Work.ResetsAt.IsZero() {
+		reset := s.Work.ResetsAt
+		return &reset
 	}
 	return nil
 }
@@ -390,7 +391,7 @@ func waitsOn(s proto.Session) string {
 	switch on := blockedOn(s); {
 	case on == proto.WaitAgent:
 		return on
-	case on == proto.WaitExternal && !wakesItself(s) && s.Work.ResetsAt == nil:
+	case on == proto.WaitExternal && !wakesItself(s) && s.Work.ResetsAt.IsZero():
 		return on
 	}
 	return ""
@@ -408,7 +409,7 @@ func wakesItself(s proto.Session) bool {
 // drops it from the list (retryGrace). The session keeps its turn_error meanwhile, but the hub writes no Interrupted
 // receipt until its retries run out, and neither does the view.
 func retrying(s proto.Session, now time.Time) bool {
-	return blockedOn(s) == proto.WaitTransient && s.Work.WakeAt != nil && now.Before(s.Work.WakeAt.Add(retryGrace))
+	return blockedOn(s) == proto.WaitTransient && !s.Work.WakeAt.IsZero() && now.Before(s.Work.WakeAt.Add(retryGrace))
 }
 
 // waitsByItself: something brings it back without the owner and with nothing named to wait for: background work

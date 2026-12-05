@@ -46,7 +46,8 @@ describe("SubagentCard: the two lines", () => {
     const h = html(call(input), "running");
     expect(h).toContain('data-subagent-card="running"');
     expect(h).toContain(">子 Agent<");
-    expect(h).toContain(">Checkout regression<");
+    expect(h).toContain(">正在协调任务<");
+    expect(h).not.toContain("Checkout regression");
     expect(h).toContain('data-task-status="running"');
     expect(h).toContain("运行中");
     expect(h).toContain(">Claude Code<");
@@ -84,9 +85,9 @@ describe("SubagentCard: the two lines", () => {
     expect(html(call(input), "running", { lineStyle: "assistant" })).not.toContain("Claude Code");
   });
 
-  it("titles from the description, else the subagent's, else the prompt, else Subagent task; at most 96 characters", () => {
-    expect(html(call({ prompt: "x".repeat(200) }), "running", { subagents: [] })).toContain(`>${"x".repeat(95)}…<`);
-    expect(html(call({}), "running", { subagents: [] })).toContain(">子 Agent 任务<");
+  it("keeps the compact title fallbacks for completed calls", () => {
+    expect(html(call({ prompt: "x".repeat(200) }), "completed", { subagents: [] })).toContain(`>${"x".repeat(95)}…<`);
+    expect(html(call({}), "completed", { subagents: [] })).toContain(">子 Agent 任务<");
     expect(compactText("  a\n\n b  ", 10)).toBe("a b");
     // never half of a character
     expect(compactText("😀😀😀", 2)).toBe("😀…");

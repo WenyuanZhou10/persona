@@ -4,5 +4,6 @@
 // listener comes from osproc.Listen or osproc.FileListener, so no child inherits a connection on macOS. They also
 // freeze the names of the central lists a domain registers around (docs/server/architecture.md "Registering a
 // domain's entries"), and keep the bus methods the assistant kernel's modules answer off the central dispatch
-// (kernel_bus_test.go; "Validated and sealed").
+// (kernel_bus_test.go; "Validated and sealed"), and hold the assistant's root package to counts that only fall
+// (assistant_root_test.go; "The assistant root package").
 package archguard

@@ -17,7 +17,13 @@ import kotlinx.coroutines.launch
 import persona.core.inbox.*
 
 @Composable
-internal fun LarkThreadSheet(root: LarkMessage, repository: InboxRepository, mentionFeed: String? = null, onDismiss: () -> Unit) {
+internal fun LarkThreadSheet(
+    root: LarkMessage,
+    repository: InboxRepository,
+    mentionFeed: String? = null,
+    conversationFeedId: String? = mentionFeed,
+    onDismiss: () -> Unit,
+) {
     val loader = remember(root.id, root.thread) { root.thread?.let { LarkThreadLoader(root.id, it) } }
     val scope = rememberCoroutineScope()
     val replies = remember(root.id, root.thread, repository) {
@@ -79,10 +85,42 @@ internal fun LarkThreadSheet(root: LarkMessage, repository: InboxRepository, men
                     StatusText(stringResource(R.string.inbox_lark_thread_no_reply))
                 } else {
                     val reply by composer.state.collectAsStateWithLifecycle()
+                    val senders = rememberMessagingSenders(
+                        repository = repository,
+                        source = "lark",
+                        conversationId = conversationFeedId,
+                        replyTo = root.id,
+                        thread = true,
+                        enabled = !conversationFeedId.isNullOrBlank(),
+                    )
+                    val senderSelection = senders.selection
+                    val alternateSender = persona.core.domain.answer.OutboundSenderRules.isAlternateMessagingSender(senderSelection, "lark")
                     LaunchedEffect(reply.sent) { if (reply.sent) loader?.load() }
                     if (reply.sent) StatusText(stringResource(R.string.inbox_sent))
-                    LarkReplyComposerField(repository, composer, reply, mentionFeed, composer::send,
-                        stringResource(R.string.inbox_lark_thread_reply))
+                    LarkReplyComposerField(
+                        repository = repository,
+                        composer = composer,
+                        state = reply,
+                        mentionFeed = mentionFeed,
+                        onSend = {
+                            if (senderSelection.canSend) {
+                                composer.send(
+                                    context = repository.pagePins,
+                                    selectedSender = senderSelection.effectiveKey.takeIf { alternateSender },
+                                    outboundConversationId = conversationFeedId.takeIf { alternateSender },
+                                    outboundSource = "lark".takeIf { alternateSender },
+                                    replyTo = root.id.takeIf { alternateSender },
+                                    thread = true.takeIf { alternateSender },
+                                    onSenderInvalidated = senders::refreshAfterInvalidation,
+                                )
+                            }
+                        },
+                        placeholder = stringResource(R.string.inbox_lark_thread_reply),
+                        sendEnabled = senderSelection.canSend,
+                        accessory = if (senderSelection.hasOptions || senderSelection.loading) ({
+                            OutboundSenderPicker(senders, enabled = reply.canEdit, compact = true)
+                        }) else null,
+                    )
                 }
             }
         }

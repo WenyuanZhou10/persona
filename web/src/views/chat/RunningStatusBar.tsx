@@ -62,7 +62,7 @@ export interface RunningStatusProps {
   /** Once it is not working: the turn finished (ChatView turnDone), so the bar says ✓ Done; otherwise its last words. */
   done?: boolean;
   startedAt?: string;
-  /** No live work line ticks in the chat: only an older hub's guess at a background workflow reads it (inBackground). */
+  /** Whether the dock owns the foreground clock. Background work has its own clock. */
   clock?: boolean;
   /** The Persona conversation: plain words and the time, no tokens and no speed. */
   plain?: boolean;
@@ -229,10 +229,10 @@ export function RunningStatusView({ live, working, done: finished, startedAt, cl
       <span data-running-tokens>{t("chat-runningstatusbar.token_count", { tokens: formatTokens(tokens) })}</span>
     </>
   ) : null;
-  const time = <span data-running-elapsed>{elapsedText(elapsed)}</span>;
+  const time = !working || kept.clock || behind || task ? <span data-running-elapsed>{elapsedText(elapsed)}</span> : null;
   const hideLeft = Boolean(hideForegroundVerb && working && !retry && !offline && !done && !behind && !usage && !task && !compacting);
-  // nothing on the right (a subagent's line, an untimed command, no Interrupt): no empty card either
-  const cardless = Boolean((usage || (task && !commandTimed)) && !(working && onStop));
+  // The dock needs no metrics card when the in-stream clock has taken over and there are no tokens to show.
+  const cardless = (!time && !count) || (Boolean(usage || (task && !commandTimed)) && !(working && onStop));
   const offlineOnly = Boolean(hideForegroundVerb && working && offline && !retry && !done && !behind && !usage && !task && !compacting);
   return (
     <div
@@ -261,7 +261,7 @@ export function RunningStatusView({ live, working, done: finished, startedAt, cl
         ) : (
           <>
             {time}
-            {count && <span aria-hidden>·</span>}
+            {time && count && <span aria-hidden>·</span>}
             {count}
           </>
         )}

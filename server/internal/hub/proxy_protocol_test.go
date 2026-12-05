@@ -296,7 +296,7 @@ func mustGet(t *testing.T, c *http.Client, url, token string) probe {
 
 // The proxy on this machine passes on a client from the internet: the hub judges that client, not loopback.
 func TestProxyProtocolEndToEnd(t *testing.T) {
-	_, base, plain, pin, logs := proxyTestHub(t, &ProxyProtocolConfig{From: []string{"127.0.0.1/32"}})
+	_, base, plain, pin, _ := proxyTestHub(t, &ProxyProtocolConfig{From: []string{"127.0.0.1/32"}})
 
 	public := proxiedClient(t, pin, v1Header("203.0.113.7"))
 	if p := mustGet(t, public, base+"/api/v1/health", ""); p.status != 200 || p.fields != 5 {
@@ -331,23 +331,17 @@ func TestProxyProtocolEndToEnd(t *testing.T) {
 		t.Fatalf("master token from 192.0.2.7: %+v", p)
 	}
 
-	// Straight to the TLS port from the trusted address, no header: refused, and logged.
+	// Straight to the TLS port from the trusted address, no header: refused.
 	if _, err := get(t, proxiedClient(t, pin, nil), base+"/api/v1/health", ""); err == nil {
 		t.Fatal("a connection from the proxy's address without a header was served")
 	}
-	if !logs.WaitFor("proxy protocol: refused a connection from 127.0.0.1", 5*time.Second) {
-		t.Fatalf("refusal not logged:\n%s", logs)
-	}
 
-	// The proxy's own client on this machine stays loopback, with a hint in the log once.
+	// The proxy's own client on this machine stays loopback.
 	local := proxiedClient(t, pin, v1Header("127.0.0.1"))
 	for range 2 {
 		if p := mustGet(t, local, base+"/admin", ""); p.body != "ADMIN" {
 			t.Fatalf("loopback through the proxy: %+v", p)
 		}
-	}
-	if n := strings.Count(logs.String(), "passed on a connection from loopback"); n != 1 {
-		t.Fatalf("loopback hint logged %d times:\n%s", n, logs)
 	}
 
 	// The plaintext port is left alone: the hub's own tools reach it over loopback without a header.

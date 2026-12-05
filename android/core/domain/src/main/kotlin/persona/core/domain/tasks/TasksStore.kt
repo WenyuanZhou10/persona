@@ -296,7 +296,7 @@ class TasksStore(
                 if (ticket != heldPushesRevision.get()) return@launch
                 _heldPushesFailed.value = true
                 val status = error::class.java.methods.firstOrNull { it.name == "getStatus" }?.invoke(error) as? Int
-                if (status == 404 || error.message?.contains("404") == true) {
+                if (status == 404 || status == 405 || error.message?.contains("404") == true) {
                     _lnModeEnabled.value = false
                     _heldPushes.value = HeldPushGroups()
                 }

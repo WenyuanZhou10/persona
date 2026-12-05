@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hubCount, hubLabel, machineWithHub, routeText } from "./mesh";
+import { executionMachineId, hubCount, hubLabel, isSwitchedMachine, machineWithHub, routeText } from "./mesh";
 import type { Machine } from "./types";
 
 const m = (id: string, hub?: [string, string], route?: Machine["route"]): Machine => ({
@@ -32,5 +32,16 @@ describe("mesh labels", () => {
   it("fall back to the hub id when a hub has no name", () => {
     const two = [m("a", ["h1", ""]), m("b", ["h2", "公司"])];
     expect(hubLabel(two[0], two)).toBe("h1");
+  });
+
+  it("resolves active execution machine while distinguishing cross-machine switches", () => {
+    expect(executionMachineId({ machine_id: "mac-a" })).toBe("mac-a");
+    expect(isSwitchedMachine({ machine_id: "mac-a" })).toBe(false);
+    expect(executionMachineId({ machine_id: "mac-a", execution_machine_id: "mac-a" })).toBe("mac-a");
+    expect(isSwitchedMachine({ machine_id: "mac-a", execution_machine_id: "mac-a" })).toBe(false);
+    expect(executionMachineId({ machine_id: "mac-a", execution_machine_id: "mac-b" })).toBe("mac-b");
+    expect(isSwitchedMachine({ machine_id: "mac-a", execution_machine_id: "mac-b" })).toBe(true);
+    expect(executionMachineId(undefined)).toBe("");
+    expect(isSwitchedMachine(null)).toBe(false);
   });
 });

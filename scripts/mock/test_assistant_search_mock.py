@@ -25,6 +25,24 @@ class AssistantSearchRuleTests(unittest.TestCase):
             with self.subTest(case["name"]):
                 self.assertEqual(mock["search_index_text"](case["item"]), case["index"])
 
+    def test_personas_deliveries_are_not_the_users_words(self):
+        # the manager's TestSearchIndexTextLeavesOutPersonasDeliveries (#22046)
+        mock = runpy.run_path(str(HERE / "mock_hub.py"))
+        notice = '<persona-context kind="message-source" title="">\n{"kind":"notice","title":"Persona"}\n</persona-context>\nThe task is done.'
+        relay = ('<persona-context kind="context" title="来自对话「Research」" url="">\n'  # i18n-ignore: the relay envelope's exact words
+                 "这条消息不是用户本人发的，是 Persona 的另一段对话（c2）用 conversation_send 发来的，第 1 跳（最多 4 跳）。\n"  # i18n-ignore
+                 "</persona-context>\nRead the result.")
+        owner = '<persona-context kind="message-source" title="">\n{"author":"user"}\n</persona-context>\n' + notice
+        for name, item, want in [
+            ("a notice", {"role": "user", "kind": "text", "text": "<persona-context>snapshot</persona-context>\n" + notice}, None),
+            ("a relay", {"role": "user", "kind": "text", "text": relay, "client_msg_id": "segment-once:relay-1"}, None),
+            ("a source of its own", {"role": "user", "kind": "text", "text": "Continue.", "source": {"kind": "auto-continue"}}, None),
+            ("the owner's pasted notice", {"role": "user", "kind": "text", "text": owner, "client_msg_id": "app-1"}, "The task is done."),
+            ("the owner after the snapshot", {"role": "user", "kind": "text", "text": "<persona-context>snapshot</persona-context>\nBook it."}, "Book it."),
+        ]:
+            with self.subTest(name):
+                self.assertEqual(mock["search_index_text"](item), want)
+
     def test_a_reply_is_indexed_without_markdown(self):
         # the manager's searchPlain cases (server/internal/assistant/chatsearch/text_test.go, #7072), the same answers
         mock = runpy.run_path(str(HERE / "mock_hub.py"))

@@ -56,7 +56,7 @@ export class ScreenCredentialStore {
       const length = rows[0].get(asset.Tag.DATA_LABEL_NORMAL_1);
       if (!(length instanceof Uint8Array) || length.length !== 2 || secret.length % 2 !== 0) return undefined;
       const split = length[0] * 256 + length[1], count = secret.length / 2;
-      if (split < 1 || split > 256 || count <= split || count - split > 256) return undefined;
+      if (split < 0 || split > 256 || count <= split || count - split > 256) return undefined;
       const value = new RFBCredentials();
       for (let i = 0; i < count; i++) {
         const unit = String.fromCharCode(secret[i * 2] * 256 + secret[i * 2 + 1]);
@@ -75,7 +75,7 @@ export class ScreenCredentialStore {
   save(value: RFBCredentials): Promise<void> {
     return ScreenCredentialStore.change(async (): Promise<void> => {
       const account = value.account, password = value.password;
-      if (!account || !password || account.length > 256 || password.length > 256) throw new Error('screen_store_failed');
+      if (!password || account.length > 256 || password.length > 256) throw new Error('screen_store_failed');
       // Two 256-code-unit fields fit the 1 KiB secret limit, including non-Latin credentials.
       const secret = new Uint8Array(2 * (account.length + password.length));
       try {

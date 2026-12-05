@@ -64,7 +64,7 @@ func (s *Service) importLegacyTodoRepositoryLinks(ctx context.Context, id string
 	src, urls := s.linkSources(ctx, id), []string{}
 	for i, raw := range raws {
 		in := repository.LinkInput{URL: raw}
-		_, route, err := s.routeLinkURL(src, &in)
+		_, route, err := s.routeLinkURL(ctx, src, &in, false)
 		if route == routeUnknown {
 			return nil
 		}
@@ -135,7 +135,7 @@ func (s *Service) toolTodoRepositoryLinksAdd(ctx context.Context, machine, self,
 	if err := s.importLegacyTodoRepositoryLinks(ctx, in.ID); err != nil {
 		return "", err
 	}
-	// Links on an extension provider's repositories are resolved first, outside the store's transaction.
+	// Custom repository links are resolved before the store transaction.
 	links := make([]repository.LinkInput, 0, len(in.URLs)+len(in.Links))
 	for _, raw := range in.URLs {
 		links = append(links, repository.LinkInput{URL: raw, Role: batchRole})
@@ -147,7 +147,8 @@ func (s *Service) toolTodoRepositoryLinksAdd(ctx context.Context, machine, self,
 		}
 		links = append(links, repository.LinkInput{URL: link.URL, Title: link.Title, Role: role})
 	}
-	src, budget, resolved := s.linkSources(ctx, in.ID), withProviderBudget(ctx), false
+	lookup := s.withTaskRepoMachine(withToolCaller(ctx, machine, self), in.ID)
+	src, budget, resolved := s.linkSources(ctx, in.ID), withProviderBudget(lookup), false
 	for i := range links {
 		handled, err := s.resolveLinkURL(budget, src, &links[i], "")
 		if err != nil {
@@ -253,7 +254,7 @@ func taskRepositoryArtifactLinks(artifacts []proto.WorkArtifact, includeProvider
 			identity, link, err := repository.ParseTaskLink(u.String())
 			if err != nil {
 				// Unknown layouts remain candidates; their provider and ownership must both agree.
-				if includeProviderURLs && linkShape(repository.LinkInput{URL: raw}) == nil {
+				if includeProviderURLs && repository.CheckLinkInput(repository.LinkInput{URL: raw}) == nil {
 					urls = append(urls, raw)
 				}
 				continue
@@ -307,7 +308,7 @@ func (s *Service) ownedTaskRepositoryLinkInputs(ctx context.Context, todo Todo, 
 	}
 	proven := map[string]bool{}
 	markNativePR := func(raw string) {
-		if raw != "" && linkShape(repository.LinkInput{URL: raw}) == nil {
+		if raw != "" && repository.CheckLinkInput(repository.LinkInput{URL: raw}) == nil {
 			proven[canonicalReplyPR(raw)] = true
 		}
 		for _, address := range taskRepositoryArtifactLinks([]proto.WorkArtifact{{Kind: "pr", Ref: raw}}, false) {
@@ -536,7 +537,7 @@ func (s *Service) importOwnedTaskRepositoryLinkDetails(ctx context.Context, todo
 // subscription. Only the session's current task may inherit that turn's PRs.
 func (s *Service) importTaskRepositoryArtifacts(ctx context.Context, e db.SessionWork) error {
 	urls := taskRepositoryArtifactLinks(e.Work.Artifacts, true)
-	if len(urls) == 0 || e.TurnAt.IsZero() || e.Work.RetiredAt != nil {
+	if len(urls) == 0 || e.TurnAt.IsZero() || !e.Work.RetiredAt.IsZero() {
 		return nil
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {

@@ -33,12 +33,13 @@ import { useFolded } from "../lib/use-folded";
 import { stateCount, type WaitReason } from "../lib/state-labels";
 import { neverConnected } from "../lib/add-computer";
 import { type GoFn, GroupCount, holdsRow, type NodeMenuFn, type RegFn, rowKey, type RowMenuFn, Section, SidebarGroup } from "./SidebarParts";
-import { InGroupFill, SessionRow, ShellRow } from "./SidebarRows";
+import { InGroupFill, SessionRow, ShellRow, unreadShown } from "./SidebarRows";
 import { WindowedRows } from "./WindowedRows";
 import { workspacePin, type WorkspaceTarget } from "../lib/workspace-catalog";
 import { selectWorkspace, useWorkspaceSelection } from "../lib/workspace-selection";
 import { DirectionCountsText, DirectionStateText } from "./DirectionMarks";
 import { storedValue, storeValue } from "../lib/compatibility";
+import { repoPlacementKey } from "../lib/sidebar-code-projects";
 
 type TreeRowProps = { showHost?: boolean; /** Before each agent row's glide key and its children's fold key: a second copy of a row (the sidebar's 常驻 tree) keeps its own, apart from the Agents list's. */ keyPrefix?: string; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; onRowMenu?: RowMenuFn; onNavigate?: () => void };
 
@@ -291,13 +292,45 @@ export interface WorkspaceTreeActions {
 
 const holdsWorkspace = (w: RepoWorktree, key?: string): boolean => Boolean(key && (w.key === key || w.children.some((child) => holdsWorkspace(child, key))));
 
+/** A conversation's sidebar key, scoped the same way as the projection's rows (session ids are unique within the shown manager). */
+const holdsConversation = (conversations: readonly Session[] | undefined, activeKey: string) => Boolean(conversations?.some((c) => activeKey === `j:${c.session_id}`));
+type CodeProjectTreeProps = {
+  conversations?: ReadonlyMap<string, Session[]>;
+  renderConversation?: (s: Session) => React.ReactElement;
+  arrangeConversationDown?: (e: React.PointerEvent<HTMLElement>) => void;
+  preloadConversationArrange?: () => void;
+};
+type ConversationArrangeProps = Pick<CodeProjectTreeProps, "arrangeConversationDown" | "preloadConversationArrange">;
+
+function conversationArrangeProps(props: ConversationArrangeProps) {
+  return { onPointerDown: props.arrangeConversationDown, onPointerEnter: props.preloadConversationArrange };
+}
+
+/** A separate chat tally keeps the existing Agent count and its definitions unchanged when a machine or the whole
+ *  Agents block is folded. Only unread conversations hidden by that fold are added. */
+function HiddenConversationUnread({ conversations, show }: { conversations: readonly Session[]; show: boolean }) {
+  const unread = show ? conversations.filter(unreadShown).length : 0;
+  return unread > 0 ? <StateTally chats counts={{ needs_you: 0, working: 0, bg_waiting: 0, unread }} /> : null;
+}
+
+/** Conversations use the same unread summary as Persona Recent when their containing group is folded. */
+function ConversationCount({ conversations, folded }: { conversations: readonly Session[] | undefined; folded: boolean }) {
+  if (!conversations?.length) return null;
+  const unread = folded ? conversations.filter(unreadShown).length : 0;
+  if (unread > 0) return <StateTally chats counts={{ needs_you: 0, working: 0, bg_waiting: 0, unread }} />;
+  return <GroupCount n={conversations.length} label={t("sidebar.code_project_chat_count", { count: conversations.length })} />;
+}
+
 /** One computer in the repository tree (#2108 / #2126): header folds the whole computer; flat when only one computer has agents. */
-export function RepoMachineSection({ m, flat, machines, reg, hover, activeKey, go, onRowMenu, ...actions }: { m: RepoMachine; flat: boolean; machines: Machine[]; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; onRowMenu: RowMenuFn } & WorkspaceTreeActions) {
+export function RepoMachineSection({ m, flat, machines, reg, hover, activeKey, go, onRowMenu, conversations, renderConversation, arrangeConversationDown, preloadConversationArrange, ...actions }: { m: RepoMachine; flat: boolean; machines: Machine[]; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; onRowMenu: RowMenuFn } & WorkspaceTreeActions & CodeProjectTreeProps) {
   const online = m.machine.online;
   const selected = useWorkspaceSelection();
   const onSelectWorkspace = (target: WorkspaceTarget) => { selectWorkspace(target); actions.onSelectWorkspace?.(target); };
-  const [folded, toggle] = useFolded(m.foldKey, !online, { holds: m.repos.some((r) => r.worktrees.some((w) => holdsRow(w.navigationTree ?? w.tree, activeKey) || holdsWorkspace(w, selected))) });
-  const repos = m.repos.map((tree) => <RepoSection key={tree.key} tree={tree} reg={reg} hover={hover} activeKey={activeKey} go={go} onRowMenu={onRowMenu} selected={selected} {...actions} onSelectWorkspace={onSelectWorkspace} />);
+  const repoConversations = (key: string) => conversations?.get(repoPlacementKey(m.machine.id, key));
+  const machineConversations = m.repos.flatMap((r) => repoConversations(r.key) ?? []);
+  const arrange = { arrangeConversationDown, preloadConversationArrange };
+  const [folded, toggle] = useFolded(m.foldKey, !online, { holds: m.repos.some((r) => holdsConversation(repoConversations(r.key), activeKey) || r.worktrees.some((w) => holdsRow(w.navigationTree ?? w.tree, activeKey) || holdsWorkspace(w, selected))) });
+  const repos = m.repos.map((tree) => <RepoSection key={tree.key} tree={tree} reg={reg} hover={hover} activeKey={activeKey} go={go} onRowMenu={onRowMenu} selected={selected} conversations={repoConversations(tree.key)} renderConversation={renderConversation} {...arrange} {...actions} onSelectWorkspace={onSelectWorkspace} />);
   if (flat) return <>{repos}</>;
   return (
     <SidebarGroup className="mt-3" heading={
@@ -313,6 +346,7 @@ export function RepoMachineSection({ m, flat, machines, reg, hover, activeKey, g
         ) : (
           <SessionTally sessions={m.sessions} folded={folded} />
         )}
+        <HiddenConversationUnread conversations={machineConversations} show={folded} />
         <FoldChevron folded={folded} toggle={toggle} />
       </div>
       }>
@@ -327,8 +361,8 @@ export function RepoMachineSection({ m, flat, machines, reg, hover, activeKey, g
 
 /** One repository on one machine ("By repo"): its working trees under it, the main checkout marked and first. Its Agent
  *  rows name neither the repository nor the tree: the headings above them do (DESIGN_SYSTEM 3.4, #13454). */
-function RepoSection({ tree, reg, hover, activeKey, go, onRowMenu, selected, ...actions }: { tree: RepoTree; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; onRowMenu: RowMenuFn; selected?: string } & WorkspaceTreeActions) {
-  const [folded, toggle] = useFolded(tree.key, false, { holds: tree.worktrees.some((w) => holdsRow(w.navigationTree ?? w.tree, activeKey) || holdsWorkspace(w, selected)) });
+function RepoSection({ tree, reg, hover, activeKey, go, onRowMenu, selected, conversations, renderConversation, arrangeConversationDown, preloadConversationArrange, ...actions }: { tree: RepoTree; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; onRowMenu: RowMenuFn; selected?: string; conversations?: readonly Session[]; renderConversation?: (s: Session) => React.ReactElement } & WorkspaceTreeActions & ConversationArrangeProps) {
+  const [folded, toggle] = useFolded(tree.key, false, { holds: holdsConversation(conversations, activeKey) || tree.worktrees.some((w) => holdsRow(w.navigationTree ?? w.tree, activeKey) || holdsWorkspace(w, selected)) });
   const row = (s: Session) => {
     const key = `s:${s.machine_id}/${s.session_id}`;
     return <SessionRow key={key} s={s} k={key} reg={reg} hover={hover} active={activeKey === key} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} onMenu={onRowMenu} />;
@@ -339,6 +373,15 @@ function RepoSection({ tree, reg, hover, activeKey, go, onRowMenu, selected, ...
   const lone = flat ? tree.worktrees[0]! : undefined;
   const target = lone?.target && actions.onWorkspaceMenu ? lone.target : undefined;
   const count = <GroupCount n={tree.count} label={t("sidebar.agent_count", { count: tree.count })} />;
+  const chatCount = <ConversationCount conversations={conversations} folded={folded} />;
+  const right = target
+    ? <><span className={cx("flex items-center gap-1", MENU_HIDES, MENU_TOUCH_ROOM)}>{count}{chatCount}</span><HeadingMenuButton label={t("workspace-tree.actions", { name: tree.name })} onOpen={(el) => actions.onWorkspaceMenu!(target, el)} /></>
+    : <span className="flex items-center gap-1">{count}{chatCount}</span>;
+  const conversationRows = conversations?.length && renderConversation ? (
+    <div data-code-project-chats={tree.key} {...conversationArrangeProps({ arrangeConversationDown, preloadConversationArrange })} className={cx("flex flex-col gap-px", !flat && "ml-2 mt-1 border-l border-line pl-2")}>
+      <WindowedRows items={conversations} holds={(c) => activeKey === `j:${c.session_id}`} render={renderConversation} />
+    </div>
+  ) : null;
   return (
     <Section
       title={
@@ -352,9 +395,29 @@ function RepoSection({ tree, reg, hover, activeKey, go, onRowMenu, selected, ...
       folded={folded}
       onToggle={toggle}
       onMenu={target && ((at, el) => actions.onWorkspaceMenu!(target, el, at))}
-      right={target ? <><span className={cx(MENU_HIDES, MENU_TOUCH_ROOM)}>{count}</span><HeadingMenuButton label={t("workspace-tree.actions", { name: tree.name })} onOpen={(el) => actions.onWorkspaceMenu!(target, el)} /></> : count}
+      right={right}
     >
       {flat ? <WindowedRows items={lone!.sessions} holds={(s) => rowKey(s) === activeKey} render={row} /> : tree.worktrees.map((w) => <RepoWorktreeRows key={w.key} w={w} repo={tree.name} row={row} activeKey={activeKey} go={go} selected={selected} {...actions} />)}
+      {conversationRows}
+    </Section>
+  );
+}
+
+/** Unplaced Assistant conversations stay in the lens, with the same row renderer and a link to every chat. */
+export function OtherConversationsSection({ conversations, renderConversation, activeKey, arrangeConversationDown, preloadConversationArrange }: { conversations: readonly Session[]; renderConversation: (s: Session) => React.ReactElement; activeKey: string } & ConversationArrangeProps) {
+  const [folded, toggle] = useFolded("code-projects-other", false, { holds: conversations.some((c) => activeKey === `j:${c.session_id}`) });
+  if (!conversations.length) return null;
+  const count = <ConversationCount conversations={conversations} folded={folded} />;
+  return (
+    <Section
+      title={<span className="flex min-w-0 items-center gap-1.5"><Icon name="chat" size={12} stroke={2} className="shrink-0 text-ink-3" /><span className="truncate">{t("sidebar.code_project_other")}</span></span>}
+      folded={folded}
+      onToggle={toggle}
+      right={<span className="flex items-center gap-1">{count}<InfoTip name={t("sidebar.code_project_other")} text={t("sidebar.code_project_other_help")} /></span>}
+    >
+      <div data-code-project-other {...conversationArrangeProps({ arrangeConversationDown, preloadConversationArrange })}>
+        <WindowedRows items={conversations} holds={(c) => activeKey === `j:${c.session_id}`} render={renderConversation} />
+      </div>
     </Section>
   );
 }
@@ -620,7 +683,7 @@ function useHeldSplit<T>(items: readonly T[], keyOf: (x: T) => string, quiet: (x
 // "By machine" (lib/herdr-tree.ts): one machine as herdr lays it out, its workspaces (unifying active non-Agent shell
 // tabs alongside Agent sessions under their owning workspace), then "Other". A machine that is away starts folded;
 // its agents are under "Recent (not running)".
-export function MachineSection({ m, shells, ...p }: { m: HerdrMachine; shells?: TermSpace[] } & TreeProps) {
+export function MachineSection({ m, shells, bare, ...p }: { m: HerdrMachine; shells?: TermSpace[]; /** Its tab is chosen (the machine tabs over the list): its workspaces alone, no heading, never folded. */ bare?: boolean } & TreeProps) {
   const online = m.machine.online;
   const { matched, unmatched } = useMemo(() => matchShellsToSpaces(m.machine.id, m.spaces, shells ?? []), [m.machine.id, m.spaces, shells]);
   const hasShells = Boolean(shells && shells.length > 0);
@@ -631,6 +694,29 @@ export function MachineSection({ m, shells, ...p }: { m: HerdrMachine; shells?: 
   const heldOrder = useHeldSeenOrder();
   const isIdle = (sp: HerdrSpace) => !sp.pinned && sp.tree.length > 0 && !matched.get(sp.key)?.length && sp.tree.every((x) => isQuiet(x, mutes, heldOrder));
   const { busy, idle: quiet } = useHeldSplit(m.spaces, (sp) => sp.key, isIdle, Boolean(p.held));
+  const body = (
+    <div className="flex flex-col gap-px" inert={(!bare && folded) || undefined}>
+      <WindowedRows items={busy} holds={(sp) => holdsRow(sp.tree, p.activeKey) || holdsSpaceShells(sp, matched, p.activeKey)} render={(sp) => <WorkspaceBlock key={sp.key} sp={sp} online={online} shellsBySpace={matched} foldIdle {...p} />} />
+      {unmatched.map((ts) => <ShellWorkspaceBlock key={`${ts.host}/${ts.id}`} mid={m.machine.id} online={online} sp={ts} {...p} />)}
+      {m.other.length > 0 && (
+        // "Other": the machine's agents outside any workspace (Codex threads, runtimes without spaces)
+        <TreeBlock foldKey={m.otherFoldKey} sessions={m.other} activeKey={p.activeKey} title={<span className="min-w-0 truncate font-medium">{t("sidebar.other")}</span>} right={(folded) => <SessionTally sessions={m.other} folded={folded} />}>
+          <IdleSplit foldKey={m.otherFoldKey} items={m.other} {...p} />
+        </TreeBlock>
+      )}
+      {!m.sessions.length && !hasShells && <p className="truncate px-3 py-1 text-[12px] text-ink-3">{online ? t("sidebar.none_running") : t("sidebar.agents_in_recent")}</p>}
+      {quiet.length > 0 && (
+        // the workspaces with nothing going on, one folded row at the machine's foot (the phone's Idle Spaces): the
+        // list reads as what needs a look; it opens by itself while it holds the open row
+        <TreeBlock foldKey={`${m.foldKey}/idle`} visit sessions={quiet.flatMap((sp) => sp.tree)} activeKey={p.activeKey} muted
+          title={<span className="min-w-0 truncate">{t("sidebar.idle_spaces", { count: quiet.length })}</span>}
+          right={() => <GroupCount n={quiet.reduce((n, sp) => n + sp.tree.length, 0)} label={t("sidebar.agent_count", { count: quiet.reduce((n, sp) => n + sp.tree.length, 0) })} />}>
+          {quiet.map((sp) => <WorkspaceBlock key={sp.key} sp={sp} online={online} shellsBySpace={matched} {...p} />)}
+        </TreeBlock>
+      )}
+    </div>
+  );
+  if (bare) return body;
   return (
     // the list's top level, a size above the workspaces under it as the phone's compact list draws it: the computer's
     // mark in a tile, its name, its states on the right and the chevron at the end; machines stand well apart
@@ -650,26 +736,7 @@ export function MachineSection({ m, shells, ...p }: { m: HerdrMachine; shells?: 
       </div>
       }>
       <Collapse open={!folded} sidebarFold unclipped>
-        <div className="flex flex-col gap-px" inert={folded || undefined}>
-          <WindowedRows items={busy} holds={(sp) => holdsRow(sp.tree, p.activeKey) || holdsSpaceShells(sp, matched, p.activeKey)} render={(sp) => <WorkspaceBlock key={sp.key} sp={sp} online={online} shellsBySpace={matched} foldIdle {...p} />} />
-          {unmatched.map((ts) => <ShellWorkspaceBlock key={`${ts.host}/${ts.id}`} mid={m.machine.id} online={online} sp={ts} {...p} />)}
-          {m.other.length > 0 && (
-            // "Other": the machine's agents outside any workspace (Codex threads, runtimes without spaces)
-            <TreeBlock foldKey={m.otherFoldKey} sessions={m.other} activeKey={p.activeKey} title={<span className="min-w-0 truncate font-medium">{t("sidebar.other")}</span>} right={(folded) => <SessionTally sessions={m.other} folded={folded} />}>
-              <IdleSplit foldKey={m.otherFoldKey} items={m.other} {...p} />
-            </TreeBlock>
-          )}
-          {!m.sessions.length && !hasShells && <p className="truncate px-3 py-1 text-[12px] text-ink-3">{online ? t("sidebar.none_running") : t("sidebar.agents_in_recent")}</p>}
-          {quiet.length > 0 && (
-            // the workspaces with nothing going on, one folded row at the machine's foot (the phone's Idle Spaces): the
-            // list reads as what needs a look; it opens by itself while it holds the open row
-            <TreeBlock foldKey={`${m.foldKey}/idle`} visit sessions={quiet.flatMap((sp) => sp.tree)} activeKey={p.activeKey} muted
-              title={<span className="min-w-0 truncate">{t("sidebar.idle_spaces", { count: quiet.length })}</span>}
-              right={() => <GroupCount n={quiet.reduce((n, sp) => n + sp.tree.length, 0)} label={t("sidebar.agent_count", { count: quiet.reduce((n, sp) => n + sp.tree.length, 0) })} />}>
-              {quiet.map((sp) => <WorkspaceBlock key={sp.key} sp={sp} online={online} shellsBySpace={matched} {...p} />)}
-            </TreeBlock>
-          )}
-        </div>
+        {body}
       </Collapse>
     </SidebarGroup>
   );

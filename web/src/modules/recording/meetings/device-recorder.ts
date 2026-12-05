@@ -23,7 +23,8 @@ export interface DeviceLiveResponse {
 
 export interface DeviceRecorderDeps {
   bridge: () => DesktopBridge | undefined;
-  upload: (id: string, body: Record<string, unknown>, opts?: { keepalive?: boolean }) => Promise<{ transcription?: string; transcription_problem?: string }>;
+  /** `stop`: the hub ended this meeting (#22551): it ends here too. */
+  upload: (id: string, body: Record<string, unknown>, opts?: { keepalive?: boolean }) => Promise<{ transcription?: string; transcription_problem?: string; stop?: boolean }>;
   postLive: (id: string, body: { from: number; segments: LiveSegment[] }) => Promise<DeviceLiveResponse>;
   now: () => number;
   uuid: () => string;
@@ -38,6 +39,8 @@ export interface DeviceRecorderCallbacks {
   meter: (rms: number) => void;
   state: () => Recording | null;
   guard: (on: boolean) => void;
+  /** The hub says the owner ended this meeting elsewhere (an upload's `stop`, #22551). */
+  endedElsewhere?: () => void;
 }
 
 /** Max sentences per POST /api/v1/recordings/{id}/live request (matches writers.MaxLiveRequest and iOS MeetingLive.batch). */
@@ -435,7 +438,7 @@ export class DeviceMeetingController {
   private scheduleUpload(): void {
     this.uploadTimer = this.deps.setTimer(() => {
       if (this.ending || this.disposed) return;
-      void this.uploadState(false).catch(() => {});
+      void this.uploadState(false).then((r) => r?.stop && this.cb.endedElsewhere?.(), () => {});
       this.scheduleUpload();
     }, UPLOAD_MS);
   }

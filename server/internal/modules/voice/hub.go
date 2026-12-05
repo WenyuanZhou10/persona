@@ -108,6 +108,29 @@ func hubReason(err error) string {
 	return ""
 }
 
+// localizeVoiceHubError maps known raw English permission/outbound validation errors from the hub
+// into localized voice guidance so voice never surfaces raw English Go error strings.
+func localizeVoiceHubError(l i18n.Lang, msg string) (string, bool) {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return "", false
+	}
+	switch {
+	case strings.Contains(low, "selected_sender is invalid or unavailable"),
+		strings.Contains(low, "selected sender is unavailable"):
+		return i18n.T(l, "voice-session.sender_invalid"), true
+	case strings.Contains(low, "edited_text requires an editable permission card"),
+		strings.Contains(low, "edited message text must not be blank"),
+		strings.Contains(low, "edited message text exceeds the 16000"),
+		strings.Contains(low, "edited message text must be valid utf-8"),
+		strings.Contains(low, "invalid mention in message_send"):
+		return i18n.T(l, "voice-session.edited_text_invalid"), true
+	case strings.Contains(low, "permission resolution requires allow"):
+		return i18n.T(l, "voice-session.outbound_approval_on_screen"), true
+	}
+	return msg, false
+}
+
 func (h *hubClient) call(ctx context.Context, method, path string, body, out any) error {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc

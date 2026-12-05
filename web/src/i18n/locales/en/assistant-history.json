@@ -41,5 +41,9 @@
   "tags_remove": "Remove tag {tag}",
   "tags_hint": "Press Enter to add a tag. A conversation carries at most {max} tags, each at most {length} characters.",
   "tag_too_long": "A tag can be at most {max} characters.",
-  "tag_count_limit": "A conversation can carry at most {max} tags."
+  "tag_count_limit": "A conversation can carry at most {max} tags.",
+  "topics_filter": "Filter by topics",
+  "topics_needs_action_filter": "Needs action",
+  "topics_needs_action_empty": "No chats with topics needing action",
+  "topics_needs_action_clear": "Clear filter"
 }

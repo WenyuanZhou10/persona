@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -70,4 +73,63 @@ func TestReconnectGivesAWorkingConnection(t *testing.T) {
 	if second := waitPID(first); second == first {
 		t.Fatal("still the old node")
 	}
+}
+
+func assertSSHIsolationOptions(t *testing.T, what string, args []string) {
+	t.Helper()
+	wantOpts := []string{"ControlMaster=no", "ControlPath=none", "ClearAllForwardings=yes"}
+	for _, opt := range wantOpts {
+		found := false
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "-o" && args[i+1] == opt {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("%s: ssh args %q missing -o %s", what, args, opt)
+		}
+	}
+}
+
+func TestHubSSHInvocationsDisableMultiplexingAndForwardings(t *testing.T) {
+	t.Run("machine command", func(t *testing.T) {
+		m := &Machine{cfg: MachineConfig{ID: "box", Kind: "ssh", SSHHost: "box.example"}}
+		cmd := m.command(context.Background())
+		assertSSHIsolationOptions(t, "Machine.command", cmd.Args)
+	})
+
+	t.Run("link switch ssh", func(t *testing.T) {
+		d := newTestDevices(t)
+		var captured []string
+		d.switches.run = func(_ context.Context, _ string, argv []string, _ io.Reader, _ io.Writer) (int, error) {
+			captured = append([]string(nil), argv...)
+			return 0, nil
+		}
+		r := &linkSwitchRun{d: d, rec: linkSwitchRecord{MachineID: "box", SSHHost: "box.example", Operation: "ls_test"}}
+		exit, _ := r.ssh(context.Background(), "probe", "true", nil, time.Second)
+		if exit != 0 {
+			t.Fatalf("linkSwitchRun.ssh exit = %d, want 0", exit)
+		}
+		assertSSHIsolationOptions(t, "linkSwitchRun.ssh", captured)
+	})
+
+	t.Run("tailcat directWorks", func(t *testing.T) {
+		dir := t.TempDir()
+		argsFile := filepath.Join(dir, "ssh-args.txt")
+		script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		m := &Machine{cfg: MachineConfig{ID: "box", Kind: "ssh", SSHHost: "box.example"}}
+		if err := m.directWorks(context.Background()); err != nil {
+			t.Fatalf("directWorks: %v", err)
+		}
+		raw, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertSSHIsolationOptions(t, "Machine.directWorks", strings.Split(strings.TrimSpace(string(raw)), "\n"))
+	})
 }

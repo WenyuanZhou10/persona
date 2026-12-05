@@ -55,6 +55,15 @@ export function conversationMenuItems(s: Session, o: ConversationMenuOptions, de
     ? assistantContextItems(s, o, true, deps)
     : [
         leaderItem(s, !!o.leader, deps),
+        ...(!o.leader && o.onMoveToDirection
+          ? [{
+              key: "move-to-direction",
+              label: t("conversation-menu.move_to_direction"),
+              icon: "folder" as const,
+              keepOpen: true,
+              onSelect: o.onMoveToDirection,
+            }]
+          : []),
         {
           key: "rename",
           label: t("conversation-menu.rename"),

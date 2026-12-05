@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Unit & integration tests for the lazy-loaded unified Integrations & Extensions list view,
 // object deduplication, capability filter chips, Extension Market entry, IntegrationDetail mounting,
-// bidirectional legacy route redirects, and Settings navigation collapse under integrations_v2 (#14874).
+// legacy bookmark redirects and the Integrations Settings entry (#14874).
 import { registerTestMailbox } from "../../test/mailbox-fixture";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -138,17 +138,15 @@ vi.mock("./ExtensionMarket", () => ({
     onBack,
     backLabel,
     onOpen,
-    onMarkets,
     onManageMarkets,
   }: {
     manager?: string;
     onBack?: () => void;
     backLabel?: string;
     onOpen: (it: { market: string; id: string }) => void;
-    onMarkets?: () => void;
     onManageMarkets?: () => void;
   }) => {
-    const manage = onManageMarkets ?? onMarkets;
+    const manage = onManageMarkets;
     return (
       <div data-mock-market-catalog data-back-label={backLabel ?? ""} data-manager={manager}>
         {onBack && <button type="button" data-mock-market-back onClick={onBack}>Back</button>}
@@ -214,18 +212,6 @@ vi.mock("./AssistantSettings", () => ({ AssistantSettings: () => <div data-page=
 vi.mock("./SidebarPages", () => ({ SidebarPagesGroup: () => <div data-page="sidebar-pages" /> }));
 vi.mock("./StartPage", () => ({ StartPageGroup: () => <div data-page="start-page" /> }));
 vi.mock("./AgentSettings", () => ({ AgentSettings: () => <div data-page="agent" /> }));
-vi.mock("./Extensions", () => ({
-  Extensions: ({ open }: { open: string | null }) => <div data-page="legacy-extensions" data-open={open ?? ""} />,
-}));
-vi.mock("./Connectors", () => ({
-  Connectors: ({ open }: { open: string | null }) => <div data-page="legacy-connectors" data-open={open ?? ""} />,
-}));
-vi.mock("./Channels", () => ({
-  ChannelList: () => <div data-page="legacy-channels-list" />,
-  ChannelPage: ({ id, manager }: { id: string; manager?: string }) => (
-    <div data-page="legacy-channel-detail" data-id={id} data-manager={manager ?? ""} />
-  ),
-}));
 vi.mock("./HubSettings", () => ({ HubSettings: () => <div data-page="hub" /> }));
 vi.mock("./AgentGroup", () => ({ AgentGroup: () => <div data-page="agent-group" /> }));
 vi.mock("../../lib/pwa", async (original) => ({ ...(await original<typeof import("../../lib/pwa")>()), useInstall: () => "installed" }));
@@ -254,7 +240,8 @@ import {
   orderFlatIntegrationItems,
   resolveIntegrationTarget,
 } from "./integrations/catalog";
-import { decodeIntegrationsRoute, integrationHref, integrationScope, type IntegrationsRoute } from "./integrations-route";
+import { integrationHref, integrationManager, integrationScope, type IntegrationsRoute } from "../../lib/settings-href";
+import { decodeIntegrationsRoute } from "./integrations/compat/legacy-routes";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -405,7 +392,7 @@ const flush = async () => {
 };
 
 const parseRoute = (sub: string | null) => decodeIntegrationsRoute("integrations", sub);
-const subOf = (route: IntegrationsRoute) => new URL(integrationHref(route), location.origin).searchParams.get("integration");
+const subOf = (route: IntegrationsRoute) => new URL(integrationHref(route.view, integrationManager(route.scope), route.filter), location.origin).searchParams.get("integration");
 const show = (sub: string | null, props: Partial<IntegrationsProps> = {}) =>
   <Integrations route={parseRoute(sub)} onOpen={() => {}} onBack={() => {}} {...props} />;
 
@@ -565,6 +552,7 @@ function stubFullHubFetch(overrides?: {
           ? Promise.resolve(json({ error: "not found" }, 404))
           : Promise.resolve(json({ enabled: true, has_secret: true, connected: true, bot_name: "Feishu Bot" }));
       }
+      if (path === "/api/v1/auth/tokens") return Promise.resolve(json({ current: "", tokens: [] }));
       if (path === "/api/v1/managers") {
         return Promise.resolve(json({ default: "assistant", managers: [{ id: "assistant", name: "助手", online: true, builtin: true }, { id: "work", name: "Work", online: true }] }));
       }
@@ -657,14 +645,32 @@ describe("Integrations server catalog", () => {
     await act(async () => root.render(<Integrations route={route} onOpen={() => {}} onBack={() => {}} />));
     await flush();
     expect(host.querySelector("[data-integrations-empty]")).toBeNull();
-    const alert = host.querySelector('[role="alert"]')!;
+    const alert = host.querySelector('[data-settings-group="integrations"] [role="alert"]')!;
     expect(alert).not.toBeNull();
     failed = false;
     await act(async () => alert.parentElement?.querySelector("button")?.click());
     await flush();
     expect(host.querySelector('[role="alert"]')).toBeNull();
-    expect(host.querySelector("[data-integrations-empty]")).not.toBeNull();
+    expect(host.querySelector('[data-settings-group="integrations"] [data-integrations-empty]')).not.toBeNull();
     expect(fetcher.mock.calls.every(([url]) => /\/managers$|\/integrations$|\/-\/markets$/.test(url))).toBe(true);
+  });
+
+  it("keeps cached catalog rows and shows read problem banner instead of replacing the list on transient refresh failure", async () => {
+    let failed = false;
+    serveProjection(() => failed ? json({ error: "temporarily unavailable", code: "unavailable" }, 503)
+      : json({ items: [gateway], counts: { all: 1, channels: 1, data: 0, tools: 1 }, availability: [] }));
+    await act(async () => root.render(<Integrations route={route} onOpen={() => {}} onBack={() => {}} />));
+    await flush();
+    expect(host.querySelector('[data-integration-id="gateway"]')).not.toBeNull();
+    failed = true;
+    const refreshBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("settings-integrations.refresh")}"]`)!;
+    await act(async () => refreshBtn.click());
+    await flush();
+    expect(host.querySelector('[data-integration-id="gateway"]')).not.toBeNull();
+    expect(host.querySelector("[data-integrations-empty]")).toBeNull();
+    const alert = host.querySelector('[role="alert"]')!;
+    expect(alert).not.toBeNull();
+    expect(alert.closest('[data-settings-group="integrations"]')).toBeNull();
   });
 
   it("keeps the legacy catalog on a hub from before the roster", async () => {
@@ -1460,7 +1466,7 @@ describe("Integrations unified list view", () => {
   });
 });
 
-describe("Settings navigation collapse and bidirectional redirects under integrations_v2", () => {
+describe("Settings navigation and historical bookmarks", () => {
   it("retains the second channel's bookmark and selects its single extension row", async () => {
     vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(960);
     const second = { ...SAMPLE_CHANNELS.find((c) => c.id === "larkx-bot")!, id: "larkx-alerts", name: "Lark alerts" };
@@ -1490,29 +1496,8 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     expect(host.querySelector('[data-mock-integration-detail][data-id="larkx"]')?.getAttribute("data-prefill")).toBe(proposal);
   });
 
-  it("keeps legacy Channels/Connectors/Extensions tabs untouched when integrations_v2 is off and redirects /settings/integrations/*", async () => {
+  it("opens a legacy connector bookmark for its owner when that assistant has routing disabled", async () => {
     state.integrationsV2 = false;
-    stubFullHubFetch();
-    history.replaceState(null, "", "/settings/integrations/ext:larkx@work");
-    await act(async () => {
-      root.render(<Settings onToggleSidebar={() => {}} />);
-    });
-    await flush();
-
-    // Redirected cleanly back to legacy Extensions with @work preserved, zero 404/white screen.
-    expect(location.pathname + location.search).toBe("/settings?tab=extensions&manager=work&extension=larkx%40work");
-    const opens = [...host.querySelectorAll('[data-page="legacy-extensions"]')].map((el) => el.getAttribute("data-open"));
-    expect(opens).toContain("larkx@work");
-
-    const navText = host.querySelector("nav")?.textContent ?? "";
-    expect(navText).toContain(t("settings-nav.tab_channels"));
-    expect(navText).toContain(t("settings-nav.tab_connectors"));
-    expect(navText).toContain(t("settings-nav.tab_extensions"));
-    expect(navText).not.toContain(t("settings-nav.tab_integrations"));
-  });
-
-  it("collapses Channels/Connectors/Extensions into one Integrations entry when integrations_v2 is on and redirects legacy deep links", async () => {
-    state.integrationsV2 = true;
     stubFullHubFetch();
     history.replaceState(null, "", "/settings/connectors/github@work");
     await act(async () => {
@@ -1529,31 +1514,6 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     expect(navButtons).not.toContain(t("settings-nav.tab_channels"));
     expect(navButtons).not.toContain(t("settings-nav.tab_connectors"));
     expect(navButtons).not.toContain(t("settings-nav.tab_extensions"));
-  });
-
-  it("reconciles seamlessly when integrations_v2 toggles off while viewing an integration detail", async () => {
-    state.integrationsV2 = true;
-    stubFullHubFetch();
-    history.replaceState(null, "", "/settings?tab=integrations&integration=ext%3Alarkx");
-    await act(async () => {
-      root.render(<Settings onToggleSidebar={() => {}} />);
-    });
-    await flush();
-    expect(host.querySelector("[data-mock-integration-detail]")?.getAttribute("data-id")).toBe("larkx");
-
-    // Flip integrations_v2 off and re-render: smoothly redirects to legacy Extensions without white screen.
-    state.integrationsV2 = false;
-    await act(async () => {
-      root.render(<Settings onToggleSidebar={() => {}} />);
-    });
-    await flush();
-    expect(location.pathname + location.search).toBe("/settings?tab=extensions&extension=larkx");
-    const opens = [...host.querySelectorAll('[data-page="legacy-extensions"]')].map((el) => el.getAttribute("data-open"));
-    expect(opens).toContain("larkx");
-    // Legacy Extensions stays on the original single outer scroller (zero split-host change).
-    const region = host.querySelector<HTMLElement>('[role="region"]')!;
-    expect(region.hasAttribute("data-integrations-split-host")).toBe(false);
-    expect(region.classList.contains("overflow-y-auto")).toBe(true);
   });
 
   it("keeps chip selection, reloads and legacy in-app navigation in sync with the URL", async () => {
@@ -1851,7 +1811,7 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     }
   });
 
-  it("hides the Data Flow view switcher when hub lacks inbox_sources and redirects -sources to legacy sources when integrations_v2 is off", async () => {
+  it("hides Data flow without Inbox Sources and resolves old source bookmarks when the feature is offered", async () => {
     state.integrationsV2 = true;
     state.features = ["channels", "extension_manager", "connectors", "lark"];
     stubFullHubFetch();
@@ -1862,22 +1822,6 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     await flush();
     expect(host.querySelector("[data-integrations-view-switch]")).toBeNull();
 
-    // Flip integrations_v2 off while at -sources: redirects cleanly to legacy ?tab=sources and restores standalone nav.
-    state.integrationsV2 = false;
-    state.features = ["channels", "extension_manager", "connectors", "lark", "inbox_sources"];
-    history.replaceState(null, "", "/settings?tab=integrations&integration=-sources");
-    await act(async () => root.render(null));
-    await act(async () => {
-      root.render(<Settings onToggleSidebar={() => {}} />);
-    });
-    await flush();
-    expect(location.pathname + location.search).toBe("/settings?tab=sources");
-    const restoredNav = [...host.querySelectorAll<HTMLButtonElement>("nav button")].map((b) => b.textContent ?? "");
-    expect(restoredNav).toContain(t("settings-nav.tab_sources"));
-    expect(restoredNav).not.toContain(t("settings-nav.tab_integrations"));
-
-    // Flip back to integrations_v2=true from /settings?tab=sources: redirects straight into Data Flow view.
-    state.integrationsV2 = true;
     state.features = ["channels", "extension_manager", "connectors", "lark", "source_subscriptions", "inbox_sources", "inbox_sources_graph"];
     stubFullHubFetch({ subscriptions: SAMPLE_SUBSCRIPTIONS, inboxTodoForward: false });
     history.replaceState(null, "", "/settings?tab=sources");
@@ -2155,12 +2099,16 @@ describe("assistant isolation across integration routes", () => {
     await act(async () => root.render(show(null)));
     await flush();
     expect(headersFor("/plugins", "GET")).toEqual(["work"]);
+    expect(headersFor("/channels", "GET")).toEqual(["work"]);
     expect(headersFor("/connectors", "GET")).toEqual(["work"]);
+    expect(headersFor("/subscriptions", "GET")).toEqual(["work"]);
+    expect(headersFor("/auth/tokens", "GET")).toEqual([]);
 
     fetcher.mockClear();
     await act(async () => root.render(show("ext:larkx@assistant")));
     await flush();
     expect(headersFor("/plugins", "GET")).toEqual(["assistant"]);
+    expect(headersFor("/channels", "GET")).toEqual(["assistant"]);
     expect(headersFor("/connectors", "GET")).toEqual(["assistant"]);
   });
 
@@ -2238,28 +2186,23 @@ describe("assistant isolation across integration routes", () => {
     }, "replace");
   });
 
-  it.each([true, false])("reads and saves forwarding for the linked assistant with Labs enabled=%s", async (v2) => {
+  it.each([true, false])("reads and saves forwarding for the linked assistant with a legacy routing flag of %s", async (v2) => {
     state.integrationsV2 = v2;
     history.replaceState(null, "", v2 ? "/settings?tab=integrations&integration=-sources%40work" : "/settings?tab=sources&manager=work");
     await act(async () => root.render(<Settings onToggleSidebar={() => {}} />));
     await flush();
-    if (v2) {
-      await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="rules"]')!.click());
-      await flush();
-    }
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="rules"]')!.click());
+    await flush();
     expect(headersFor("/assistant", "GET").length).toBeGreaterThan(0);
     expect(new Set(headersFor("/assistant", "GET"))).toEqual(new Set(["work"]));
     const toggle = host.querySelector<HTMLButtonElement>('[data-settings-group="inbox-todo-forward"] [role="switch"]')!;
     await act(async () => toggle.click());
     expect(headersFor("/assistant", "PUT")).toEqual(["work"]);
     expect(toggle.getAttribute("aria-checked")).toBe("true");
-    if (v2) {
-      await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="sources"]')!.click());
-      await flush();
-    }
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-flow-tab="sources"]')!.click());
+    await flush();
     expect(headersFor("/subscriptions/-/ui", "POST")).toEqual(["work"]);
     expect(host.textContent).toContain("Sources for work");
-    if (!v2) await clickOption('[data-settings-group="inbox-sources"]', t("subscriptions.view_graph"));
     await act(async () => vi.dynamicImportSettled());
     await flush();
     expect(headersFor("/subscriptions/-/graph", "GET")).toEqual(["work"]);

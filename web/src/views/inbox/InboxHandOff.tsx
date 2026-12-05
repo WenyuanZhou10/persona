@@ -105,7 +105,7 @@ export function InboxHandOffBar({ item, page, handOff, draft, field, control }: 
 
   const send = (ask: { preset: HandOffPreset } | { text: string }) => {
     if (blocked) return;
-    queueHandOff(item, target, ask);
+    queueHandOff(item, target, ask, { page });
   };
   const sendTyped = () => {
     const words = text.trim();

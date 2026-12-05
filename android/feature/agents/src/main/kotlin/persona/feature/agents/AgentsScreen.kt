@@ -1224,8 +1224,14 @@ internal fun AgentsListSettingsMenu(
     var searchVisible by searchVisibleState
     var allRequests by allRequestsState
     val glassRows = PersonaTheme.style == AppStyle.Glass
+    val compareHost = persona.feature.agents.compareruns.LocalCompareRunsHost.current
+    val compareGroups = compareHost?.store?.groups?.collectAsStateWithLifecycle()?.value.orEmpty()
     AgentsListSettingsSheet {
         JActionSheet(buildList {
+        if (compareGroups.isNotEmpty()) {
+            add(JAction(stringResource(R.string.agents_compare_menu_action), PersonaIcons.pullRequest,
+                onClick = { navigator.navigate(CompareRunsRoute(compareGroups.first().id)) }))
+        }
         if (homeChrome) {
             add(JAction(stringResource(R.string.agents_action_search), PhIcons.MagnifyingGlass, onClick = sidebar?.onSearch ?: { searchVisible = true }))
             add(JAction(stringResource(R.string.agents_chip_all_machines), PhIcons.Desktop,
@@ -1597,6 +1603,12 @@ internal fun AgentSessionMenuItems(
 ): List<JAction> {
     val copy = rememberCopy()
     val session = row.session
+    val compareHost = persona.feature.agents.compareruns.LocalCompareRunsHost.current
+    val compareGroups = compareHost?.store?.groups?.collectAsStateWithLifecycle()?.value.orEmpty()
+    val compareGroup = remember(compareGroups, session) {
+        persona.core.domain.compareruns.groupOfSession(compareGroups, session)
+    }
+    val openCompare = persona.feature.agents.compareruns.LocalCompareRunsOpen.current
     return buildList {
         if (pinned || !nested) add(JAction(stringResource(if (pinned) R.string.agents_action_unpin else R.string.agents_action_pin), PhIcons.PushPin, enabled = !busy, onClick = onPin))
         if (onInterrupt != null && (row.state == AgentState.Working || row.state == AgentState.NeedsYou) && session.canInterrupt)
@@ -1630,6 +1642,10 @@ internal fun AgentSessionMenuItems(
         session.resumeCommand()?.let { command -> add(JAction(stringResource(R.string.agents_action_copy_resume), onClick = { copy(command, null) })) }
         if (takeoverActions.isNotEmpty()) addAll(takeoverActions)
         add(JAction(stringResource(R.string.agents_action_copy_directory), enabled = session.cwd.isNotBlank(), onClick = { copy(session.cwd, null) }))
+        if (compareGroup != null && openCompare != null) {
+            add(JAction(stringResource(R.string.agents_compare_menu_action), PersonaIcons.pullRequest,
+                onClick = { openCompare(compareGroup.id) }))
+        }
         add(JAction(stringResource(R.string.agents_action_open_session), onClick = onOpen))
         // Its pane quits, or a runtime's session ends where its node says it can (#6294).
         if (session.isLive && session.canClose) add(JAction(stringResource(R.string.agents_action_close_agent), destructive = true, enabled = !busy, onClick = onClose))

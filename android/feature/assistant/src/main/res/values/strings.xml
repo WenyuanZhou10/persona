@@ -117,6 +117,8 @@
     <string name="assistant_no_match">No matching chats</string>
     <string name="assistant_no_match_detail">Try another keyword.</string>
     <string name="assistant_back_to_main">Back to main chat</string>
+    <string name="assistant_identity_back_to_main">Back to main</string>
+    <string name="assistant_leader_composer_placeholder">Message %1$s…</string>
     <string name="assistant_todos">To-dos</string>
     <string name="assistant_open_settings">Settings</string>
     <string name="assistant_make_leader">Pin</string>
@@ -125,6 +127,8 @@
     <string name="assistant_make_leader_text">The chat moves to Pinned and no longer appears in Recent.</string>
     <string name="assistant_end_leader_title">Unpin this chat?</string>
     <string name="assistant_end_leader_text">“%1$s” returns to Recent. Its open tasks go back to the main chat\'s supervision; nothing is closed or deleted.</string>
+    <string name="assistant_archive_leader_title">Archive this pinned chat?</string>
+    <string name="assistant_archive_leader_text">Archiving “%1$s” also unpins it from Pinned. Its open tasks go back to the main chat\'s supervision; nothing is closed or deleted. Unarchiving it later won\'t pin it again automatically.</string>
     <string name="assistant_leader_needs_you">%1$d need you</string>
     <string name="assistant_direction_todos_of">To-dos of %1$s</string>
     <string name="assistant_direction_agents_of">Agents of %1$s</string>

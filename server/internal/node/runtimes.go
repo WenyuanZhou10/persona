@@ -164,8 +164,9 @@ type runtimeHello struct {
 
 // runtimeConn is one connected runtime.
 type runtimeConn struct {
-	serial int
-	peer   *rpc.Peer
+	serial    int
+	peer      *rpc.Peer
+	readSched runtimeReadGate // per-runtime foreground read/watch priority over bulk backfill
 
 	mu sync.Mutex
 	// drop ends the connection (RuntimeHost.serve's); nil in tests that make connections by hand.

@@ -48,7 +48,7 @@ func (s *Service) countedClientWithHealth(purpose, operation, provider string, c
 			s.purposeHealth.releaseProbe(healthKey, probeToken)
 		})
 	}
-	return client.WithResult(func(reply ai.Reply, err error) {
+	return client.WithCallResult(func(reply ai.Reply, err error, shortBudget bool) {
 		u := reply.Usage
 		var cliQuota *modelQuotaError
 		var cliRateLimit *modelRateLimitError
@@ -60,22 +60,37 @@ func (s *Service) countedClientWithHealth(purpose, operation, provider string, c
 			}
 			return
 		}
-		s.purposeHealth.record(healthKey, err, isProbe, probeToken, degradedPassthrough, s.logf)
+		// Best-effort calls with a short timeout budget (< ai.MinNormalTimeoutBudget) have a
+		// fallback on deadline expiry: log them distinctly as timeout_fallback without counting
+		// toward model_usage.failures or purpose_circuit trips (mirroring ai/limit.go).
+		bestEffortTimeout := shortBudget && errors.Is(err, context.DeadlineExceeded)
+		if bestEffortTimeout {
+			if isProbe {
+				s.purposeHealth.releaseProbe(healthKey, probeToken)
+			}
+		} else {
+			s.purposeHealth.record(healthKey, err, isProbe, probeToken, degradedPassthrough, s.logf)
+		}
 		result := "ok"
-		if err != nil {
+		if bestEffortTimeout {
+			result = "timeout_fallback"
+		} else if err != nil {
 			result = "error"
 		}
 		model := cmp.Or(reply.Model, c.Model)
 		s.logf("model_usage purpose=%q operation=%q route=%s provider=%q model=%q result=%s usage_reported=%t input_tokens=%d output_tokens=%d cache_read_input_tokens=%d cache_creation_input_tokens=%d%s",
 			purpose, operation, route, provider, model, result, u != (ai.Usage{}),
 			u.InputTokens, u.OutputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens, modelUsageError(err))
+		if bestEffortTimeout && u == (ai.Usage{}) {
+			return
+		}
 		st := s.modelUsageStore()
 		if st == nil {
 			return
 		}
 		at := time.Now()
 		call := db.ModelCall{Purpose: purpose, Route: route, Provider: provider, Model: model,
-			Failed: err != nil, InputTokens: int64(u.InputTokens), OutputTokens: int64(u.OutputTokens),
+			Failed: err != nil && !bestEffortTimeout, InputTokens: int64(u.InputTokens), OutputTokens: int64(u.OutputTokens),
 			CacheReadInputTokens: int64(u.CacheReadInputTokens), CacheCreationInputTokens: int64(u.CacheCreationInputTokens)}
 		s.startEventWrite(func() {
 			ctx, cancel := context.WithTimeout(s.runCtx(), db.BackgroundWriteTimeout)

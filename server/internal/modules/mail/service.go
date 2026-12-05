@@ -21,6 +21,9 @@ const (
 	// (the inbox's every 3 minutes, the knowledge base's every 6), so a round reuses the last one's login instead of
 	// a fresh TCP + TLS + LOGIN per account; RFC 3501 servers keep an idle session at least 30 minutes.
 	idleTimeout = 10 * time.Minute
+	// defaultMaxConnAge proactively rotates a cached IMAP connection before servers enforce a hard session age limit
+	// (commonly 2 hours) on actively polled accounts that never sit idle long enough for idleTimeout (#22224).
+	defaultMaxConnAge = 45 * time.Minute
 	// sweepInterval is how often idle connections are checked.
 	sweepInterval = 30 * time.Second
 )
@@ -66,6 +69,8 @@ type Service struct {
 	fetch pageFetch
 	// probe is when a cached connection is checked before it is reused; tests shrink it.
 	probe connProbe
+	// maxConnAge is the maximum age of a cached IMAP connection before proactive rotation; zero uses defaultMaxConnAge.
+	maxConnAge time.Duration
 	// refreshAccess replaces the Google token endpoint in tests.
 	refreshAccess func(*OAuthCreds) (string, error)
 	// sendMail delivers a rendered message over SMTP; nil uses the real network.
@@ -158,13 +163,21 @@ func (s *Service) sweep() {
 	}
 }
 
-// sweepOnce closes every idle connection.
+func (s *Service) connMaxAge() time.Duration {
+	if s.maxConnAge > 0 {
+		return s.maxConnAge
+	}
+	return defaultMaxConnAge
+}
+
+// sweepOnce closes every cached connection that has been idle past idleTimeout or alive past maxConnAge.
 func (s *Service) sweepOnce() {
 	now := s.now()
+	maxAge := s.connMaxAge()
 	s.mu.Lock()
 	var stale []*conn
 	for id, c := range s.conns {
-		if now.Sub(c.lastUsed) > idleTimeout {
+		if now.Sub(c.lastUsed) > idleTimeout || (!c.createdAt.IsZero() && now.Sub(c.createdAt) >= maxAge) {
 			stale = append(stale, c)
 			delete(s.conns, id)
 		}

@@ -15,7 +15,16 @@ import nativePhoneTests from '../test/NativePhone.test';
 import nativeCoreTests from '../test/NativeCore.test';
 import nativeXiaoYiTests, { nativeXiaoYiHubE2ETests, nativeXiaoYiPreviewHold } from '../test/NativeXiaoYi.test';
 import nativeUiSmokeTests from '../test/NativeUiSmoke.test';
+import performanceAndLeaksTests from '../test/PerformanceAndLeaks.test';
+import wave30FlagshipE2ETests from '../test/Wave30FlagshipE2E.test';
+import wave35MegaE2ETests from '../test/Wave35MegaE2E.test';
+import nativeScreenVideoTests from '../test/NativeScreenVideo.test';
 import { bindNativeTestContext } from '../test/NativeContext';
+
+function rewriteClassFilter(parameters: Record<string, string>, targetSuite: string): void {
+  if (parameters['-s class']) parameters['-s class'] = targetSuite;
+  if (parameters['class']) parameters['class'] = targetSuite;
+}
 
 export default class TestAbility extends UIAbility {
   private originalFontScale: number = 1;
@@ -49,6 +58,9 @@ export default class TestAbility extends UIAbility {
       });
       return;
     }
+    const classArg = fixtureArgument('class');
+    if (classArg === 'PerformanceAndLeaksTest') rewriteClassFilter(testArguments.parameters, 'PerformanceAndLeaks');
+    else if (classArg === 'NativeCoreTest') rewriteClassFilter(testArguments.parameters, 'NativePersonaCore');
     if (fixtureArgument('fontScale')) testArguments.parameters['-s timeout'] = '150000';
     if (fixtureArgument('sshFixtureFile')) testArguments.parameters['-s timeout'] = '60000';
     if (fixtureArgument('sshRecheck') === '1') testArguments.parameters['-s timeout'] = '175000';
@@ -56,8 +68,14 @@ export default class TestAbility extends UIAbility {
     if (fixtureArgument('phoneCheck')) testArguments.parameters['-s timeout'] = '90000';
     if (fixtureArgument('xiaoYiHubUrl')) testArguments.parameters['-s timeout'] = '90000';
     if (fixtureArgument('uiSmoke') === '1') testArguments.parameters['-s timeout'] = '160000';
+    if (fixtureArgument('perfBench') === '1' || classArg === 'PerformanceAndLeaks' || classArg === 'PerformanceAndLeaksTest') {
+      testArguments.parameters['-s timeout'] = '120000';
+    }
+    if (fixtureArgument('wave30E2E') === '1' || classArg === 'Wave30FlagshipE2ETest' || fixtureArgument('wave35E2E') === '1' || classArg === 'Wave35MegaE2ETest' || classArg === 'NativeCoreTest' || classArg === 'NativePersonaCore') {
+      testArguments.parameters['-s timeout'] = '120000';
+    }
     Hypium.hypiumTest(abilityDelegatorRegistry.getAbilityDelegator(), testArguments, (): void => {
-      if (fixtureArgument('coreReplay')) nativeCoreTests();
+      if (fixtureArgument('coreReplay') || classArg === 'NativePersonaCore' || classArg === 'NativeCoreTest') nativeCoreTests();
       else if (fixtureArgument('ipv6FixturePort')) nativeIPv6TransportTests();
       else if (fixtureArgument('fontScale')) nativeFontTests();
       else if (fixtureArgument('sshFixtureFile')) nativeSshTests();
@@ -69,7 +87,11 @@ export default class TestAbility extends UIAbility {
       else if (fixtureArgument('xiaoYiHubUrl')) nativeXiaoYiHubE2ETests();
       else if (fixtureArgument('xiaoYiCheck') === '1') nativeXiaoYiTests();
       else if (fixtureArgument('uiSmoke') === '1') nativeUiSmokeTests();
-      else { nativeStorageTests(); nativeXiaoYiTests(); nativeRFBTests(); if (fixtureArgument('fixtureAddress')) nativeTransportTests(); if (fixtureArgument('previewCheck')) nativePreviewTests(); }
+      else if (fixtureArgument('perfBench') === '1' || classArg === 'PerformanceAndLeaks' || classArg === 'PerformanceAndLeaksTest') performanceAndLeaksTests();
+      else if (fixtureArgument('screenVideoCheck') === '1' || classArg === 'NativeScreenVideo' || classArg === 'NativeScreenVideoTest') nativeScreenVideoTests();
+      else if (fixtureArgument('wave30E2E') === '1' || classArg === 'Wave30FlagshipE2ETest') wave30FlagshipE2ETests();
+      else if (fixtureArgument('wave35E2E') === '1' || classArg === 'Wave35MegaE2ETest') wave35MegaE2ETests();
+      else { nativeStorageTests(); nativeXiaoYiTests(); nativeRFBTests(); nativeScreenVideoTests(); wave30FlagshipE2ETests(); wave35MegaE2ETests(); if (fixtureArgument('fixtureAddress')) nativeTransportTests(); if (fixtureArgument('previewCheck')) nativePreviewTests(); }
     });
   }
 

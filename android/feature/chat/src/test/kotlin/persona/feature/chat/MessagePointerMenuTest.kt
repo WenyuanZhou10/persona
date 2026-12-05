@@ -13,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -100,6 +101,54 @@ class MessagePointerMenuTest {
         rule.waitForIdle()
         assertEquals(ordinary, menu.target)
         assertNull(menu.pointerAnchor)
+    }
+
+    @Test
+    @Config(qualifiers = "en-w400dp-h900dp-xhdpi")
+    fun offlineAssistantAndAgentShowDifferentAvailabilityInTheLongPressMenu() {
+        val assistant = IdleRewindTestChat(assistant = true)
+        val agent = IdleRewindTestChat(assistant = false)
+        var showAssistant by mutableStateOf(false)
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                key(showAssistant) {
+                    if (showAssistant) assistant.Page(ChatRenderStyle.Assistant) else agent.Page(ChatRenderStyle.Agent)
+                }
+            }
+        }
+        rule.onNodeWithText(agent.message, useUnmergedTree = true).performTouchInput { longClick() }
+        rule.onNodeWithText("Edit (Not running)").assertIsNotEnabled()
+        rule.onNodeWithText("Rewind to here (Not running)").assertIsNotEnabled()
+
+        rule.runOnIdle { showAssistant = true }
+        rule.onNodeWithText(assistant.message, useUnmergedTree = true).performTouchInput { longClick() }
+        rule.onNodeWithText("Edit").assertIsEnabled()
+        rule.onNodeWithText("Rewind to here").assertIsEnabled()
+    }
+
+    @Test
+    @Config(qualifiers = "en-w400dp-h900dp-xhdpi")
+    fun assistantStyleAlsoLetsAnOfflineSessionEditAndRewindConversationOnly() {
+        val chat = IdleRewindTestChat(assistant = false)
+        rule.setContent { PersonaTheme(reduceMotion = true) { chat.Page(ChatRenderStyle.Assistant) } }
+
+        rule.onNodeWithText(chat.message, useUnmergedTree = true).performTouchInput { longClick() }
+        rule.onNodeWithText("Edit").assertIsEnabled()
+        rule.onNodeWithText("Rewind to here").assertIsEnabled().performClick()
+        rule.onNodeWithText(resources.getString(R.string.chat_rewind_confirm_assistant_note)).assertExists()
+        rule.onNodeWithText(resources.getString(R.string.chat_rewind_code_and_conversation)).assertDoesNotExist()
+    }
+
+    @Test
+    @Config(qualifiers = "en-w400dp-h900dp-xhdpi")
+    fun aLocalQueuedMessageDisablesBothActionsWhileTheAssistantIsAtRest() {
+        val chat = IdleRewindTestChat(assistant = true)
+        chat.queueMessage()
+        rule.setContent { PersonaTheme(reduceMotion = true) { chat.Page(ChatRenderStyle.Assistant) } }
+
+        rule.onNodeWithText(chat.message, useUnmergedTree = true).performTouchInput { longClick() }
+        rule.onNodeWithText("Edit (Messages queued)").assertIsNotEnabled()
+        rule.onNodeWithText("Rewind to here (Messages queued)").assertIsNotEnabled()
     }
 
     private data class Render(val pointer: Boolean, val target: MessageTarget, val rewindBlock: String?, val generation: Int)

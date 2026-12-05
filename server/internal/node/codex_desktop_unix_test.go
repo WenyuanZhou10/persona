@@ -33,7 +33,12 @@ func listenFakeCodexBus(t *testing.T) (home string, l net.Listener) {
 }
 
 // noFakeCodexBus: no bus is served where the test looks (each test home has its own socket path).
-func noFakeCodexBus(*testing.T) {}
+func noFakeCodexBus(t *testing.T) {
+	t.Helper()
+	old := codexDesktopQueueCLI
+	codexDesktopQueueCLI = func(string) string { return "" }
+	t.Cleanup(func() { codexDesktopQueueCLI = old })
+}
 
 // unavailableCodexBus leaves either no socket or the stale socket file an App update can leave behind.
 func unavailableCodexBus(t *testing.T, stale bool) string {
@@ -47,6 +52,7 @@ func unavailableCodexBus(t *testing.T, stale bool) string {
 }
 
 func TestCodexDesktopAvailableRequiresAListener(t *testing.T) {
+	noFakeCodexBus(t)
 	home, l := listenFakeCodexBus(t)
 	t.Cleanup(func() { l.Close() })
 	l.(*net.UnixListener).SetUnlinkOnClose(false)
@@ -74,7 +80,29 @@ func TestCodexDesktopAvailableRequiresAListener(t *testing.T) {
 	}
 }
 
+func TestCodexDesktopPATHQueueKeepsOfflineRecovery(t *testing.T) {
+	n, _, _, _ := codexAppRecoveryNode(t, true)
+	otherHome, _ := startFakeCodexBus(t, "other-thread")
+	cli := fakeCodexQueueFallbackCLI(t, otherHome, "", "", codexThreadQueueHelp, 0, "queued")
+	withBundledCodexQueues(t)
+	t.Setenv("PATH", filepath.Dir(cli)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if got := codexDesktopQueueCLI(otherHome); got != cli {
+		t.Fatalf("live profile queue CLI = %q, want %q", got, cli)
+	}
+	if codexDesktopAvailable(n.codexHome()) {
+		t.Fatal("a PATH CLI advertised Send for a different, offline profile")
+	}
+	if _, err := os.Stat(filepath.Join(n.codexHome(), "help-probes")); !os.IsNotExist(err) {
+		t.Fatalf("PATH CLI was probed against the offline profile: %v", err)
+	}
+	row, ok := byID(listSessions(t, n))[startThread]
+	if !ok || row.Capabilities == nil || row.Capabilities.Send || !row.Capabilities.Terminal || row.Capabilities.Takeover == nil || !row.Capabilities.Takeover.CanResume {
+		t.Fatalf("offline chat lost recovery controls: %+v", row.Capabilities)
+	}
+}
+
 func TestCodexDesktopUnavailableKeepsChatsViewOnly(t *testing.T) {
+	noFakeCodexBus(t)
 	for _, transport := range []string{"missing", "stale"} {
 		for _, history := range []string{"idle rollout", "working rollout", "paginated"} {
 			t.Run(transport+"/"+history, func(t *testing.T) {

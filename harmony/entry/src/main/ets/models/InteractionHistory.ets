@@ -1,4 +1,6 @@
 import type { TranscriptItem } from '../core/Domain';
+import type { InteractionAnsweredVia } from '../core/SupervisionFleet';
+import { answeredViaToWire, parseAnsweredVia } from '../core/SupervisionFleet';
 import { decodeInteractionDecision, interactionHistoryResolution, interactionScreenOptions } from './InteractionDecision';
 import type { InteractionChoice } from './InteractionDecision';
 import type { ClientModel } from './ClientModel';
@@ -10,10 +12,20 @@ export class InteractionHistoryEntry {
   outcome: Record<string, Object> = Wire.payload([], []);
   status: string = '';
   resolvedAt: string = '';
+  answeredBy: string = '';
+  answeredVia: InteractionAnsweredVia | undefined = undefined;
+  reason: string = '';
+  reanswerable: boolean = false;
+  answers: Record<string, string> = {};
+  manager: string = '';
 }
 
 function historyEnvelope(source: Record<string, Object>, interaction: Record<string, Object>, resolution: Record<string, Object>): Record<string, Object> {
-  return Wire.payload(['interaction', 'status', 'resolution', 'resolved_at'], [interaction, Wire.text(source, 'status'), resolution, Wire.text(source, 'resolved_at')]);
+  const envelope = Wire.payload(['interaction', 'status', 'resolution', 'resolved_at'], [interaction, Wire.text(source, 'status'), resolution, Wire.text(source, 'resolved_at')]);
+  if (typeof source['reanswerable'] === 'boolean') envelope['reanswerable'] = source['reanswerable'];
+  const viaWire = answeredViaToWire(parseAnsweredVia(source['answered_via']));
+  if (viaWire) envelope['answered_via'] = viaWire;
+  return envelope;
 }
 
 function sessionId(row: ResourceRow): string { return row.session || row.id; }
@@ -29,6 +41,10 @@ function redactedWireResolution(request: Decision, source: Record<string, Object
     if (Wire.text(outcome, 'feedback')) safe['feedback'] = Wire.text(outcome, 'feedback');
   } else if (request.kind === 'permission') {
     if (typeof outcome['allow'] === 'boolean') safe['allow'] = outcome['allow'];
+    if (outcome['always'] === true) safe['always'] = true;
+    if (Wire.text(outcome, 'selected_sender')) safe['selected_sender'] = Wire.text(outcome, 'selected_sender');
+    if (Wire.text(outcome, 'edited_text')) safe['edited_text'] = Wire.text(outcome, 'edited_text');
+    if (Wire.text(outcome, 'message')) safe['message'] = Wire.text(outcome, 'message');
   } else if (request.kind === 'screen') {
     const option = Wire.text(raw, 'option');
     if (Wire.text(outcome, 'option_label') && interactionScreenOptions(request).some((choice: InteractionChoice) => choice.key === option)) safe['option'] = option;
@@ -38,6 +54,10 @@ function redactedWireResolution(request: Decision, source: Record<string, Object
   } else if (request.kind === 'elicitation' && Wire.text(outcome, 'action')) {
     safe['action'] = Wire.text(outcome, 'action');
   }
+  const answeredBy = Wire.text(raw, 'answered_by');
+  if (answeredBy) safe['answered_by'] = answeredBy;
+  const reason = Wire.text(raw, 'reason');
+  if (reason) safe['reason'] = reason;
   return safe;
 }
 
@@ -91,7 +111,7 @@ export class InteractionHistoryModel {
     } else {
       this.client = model;
     }
-    if (!model.connected || model.demo) {
+    if (!model.connected && !model.demo) {
       this.invalidate(); this.needsRefresh = true; this.loading = false; this.error = '';
       this.repository = undefined;
       return;
@@ -141,7 +161,7 @@ export class InteractionHistoryModel {
   }
 
   private current(model: ClientModel, repository: HubRepository, run: number): boolean {
-    if (run !== this.run || !model.connected || model.demo || !model.owns(this.generation, this.scope) ||
+    if (run !== this.run || (!model.connected && !model.demo) || !model.owns(this.generation, this.scope) ||
       model.connectionGeneration() !== this.generation || model.scope() !== this.scope || model.target() !== this.target ||
       model.selected.key() !== this.selectedKey || this.identity(model) !== this.identityKey || this.repository !== repository) return false;
     try { return model.repo() === repository; } catch (_) { return false; }
@@ -157,19 +177,35 @@ export class InteractionHistoryModel {
       const rows: InteractionHistoryEntry[] = [];
       Wire.rows(data, 'interactions').slice(0, 100).forEach((record: Record<string, Object>) => {
         const source = Wire.object(record, 'interaction');
-        const id = Wire.text(source, 'id');
-        const machine = Wire.text(source, 'machine_id');
-        const session = Wire.text(source, 'session_id');
-        const manager = Wire.text(source, 'manager');
+        const id = Wire.text(source, 'id') || Wire.text(record, 'id');
+        const machine = Wire.text(source, 'machine_id') || Wire.text(record, 'machine_id');
+        const session = Wire.text(source, 'session_id') || Wire.text(record, 'session_id');
+        const manager = Wire.text(source, 'manager') || Wire.text(record, 'manager');
         if (!id || machine && machine !== this.machine || session && session !== this.session || manager && manager !== this.owner) return;
         if (!machine || !session) return;
         if (!manager) source['manager'] = this.owner;
-        const initial = decodeInteractionDecision(historyEnvelope(record, source, Wire.object(record, 'resolution')));
+        const rawResolution = Wire.object(record, 'resolution');
+        const initial = decodeInteractionDecision(historyEnvelope(record, source, rawResolution));
         const outcome = interactionHistoryResolution(initial);
         const safe = redactedWireResolution(initial, record, outcome);
         const request = decodeInteractionDecision(historyEnvelope(record, source, safe));
         const entry = new InteractionHistoryEntry();
         entry.request = request; entry.outcome = outcome; entry.status = request.status; entry.resolvedAt = Wire.text(record, 'resolved_at');
+        entry.answeredBy = Wire.text(rawResolution, 'answered_by');
+        entry.answeredVia = parseAnsweredVia(record['answered_via']);
+        entry.reason = Wire.text(rawResolution, 'reason');
+        entry.manager = Wire.text(source, 'manager') || this.owner;
+        if (request.kind === 'question') {
+          const answersMap: Record<string, string> = {};
+          Object.keys(outcome).forEach((key: string) => {
+            if (typeof outcome[key] === 'string') answersMap[key] = outcome[key] as string;
+          });
+          entry.answers = answersMap;
+        }
+        const hasReanswerable = typeof record['reanswerable'] === 'boolean';
+        entry.reanswerable = hasReanswerable
+          ? (record['reanswerable'] === true)
+          : (entry.status === 'resolved' && request.kind === 'question' && entry.answeredBy === 'assistant' && Wire.rows(source, 'questions').length > 0);
         rows.push(entry);
       });
       this.rows = rows; this.loaded = true; this.needsRefresh = false; this.error = '';

@@ -30,6 +30,7 @@ let listed: Session;
 /** More of the user's chats the hub lists: Recent's, as they are not leaders. */
 let others: Session[];
 let leaders: string[];
+let directionNeedsYou: number;
 /** The leaders the direction tree says something runs under (#6626); undefined: the hub has no tree. */
 let running: string[] | undefined;
 /** The chats a test opened (viewSession), closed after it: the registry of chats on screen lives as long as the module. */
@@ -51,6 +52,7 @@ beforeEach(() => {
   listed = { ...conversation };
   others = [];
   leaders = ["review"];
+  directionNeedsYou = 0;
   running = undefined;
   vi.stubGlobal("fetch", vi.fn((url: string) => {
     const path = new URL(url, "http://example.com").pathname;
@@ -59,7 +61,7 @@ beforeEach(() => {
       : path === "/api/v1/sessions" ? { sessions: chats }
       : path === "/api/v1/machines" ? { machines: [{ id: "hub", name: "Hub", online: true }] }
       : path === "/api/v1/assistant/directions/tree" && running ? { directions: [
-        ...leaders.map((id) => ({ id, name: "", counts: { working: 0, needs_you: 0, stuck: 0, review: 0 }, running: running!.includes(id), tasks: [] })),
+        ...leaders.map((id) => ({ id, name: "", counts: { working: 0, needs_you: directionNeedsYou, stuck: 0, review: 0 }, running: running!.includes(id), tasks: [] })),
         { id: "main", name: "", secretary: true, counts: { working: 0, needs_you: 0, stuck: 0, review: 0 }, tasks: [] },
       ] }
       : {};
@@ -238,6 +240,41 @@ describe("an unread Persona chat's sidebar mark (#13425)", () => {
     expect(restOf("trip")).not.toBeNull();
     expect(slotOf("trip").innerHTML).toBe(slotOf("notes").innerHTML);
     expect(emphasized(titleOf("trip"))).toBe(false);
+  });
+
+  it("keeps a direction's task decisions separate from its lead's own reply", async () => {
+    directionNeedsYou = 1;
+    running = ["review"];
+    listed = { ...listed, ...unread };
+    await show();
+    expect(markOf("review")?.dataset.state).toBe("unread");
+    expect(row().textContent).toContain(t("sidebar.leader_needs_you", { count: 1 }));
+    await update("review", { state: "working", status: "working" });
+    expect(markOf("review")?.dataset.state).toBe("working");
+    expect(row().querySelector("[data-unseen-result]")).toBeNull();
+  });
+
+  it.each(["review", "trip"])("opening %s clears only the finished reply beside its card", async (sid) => {
+    const waiting = { state: "needs_you", status: "done", pending_interactions: 2, unseen_result: true } as const;
+    Object.assign(current(sid), waiting);
+    await show();
+    const cue = () => rowOf(sid).querySelector('[data-unseen-result]');
+    expect(cue()?.getAttribute("aria-label")).toBe(t("sidebar.unseen_result"));
+    const badge = () => rowOf(sid).querySelector(".text-status-needs-ink:has([aria-hidden='true'])");
+    const count = badge()!;
+    expect(count.querySelector("[aria-hidden='true']")?.textContent).toBe("2");
+    // the count steps aside on hover only where the row's ⋯ lays over its end: an ordinary chat's. A lead's row ("review",
+    // 常驻) keeps its ⋯ in flow beside the counts since #22605, so they stay (SessionRow `aside`)
+    expect(count.classList.contains("group-hover/row:invisible")).toBe(sid !== "review");
+    expect(slotOf(sid).contains(cue())).toBe(true);
+    const close = open(sid);
+    expect(cue()).toBeNull();
+    await update(sid, waiting);
+    expect(cue()).toBeNull();
+    expect(badge()?.querySelector("[aria-hidden='true']")?.textContent).toBe("2");
+    close();
+    await update(sid, { ...waiting, updated_at: "2026-05-01T10:05:00Z" });
+    expect(cue()).not.toBeNull();
   });
 
   it("keeps the resting dot and pending count of a chat that needs you, and the arc of one at work", async () => {

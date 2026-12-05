@@ -40,6 +40,13 @@ type Translation struct {
 	UI map[string]string `json:"ui,omitempty"`
 	// Groups: the titles of the sidebar groups its nav_pages name (UIGroup), by group id.
 	Groups map[string]string `json:"groups,omitempty"`
+	// MCPTools: the descriptions of its mcp_tools, by tool name.
+	MCPTools map[string]*mcpToolText `json:"mcp_tools,omitempty"`
+	// Schedules: the titles of its schedules jobs, by contribution id (schedules.<id>).
+	Schedules map[string]string `json:"schedules,omitempty"`
+	// NotificationCategories: the titles of its notification categories, by contribution id
+	// (notification_categories.<id>, #13402).
+	NotificationCategories map[string]string `json:"notification_categories,omitempty"`
 }
 
 // FieldText is a configuration property's text: its title, description and confirmation (x-confirm), its choices'
@@ -93,6 +100,23 @@ func ParseTranslation(raw []byte) (*Translation, error) {
 	for _, id := range sortedKeys(t.Groups) {
 		if n := utf8.RuneCountInString(strings.TrimSpace(t.Groups[id])); n > 40 {
 			return nil, fmt.Errorf("groups.%s: at most 40 characters", id)
+		}
+	}
+	for _, id := range sortedKeys(t.Schedules) {
+		if n := utf8.RuneCountInString(strings.TrimSpace(t.Schedules[id])); n > 80 {
+			return nil, fmt.Errorf("schedules.%s: at most 80 characters", id)
+		}
+	}
+	for _, id := range sortedKeys(t.NotificationCategories) {
+		if n := utf8.RuneCountInString(strings.TrimSpace(t.NotificationCategories[id])); n > NotificationCategoryTitleMost {
+			return nil, fmt.Errorf("notification_categories.%s: at most %d characters", id, NotificationCategoryTitleMost)
+		}
+	}
+	for _, name := range sortedKeys(t.MCPTools) {
+		if tt := t.MCPTools[name]; tt != nil {
+			if err := checkText("mcp_tools."+name+".description", tt.Description); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for _, name := range sortedKeys(t.Secrets) {
@@ -259,6 +283,25 @@ func (ts Translations) UITitle(l i18n.Lang, id, own string) string {
 	var texts []string
 	for _, t := range ts.chain(l) {
 		texts = append(texts, t.UI[id])
+	}
+	return firstText(own, texts...)
+}
+
+// ScheduleTitle is the title of schedules job id (own) in l, translated from l10n/<lang>.json schedules.<id>.
+func (ts Translations) ScheduleTitle(l i18n.Lang, id, own string) string {
+	var texts []string
+	for _, t := range ts.chain(l) {
+		texts = append(texts, t.Schedules[id])
+	}
+	return firstText(own, texts...)
+}
+
+// NotificationCategoryTitle is the title of notification_categories id (own) in l, translated from
+// l10n/<lang>.json notification_categories.<id> (#13402).
+func (ts Translations) NotificationCategoryTitle(l i18n.Lang, id, own string) string {
+	var texts []string
+	for _, t := range ts.chain(l) {
+		texts = append(texts, t.NotificationCategories[id])
 	}
 	return firstText(own, texts...)
 }

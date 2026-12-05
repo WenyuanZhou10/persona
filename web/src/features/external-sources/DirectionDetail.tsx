@@ -1,6 +1,9 @@
-import { useCallback, useMemo } from "react";
+import { lazy, Suspense, useCallback, useMemo, useState } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
+import type { DirectionDetailRead } from "../../lib/direction-sessions";
+import { useDirectionSessionsOn } from "../../lib/direction-sessions-gate";
+import { directionTitle, useDirectionTree } from "../../lib/direction-tree";
 import { sameManager, useShownManager } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
 import { useStore } from "../../lib/store";
@@ -12,6 +15,10 @@ import { readExternalDirections } from "./api";
 import { ExternalSourcesEntry } from "./ExternalSourcesEntry";
 import { useExternalRead } from "./useExternalRead";
 
+const DirectionFiledSessionsCard = lazy(() =>
+  import("./DirectionFiledSessionsCard").then((m) => ({ default: m.DirectionFiledSessionsCard })),
+);
+
 export function DirectionDetail({ id, manager: named, onToggleSidebar }: {
   id: string;
   manager?: string;
@@ -22,9 +29,14 @@ export function DirectionDetail({ id, manager: named, onToggleSidebar }: {
   const assistant = useStore((s) => s.assistant);
   const todosV2 = assistant?.todos_v2 === true && sameManager(assistant.manager ?? manager, manager);
   const allTodos = useStore((s) => s.todos);
+  const directionTree = useDirectionTree();
+  const showFiledSessions = useDirectionSessionsOn();
+  const [filedDetail, setFiledDetail] = useState<DirectionDetailRead | null>(null);
   const directions = useExternalRead(useCallback((signal: AbortSignal) => readExternalDirections(manager, signal), [manager]));
   const direction = directions.data?.find((entry) => entry.id === id);
-  const title = direction?.name || direction?.title || t("external-sources.untitled");
+  const treeNode = useMemo(() => directionTree?.directions.find((d) => d.id === id && !d.secretary), [directionTree, id]);
+  const title = direction?.name || direction?.title || (treeNode ? directionTitle(treeNode) : "") || filedDetail?.name || t("external-sources.untitled");
+  const hasKnownTitle = Boolean(direction || treeNode || filedDetail?.name);
 
   const activeTodos = useMemo(() => {
     if (todosV2) return [];
@@ -60,7 +72,7 @@ export function DirectionDetail({ id, manager: named, onToggleSidebar }: {
           {onToggleSidebar && <IconButton icon="sidebar" label={t("agents-agentsview.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />}
           <Button tone="quiet" className="min-h-11" icon="chevronLeft" onClick={handleBack}>{t("todos.back_to_list")}</Button>
         </div>
-        <h1 className="mt-3 text-card-title font-semibold text-ink [overflow-wrap:anywhere]">{direction ? title : t("external-sources.direction_details")}</h1>
+        <h1 className="mt-3 text-card-title font-semibold text-ink [overflow-wrap:anywhere]">{hasKnownTitle ? title : t("external-sources.direction_details")}</h1>
         {activeTodos.length > 0 && (
           <section
             data-testid="direction-detail-todos-summary"
@@ -95,9 +107,14 @@ export function DirectionDetail({ id, manager: named, onToggleSidebar }: {
             </ul>
           </section>
         )}
+        {showFiledSessions && (
+          <Suspense fallback={null}>
+            <DirectionFiledSessionsCard id={id} manager={manager} onDetailLoaded={setFiledDetail} />
+          </Suspense>
+        )}
         {directions.loading && <Loading />}
         {directions.error !== undefined && <RowFailed text={errorText(directions.error)} retry={t("todos.retry")} onRetry={directions.retry} />}
-        {directions.data && !direction && <p className="mt-3 text-meta text-ink-3">{t("external-sources.direction_unavailable")}</p>}
+        {directions.data && !direction && !showFiledSessions && <p className="mt-3 text-meta text-ink-3">{t("external-sources.direction_unavailable")}</p>}
         {direction && <ExternalSourcesEntry id={id} manager={manager} kind="direction" title={title} />}
       </div>
     </div>

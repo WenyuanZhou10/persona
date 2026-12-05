@@ -189,15 +189,14 @@ func (p *assistantProc) cacheWarmTripped() bool {
 
 // recycleTrippedCacheWarm runs under assistantLife. The result reader starts it separately so an in-flight send
 // can finish waiting for controls or compaction without waiting on the reader.
-func (n *Node) recycleTrippedCacheWarm(p *assistantProc, retry bool) bool {
+func (n *Node) recycleTrippedCacheWarm(p *assistantProc) bool {
 	n.mu.Lock()
 	if n.procs[p.id] != p {
 		n.mu.Unlock()
 		return true
 	}
 	p.mu.Lock()
-	// A recovery's busy flag holds its own failed turn. Compaction, tasks and accepted inputs still belong to the CLI.
-	working := p.busy && !retry || p.compacting || p.manual || len(p.tasks) > 0 || slices.ContainsFunc(p.written, p.holdsLocked)
+	working := p.workingLocked()
 	busy, turnErr, turnKind := p.busy, p.turnError, p.turnErrorKind
 	p.mu.Unlock()
 	if p.alive() && working {
@@ -205,11 +204,25 @@ func (n *Node) recycleTrippedCacheWarm(p *assistantProc, retry bool) bool {
 		return false
 	}
 	n.mu.Unlock()
-	if !retry && !busy && turnErr != "" {
+	if !busy && turnErr != "" {
 		// Preserve a result without a transcript entry before an immediate send can register the replacement.
 		n.rememberAssistantExitError(p.id, turnErr, turnKind, p)
 	}
 	return stopAndWait([]*assistantProc{p}) == 0
+}
+
+func (n *Node) recycleSendCacheWarm(ctx context.Context, p, recoveryProc *assistantProc, recoveryRevision uint64) error {
+	if p == recoveryProc {
+		if !n.detachAssistantForRestart(p, &recoveryRevision, true) {
+			return errAssistantRecoveryTasks
+		}
+		if stopAndWait([]*assistantProc{p}) == 0 {
+			return nil
+		}
+	} else if n.recycleTrippedCacheWarm(p) {
+		return nil
+	}
+	return cacheWarmBusy(ctx)
 }
 
 func cacheWarmBusy(ctx context.Context) error {

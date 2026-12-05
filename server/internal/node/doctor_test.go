@@ -284,8 +284,9 @@ func TestDoctorSockets(t *testing.T) {
 	wantStatus(t, rep, "runtime.sock", DoctorWarn, "") // optional: no runtime may be wanted
 }
 
-// ping changes nothing and says which program, build and process answer (persona-link node switch waits for
-// persona-node; the Persona Link app's bundle update tells the old process from the new one by its pid, #18733).
+// ping changes nothing and says which program, build, executable and process answer (persona-link node switch waits for
+// persona-node; the Persona Link app's bundle update tells the old process from the new one by its pid, #18733;
+// personad node doctor resolves split-binary persona-node via bin/program).
 func TestNodeAnswersPing(t *testing.T) {
 	e := newDoctorEnv(t)
 	e.n.Program, e.n.Version = "persona-node", "v9"
@@ -294,7 +295,134 @@ func TestNodeAnswersPing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ping: %v", err)
 	}
-	pingFieldsAre(t, line, map[string]any{"ok": true, "program": "persona-node", "version": "v9", "pid": os.Getpid()})
+	pingFieldsAre(t, line, map[string]any{"ok": true, "program": "persona-node", "version": "v9", "bin": e.n.bin, "pid": os.Getpid()})
+}
+
+// On a split-binary install, personad and persona-node are two distinct regular executables (different inodes).
+// When persona-node serves node.sock, personad node doctor [--fix] resolves opts.Bin to persona-node so all
+// generated files and agy-hooks stay OK without false-positive WARNs and --fix never overwrites them with personad.
+func TestSplitBinaryDoctorResolvesPersonaNode(t *testing.T) {
+	root, err := os.MkdirTemp("", "splitdoc") // short path for unix sockets
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+
+	dir := mkdir(t, filepath.Join(root, ".persona"))
+	binDir := mkdir(t, filepath.Join(dir, "bin"))
+	personadBin := filepath.Join(binDir, "personad")
+	nodeBin := filepath.Join(binDir, "persona-node")
+	// Two distinct regular files (different inodes).
+	if err := os.WriteFile(personadBin, []byte("#!/bin/sh\necho personad\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nodeBin, []byte("#!/bin/sh\necho persona-node\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stA, err := os.Stat(personadBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stB, err := os.Stat(nodeBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(stA, stB) {
+		t.Fatal("fixture requires two distinct regular files with different inodes")
+	}
+
+	t.Setenv("HOME", root)
+	t.Setenv("PERSONA_HOME", dir)
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", filepath.Join(root, ".gemini", "antigravity-cli"))
+	if err := os.MkdirAll(filepath.Join(root, ".gemini", "antigravity-cli"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origSelf := selfProgram
+	selfProgram = func(home, dataDir string) (string, string, error) {
+		return personadBin, agentProgram(personadBin, home, dataDir), nil
+	}
+	t.Cleanup(func() { selfProgram = origSelf })
+
+	n := &Node{home: root, dir: dir, bin: nodeBin, Program: "persona-node", Version: "v9"}
+	if err := n.writeClaudeConfig(); err != nil {
+		t.Fatal(err)
+	}
+	n.ensureAgyHooks()
+
+	// Serve node.sock as persona-node (with bin reported in ping).
+	sock := nodeclient.SocketPath()
+	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go n.serveSock(context.Background(), c)
+		}
+	}()
+
+	opts, err := DefaultDoctorOptions()
+	if err != nil {
+		t.Fatalf("DefaultDoctorOptions: %v", err)
+	}
+	if opts.Bin != nodeBin {
+		t.Fatalf("DefaultDoctorOptions().Bin = %q, want %q", opts.Bin, nodeBin)
+	}
+	opts.ClaudeVersion = func(context.Context) string { return "2.1.5" }
+	opts.ClaudeProbe = nil
+	opts.Preflight = nil
+	opts.LaunchAgent = ""
+	opts.LegacyAgyLaunchAgentsDir = ""
+	opts.ClaudePlugin = nil
+	opts.Orca = nil
+	opts.SessionRoutes = nil
+	opts.CodexHooks = nil
+	opts.CodexHooksFix = nil
+
+	rep := RunDoctor(context.Background(), opts)
+	for _, name := range append(slices.Clone(generatedGroups), agentPluginGroup) {
+		wantStatus(t, rep, name, DoctorOK, "current")
+	}
+	wantStatus(t, rep, agyHooksCheck, DoctorOK, "")
+
+	// Running --fix must not rewrite persona-node files back to personad.
+	opts.Fix = true
+	rep = RunDoctor(context.Background(), opts)
+	if len(rep.Fixed) != 0 {
+		t.Fatalf("--fix rewrote healthy split-binary files: %v", rep.Fixed)
+	}
+	if raw := string(mustRead(t, filepath.Join(dir, "mcp.json"))); !strings.Contains(raw, nodeBin) || strings.Contains(raw, personadBin) {
+		t.Fatalf("mcp.json changed away from persona-node: %s", raw)
+	}
+
+	// Backward compatibility: older node / standby ping reporting only program="persona-node" without bin.
+	n.bin = ""
+	if got := nodeProgramForDir(context.Background(), sock, root, dir, personadBin); got != nodeBin {
+		t.Fatalf("nodeProgramForDir without ping bin = %q, want %q", got, nodeBin)
+	}
+
+	// Non-split node reporting program="personad" keeps personad even when persona-node sits beside it.
+	n.Program = "personad"
+	if got := nodeProgramForDir(context.Background(), sock, root, dir, personadBin); got != personadBin {
+		t.Fatalf("nodeProgramForDir when personad serves socket = %q, want %q", got, personadBin)
+	}
+
+	// Offline split-binary install (no socket): resolves sibling persona-node unless PERSONA_SPLIT_PROGRAMS=0.
+	if got := nodeProgramForDir(context.Background(), filepath.Join(root, "missing.sock"), root, dir, personadBin); got != nodeBin {
+		t.Fatalf("offline nodeProgramForDir = %q, want %q", got, nodeBin)
+	}
+	t.Setenv("PERSONA_SPLIT_PROGRAMS", "0")
+	if got := nodeProgramForDir(context.Background(), filepath.Join(root, "missing.sock"), root, dir, personadBin); got != personadBin {
+		t.Fatalf("offline nodeProgramForDir with split disabled = %q, want %q", got, personadBin)
+	}
 }
 
 // pingFieldsAre checks a ping answer field by field: exactly the fields in want, each with its value.

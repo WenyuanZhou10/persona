@@ -892,21 +892,26 @@ func TestLauncherHealthIgnoresRefusedStarts(t *testing.T) {
 
 func TestLauncherHealthAfterStartError(t *testing.T) {
 	for _, tc := range []struct {
-		name, code, message string
-		state               string
-		checks              int
+		name, sessionID, code, message string
+		state                          string
+		checks                         int
 	}{
-		{"Paseo missing directory", "bad_request", "没有这个目录：~/missing", healthOK, 0},
-		{"invalid start parameters", "bad_request", "invalid start parameters", healthOK, 0},
-		{"Go node missing directory", "", "directory /home/me/missing does not exist", healthOK, 0},
-		{"Paseo provider failed", "start_failed", "Provider unavailable", healthFailing, 1},
+		{"Paseo missing directory", "", "bad_request", "没有这个目录：~/missing", healthOK, 0},
+		{"invalid start parameters", "", "bad_request", "invalid start parameters", healthOK, 0},
+		{"Go node missing directory", "", "", "directory /home/me/missing does not exist", healthOK, 0},
+		{"native archive restore failed", "s1", "native_archive_failed", "Codex cannot restore its archived session", healthOK, 0},
+		{"native archive busy", "s1", "native_archive_busy", "the agent is working", healthOK, 0},
+		{"native archive live", "s1", "native_archive_live", "Codex still has this session open", healthOK, 0},
+		{"codex takeover refusal", "s1", "codex_takeover_writer_busy", "writer busy", healthOK, 0},
+		{"single-session uncoded resume failure", "s1", "", "Error: Failed to resume session from /tmp/rollout.jsonl: thread/resume failed: list_turns is not supported yet (code -32601)", healthOK, 0},
+		{"Paseo provider failed", "", "start_failed", "Provider unavailable", healthFailing, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := launcherHealthHubOn(t, newStorelessService)
 			synctest.Test(t, func(t *testing.T) {
 				ctx := context.Background()
 				before := s.recordHealth(ctx, "l4", "work", healthResult{ok: true, source: healthSourceCheck})
-				s.StartEnded(ctx, StartEnded{MachineID: "l4", Launcher: "work", Code: tc.code, Error: tc.message})
+				s.StartEnded(ctx, StartEnded{MachineID: "l4", SessionID: tc.sessionID, Launcher: "work", Code: tc.code, Error: tc.message})
 				synctest.Wait()
 				after := healthState(s, "l4", "work")
 				if after.State != tc.state || tc.state == healthOK && after.rev != before.rev {

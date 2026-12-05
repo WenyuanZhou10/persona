@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DOC_RULES, MESSAGE_RULES, groupSelectionRule, moveSelectionLevel, selectionItemKey, validSelection, type KBSelection } from "./kb-selection";
+import { DOC_RULES, MESSAGE_RULES, groupSelectionRule, moveSelectionLevel, selectionItemKey, selectChatSources, isSelectionSources, validSelection, type KBSelection, type SelectionSources } from "./kb-selection";
 
 export function selectionFixture(): KBSelection {
   return {
@@ -50,5 +50,49 @@ describe("knowledge selection document", () => {
     expect(moved.flat().sort()).toEqual([...MESSAGE_RULES].sort());
     expect(order[0]).toEqual(["mentions", "mine"]);
     expect(moveSelectionLevel(order, 0, -1)).toEqual(order);
+  });
+});
+
+describe("selectChatSources (K2b manager advertisement)", () => {
+  const connectors = [
+    { id: "chat", name: "Chat", manager: "assistant", capabilities: ["history", "archive"] },
+    { id: "anchors", name: "Anchors", manager: "assistant", capabilities: ["history", "history_anchors"] },
+    { id: "archive-only", name: "Archive only", manager: "assistant", capabilities: ["archive"] },
+    { id: "other-manager", name: "Other", manager: "m-work", capabilities: ["history"] },
+    { id: "unstamped", name: "Unstamped", capabilities: ["history"] },
+  ];
+
+  it("keeps the legacy history-capability filter for an older hub with no advertisement", () => {
+    const got = selectChatSources(connectors, "assistant", "assistant", null).map((c) => c.id);
+    expect(got).toEqual(["chat", "anchors", "unstamped"]);
+    // A named non-default manager owns only its stamped connectors.
+    expect(selectChatSources(connectors, "m-work", "assistant", null).map((c) => c.id)).toEqual(["other-manager"]);
+  });
+
+  it("uses the manager's advertised ids as authoritative, ignoring the capability flag", () => {
+    const advertised: SelectionSources = { available: true, sources: [{ id: "chat" }, { id: "archive-only", history_anchors: false }] };
+    const got = selectChatSources(connectors, "assistant", "assistant", advertised).map((c) => c.id);
+    // archive-only lacks the history capability but the manager says it is importable; the
+    // other-manager and unstamped rows are excluded by ownership/advertisement.
+    expect(got).toEqual(["chat", "archive-only"]);
+  });
+
+  it("empties the list when the manager advertises the importer as unavailable", () => {
+    const advertised: SelectionSources = { available: false, reason: "history_unavailable", sources: [] };
+    expect(selectChatSources(connectors, "assistant", "assistant", advertised)).toEqual([]);
+  });
+
+  it("never lists an advertised id the roster does not carry a name for", () => {
+    const advertised: SelectionSources = { available: true, sources: [{ id: "ghost" }, { id: "chat" }] };
+    expect(selectChatSources(connectors, "assistant", "assistant", advertised).map((c) => c.id)).toEqual(["chat"]);
+  });
+
+  it("recognizes only a well-formed advertisement", () => {
+    expect(isSelectionSources({ available: true, sources: [{ id: "chat" }] })).toBe(true);
+    expect(isSelectionSources({ available: false, reason: "history_unavailable", sources: [] })).toBe(true);
+    expect(isSelectionSources(null)).toBe(false);
+    expect(isSelectionSources({ available: true })).toBe(false);
+    expect(isSelectionSources({ available: "yes", sources: [] })).toBe(false);
+    expect(isSelectionSources({ available: true, sources: [{ name: "x" }] })).toBe(false);
   });
 });

@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/textfmt"
 	"io"
 	"io/fs"
 	"os"
@@ -41,7 +40,6 @@ import (
 const (
 	historyDirName  = "history"
 	historyLockName = "run.lock"
-	historyStopName = "STOP"
 	// LeaseStale is how old a lease's heartbeat may be before another process takes the import over: a page
 	// takes seconds, a rest is waited in steps that renew it, so ten minutes without one means its process is gone.
 	LeaseStale = 10 * time.Minute
@@ -195,49 +193,6 @@ func ReadLease(data string) (historyLease, bool) {
 		return historyLease{}, false
 	}
 	return l, true
-}
-
-// ---- STOP ----
-
-// Stop is what STOP says: when, why and by whom. A STOP a person made by hand (empty, or a few words) stops as
-// well (reason stop_file, with the words as its text).
-type Stop struct {
-	At time.Time `json:"at,omitzero"`
-	historyReason
-	By     string `json:"by,omitempty"` // "tool" (kb_history_stop), "driver" (the import stopped itself)
-	Source string `json:"source,omitempty"`
-}
-
-func historyStopPath(data string) string { return filepath.Join(Dir(data), historyStopName) }
-
-// ReadStop: STOP is there (and what it says, as far as it reads).
-func ReadStop(data string) (Stop, bool) {
-	raw, err := os.ReadFile(historyStopPath(data))
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return Stop{}, false
-		}
-		return Stop{historyReason: NewReason("stop_file")}, true // there but unreadable: stopped all the same
-	}
-	var st Stop
-	if json.Unmarshal(raw, &st) != nil {
-		st = Stop{historyReason: historyReason{Code: "stop_file", Text: textfmt.Clip(strings.TrimSpace(string(raw)), 200)}}
-	}
-	if st.Code == "" {
-		st.Code = "stop_file"
-	}
-	return st, true
-}
-
-func WriteStop(data string, st Stop) error {
-	return writeJSONFile(historyStopPath(data), st)
-}
-
-func RemoveStop(data string) error {
-	if err := os.Remove(historyStopPath(data)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	return nil
 }
 
 // ---- the log ----

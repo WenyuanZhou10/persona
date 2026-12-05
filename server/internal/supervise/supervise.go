@@ -85,6 +85,9 @@ type env struct {
 	environ []string
 	// stop is how long the programs get to stop after a signal (stopWait unless hub.json says otherwise).
 	stop time.Duration
+	// paused, when set (tests), is told each pause keep makes: before a program starts again, and before its
+	// before is tried again.
+	paused func(name string, d time.Duration)
 }
 
 // Run is `personad supervise [--manager-only [--hub <url>]]`.
@@ -342,7 +345,7 @@ func (e *env) keep(ctx context.Context, p *program, others bool) error {
 					return nil
 				}
 				e.logf("%s: %v; trying again in %s", p.name, err, bindPause)
-				sleep(ctx, bindPause)
+				e.pause(ctx, p.name, bindPause)
 				bindPause = min(bindPause*2, bindRetryMost)
 				continue
 			}
@@ -366,7 +369,7 @@ func (e *env) keep(ctx context.Context, p *program, others bool) error {
 			rest = "; the other runs on"
 		}
 		e.logf("%s stopped (%v): starting it again in %s%s", p.name, exitText(err), pause, rest)
-		sleep(ctx, pause)
+		e.pause(ctx, p.name, pause)
 		pause = min(pause*2, backoffMost)
 	}
 	return nil
@@ -423,6 +426,14 @@ func exitText(err error) string {
 		return "exit status 0"
 	}
 	return err.Error()
+}
+
+// pause is keep's wait of d before program name goes on.
+func (e *env) pause(ctx context.Context, name string, d time.Duration) {
+	if e.paused != nil {
+		e.paused(name, d)
+	}
+	sleep(ctx, d)
 }
 
 func sleep(ctx context.Context, d time.Duration) {

@@ -64,7 +64,7 @@ func TestGoldenRuntimeInstructions(t *testing.T) {
 func TestGoldenLostTasksNotice(t *testing.T) {
 	n := assistantNode(t)
 	const id = "11111111-2222-3333-4444-000000000001"
-	n.state.put(id, sessionState{Cwd: "/home/u/.persona/assistant", Tasks: []string{"tail the deploy log", "Sleep 23 minutes"}})
+	n.state.put(id, sessionState{Cwd: filepath.Join(n.home, ".persona", "assistant"), Tasks: []string{"tail the deploy log", "Sleep 23 minutes"}})
 	var got string
 	n.recoverAssistantTasks(func(_, text string) error { got = text; return nil })
 	path := filepath.Join("testdata", "prompts", "lost_tasks.golden")

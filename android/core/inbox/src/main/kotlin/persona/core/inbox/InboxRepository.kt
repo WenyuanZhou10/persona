@@ -60,6 +60,33 @@ interface InboxRepository : persona.core.contracts.api.InboxRepository {
      */
     suspend fun draftReply(itemId: String, instruction: String): String = error("AI 草拟尚未接入") // i18n-ignore: developer error for a repository without the hub
 
+    /** Synchronous read of a non-expired cached inbox sender snapshot (null if absent or expired). */
+    fun peekInboxSenders(itemId: String, version: Long? = null, manager: String? = null): OutboundSendersSnapshot? = null
+    /** Selectable outbound senders for an inbox item (`GET /api/v1/inbox/{id}/senders`), cached with 30s TTL; null on unsupported hubs (404/405). */
+    suspend fun inboxSenders(itemId: String, version: Long? = null, force: Boolean = false): OutboundSendersSnapshot? = null
+    /** Drops cached sender options for [itemId] synchronously (e.g. after a 400 sender invalidation refusal). */
+    fun invalidateInboxSenders(itemId: String) = Unit
+    /** Synchronous read of a non-expired cached messaging sender snapshot (null if absent or expired). */
+    fun peekMessagingSenders(
+        source: String,
+        conversationId: String,
+        account: String? = null,
+        replyTo: String? = null,
+        thread: Boolean = false,
+        manager: String? = null,
+    ): OutboundSendersSnapshot? = null
+    /** Selectable outbound senders for a messaging conversation (`GET /api/v1/messaging/{source}/conversations/{id}/senders`); null on unsupported hubs (404/405). */
+    suspend fun messagingSenders(
+        source: String,
+        conversationId: String,
+        account: String? = null,
+        replyTo: String? = null,
+        thread: Boolean = false,
+        force: Boolean = false,
+    ): OutboundSendersSnapshot? = null
+    /** Drops cached sender options for a messaging conversation synchronously. */
+    fun invalidateMessagingSenders(source: String, conversationId: String) = Unit
+
     /**
      * The user's answer to an item's suggestion (inbox phase 1, `POST /api/v1/inbox/{id}/suggestion`). The snapshot
      * takes the item the hub answers with, also when the suggestion was stale ([SuggestionOutcome.Stale]).
@@ -233,6 +260,12 @@ data class InboxRecord(
     val isLark: Boolean get() = feedId != null || source == "lark"
     /** A mail item: only these open the mail page; the kind says it too in records cached without their source. */
     val isMail: Boolean get() = mail != null || source == "mail" || (source.isEmpty() && item.kind == "mail")
+    /** Whether this open IM item is eligible for `GET /api/v1/inbox/{id}/senders` (mirrors web `isEligibleInboxSenderItem`). */
+    val isEligibleForInboxSenders: Boolean
+        get() = !item.isDone && mail == null && doc == null && moment == null && (
+            (source == "lark" && connector == null && !feedId.isNullOrBlank()) ||
+            (source == "larkcli" && connector?.canReply == true && !connector.thread.isNullOrBlank())
+        )
 
     /** The assistant's text adds nothing beyond the title and summary already on its page. */
     fun onlyTitleAndSummary(context: String?): Boolean {
@@ -331,12 +364,28 @@ sealed interface ReplyTarget {
     @Serializable @SerialName("persona.feature.inbox.ReplyTarget.Lark") data class Lark(val feedId: String) : ReplyTarget
 }
 
+/** Parsed snapshot from `/senders` endpoints. */
+data class OutboundSendersSnapshot(
+    val options: List<persona.core.contracts.SenderOption> = emptyList(),
+    val defaultSender: String = "",
+)
+
 @Serializable
 data class ReplyRequest(
     val text: String,
     @SerialName("client_id") val clientId: String,
     val mailTarget: persona.core.contracts.api.MailReplyTarget? = null,
     val mentions: List<LarkMention> = emptyList(),
+    /** Optional outbound sender key (`selected_sender`) for inbox replies or messaging `/outbound`. */
+    @SerialName("selected_sender") val selectedSender: String? = null,
+    /** Explicit conversation id when sending a thread reply via `/messaging/{source}/conversations/{id}/outbound`. */
+    @SerialName("outbound_conversation_id") val outboundConversationId: String? = null,
+    /** Explicit messaging source when sending via `/messaging/{source}/conversations/{id}/outbound` (defaults to `"lark"`). */
+    @SerialName("outbound_source") val outboundSource: String? = null,
+    /** Explicit reply-to message id for messaging `/outbound` thread replies. */
+    @SerialName("reply_to") val replyTo: String? = null,
+    /** True when [replyTo] is a thread reply on `/outbound`. */
+    val thread: Boolean? = null,
 )
 
 /** [ai]: the text came from AI (the AI twin, or "AI draft"); sending it asks first, sending the user's own words does not. */
@@ -507,6 +556,8 @@ data class SuggestionRequest(
     val action: SuggestionAction,
     val text: String? = null,
     val clientId: String = UUID.randomUUID().toString(),
+    /** Optional outbound sender key (`selected_sender`), sent only when [action] == [SuggestionAction.Confirm]. */
+    @SerialName("selected_sender") val selectedSender: String? = null,
 )
 
 @Serializable

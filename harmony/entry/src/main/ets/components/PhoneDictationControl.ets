@@ -60,9 +60,9 @@ export struct PhoneDictationControl {
     this.shown = true;
     const language = selectedLanguage === 'default' ? i18n.getSystemLanguage() : selectedLanguage;
     const context = this.getUIContext().getHostContext();
-    if (!context || !/^zh(?:-hans|-cn|-sg|$)/i.test(language)) {
+    if (!context) {
       this.phase = 'error';
-      this.message = 'phone_dictation_keyboard_language';
+      this.message = 'phone_dictation_unavailable';
       return;
     }
     const owner = this.owner;
@@ -70,7 +70,12 @@ export struct PhoneDictationControl {
     let run: NativeDictation;
     const valid = (): boolean => this.shown && this.active && this.owner === owner && this.run === run && this.allowed(owner);
     const listener: DictationListener = {
-      listening: (): void => { if (valid()) { this.phase = 'listening'; this.onListeningIn('zh-CN'); } },
+      listening: (resolvedLocale?: string): void => {
+        if (valid()) {
+          this.phase = 'listening';
+          this.onListeningIn(resolvedLocale || run.resolvedLocale());
+        }
+      },
       preview: (text: string): void => { if (valid()) this.transcript = text; },
       completed: (text: string): void => {
         if (valid()) { this.transcript = text; this.phase = 'complete'; }
@@ -82,7 +87,7 @@ export struct PhoneDictationControl {
     };
     run = new NativeDictation(listener, owner);
     this.run = run;
-    run.start(context);
+    run.start(context, language);
   }
 
   private accept(): void {

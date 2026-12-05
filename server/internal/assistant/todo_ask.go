@@ -61,6 +61,8 @@ type listedTodo struct {
 	cachedPlanKnown        bool
 	PrimaryWait            *assistantwire.TodoPrimaryWait `json:"primary_wait,omitempty"`
 	readinessWaits         []assistantwire.TodoWait
+	startWait              *assistantwire.TodoWait
+	StartWaiting           bool                              `json:"start_waiting,omitempty"`
 	PrerequisiteBlockers   []string                          `json:"prerequisite_blockers,omitzero"`
 	ActiveBlockers         []assistantwire.TodoActiveBlocker `json:"active_blockers,omitempty"`
 	Ask                    *todoAsk                          `json:"ask,omitempty"`
@@ -143,9 +145,14 @@ func (s *Service) todoAsks(ctx context.Context) map[string]todoAsk {
 }
 
 func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids map[string]bool) map[string]todoAsk {
-	l, web := s.botLang(ctx), s.webBase(ctx)
 	out := map[string]todoAsk{}
-	for _, w := range s.acceptanceRoundsOf(ctx, false, ids) {
+	rounds := s.acceptanceRoundsOf(ctx, false, ids)
+	if len(rounds) == 0 {
+		s.addExpiredQuestionAsks(ctx, ids, out)
+		return out
+	}
+	l, web := s.botLang(ctx), s.webBase(ctx)
+	for _, w := range rounds {
 		a := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{
 			Outcome: w.ask.Outcome,
 			Verdict: clip(oneLine(verdictText(l, &w.ask, w.delivery)), decisionSummaryMaxRunes),

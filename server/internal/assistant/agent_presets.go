@@ -166,19 +166,20 @@ func writePresets(b *strings.Builder, read map[string]computerPresets, machine s
 	}
 }
 
-// a2aComputer is one computer a2a_sessions lists with presets: where a2a_send can start an Agent, and the Agent
-// presets it can start there.
+// a2aComputer is one computer a2a_sessions lists with presets: where a2a_send can start an Agent, the Agent
+// presets it can start there, and its projected runnable runtimes/channels/models from launch.ProjectCatalog.
 type a2aComputer struct {
-	Machine string         `json:"machine_id"`
-	Name    string         `json:"name,omitempty"`
-	Online  bool           `json:"online"`
-	Presets []workerPreset `json:"presets,omitempty"`
+	Machine  string                               `json:"machine_id"`
+	Name     string                               `json:"name,omitempty"`
+	Online   bool                                 `json:"online"`
+	Presets  []workerPreset                       `json:"presets,omitempty"`
+	Runtimes []assistantwire.LaunchCatalogRuntime `json:"runtimes,omitempty"`
 	// Unread: the computer is online but its launcher list could not be read this time.
 	Unread bool `json:"presets_unread,omitempty"`
 }
 
 // a2aComputers are the computers an a2a_send launch can go to (machine: only that one), the caller's own included,
-// each with its presets; none while launching is switched off (agents.a2a.launch).
+// each with its presets and projected runnable runtimes; none while launching is switched off (agents.a2a.launch).
 func (s *Service) a2aComputers(ctx context.Context, cfg assistantwire.A2AConfig, machine string) []a2aComputer {
 	out := []a2aComputer{}
 	if !cfg.LaunchAllowed() {
@@ -195,10 +196,19 @@ func (s *Service) a2aComputers(ctx context.Context, cfg assistantwire.A2AConfig,
 		}
 	}
 	read := s.presetsOn(ctx, online)
+	runtimesByMachine := map[string][]assistantwire.LaunchCatalogRuntime{}
+	if len(online) > 0 {
+		for _, mc := range s.launchCatalog(ctx, machine) {
+			runtimesByMachine[string(mc.Machine)] = mc.Runtimes
+		}
+	}
 	for _, d := range listed {
 		c := a2aComputer{Machine: d.ID, Name: d.Name, Online: d.Online || d.Reachable}
 		if r, ok := read[d.ID]; ok {
 			c.Presets, c.Unread = r.presets, r.err != nil
+		}
+		if c.Online {
+			c.Runtimes = runtimesByMachine[d.ID]
 		}
 		out = append(out, c)
 	}

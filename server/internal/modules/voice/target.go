@@ -336,6 +336,12 @@ func cardsOf(ixs []proto.Interaction, t *boundTarget) []prompts.VoiceCard {
 	return out
 }
 
+// requiresScreenConfirm reports whether ix requires choosing a sender identity or reviewing/editing
+// outbound text on a screen surface (Web or Lark card) rather than voice.
+func requiresScreenConfirm(ix proto.Interaction) bool {
+	return len(ix.SenderOptions) > 0 || ix.EditableText != ""
+}
+
 func cardOf(ix proto.Interaction) prompts.VoiceCard {
 	c := prompts.VoiceCard{Kind: ix.Kind}
 	switch ix.Kind {

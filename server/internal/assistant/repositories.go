@@ -32,7 +32,7 @@ type RepositoryBinding struct {
 	Aliases  []string `json:"aliases,omitempty"`
 	Purpose  string   `json:"purpose,omitempty"`
 	CloneURL string   `json:"clone_url,omitempty"`
-	// ProviderName is an extension provider's name when the reference was saved (absent for GitHub and GitLab).
+	// ProviderName is a custom provider's name when the reference was saved (absent for built-ins).
 	ProviderName string `json:"provider_name,omitempty"`
 	// TaskWorkflow is an optional per-repository default task-collaboration cadence ("isolated" or "shared_branch").
 	TaskWorkflow string `json:"task_workflow,omitempty"`
@@ -216,7 +216,7 @@ func (s *Service) changeRepositories(ctx context.Context, change func(*repositor
 }
 
 func (s *Service) checkRepository(ctx context.Context, id repository.Identity) error {
-	if repository.IsExtensionProvider(id.Provider) {
+	if repository.IsCustomProvider(id.Provider) {
 		return s.checkProviderRepository(ctx, id)
 	}
 	if s.repositoryCheck != nil {
@@ -252,11 +252,13 @@ func (s *Service) saveRepository(ctx context.Context, id string, binding Reposit
 		if id == "" && len(doc.Repositories) >= repositoriesMax {
 			return repositoryProblem("full")
 		}
-		binding.ID, binding.VerifiedAt = id, time.Time{}
+		binding.ID = id
 		if index >= 0 {
 			previous := doc.Repositories[index]
 			if previous.Identity == binding.Identity {
-				binding.VerifiedAt = previous.VerifiedAt
+				if !previous.VerifiedAt.IsZero() {
+					binding.VerifiedAt = previous.VerifiedAt
+				}
 				if binding.CloneURL == "" {
 					binding.CloneURL = previous.CloneURL
 				}
@@ -355,7 +357,7 @@ func repositoryError(w http.ResponseWriter, err error) {
 		if code == "no_provider" || code == "provider_off" || code == providersStartingCode {
 			status = http.StatusConflict
 		}
-		apierr.WriteCode(w, status, "repository_"+code, i18n.Err("assistant-repositories."+code, providerArgs(provider)))
+		apierr.WriteCode(w, status, "repository_"+code, i18n.Err("assistant-repositories."+providerMessageCode(provider, code), providerArgs(provider)))
 		return
 	}
 	if status == 0 { // a code without a status is never written as one
@@ -394,12 +396,12 @@ func (s *Service) listRepositoryProviders(ctx context.Context) []repository.Prov
 	wait, cancel := context.WithTimeout(ctx, providersListWait)
 	defer cancel()
 	s.awaitProviders(wait)
-	return s.repositoryProviders()
+	return s.repositoryProviders(ctx)
 }
 
 func (s *Service) saveRepositoryInput(ctx context.Context, id string, in repositorySaveRequest) (RepositoryBinding, error) {
 	ctx = withProviderBudget(ctx) // the provider's parse and check share one budget
-	binding, err := s.repositorySaveBinding(ctx, in, id)
+	binding, err := s.repositorySaveBinding(ctx, in, id, true)
 	if err != nil {
 		return RepositoryBinding{}, err
 	}
@@ -434,8 +436,7 @@ func (s *Service) repositoryRoutes() {
 		}
 		apierr.WriteJSON(w, map[string]any{"manager": s.managerIdentity(), "repository": binding.view(), "supports_repository_references": true})
 	})
-	// The sources of repositories: GitHub, GitLab, then the extensions' providers, on or off. Right after a restart it
-	// waits a moment for the extensions to start, then answers the providers listed by then.
+	// The sources of repositories are built-ins, online node adapters, and installed extension providers.
 	s.handle("GET /api/v1/assistant/repositories/providers", func(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteJSON(w, map[string]any{"manager": s.managerIdentity(), "providers": s.listRepositoryProviders(r.Context())})
 	})
@@ -444,7 +445,7 @@ func (s *Service) repositoryRoutes() {
 		if !repositoryBody(w, r, &in) {
 			return
 		}
-		binding, err := s.repositorySaveBinding(withProviderBudget(r.Context()), in, "")
+		binding, err := s.repositorySaveBinding(withProviderBudget(r.Context()), in, "", false)
 		if err != nil {
 			repositoryError(w, err)
 			return

@@ -52,14 +52,15 @@ type Record struct {
 	// PreviousOrigin and PreviousMarketKey are PreviousVersion's own Origin and MarketKey, kept by the upgrade that
 	// replaced it so a rollback restores that version's provenance, never the newer one's. An empty PreviousOrigin
 	// (a row upgraded before they were kept) is no snapshot: a rollback then drops the verified key.
-	PreviousOrigin    string          `json:"previous_origin,omitempty"`
-	PreviousMarketKey string          `json:"previous_market_key,omitempty"`
-	Manifest          json.RawMessage `json:"manifest"`
-	Granted           Permissions     `json:"granted"`
-	GrantedDigest     string          `json:"granted_digest,omitempty"`
-	Enabled           bool            `json:"enabled"`
-	Config            json.RawMessage `json:"config,omitempty"`
-	Remote            *Remote         `json:"remote,omitempty"`
+	PreviousOrigin    string           `json:"previous_origin,omitempty"`
+	PreviousMarketKey string           `json:"previous_market_key,omitempty"`
+	WebBundleLineage  webBundleLineage `json:"web_bundle_lineage,omitzero"`
+	Manifest          json.RawMessage  `json:"manifest"`
+	Granted           Permissions      `json:"granted"`
+	GrantedDigest     string           `json:"granted_digest,omitempty"`
+	Enabled           bool             `json:"enabled"`
+	Config            json.RawMessage  `json:"config,omitempty"`
+	Remote            *Remote          `json:"remote,omitempty"`
 	// DisabledContributions are the contributions the user switched off ("<point>/<id>", docs/extensions/extensions.md "Contribution switches"):
 	// they do not take effect while the rest of the extension runs. A connector's switch is the connector's own.
 	DisabledContributions []string `json:"disabled_contributions,omitempty"`
@@ -118,6 +119,8 @@ type Extension struct {
 	Dir string
 	// L10n are the package's translations of its manifest's text (l10n.go), read with it; never changed after.
 	L10n Translations
+	// webBundles pins the verified bytes independently of the installed package directory.
+	webBundles webBundleSnapshots
 	// Problem is why it cannot run on this hub (engines, a missing package); it is then not started.
 	Problem  string
 	Warnings []string
@@ -126,6 +129,9 @@ type Extension struct {
 	// Legacy is a hub.json plugin's entry, as written (its command is a path on the machine, not in a package).
 	Legacy any
 }
+
+// WebBundleSnapshot returns a verified page from the installed package, when present.
+func (p *Extension) WebBundleSnapshot(pageID string) *WebBundleSnapshot { return p.webBundles[pageID] }
 
 // ReadOnly: hub.json's, changed there only.
 func (p *Extension) ReadOnly() bool {
@@ -272,7 +278,7 @@ func (r *Registry) AddHubJSON(m *Manifest, legacy any, enabled bool) error {
 	raw, _ := json.Marshal(m)
 	mutation := r.settingsWriteLocked(m.ID)
 	r.extensions[m.ID] = &Extension{Record: Record{ID: m.ID, Source: SourceHubJSON, Version: m.Version, Manifest: raw,
-		Granted: m.Permissions, GrantedDigest: Digest(m), Enabled: enabled}, Manifest: m, Full: m, Legacy: legacy}
+		Granted: m.Permissions, GrantedDigest: Digest(m), Enabled: enabled}, Manifest: m.Without(nil), Full: m, Legacy: legacy}
 	mutation.finishLocked()
 	return nil
 }
@@ -292,7 +298,7 @@ func (r *Registry) AddBuiltin(m *Manifest, dir string, enabled bool) error {
 	raw, _ := json.Marshal(m)
 	mutation := r.settingsWriteLocked(m.ID)
 	r.extensions[m.ID] = &Extension{Record: Record{ID: m.ID, Source: SourceBuiltin, Version: m.Version, Manifest: raw,
-		Granted: m.Permissions, GrantedDigest: Digest(m), Enabled: enabled}, Manifest: m, Full: m, Schema: schema, Dir: dir, builtinDefaultEnabled: enabled}
+		Granted: m.Permissions, GrantedDigest: Digest(m), Enabled: enabled}, Manifest: m.Without(nil), Full: m, Schema: schema, Dir: dir, builtinDefaultEnabled: enabled}
 	mutation.finishLocked()
 	return nil
 }
@@ -368,7 +374,7 @@ func (r *Registry) Load(ctx context.Context) error {
 		case row.Source == SourceInstalled && cur != nil && cur.Record.Source == SourceBuiltin && r.handoffs[row.ID]:
 			// A pre-existing, unrelated install keeps its own slot. It has no
 			// authority to restore or expose a built-in under its identity.
-			next := r.fromRow(row)
+			next := r.loadInstalledRow(ctx, row)
 			r.yielded[row.ID] = cur // uninstalling a conflicting install also restores the compiled default
 			if !row.VerifiedBuiltinPredecessor() || r.keptOff[row.ID] != nil {
 				next.Problem = ErrIdentity.Error()
@@ -378,16 +384,29 @@ func (r *Registry) Load(ctx context.Context) error {
 			r.extensions[row.ID] = next
 		case row.Source == SourceInstalled && cur == nil:
 			mutation := r.settingsWriteLocked(row.ID)
-			r.extensions[row.ID] = r.fromRow(row)
+			r.extensions[row.ID] = r.loadInstalledRow(ctx, row)
 			mutation.finishLocked()
 		case row.Source == SourceInstalled && r.yielding(cur):
 			mutation := r.settingsWriteLocked(row.ID)
 			r.yielded[row.ID] = cur
-			r.extensions[row.ID] = r.fromRow(row)
+			r.extensions[row.ID] = r.loadInstalledRow(ctx, row)
 			mutation.finishLocked()
 		}
 	}
 	return nil
+}
+
+func (r *Registry) loadInstalledRow(ctx context.Context, row Record) *Extension {
+	p := r.fromRow(row)
+	if p.Problem == "" && len(p.Full.WebBundleItems()) > 0 {
+		sealed, err := verifyWebPackage(ctx, p.Full, p.Dir, r.platform)
+		if err != nil {
+			p.Warnings = append(p.Warnings, err.Error())
+		} else {
+			p.webBundles = sealed
+		}
+	}
+	return p
 }
 
 // fromRow is an installed plugin as its row says.

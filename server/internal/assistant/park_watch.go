@@ -12,7 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -114,7 +113,22 @@ func readParkWatch(w *parkWatch) error {
 	return nil
 }
 
-func (s *Service) approveParkWatch(ctx context.Context, self string, w *parkWatch) error {
+// parkWatchAsk is who asks to watch a command and why: the task it would park, the conversation or Agent that asked
+// (Machine, Session; never its own reviewer), and what the watch waits for. Agent: an ordinary Agent reported the wait
+// (report_to_supervisor); its task's supervisor reviews the command. Otherwise a supervising conversation parked the
+// task (task_review) and the internal reviewer above it reviews the command.
+type parkWatchAsk struct {
+	Todo                 Todo
+	Machine, Session     string
+	Agent                bool
+	Target, Wake, Reason string
+}
+
+// approveParkWatch admits w when it needs no approval or the exact computer and command were approved before. Otherwise
+// it raises one approval card, never parks, and says so. The card goes to an internal reviewer first (park_watch_route.go):
+// a read-only query is the reviewer's to approve, anything else only the owner approves after the reviewer escalates it
+// or its hold runs out. Only a conversation with no reviewer at all keeps the older owner card.
+func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *parkWatch) error {
 	s.parkWatchApprovedRisk(w)
 	st, ok := s.store().(parkWatchStore)
 	if !ok {
@@ -127,35 +141,82 @@ func (s *Service) approveParkWatch(ctx context.Context, self string, w *parkWatc
 	if err != nil || approved {
 		return err
 	}
-	input, _ := json.Marshal(parkWatchPermission{Machine: w.Machine, Command: w.Command, WhyOwner: whyPriority})
-	owner := self
-	machine := s.conversationMachine(ctx, owner, "")
-	if owner == "" || machine == "" {
-		return errors.New("watch approval has no reachable supervisor; not parked")
+	if ask.Session == "" {
+		return errors.New("watch approval has no requester; not parked")
+	}
+	if ask.Machine == "" {
+		ask.Machine = s.conversationMachine(ctx, ask.Session, "")
 	}
 	s.loadAskLater(ctx)
+	// Who reviews it may start the background supervisor: known before the lock below, which only covers finding and
+	// raising the card.
+	scope := parkWatchScopeOwner
+	if parkWatchReviewable(w.Command) {
+		scope = parkWatchScopeReviewer
+	}
+	reviewer := s.parkWatchReviewer(ctx, ask)
+	// Finding a pending card and raising a new one is one step: two asks of the same command never raise two cards.
+	s.parkWatchAsking.Lock()
+	defer s.parkWatchAsking.Unlock()
 	s.questions.mu.Lock()
-	pending := ""
+	pending, own := "", false
 	for id, q := range s.questions.m {
-		if q.later && q.ix.ToolName == "park_watch" && q.ix.SessionID == owner && string(q.ix.ToolInput) == string(input) && time.Now().Before(q.ix.ExpiresAt) {
-			pending = id
-			break
+		if !q.later || q.ix.ToolName != "park_watch" || !time.Now().Before(q.ix.ExpiresAt) {
+			continue
+		}
+		var other parkWatchPermission
+		if json.Unmarshal(q.ix.ToolInput, &other) == nil && other.Machine == w.Machine && other.Command == w.Command {
+			mine := q.ix.SessionID == ask.Session && q.ix.MachineID == ask.Machine
+			if pending == "" || mine {
+				pending, own = id, mine
+			}
 		}
 	}
 	s.questions.mu.Unlock()
 	if pending != "" {
-		return fmt.Errorf("watch pending approval %s in supervisor conversation %s; not parked; retry after approval", pending, owner)
+		if !own {
+			// Another task or conversation asked for the same command on the same computer: wait on its card, which only
+			// its asker may withdraw.
+			return fmt.Errorf("watch pending approval %s, asked for the same command on this computer elsewhere; not parked; retry after it is approved", pending)
+		}
+		return parkWatchPendingError(pending, ask.Agent)
 	}
+	input := parkWatchPermission{Machine: w.Machine, Command: w.Command}
 	id := "ix_" + randomHex(6)
 	now := time.Now().UTC()
-	_, err = s.askLaterStart(ctx, proto.Interaction{ID: id, MachineID: machine, SessionID: owner, Kind: proto.IxPermission,
-		ToolName: "park_watch", ToolInput: input, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection,
-		Summary: i18n.T(s.lang(ctx), "assistant-schedule.watch_approval"), CreatedAt: now, ExpiresAt: now.Add(settingCardWait)})
-	if err != nil {
+	ix := proto.Interaction{ID: id, Kind: proto.IxPermission, ToolName: "park_watch", SessionTitle: "Persona", CreatedAt: now,
+		ExpiresAt: now.Add(settingCardWait)}
+	switch {
+	case reviewer != "" && reviewer != ask.Session:
+		input.Scope, input.Requester, input.Reviewer, input.TodoID = scope, ask.Session, reviewer, ask.Todo.ID
+		ix.MachineID, ix.SessionID = ask.Machine, ask.Session
+		ix.Summary = s.parkWatchSummary(ctx, ask, w, scope)
+	case !ask.Agent:
+		// No reviewer exists apart from the conversation that asked: the owner decides, as before reviewers.
+		input.WhyOwner = whyPriority
+		ix.MachineID, ix.SessionID, ix.DecisionClass = ask.Machine, ask.Session, proto.DecisionDirection
+		ix.Summary = s.parkWatchSummary(ctx, ask, w, "")
+	default:
+		return errors.New("watch approval has no reachable supervisor; not parked")
+	}
+	if ix.MachineID == "" {
+		return errors.New("watch approval has no reachable supervisor; not parked")
+	}
+	ix.ToolInput, _ = json.Marshal(input)
+	if _, err := s.askLaterStart(ctx, ix); err != nil {
 		return fmt.Errorf("watch approval could not be published; not parked: %w", err)
 	}
-	s.logf("watch approval %s: pending in supervisor %s on computer %s", id, owner, machine)
-	return fmt.Errorf("watch pending approval %s in supervisor conversation %s; not parked; retry after approval", id, owner)
+	s.logf("watch approval %s: asked by %s on computer %s, reviewer %q, scope %s", id, short(ask.Session), ix.MachineID, reviewer, input.Scope)
+	return parkWatchPendingError(id, ask.Agent)
+}
+
+// parkWatchPendingError says the watch waits on card id. A supervising conversation may withdraw its own card; an
+// Agent's card is its supervisor's to decline, as the Agent has no withdraw tool.
+func parkWatchPendingError(id string, agent bool) error {
+	if agent {
+		return fmt.Errorf("watch pending approval %s by your supervisor; not parked; retry after approval", id)
+	}
+	return fmt.Errorf("watch pending approval %s; not parked; retry after approval, or withdraw it with ask_user_withdraw (interaction_id %s) if it is no longer needed", id, id)
 }
 
 // observeParkWatch evaluates only a successful execution. The first changed result establishes the baseline.
@@ -335,7 +396,11 @@ func (s *Service) wakeParkWatch(ctx context.Context, row db.ParkWatchRow, o park
 
 // startParkWatchSweep never holds up supervision while a node is offline.
 func (s *Service) startParkWatchSweep(ctx context.Context, now time.Time) {
-	if !s.parkWatchSweep.TryLock() {
+	if s.stopping.Load() || ctx.Err() != nil || !s.parkWatchSweep.TryLock() {
+		return
+	}
+	if s.stopping.Load() || ctx.Err() != nil {
+		s.parkWatchSweep.Unlock()
 		return
 	}
 	go func() {
@@ -363,7 +428,8 @@ func (s *Service) parkAgentWatch(ctx context.Context, t Todo, machine, session s
 	if err != nil {
 		return "", err
 	}
-	if err := s.approveParkWatch(ctx, s.taskReceiver(ctx, t), p.Evidence.Watch); err != nil {
+	ask := parkWatchAsk{Todo: t, Machine: machine, Session: session, Agent: true, Target: p.Evidence.Target, Wake: p.Evidence.Wake, Reason: p.Reason}
+	if err := s.approveParkWatch(ctx, ask, p.Evidence.Watch); err != nil {
 		return "", err
 	}
 	s.todos.writing.Lock()
@@ -402,24 +468,49 @@ func sameWatchRound(a, b time.Time) bool {
 	return !a.IsZero() && a.Truncate(time.Microsecond).Equal(b.Truncate(time.Microsecond))
 }
 
-// Approval authorizes only the exact command/computer. It never parks a task on its own.
+// Approval authorizes only the exact command/computer. It never parks a task on its own. Scope, Requester, Reviewer and
+// TodoID are set on a card that goes to an internal reviewer first; WhyOwner only on the older owner card.
 type parkWatchPermission struct {
-	WhyOwner string `json:"why_owner"`
-	Machine  string `json:"machine"`
-	Command  string `json:"command"`
+	WhyOwner  string `json:"why_owner,omitempty"`
+	Machine   string `json:"machine"`
+	Command   string `json:"command"`
+	Scope     string `json:"scope,omitempty"`
+	Requester string `json:"requester,omitempty"`
+	Reviewer  string `json:"reviewer,omitempty"`
+	TodoID    string `json:"todo_id,omitempty"`
 }
 
+// The two scopes of a reviewed watch command: a read-only query the internal reviewer may approve, or a command only
+// the owner approves (the reviewer may still decline it, or escalate it).
+const (
+	parkWatchScopeReviewer = "reviewer"
+	parkWatchScopeOwner    = "owner"
+)
+
+// recordParkWatchPermission keeps the approval of the exact computer and command: the owner's own allow, or the internal
+// reviewer's allow of a read-only query. The reviewer is never the requester: the route refuses that answer
+// (answerParkWatchCard, routedTo), and the binding says so too.
 func (s *Service) recordParkWatchPermission(ctx context.Context, ix proto.Interaction, r proto.Resolution) error {
-	if ix.ToolName != "park_watch" || ix.Kind != proto.IxPermission || !r.UserAllowed() {
+	if ix.ToolName != "park_watch" || ix.Kind != proto.IxPermission {
 		return nil
 	}
 	var input parkWatchPermission
 	if json.Unmarshal(ix.ToolInput, &input) != nil || input.Machine == "" || input.Command == "" {
 		return errors.New("invalid watch approval binding")
 	}
+	if !r.UserAllowed() && !parkWatchReviewerAllowed(ix, input, r) {
+		return nil
+	}
 	st, ok := s.store().(parkWatchStore)
 	if !ok {
 		return errors.New("watch approval requires durable storage")
 	}
 	return st.ApproveParkWatch(ctx, input.Machine, input.Command, ix.ID, time.Now().UTC())
+}
+
+// parkWatchReviewerAllowed is the internal reviewer's allow of a read-only query on its own card.
+func parkWatchReviewerAllowed(ix proto.Interaction, input parkWatchPermission, r proto.Resolution) bool {
+	return r.AnsweredBy == proto.AnsweredByAssistant && r.Allow != nil && *r.Allow && !r.Late && !r.Dismiss && !r.Cancel &&
+		!ix.DecisionClass.Valid() && input.Scope == parkWatchScopeReviewer && input.Reviewer != "" &&
+		input.Requester == ix.SessionID && input.Reviewer != input.Requester
 }

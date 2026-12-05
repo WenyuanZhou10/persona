@@ -365,4 +365,117 @@ class InboxAssistantTransportTest {
             assertEquals("/api/v1/assistant/conversations", post.requestUrl?.encodedPath)
         }
     }
+
+    @Test fun outboundSendersAndSelectedSenderWireContracts() = runBlocking {
+        MockWebServer().use { server ->
+            val transport = HttpInboxAssistantTransport("scope", server.url("/").toString(), "test-token", OkHttpClient())
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"options":[{"key":"bot:a","label":"Assistant Bot","identity":"bot","chat_scope":"direct"},{"key":"user:me","label":"My Account","identity":"user","disabled":true,"unavailable_reason":"Reconnect"}],"default_sender":"bot:a"}""",
+                ),
+            )
+            val inboxSenders = JsonCodec.decodeFromJsonElement(
+                persona.core.contracts.OutboundSendersResponse.serializer(),
+                transport.inboxSenders("lark:chat/1#m"),
+            )
+            assertEquals("bot:a", inboxSenders.defaultSender)
+            assertEquals(2, inboxSenders.options.size)
+            assertEquals("/api/v1/inbox/lark:chat%2F1%23m/senders", server.takeRequest().path)
+
+            server.enqueue(MockResponse().setBody("""{"options":[{"key":"bot:a","label":"Assistant Bot","identity":"bot"}],"default_sender":"bot:a"}"""))
+            val msgSenders = JsonCodec.decodeFromJsonElement(
+                persona.core.contracts.OutboundSendersResponse.serializer(),
+                transport.messagingSenders("lark", "chat/1"),
+            )
+            assertEquals(1, msgSenders.options.size)
+            assertEquals("/api/v1/messaging/lark/conversations/chat%2F1/senders", server.takeRequest().path)
+
+            server.enqueue(MockResponse().setBody("{}"))
+            transport.reply("lark:1", null, "Hello", "cid-1", mentions = emptyList(), selectedSender = "bot:a")
+            val replyReq = server.takeRequest()
+            assertEquals("/api/v1/inbox/lark:1/reply", replyReq.path)
+            val replyBody = JsonCodec.parseToJsonElement(replyReq.body.readUtf8()).jsonObject
+            assertEquals("bot:a", replyBody["selected_sender"]?.jsonPrimitive?.content)
+
+            server.enqueue(MockResponse().setBody("{}"))
+            transport.suggestion("lark:1", 2L, "confirm", text = "Confirmed", clientId = "cid-sug-1", selectedSender = "user:me")
+            val confirmReq = server.takeRequest()
+            assertEquals("/api/v1/inbox/lark:1/suggestion", confirmReq.path)
+            val confirmBody = JsonCodec.parseToJsonElement(confirmReq.body.readUtf8()).jsonObject
+            assertEquals("user:me", confirmBody["selected_sender"]?.jsonPrimitive?.content)
+
+            server.enqueue(MockResponse().setBody("{}"))
+            transport.suggestion("lark:1", 2L, "reject", text = null, clientId = "cid-sug-2", selectedSender = "user:me")
+            val rejectReq = server.takeRequest()
+            val rejectBody = JsonCodec.parseToJsonElement(rejectReq.body.readUtf8()).jsonObject
+            assertNull("reject must never forward selected_sender", rejectBody["selected_sender"])
+
+            server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+            transport.sendMessagingOutbound(
+                source = "lark",
+                conversationId = "chat/1",
+                request = persona.core.contracts.MessagingOutboundRequest(
+                    selectedSender = "bot:a",
+                    text = "Reply via bot",
+                    clientId = "cid-2",
+                    replyTo = "msg-9",
+                    thread = true,
+                ),
+            )
+            val outboundReq = server.takeRequest()
+            assertEquals("/api/v1/messaging/lark/conversations/chat%2F1/outbound", outboundReq.path)
+            val outboundBody = JsonCodec.parseToJsonElement(outboundReq.body.readUtf8()).jsonObject
+            assertEquals("bot:a", outboundBody["selected_sender"]?.jsonPrimitive?.content)
+            assertEquals("msg-9", outboundBody["reply_to"]?.jsonPrimitive?.content)
+            assertEquals("true", outboundBody["thread"]?.jsonPrimitive?.content)
+            assertEquals("cid-2", outboundBody["client_id"]?.jsonPrimitive?.content)
+        }
+    }
+
+    @Test fun messagingOutboundOmitsThreadWhenReplyToBlankAndSanitizesDirtyMentions() = runBlocking {
+        MockWebServer().use { server ->
+            val transport = HttpInboxAssistantTransport("scope", server.url("/").toString(), "test-token", OkHttpClient())
+            server.enqueue(MockResponse().setBody("""{"options":[]}"""))
+            transport.messagingSenders("lark", "chat/1", account = "  acct-1  ", replyTo = "   ", thread = true)
+            val queryUrl = server.takeRequest().requestUrl!!
+            assertEquals("acct-1", queryUrl.queryParameter("account"))
+            assertNull("Blank replyTo must omit reply_to", queryUrl.queryParameter("reply_to"))
+            assertNull("Blank replyTo must omit thread", queryUrl.queryParameter("thread"))
+
+            server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+            transport.sendMessagingOutbound(
+                source = "lark",
+                conversationId = "chat/1",
+                request = persona.core.contracts.MessagingOutboundRequest(
+                    selectedSender = "bot:a",
+                    text = "Hello",
+                    clientId = "cid-clean",
+                    account = "  acct-1 ",
+                    replyTo = "   ",
+                    thread = true,
+                    mentions = listOf(
+                        persona.core.contracts.OutboundMention(ref = "  ", name = "BlankRef"),
+                        persona.core.contracts.OutboundMention(ref = "bad ref", name = "SpaceRef"),
+                        persona.core.contracts.OutboundMention(ref = "u0", name = "Bad@Name"),
+                        persona.core.contracts.OutboundMention(ref = "u1", name = "Bob"),
+                        persona.core.contracts.OutboundMention(ref = "u2", name = "Bob"),      // duplicate name: must not pollute u2
+                        persona.core.contracts.OutboundMention(ref = "u2", name = "Charlie"),  // must survive!
+                        persona.core.contracts.OutboundMention(ref = "ALL", name = "Everyone"),
+                        persona.core.contracts.OutboundMention(ref = "all", name = "Everyone2"),
+                    ),
+                ),
+            )
+            val body = JsonCodec.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+            assertEquals("acct-1", body["account"]?.jsonPrimitive?.content)
+            assertNull("Blank replyTo must omit reply_to", body["reply_to"])
+            assertNull("Blank replyTo must omit thread even when thread=true", body["thread"])
+            val mentions = body["mentions"] as kotlinx.serialization.json.JsonArray
+            assertEquals(3, mentions.size)
+            assertEquals("u1", mentions[0].jsonObject["ref"]?.jsonPrimitive?.content)
+            assertEquals("Bob", mentions[0].jsonObject["name"]?.jsonPrimitive?.content)
+            assertEquals("u2", mentions[1].jsonObject["ref"]?.jsonPrimitive?.content)
+            assertEquals("Charlie", mentions[1].jsonObject["name"]?.jsonPrimitive?.content)
+            assertEquals("ALL", mentions[2].jsonObject["ref"]?.jsonPrimitive?.content)
+        }
+    }
 }

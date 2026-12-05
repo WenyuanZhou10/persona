@@ -292,6 +292,8 @@ export struct WorkStepTimeline {
 export struct TurnChangesCard {
   @Require @Param changes: TurnChangeSet;
   @Event onOpenFile: (path: string) => void = () => {};
+  @Event onReview?: (changes: TurnChangeSet) => void;
+  @Event onReviewFile?: (file: TurnChangedFile, changes: TurnChangeSet) => void;
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private expanded: boolean = false;
   private lastChangesSignature: string = '';
@@ -383,7 +385,8 @@ export struct TurnChangesCard {
             .backgroundColor(Colors.selection)
             .onClick(() => {
               Haptics.tap();
-              this.onOpenFile(this.changes.files[0].path);
+              if (this.onReview) this.onReview(this.changes);
+              else this.onOpenFile(this.changes.files[0].path);
             })
             .id('turn_changes.review')
         }
@@ -435,7 +438,8 @@ export struct TurnChangesCard {
           .backgroundColor(Color.Transparent)
           .onClick(() => {
             Haptics.tap();
-            this.onOpenFile(file.path);
+            if (this.onReviewFile) this.onReviewFile(file, this.changes);
+            else this.onOpenFile(file.path);
           })
           .id('turn_changes.file.' + file.shown)
         }, (file: TurnChangedFile) => file.path + ':' + String(file.additions) + ':' + String(file.deletions))

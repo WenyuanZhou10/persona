@@ -62,7 +62,7 @@ func (s *Service) openTaskOf(key [2]string) (open bool, touched time.Time, userC
 
 // idleCloseable says whether c, first seen running at since, may be closed for being idle.
 func idleCloseable(c proto.Session, since, now time.Time, idle time.Duration, openTask bool, taskTouched time.Time) bool {
-	if c.Work != nil && (c.Work.Phase == proto.WorkBlocked || c.Work.WakeAt != nil) {
+	if c.Work != nil && (c.Work.Phase == proto.WorkBlocked || !c.Work.WakeAt.IsZero()) {
 		return false
 	}
 	if openTask && now.Sub(taskTouched) < idle*idleStalledFactor {

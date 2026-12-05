@@ -153,6 +153,8 @@ describe("the socket's address", () => {
     expect(voiceSocketURL({ protocol: "https:", host: "hub.example.com" }, "/persona", "/plugins", "voice", "t")).toBe("wss://hub.example.com/persona/api/v1/plugins/voice/ws?token=t");
     expect(voiceSocketURL({ protocol: "https:", host: "hub.example.com" }, "/", "/extensions/", "voice", "t")).toBe("wss://hub.example.com/api/v1/extensions/voice/ws?token=t");
     expect(voiceSocketURL({ protocol: "https:", host: "hub.example.com" }, "persona/", "plugins/", "voice", "t")).toBe("wss://hub.example.com/persona/api/v1/plugins/voice/ws?token=t");
+    expect(voiceSocketURL({ protocol: "https:", host: "hub.example.com" }, "", "/extensions", "voice", "t", "assistant")).toBe("wss://hub.example.com/api/v1/extensions/voice/ws?token=t");
+    expect(voiceSocketURL({ protocol: "https:", host: "hub.example.com" }, "", "/extensions", "voice", "t", "m-work")).toBe("wss://hub.example.com/api/v1/extensions/voice/ws?token=t&manager=m-work");
   });
 
   it("takes only path-safe extension ids", () => {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Independent of the task's estimate: no observed activity or scheduled resumption.
@@ -153,7 +154,7 @@ func allStoppedSignal(t Todo, tasks []Todo, sessions []proto.Session, now time.T
 			if child.Starting || len(child.Queued) > 0 ||
 				child.PendingInteractions > 0 || child.State == proto.StateNeedsYou || child.AwaitsReply ||
 				child.Loop != nil || child.TurnErrorResumes || child.Work != nil &&
-				(child.Work.InteractionID != "" || child.Work.WakeAt != nil && child.Work.WakeAt.After(now)) {
+				(child.Work.InteractionID != "" || !child.Work.WakeAt.IsZero() && child.Work.WakeAt.After(now)) {
 				return superviseSignal{}, false
 			}
 			if child.State == proto.StateWorking || child.Status == proto.StatusWorking ||
@@ -212,12 +213,12 @@ func allStoppedSince(c proto.Session, now time.Time) (time.Time, bool) {
 		advance(*c.ActivityAt)
 	}
 	if w := c.Work; w != nil {
-		if w.InteractionID != "" || w.WakeAt != nil && w.WakeAt.After(now) {
+		if w.InteractionID != "" || !w.WakeAt.IsZero() && w.WakeAt.After(now) {
 			return time.Time{}, false
 		}
 		advance(w.TurnAt)
-		if w.WakeAt != nil {
-			advance(*w.WakeAt) // a missed wake must also be overdue for the full interval
+		if !w.WakeAt.IsZero() {
+			advance(w.WakeAt) // a missed wake must also be overdue for the full interval
 		}
 	}
 	return since, !since.IsZero() && !since.After(now)
@@ -270,7 +271,7 @@ func allStoppedBackground(c proto.Session, now time.Time) (latest time.Time, wai
 			advance(at)
 		}
 	}
-	if w := c.Work; w != nil && (w.InteractionID != "" || w.WakeAt != nil && w.WakeAt.After(now)) {
+	if w := c.Work; w != nil && (w.InteractionID != "" || !w.WakeAt.IsZero() && w.WakeAt.After(now)) {
 		return latest, true
 	}
 	return latest, false
@@ -388,7 +389,11 @@ func (s *Service) allStoppedGroup(ctx context.Context, t Todo, tasks []Todo, lis
 			}
 			if e, ok := s.workEntry([2]string{c.MachineID, c.SessionID}); ok {
 				w := e.Work
-				w.WakeAt, w.InteractionID, w.TurnAt = e.WakeAt, e.InteractionID, e.TurnAt
+				wake := time.Time{}
+				if e.WakeAt != nil {
+					wake = *e.WakeAt
+				}
+				w.WakeAt, w.InteractionID, w.TurnAt = wake, wireids.InteractionID(e.InteractionID), e.TurnAt
 				c.Work = &w
 			}
 			group.sessions = append(group.sessions, c)

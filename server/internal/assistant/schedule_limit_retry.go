@@ -111,6 +111,11 @@ func (s *Service) scheduledLimitRetryDue(ctx context.Context, w delayedWait) (Ta
 }
 
 func (s *Service) dispatchScheduledLimitRetry(cur Task, w delayedWait) {
+	if s.stopping.Load() {
+		return
+	}
+	s.sched.startInflight()
+	defer s.sched.endInflight()
 	failed := w.Retry.Run
 	due := time.Now()
 	if (cur.Facts || cur.Report) && !failed.Due.IsZero() {

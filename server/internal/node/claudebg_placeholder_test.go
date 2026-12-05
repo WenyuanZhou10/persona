@@ -31,7 +31,7 @@ func TestListSessionsClaudePlaceholder(t *testing.T) {
 			writeClaudeProc(t, home, os.Getpid(), map[string]any{"sessionId": sidA, "cwd": home,
 				"kind": tc.kind, "entrypoint": tc.entrypoint, "status": tc.status, "name": "New session",
 				"nameSource": "user", "startedAt": updated.Add(-time.Minute).UnixMilli(), "statusUpdatedAt": updated.UnixMilli()})
-			writeClaudeProc(t, home, 999999, map[string]any{"sessionId": sidB, "cwd": home,
+			writeClaudeProc(t, home, deadPID, map[string]any{"sessionId": sidB, "cwd": home,
 				"entrypoint": "cli", "kind": "interactive", "status": "busy"})
 			if tc.plugin {
 				status, out := pluginPost(t, pluginSocket(t, n), "poll", map[string]any{"session_id": sidA,

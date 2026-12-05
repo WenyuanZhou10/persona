@@ -237,6 +237,9 @@ const WorkCardTool = "persona_triage"
 // they act outside Persona, or start and read an Agent on another computer, and still ask.
 var AgentOwnTools = []string{"report_to_supervisor", "todo_decisions", "todo_decision_add", "todo_bind_thread", "task_plan", "task_review"}
 
+// ExpandEventTool reads a payload delivered to the node-verified Persona session.
+const ExpandEventTool = "expand_event"
+
 // AgentToolNames are the manager's tools of the agents (not the assistant's conversations), its agentToolNames:
 // reporting to the supervisor and the to-do it works on (decisions, thread, repositories and their links). Each acts
 // for the agent calling it, so the node names the session of the caller's pane for every one of them (node
@@ -254,6 +257,8 @@ const (
 	MethodAgentResumeParams = "agents.resume_params"
 	// MethodAgentTabName: {prompt} → {name}: a herdr tab's name for an Agent started with prompt ("" when none).
 	MethodAgentTabName = "agents.tab_name"
+	// MethodAgentManualTitle reads the current user-set title of an Agent.
+	MethodAgentManualTitle = "agents.manual_title"
 	// EventAgentTabNameStarted: AgentTabNameStart, one way: a start has its session, so its model name can finish off the caller's path.
 	EventAgentTabNameStarted = "agents.tab_name_started"
 	// EventSessionSeen: SessionSeen, one way: the user looked at a session in an app.
@@ -262,6 +267,14 @@ const (
 
 // AgentTabNameMethod asks the manager for an Agent tab name.
 var AgentTabNameMethod = buswire.Method[AgentTabNameParams, AgentTabNameResult]{Name: MethodAgentTabName}
+
+// AgentManualTitleMethod asks the owning manager for an Agent's manual title.
+var AgentManualTitleMethod = buswire.Method[SessionRef, AgentManualTitleResult]{Name: MethodAgentManualTitle}
+
+// AgentManualTitleResult carries the user-set title, or an empty string when there is none.
+type AgentManualTitleResult struct {
+	Title string `json:"title"`
+}
 
 // AgentTabNameParams carries the prompt used to name the tab.
 type AgentTabNameParams struct {

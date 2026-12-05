@@ -70,12 +70,14 @@ var builtinTools = map[string]toolrisk.Class{
 	"conversation_archive":     localWrite,
 	"conversation_new":         localWrite,
 	"conversation_read":        readOnly,
+	"expand_event":             readOnly,
 	"conversation_rename":      localWrite,
 	"conversation_send":        localWrite,
 	"conversation_tags_set":    localWrite,
 	"conversation_unarchive":   localWrite,
 	"conversations_list":       readOnly,
 	"conversations_switch":     localWrite, // as agent_switch
+	"owner_messages":           readOnly,
 	"external_sources_read":    readOnly,
 	"external_sources_write":   identityOnly, // changes Persona's own Inbox routing settings, as persona_settings does
 	"launcher_import":          identityOnly, // adds launchers to Persona's own settings, as persona_settings does

@@ -43,6 +43,46 @@ export interface UsageAgentShare {
   readonly tokens: UsageTokens;
 }
 
+export interface UsagePace {
+  readonly today: number;
+  readonly usualByNow: number;
+  readonly usualDay: number;
+  readonly projected: number;
+  readonly days: number;
+  readonly usualHours: number[];
+}
+
+export type UsagePaceDirection = 'ahead' | 'on_pace' | 'lighter';
+
+export interface UsagePaceSummary {
+  readonly today: number;
+  readonly usualByNow: number;
+  readonly usualDay: number;
+  readonly projected: number;
+  readonly days: number;
+  readonly deltaPercent: number | null;
+  readonly direction: UsagePaceDirection;
+  readonly usualProgressFraction: number;
+  readonly todayProgressFraction: number;
+  readonly projectedProgressFraction: number;
+}
+
+export interface ProjectGroupSplitSummary {
+  readonly days: number;
+  readonly totalTokens: number;
+  readonly developmentTokens: number;
+  readonly otherTokens: number;
+  readonly unknownTokens: number;
+  readonly notSplitTokens: number;
+  readonly developmentShare: number;
+  readonly otherShare: number;
+  readonly unknownAndNotSplitShare: number;
+  readonly developmentProjects: RankedUsageProject[];
+  readonly otherProjects: RankedUsageProject[];
+  readonly unknownProjects: RankedUsageProject[];
+  readonly hasNotSplit: boolean;
+}
+
 export interface UsageHoursResponse {
   readonly zone: string;
   readonly stored: boolean;
@@ -50,7 +90,13 @@ export interface UsageHoursResponse {
   readonly machines: UsageMachineShare[];
   readonly agents: UsageAgentShare[];
   readonly total: UsageTokens;
+  readonly pace: UsagePace | null;
 }
+
+export const USAGE_DAYS_COMPACT: number = 20 * 7; // 140 days (20w) on compact phone width
+export const USAGE_DAYS_WIDE: number = 52 * 7; // 364 days (1y) on wide foldable/tablet widths
+export const USAGE_DAYS_MAX: number = 53 * 7; // 371 days server hard cap
+export const USAGE_WIDE_WIDTH_THRESHOLD_VP: number = 600;
 
 export type UsageProjectKind = 'repo' | 'local' | 'folder' | 'home' | 'temp' | 'assistant' | 'unknown';
 export type UsageProjectGroup = 'development' | 'other' | 'unknown';
@@ -269,6 +315,22 @@ export function parseUsageDaysResponse(raw: Object | null | undefined): UsageDay
   return { zone, stored, days };
 }
 
+export function parseUsagePace(raw: Object | null | undefined): UsagePace | null {
+  const obj = asObject(raw);
+  if (!obj) return null;
+  const today = asNonNegInt(obj['today']);
+  const usualByNow = asNonNegInt(obj['usual_by_now']);
+  const usualDay = asNonNegInt(obj['usual_day']);
+  const projected = asNonNegInt(obj['projected']);
+  const days = asNonNegInt(obj['days']);
+  const rawHours = Array.isArray(obj['usual_hours']) ? (obj['usual_hours'] as Object[]) : [];
+  const usualHours: number[] = [];
+  for (let h = 0; h < 24; h++) {
+    usualHours.push(h < rawHours.length ? asNonNegInt(rawHours[h]) : 0);
+  }
+  return { today, usualByNow, usualDay, projected, days, usualHours };
+}
+
 export function parseUsageHoursResponse(raw: Object | null | undefined): UsageHoursResponse {
   const root = asObject(raw);
   const usage = asObject(root?.['usage']) ?? root;
@@ -308,7 +370,8 @@ export function parseUsageHoursResponse(raw: Object | null | undefined): UsageHo
     });
   }
   const total = parseUsageTokens(usage?.['total']);
-  return { zone, stored, hours, machines, agents, total };
+  const pace = parseUsagePace(usage?.['pace']);
+  return { zone, stored, hours, machines, agents, total, pace };
 }
 
 function parseProjectKind(raw: string): UsageProjectKind {
@@ -803,3 +866,179 @@ export function formatLauncherDisplayName(
   if (named && named.trim()) return named.trim();
   return clean;
 }
+
+function formatDayInZone(nowMs: number, zone: string): string {
+  const d = new Date(nowMs);
+  if (zone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: zone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).formatToParts(d);
+      let y = '';
+      let m = '';
+      let day = '';
+      for (const part of parts) {
+        if (part.type === 'year') y = part.value;
+        else if (part.type === 'month') m = part.value;
+        else if (part.type === 'day') day = part.value;
+      }
+      if (y && m && day) return y + '-' + m + '-' + day;
+    } catch (_) {
+      // Fall back to local calendar date below when the zone name is unsupported.
+    }
+  }
+  const yyyy = String(d.getFullYear()).padStart(4, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return yyyy + '-' + mm + '-' + dd;
+}
+
+/**
+ * Aggregate today's token total from `/api/v1/usage/days?days=2`.
+ * Matches the current calendar day in `usage.zone` (or local date when absent).
+ */
+export function todayTokensFromUsageDays(raw: Object | null | undefined, nowMs: number = Date.now()): number {
+  const parsed = parseUsageDaysResponse(raw);
+  if (!parsed.days.length) return 0;
+  const todayKey = formatDayInZone(nowMs, parsed.zone);
+  for (let i = parsed.days.length - 1; i >= 0; i--) {
+    const day = parsed.days[i];
+    if (day.date === todayKey) return day.tokens.total;
+  }
+  return 0;
+}
+
+function metricsTodayTotal(usageObj: Record<string, Object> | null): number {
+  if (!usageObj) return 0;
+  const rawToday = usageObj['today'];
+  if (typeof rawToday === 'number' && Number.isFinite(rawToday) && rawToday >= 0) {
+    return Math.trunc(rawToday);
+  }
+  const today = asObject(rawToday);
+  return today ? parseUsageTokens(today).total : 0;
+}
+
+/**
+ * Aggregate today's token total across all machines from `/api/v1/metrics` (`machines[].usage.today`).
+ */
+export function todayTokensFromMetrics(raw: Object | null | undefined): number {
+  const root = asObject(raw);
+  if (!root) return 0;
+  const machines = Array.isArray(root['machines']) ? (root['machines'] as Object[]) : [];
+  let sum = 0;
+  for (const item of machines) {
+    const rec = asObject(item);
+    sum += metricsTodayTotal(asObject(rec?.['usage']));
+  }
+  if (sum > 0) return sum;
+  return metricsTodayTotal(asObject(root['usage']));
+}
+
+/** Adaptive days range: 140 (20w) on compact phones, 364 (1y, capped to 371) on wide foldables/tablets. */
+export function adaptiveUsageDaysForWidth(widthVp: number): number {
+  const desired = Number.isFinite(widthVp) && widthVp >= USAGE_WIDE_WIDTH_THRESHOLD_VP
+    ? USAGE_DAYS_WIDE
+    : USAGE_DAYS_COMPACT;
+  return Math.max(1, Math.min(USAGE_DAYS_MAX, desired));
+}
+
+export function adaptiveHeatmapWeeksForWidth(widthVp: number): number {
+  if (!Number.isFinite(widthVp) || widthVp < USAGE_WIDE_WIDTH_THRESHOLD_VP) return 20;
+  return Math.min(52, Math.max(26, Math.floor(adaptiveUsageDaysForWidth(widthVp) / 7)));
+}
+
+export function compactCardHeatmapWeeksForWidth(widthVp: number): number {
+  if (!Number.isFinite(widthVp) || widthVp <= 0) return 16;
+  if (widthVp >= USAGE_WIDE_WIDTH_THRESHOLD_VP) return 28;
+  if (widthVp >= 400) return 20;
+  return 16;
+}
+
+export function usageDaysPathForWidth(widthVp: number): string {
+  return '/api/v1/usage/days?days=' + String(adaptiveUsageDaysForWidth(widthVp));
+}
+
+/**
+ * Evaluates `#21811` Usual-Day Pace comparison (ahead / on_pace / lighter vs usual by now,
+ * plus projected end-of-day vs usual full day). Returns null when server omits `pace`.
+ */
+export function evaluateUsagePace(pace: UsagePace | null | undefined): UsagePaceSummary | null {
+  if (!pace) return null;
+  let deltaPercent: number | null = null;
+  let direction: UsagePaceDirection = 'on_pace';
+  if (pace.usualByNow > 0) {
+    deltaPercent = Math.round((pace.today / pace.usualByNow - 1) * 100);
+    if (deltaPercent > 5) direction = 'ahead';
+    else if (deltaPercent < -5) direction = 'lighter';
+    else direction = 'on_pace';
+  } else if (pace.today > 0) {
+    direction = 'ahead';
+  }
+  const scale = Math.max(1, pace.usualDay, pace.projected, pace.today);
+  return {
+    today: pace.today,
+    usualByNow: pace.usualByNow,
+    usualDay: pace.usualDay,
+    projected: pace.projected,
+    days: pace.days,
+    deltaPercent,
+    direction,
+    usualProgressFraction: Math.max(0, Math.min(1, pace.usualByNow / scale)),
+    todayProgressFraction: Math.max(0, Math.min(1, pace.today / scale)),
+    projectedProgressFraction: Math.max(0, Math.min(1, pace.projected / scale))
+  };
+}
+
+/**
+ * Groups projects by the exact server `UsageProject.group` enum (`'development' | 'other' | 'unknown'`)
+ * and tracks `not_split` tokens separately for the Dev vs Non-Dev summary bar and breakdown sections.
+ */
+export function summarizeProjectGroupSplit(
+  projects: UsageProjectsResponse | null | undefined,
+  range: UsageProjectRangeKey
+): ProjectGroupSplitSummary | null {
+  if (!projects) return null;
+  const selected = selectProjectRange(projects, range);
+  if (!selected) return null;
+  const ranked = rankProjectsForRange(projects, range);
+  const developmentProjects: RankedUsageProject[] = [];
+  const otherProjects: RankedUsageProject[] = [];
+  const unknownProjects: RankedUsageProject[] = [];
+  let developmentTokens = 0;
+  let otherTokens = 0;
+  let unknownTokens = 0;
+  for (const item of ranked) {
+    if (item.project.group === 'development') {
+      developmentProjects.push(item);
+      developmentTokens += item.project.tokens.total;
+    } else if (item.project.group === 'other') {
+      otherProjects.push(item);
+      otherTokens += item.project.tokens.total;
+    } else {
+      unknownProjects.push(item);
+      unknownTokens += item.project.tokens.total;
+    }
+  }
+  const notSplitTokens = selected.notSplit.total;
+  const totalTokens = Math.max(selected.total.total, developmentTokens + otherTokens + unknownTokens + notSplitTokens);
+  const denom = Math.max(1, totalTokens);
+  return {
+    days: selected.days,
+    totalTokens,
+    developmentTokens,
+    otherTokens,
+    unknownTokens,
+    notSplitTokens,
+    developmentShare: Math.max(0, Math.min(1, developmentTokens / denom)),
+    otherShare: Math.max(0, Math.min(1, otherTokens / denom)),
+    unknownAndNotSplitShare: Math.max(0, Math.min(1, (unknownTokens + notSplitTokens) / denom)),
+    developmentProjects,
+    otherProjects,
+    unknownProjects,
+    hasNotSplit: notSplitTokens > 0
+  };
+}
+

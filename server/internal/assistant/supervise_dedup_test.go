@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -120,7 +122,7 @@ func TestSupervisionPRConflictAndAllStoppedDedupHaveIndependentLifetimes(t *test
 	if out, _, _, err := s.reserveSupervision(ctx, entries, signals, now); err != nil || len(out) != 2 {
 		t.Fatalf("initial reservation = %d, %v", len(out), err)
 	}
-	if !stopped.urgent() || !conflict.urgent() {
+	if !stopped.immediate() || !conflict.immediate() {
 		t.Fatal("both actionable signals must remain urgent")
 	}
 

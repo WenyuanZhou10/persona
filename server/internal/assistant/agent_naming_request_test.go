@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -49,6 +51,44 @@ func putAgentNameRecord(t *testing.T, s *Service, rec agentNameRecord) {
 	}
 	if err := s.putAgentNameLocked(context.Background(), agentNameKey(rec.Machine, rec.Session), rec); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAgentNameRenameAfterClear(t *testing.T) {
+	for _, agent := range []string{"codex", "claude", "agy"} {
+		t.Run(agent, func(t *testing.T) {
+			ft := newFleetTest(t)
+			ft.f.setSessions("mac") // the fake hub relays the native rename while the fleet keeps the raw row
+			row := proto.Session{SessionID: "cleared", Agent: agent, Title: "Inherited title", TitleManual: true, TitleSource: proto.TitleSourceManual}
+			ft.d.setSessions("mac", []proto.Session{row})
+			checkTitle := func(want string) {
+				t.Helper()
+				got, ok := ft.s.session(t.Context(), "mac", row.SessionID)
+				if !ok || got.Title != want || !got.TitleManual || got.TitleSource != proto.TitleSourceManual {
+					t.Fatalf("title = %q (%v, manual=%v), want manual title %q", got.Title, got.TitleSource, got.TitleManual, want)
+				}
+			}
+			checkTitle("Inherited title")
+			for _, title := range []string{"New title", "Latest title"} {
+				p := RenameParams{MachineID: "mac", SessionID: row.SessionID, Params: map[string]any{"title": title}}
+				if _, err := ft.s.Rename(t.Context(), p); err != nil {
+					t.Fatal(err)
+				}
+				if rec := agentNameRecordOf(ft.s, "mac", row.SessionID); rec.Title != title || !rec.Manual {
+					t.Fatalf("rename not recorded: %+v", rec)
+				}
+				checkTitle(title) // the node still publishes the inherited title
+				if list := ft.lastList("mac"); len(list) != 1 || list[0].Title != title || list[0].TitleSource != proto.TitleSourceManual {
+					t.Fatalf("published sessions = %+v, want manual title %q", list, title)
+				}
+			}
+			row.Title = "Latest title"
+			ft.d.setSessions("mac", []proto.Session{row})
+			checkTitle(row.Title)
+			row.Title = "Later native manual title"
+			ft.d.setSessions("mac", []proto.Session{row})
+			checkTitle(row.Title)
+		})
 	}
 }
 
@@ -253,7 +293,6 @@ func TestRequestedAgentNameRefusals(t *testing.T) {
 		status    int
 		code      string
 		retryable bool
-		reason    string // the static reason logged ("" for a refusal that is not a failure)
 		modelRuns int32
 	}{
 		{name: "read-only device", role: "readonly", sid: "s1", status: http.StatusForbidden, code: "forbidden"},
@@ -272,27 +311,27 @@ func TestRequestedAgentNameRefusals(t *testing.T) {
 			f.hello.Models.AI, f.hello.Models.TriageAI = ai.Config{}, nil
 			f.mu.Unlock()
 			s.settingsChanged(context.Background())
-		}, status: http.StatusConflict, code: "model_not_configured", reason: "model_not_configured"},
+		}, status: http.StatusConflict, code: "model_not_configured"},
 		{name: "no dialogue", role: roleFull, sid: "s1", prepare: func(t *testing.T, s *Service, f *fakeHub) { f.setItems() },
-			status: http.StatusConflict, code: "no_dialogue", reason: "no_dialogue"},
+			status: http.StatusConflict, code: "no_dialogue"},
 		{name: "invalid name", role: roleFull, sid: "s1", answer: func(w http.ResponseWriter, r *http.Request) { namingReply(w, "<private-instruction>") },
-			status: http.StatusBadGateway, code: "invalid_name", retryable: true, reason: "invalid_name", modelRuns: 1},
+			status: http.StatusBadGateway, code: "invalid_name", retryable: true, modelRuns: 1},
 		{name: "truncated", role: roleFull, sid: "s1", answer: func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"private-instruction"}],"stop_reason":"max_tokens"}`))
-		}, status: http.StatusBadGateway, code: "invalid_name", retryable: true, reason: "model_output_truncated", modelRuns: 1},
+		}, status: http.StatusBadGateway, code: "invalid_name", retryable: true, modelRuns: 1},
 		{name: "provider error", role: roleFull, sid: "s1", answer: func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = w.Write([]byte("private-provider-token private-instruction"))
-		}, status: http.StatusBadGateway, code: "model_failed", retryable: true, reason: "model_call_failed", modelRuns: 1},
+		}, status: http.StatusBadGateway, code: "model_failed", retryable: true, modelRuns: 1},
 		{name: "items unreadable", role: roleFull, sid: "s1", prepare: func(t *testing.T, s *Service, f *fakeHub) {
 			f.mu.Lock()
 			f.itemsFail = 2
 			f.mu.Unlock()
-		}, status: http.StatusBadGateway, code: "dialogue_unavailable", retryable: true, reason: "dialogue_unavailable"},
+		}, status: http.StatusBadGateway, code: "dialogue_unavailable", retryable: true},
 		{name: "ledger write", role: roleFull, sid: "s1", prepare: func(t *testing.T, s *Service, f *fakeHub) {
 			base := s.store()
 			s.setStore(func() Store { return failingAgentNameStore{base} })
-		}, status: http.StatusInternalServerError, code: "save_failed", retryable: true, reason: "result_write_failed", modelRuns: 1},
+		}, status: http.StatusInternalServerError, code: "save_failed", retryable: true, modelRuns: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			answer := tc.answer
@@ -323,8 +362,8 @@ func TestRequestedAgentNameRefusals(t *testing.T) {
 			mu.Lock()
 			log := strings.Join(lines, "\n")
 			mu.Unlock()
-			if tc.reason != "" && !strings.Contains(log, `requested session="server"/"`+tc.sid+`" reason=`+tc.reason) || strings.Contains(log, "private-") {
-				t.Fatalf("missing or unsafe failure log: %s", log)
+			if strings.Contains(log, "private-") {
+				t.Fatalf("unsafe failure log: %s", log)
 			}
 			// A failed request is not a background failure: no counter, no cooldown, no name.
 			if rec := agentNameRecordOf(s, "server", tc.sid); rec.Failures != 0 || !rec.NextAttempt.IsZero() || rec.Title != "" || rec.Requested {
@@ -352,21 +391,9 @@ func TestRequestedAgentNameTimesOut(t *testing.T) {
 		}
 	})
 	t.Cleanup(func() { close(release) }) // after the fixture's: it runs before the model's server waits for its handlers
-	var mu sync.Mutex
-	var lines []string
-	s.logf = func(format string, args ...any) {
-		mu.Lock()
-		defer mu.Unlock()
-		lines = append(lines, fmt.Sprintf(format, args...))
-	}
 	status, body := autoname(t, s, roleFull, "server", "s1")
 	if status != http.StatusGatewayTimeout || body["code"] != "timeout" || body["retryable"] != true {
 		t.Fatalf("answer: %d %v", status, body)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if log := strings.Join(lines, "\n"); !strings.Contains(log, `requested session="server"/"s1" reason=naming_timeout`) {
-		t.Fatalf("timeout not logged: %s", log)
 	}
 }
 

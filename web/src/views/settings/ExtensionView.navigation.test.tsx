@@ -45,7 +45,7 @@ vi.mock("../../ui/atoms", async (original) => ({
   toast: vi.fn(),
 }));
 
-import { LegacyExtensionUI } from "./ExtensionView";
+import { LegacyExtensionUI, openOwnExtensionSettings, pageHref } from "./ExtensionView";
 import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 
 vi.hoisted(() => {
@@ -78,6 +78,18 @@ const detailView = (label = "Detail View") => ({
   title: label,
   state: "detail=1",
   sections: [{ items: [{ type: "text", text: `Detail body: ${label}` }] }],
+});
+
+it("keeps standalone extension navigation and sends only Open settings to Integrations", () => {
+  const state = "100% + a/b";
+  history.replaceState(null, "", pageHref("tools", "status", state));
+  expect(location.pathname).toBe("/extension/tools/status");
+  expect(new URLSearchParams(location.search).get("state")).toBe(state);
+  openOwnExtensionSettings("tools", "work", { prefill: state });
+  expect(location.pathname).toBe("/settings");
+  expect([...new URLSearchParams(location.search)]).toEqual([
+    ["tab", "integrations"], ["manager", "work"], ["integration", "ext:tools@work"], ["set", state],
+  ]);
 });
 
 let host: HTMLDivElement;

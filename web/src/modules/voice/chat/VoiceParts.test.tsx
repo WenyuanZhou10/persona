@@ -152,4 +152,19 @@ describe("the composer's voice entry", () => {
     expect(start).toHaveBeenCalledTimes(1);
     start.mockRestore();
   });
+
+  it("passes the picked voice extension's non-default manager to voiceCalls.start", () => {
+    const prev = probe.extensions;
+    probe.extensions = [{ id: "voice", name: "Voice", kind: "voice", status: "running", manager: "m-work" }];
+    const start = vi.spyOn(voiceCalls, "start").mockResolvedValue(null);
+    try {
+      act(() => root.render(<Entry session={chat()} />));
+      act(() => (offered as VoiceOffer).onClick());
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(start.mock.calls[0][0]).toMatchObject({ extensionID: "voice", manager: "m-work" });
+    } finally {
+      start.mockRestore();
+      probe.extensions = prev;
+    }
+  });
 });

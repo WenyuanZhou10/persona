@@ -40,6 +40,7 @@ func TestWSNotifyDone(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &client{device: "test-device", out: make(chan []byte, 4)}
 			h := &Hub{clients: map[*client]struct{}{c: {}}, push: newPusher(t.TempDir(), nil, t.Logf)}
+			disablePushGradingForTest(t, h.push)
 			if err := h.push.setPrefs(c.device, NotifyPrefs{Done: tc.done}); err != nil {
 				t.Fatal(err)
 			}
@@ -147,6 +148,7 @@ func TestWSNotifyDropsASlowClientWithoutHoldingTheHub(t *testing.T) {
 
 	c := &client{device: "test-device", conn: conn, out: make(chan []byte, 1)}
 	h := &Hub{clients: map[*client]struct{}{c: {}}, push: newPusher(t.TempDir(), nil, t.Logf)}
+	disablePushGradingForTest(t, h.push)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`)) // its ack fills the queue
 	notified := make(chan struct{})
 	go func() {
@@ -210,6 +212,7 @@ func TestWSNotifyMuteWhileDesktop(t *testing.T) {
 	phone := &client{device: "test-device", out: make(chan []byte, 8)}
 	mac := &client{device: "mac-device", desktop: true, out: make(chan []byte, 8)}
 	h := &Hub{clients: map[*client]struct{}{phone: {}}, push: newPusher(t.TempDir(), nil, t.Logf)}
+	disablePushGradingForTest(t, h.push)
 	h.onClientMessage(context.Background(), phone, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 	<-phone.out // client_hello_ack
 	if err := h.push.setPrefs(phone.device, NotifyPrefs{Input: true, Done: DoneAlways, MuteWhileDesktop: true}); err != nil {

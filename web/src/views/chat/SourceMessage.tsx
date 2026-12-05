@@ -10,7 +10,7 @@ import { useExpanded } from "./expanded";
 import { useFullText } from "./FullText";
 import { keepLineBreaks } from "./Messages";
 import { useReveal } from "./search-reveal";
-import { AttachedPhotos } from "./AttachedPhotos";
+import { AttachedPhotos } from "./LazyPhotos";
 import { LazyFileCards } from "./LazyFileCards";
 import { Thumb } from "./Steps";
 import { ContextGroup } from "./ContextGroup";

@@ -124,7 +124,8 @@ class ManagerPackageScopeTests(unittest.TestCase):
             'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy')}
         _, calls, _ = self.build(parent_environment=proxies)
         tests = [env for args, env in calls if args[:2] == ['go', 'test'] and args[2:3] != ['-list']]
-        self.assertEqual(len(tests), 8)  # the other packages, three assistant and three node partitions, the race run
+        # the other packages, three assistant and three node partitions, the race run, the release checks
+        self.assertEqual(len(tests), 9)
         for environment in tests:
             self.assertFalse(set(proxies) & set(environment))
         # Network preparation and production artifact construction retain the
@@ -154,6 +155,16 @@ class ManagerPackageScopeTests(unittest.TestCase):
         listings = [args for args, _ in calls if args[:3] == ['go', 'test', '-list']]
         self.assertEqual(len(listings), 2)
         self.assertEqual(environments[0]['GOFLAGS'], '-trimpath')
+
+    def test_every_server_test_run_includes_the_slow_tests(self):
+        _, calls, _ = self.build()
+        tests = [env for args, env in calls if args[:2] == ['go', 'test'] and args[2:3] != ['-list']]
+        self.assertEqual(len(tests), 9)
+        for environment in tests:
+            self.assertEqual(environment['PERSONA_SLOW_TESTS'], '1')
+        builds = [env for args, env in calls if args[:2] == ['go', 'build']]
+        self.assertTrue(builds)
+        self.assertFalse([env for env in builds if 'PERSONA_SLOW_TESTS' in env])
 
     def test_partition_listing_and_runs_share_trimpath_and_existing_goflags(self):
         _, calls, _ = self.build(parent_environment={'GOFLAGS': '-mod=readonly'})
@@ -187,6 +198,21 @@ class ManagerPackageScopeTests(unittest.TestCase):
         generate = args.index(['go', 'generate', './internal/runtimepkg'])
         self.assertEqual(args.count(['go', 'generate', './internal/runtimepkg']), 1)
         self.assertLess(generate, next(i for i, a in enumerate(args) if a[:2] == ['go', 'test']))
+
+    def test_release_checks_run_the_runtime_package_budget(self):
+        # TestDistBudget builds only with the releasecheck tag: `go test ./...` leaves it out, and the release runs it,
+        # here and in publish.sh. go test -run matches nothing, silently, once the test or its tag is renamed.
+        _, calls, _ = self.build()
+        command = ['go', 'test', '-tags', 'releasecheck', '-count=1', '-run', '^TestDistBudget$', '-v',
+                   './internal/runtimepkg']
+        self.assertIn(command, [args for args, _ in calls])
+        repo = Path(__file__).resolve().parents[2]
+        source = (repo / 'server/internal/runtimepkg/dist_budget_test.go').read_text()
+        self.assertTrue(source.startswith('//go:build releasecheck\n'))
+        self.assertIn('\nfunc TestDistBudget(t *testing.T) {\n', source)
+        publish = (repo / 'scripts/release/publish.sh').read_text()
+        self.assertIn("(cd server && go test -tags releasecheck -count=1 -run '^TestDistBudget$' -v ./internal/runtimepkg)",
+                      publish)
 
     def test_web_client_is_scanned_as_built_then_precompressed_before_go_build(self):
         out, calls, _ = self.build()

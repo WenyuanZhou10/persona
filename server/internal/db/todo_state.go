@@ -67,10 +67,12 @@ const todoStateBasis = `jsonb_build_array(
 		CASE WHEN t.done_by IN ('auto', 'review') THEN COALESCE(t.seen_at >= t.done_at, false) END,
 		t.done_by = 'review' AND COALESCE(s.state, '') = 'cancelled'),
 	jsonb_build_array(extract(epoch FROM t.done_at), t.start_error <> '', extract(epoch FROM t.reopened_at),
-		s.state, s.round, s.reviews->-1->'at', s.reviews->-1->'owner_response_at',
-		s.reviews->-1->'recheck_at', s.reviews->-1->'hold_released', s.reviews->-1->'park_ended_at',
-		s.reviews->-1->'restate_at', s.waits->'work')
+		s.state, s.round, last_review.value->'at', last_review.value->'owner_response_at',
+		last_review.value->'recheck_at', last_review.value->'hold_released', last_review.value->'park_ended_at',
+		last_review.value->'restate_at', s.waits->'work')
 )`
+
+const todoStateLastReview = `CROSS JOIN LATERAL (SELECT s.reviews->-1 AS value OFFSET 0) last_review`
 
 // ReadTodoState reads the canonical axes, their optimistic guard, and the legacy facts needed to derive missing axes.
 func (d *DB) ReadTodoState(ctx context.Context, id string) (TodoStateRow, error) {
@@ -108,12 +110,13 @@ const todoStateSelect = `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s
 		COALESCE(t.execution_wait_source, ''), COALESCE(t.execution_wait_ref, ''),
 		COALESCE(t.execution_wake, ''), t.execution_wake_at, t.reopen_epoch, t.run_epoch,
 		t.done_at, t.someday_until, t.seen_at, t.reopened_at, t.done_by, t.done_reason, t.start_error,
-		t.auto_seen_undone, t.updated_at, COALESCE(s.state, ''), s.reviews->-1, s.waits,
+		t.auto_seen_undone, t.updated_at, COALESCE(s.state, ''), last_review.value, s.waits,
 		CASE WHEN s.state = 'needs_user' AND t.state_legacy_basis->1 IS DISTINCT FROM basis.value->1
 			THEN (SELECT value->t.id FROM settings WHERE key = 'assistant.acceptance') END
 	FROM todos t
 	LEFT JOIN todo_supervision s ON s.todo_id = t.id
 	LEFT JOIN todo_repository_sets r ON r.todo_id = t.id
+	` + todoStateLastReview + `
 	CROSS JOIN LATERAL (SELECT ` + todoStateBasis + ` AS value) basis`
 
 func queryTodoState(ctx context.Context, q queryRower, id string) (TodoStateRow, error) {
@@ -196,7 +199,8 @@ func WriteTodoStateTx(ctx context.Context, tx pgx.Tx, prior TodoStateRow, next T
 		seen_at = $19, reopened_at = $20, auto_seen_undone = $21, updated_at = $22,
 		state_revision = state_revision + 1,
 		state_legacy_basis = (SELECT `+todoStateBasis+`
-			FROM projection t LEFT JOIN todo_supervision s ON s.todo_id = t.id)
+			FROM projection t LEFT JOIN todo_supervision s ON s.todo_id = t.id
+			`+todoStateLastReview+`)
 	WHERE id = $1`, prior.id, next.Lifecycle, next.CloseReason, next.ExecutionState, next.AskID,
 		next.WaitActor, next.CanWait, next.WaitSource, next.WaitReference, next.Wake, next.WakeAt,
 		next.ReopenEpoch, next.RunEpoch, legacy.DoneAt, legacy.DoneBy, legacy.DoneReason, legacy.StartError,

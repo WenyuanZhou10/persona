@@ -54,7 +54,7 @@ func TestAgyPaneTranscriptMapping(t *testing.T) {
 			{seq: 1, role: "user", kind: "text", text: "Check files"},
 			{seq: 2, role: "assistant", kind: "thinking", text: "Listing files first"},
 			{seq: 2, role: "assistant", kind: "text", text: "I will list the directory."},
-			{seq: 2, role: "assistant", kind: "tool_use", tool: "Bash", input: `{"command":"ls -la","description":"List files"}`, pair: 1},
+			{seq: 2, role: "assistant", kind: "tool_use", tool: "Bash", input: `{"command":"ls -la","description":"List files","toolSummary":"List files"}`, pair: 1},
 			{seq: 3, role: "user", kind: "tool_result", text: "total 0\n", pair: 1},
 		}},
 		{"edge_cases", edges, 6, []mapped{
@@ -226,10 +226,10 @@ func TestAgyToolInput(t *testing.T) {
 			wantWrite(path, "line1\n"+transcript.ApproximateClipNote(14)), true},
 		{"tail cut after escaped backslash", "write_to_file", "Write", written(encode(path), "\"line1\\n\\\\\n<truncated 8 bytes>"),
 			wantWrite(path, "line1\n\\"+transcript.ApproximateClipNote(15)), true},
-		{"read_file with JSON-encoded numeric line bounds", "read_file", "Read", map[string]string{"Path": encode(path), "StartLine": "1", "EndLine": "260"},
+		{"encoded read", "read_file", "Read", map[string]string{"Path": encode(path)},
 			map[string]string{"file_path": path}, false},
-		{"run_command with JSON-encoded numeric and boolean args", "run_command", "Bash", map[string]string{"CommandLine": encode("go test ./..."), "WaitMsBeforeAsync": "10000", "IsDaemon": "false", "toolSummary": encode("Run tests")},
-			map[string]string{"command": "go test ./...", "description": "Run tests"}, false},
+		{"encoded command", "run_command", "Bash", map[string]string{"CommandLine": encode("go test ./..."), "toolSummary": encode("Run tests")},
+			map[string]string{"command": "go test ./...", "description": "Run tests", "toolSummary": "Run tests"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, err := json.Marshal(tc.args)
@@ -243,6 +243,30 @@ func TestAgyToolInput(t *testing.T) {
 			tool, input := agyToolInput(tc.tool, raw, tc.truncated)
 			if tool != tc.wantTool || string(input) != string(want) {
 				t.Fatalf("tool input = %s %s, want %s %s", tool, input, tc.wantTool, want)
+			}
+		})
+	}
+}
+
+func TestAgyToolInputRetainsActivityDetails(t *testing.T) {
+	for _, tc := range []struct{ test, tool, raw, name, want string }{
+		{"encoded command", "run_command", `{"CommandLine":"\"gh issue list\"","Cwd":"\"/project\"","toolSummary":"\"List open issues\"","WaitMsBeforeAsync":"250","IsDaemon":"false"}`,
+			"Bash", `{"IsDaemon":false,"WaitMsBeforeAsync":250,"command":"gh issue list","cwd":"/project","description":"List open issues","toolSummary":"List open issues"}`},
+		{"command with legacy cwd description", "run_command", `{"CommandLine":"pwd","Cwd":"/project"}`,
+			"Bash", `{"command":"pwd","cwd":"/project","description":"/project"}`},
+		{"subagent", "invoke_subagent", `{"Role":"research","Subagents":[{"Prompt":"Find examples"}],"toolSummary":"Gather references"}`,
+			"Agent", `{"Role":"research","description":"Gather references","prompt":"[{\"Prompt\":\"Find examples\"}]","toolSummary":"Gather references"}`},
+		{"source search", "grep_search", `{"Query":"ready","SearchPath":"/project","MatchPerLine":true,"toolSummary":"Find readiness checks"}`,
+			"Grep", `{"MatchPerLine":true,"path":"/project","pattern":"ready","toolSummary":"Find readiness checks"}`},
+		{"MCP lookup", "mcp__example__lookup", `{"query":"example","toolSummary":"Find examples"}`,
+			"mcp__example__lookup", `{"query":"example","toolSummary":"Find examples"}`},
+		{"numeric line bounds", "read_file", `{"Path":"\"/example/file.go\"","StartLine":"1","EndLine":"260"}`,
+			"Read", `{"EndLine":260,"StartLine":1,"file_path":"/example/file.go"}`},
+	} {
+		t.Run(tc.test, func(t *testing.T) {
+			name, input := agyTool(tc.tool, json.RawMessage(tc.raw))
+			if name != tc.name || string(input) != tc.want {
+				t.Fatalf("tool input = %s %s, want %s %s", name, input, tc.name, tc.want)
 			}
 		})
 	}

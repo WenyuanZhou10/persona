@@ -5,6 +5,15 @@
  * Zero ArkUI dependencies so Node test runners can import directly.
  */
 
+export type QueuedStatusTone = 'neutral' | 'warning' | 'danger';
+
+export const NEUTRAL_QUEUED_TONE: QueuedStatusTone = 'neutral';
+
+export function resolveHeldMessageTone(state: string, queued: boolean): QueuedStatusTone {
+  if (state === 'failed') return 'danger';
+  return queued ? 'neutral' : 'warning';
+}
+
 export interface QueuedComposerItem {
   readonly id: string;
   readonly text: string;

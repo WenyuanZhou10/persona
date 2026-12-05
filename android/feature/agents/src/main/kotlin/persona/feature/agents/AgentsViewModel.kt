@@ -1205,12 +1205,25 @@ internal class AgentsViewModel(
             } catch (_: CodexAnswerGoneException) {
                 _delivery.update { it - latest.id }
             } catch (e: Exception) {
-                if (latest.isCommandInputPermission) {
-                    val problem = classifyInteractionFailure(e, keepUnconfirmedReason = true)
+                val problem = classifyInteractionFailure(e, keepUnconfirmedReason = latest.isCommandInputPermission)
+                val senderOrEditRefusal = problem.submission == InteractionSubmission.Refused && (
+                    OutboundSenderRules.isPermissionSenderError(problem.status, problem.code, problem.reason) ||
+                        OutboundSenderRules.isPermissionEditedTextError(problem.status, problem.code, problem.reason)
+                    )
+                if (latest.isCommandInputPermission || senderOrEditRefusal ||
+                    (problem.submission == InteractionSubmission.Refused && (latest.hasSenderOptions || latest.hasEditableText))
+                ) {
                     if (!problem.withdraw) {
                         _commandInputErrors.update { it + (latest.id to problem) }
                         if (problem.submission == InteractionSubmission.Refused) {
                             _delivery.update { it + (latest.id to RequestDelivery.Retry) }
+                            _notice.value = when {
+                                OutboundSenderRules.isPermissionSenderError(problem.status, problem.code, problem.reason) ->
+                                    AgentText(R.string.agents_request_error_sender_invalid)
+                                OutboundSenderRules.isPermissionEditedTextError(problem.status, problem.code, problem.reason) ->
+                                    AgentText(R.string.agents_request_error_edited_text_invalid)
+                                else -> _notice.value
+                            }
                             problem.submission.haptic?.let(_haptics::tryEmit)
                             return@launch
                         }

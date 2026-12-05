@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,6 +17,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -53,6 +57,8 @@ type pendingDeliveryFailure struct {
 type persistedNotifications struct {
 	Items     []assistantwire.NotificationRecord `json:"items"`
 	AckedRuns map[string]time.Time               `json:"acked_runs,omitempty"`
+	// ReopenedRuns are scheduled runs the owner put back to unhandled: a run that needed nothing starts handled.
+	ReopenedRuns map[string]time.Time `json:"reopened_runs,omitempty"`
 }
 
 type notificationBook struct {
@@ -60,6 +66,7 @@ type notificationBook struct {
 	loaded            bool
 	items             []assistantwire.NotificationRecord
 	ackedRuns         map[string]time.Time
+	reopenedRuns      map[string]time.Time
 	pendingFailures   map[string]pendingDeliveryFailure
 	quotesLoaded      bool
 	ownerQuotes       []consumedOwnerQuote
@@ -109,6 +116,9 @@ type notificationEntry struct {
 	// deliveryFailed: the hub's push request itself failed, so nobody was told (deliveryReason says why).
 	deliveryFailed bool
 	deliveryReason string
+	// needsOwner: a scheduled task's turn that asks the owner something, was cut off or is blocked; it starts unhandled
+	// like a failed run (startingAck).
+	needsOwner bool
 }
 
 func (s *Service) notificationRoutes() {
@@ -149,6 +159,9 @@ func (s *Service) loadNotificationsLocked(ctx context.Context) error {
 		if len(saved.AckedRuns) > 0 {
 			s.notifs.ackedRuns = saved.AckedRuns
 		}
+		if len(saved.ReopenedRuns) > 0 {
+			s.notifs.reopenedRuns = saved.ReopenedRuns
+		}
 	}
 	s.notifs.loaded = true
 	s.publishViewLocked()
@@ -173,13 +186,19 @@ func (s *Service) saveNotificationsLocked(ctx context.Context, now time.Time) er
 			delete(s.notifs.ackedRuns, id)
 		}
 	}
+	for id, at := range s.notifs.reopenedRuns {
+		if at.Before(cutoff) {
+			delete(s.notifs.reopenedRuns, id)
+		}
+	}
 	s.publishViewLocked() // before the write: a slow Postgres must not hold back a turn that only reads
 	if s.store() == nil {
 		return nil
 	}
 	return s.store().PutSetting(ctx, notificationsKey, persistedNotifications{
-		Items:     s.notifs.items,
-		AckedRuns: s.notifs.ackedRuns,
+		Items:        s.notifs.items,
+		AckedRuns:    s.notifs.ackedRuns,
+		ReopenedRuns: s.notifs.reopenedRuns,
 	})
 }
 
@@ -257,6 +276,30 @@ func (s *Service) scheduleRunForSession(ctx context.Context, machine, session st
 	return best, found
 }
 
+// notificationConversationTitle is how a notification names its conversation: the main conversation by that name, any
+// other by its own title, and "" while it has none (the node then lists the directory's name, "assistant", which is no
+// name for the owner). conversationName is the same rule for the model.
+func notificationConversationTitle(c proto.Session, main string, l i18n.Lang) string {
+	if main != "" && c.SessionID == main {
+		return i18n.T(l, "assistant-feishu_cards.main_chat")
+	}
+	if t := strings.TrimSpace(c.Title); t != "" && t != "Claude Code" && t != path.Base(c.Cwd) {
+		return t
+	}
+	return ""
+}
+
+// startingAck is a new record's state. A scheduled task's record starts handled unless it needs the owner: its run
+// failed, nobody was told (the push failed), or the turn asks something, was cut off or is blocked (needsOwner). A
+// routine run that went as planned is history, not a to-do; notify_user alerts always start unhandled (#22038).
+func startingAck(rec assistantwire.NotificationRecord, needsOwner bool) assistantwire.NotificationAck {
+	if rec.Kind != assistantwire.NotificationKindRoutinePush || needsOwner || rec.DeliveryFailed ||
+		rec.RunStatus == assistantwire.NotificationRunStatusFailed {
+		return assistantwire.UnhandledNotificationAck()
+	}
+	return assistantwire.HandledNotificationAck(rec.At)
+}
+
 // recordNotification appends a notify_user or scheduled-task push record to the durable log and broadcasts an update.
 func (s *Service) recordNotification(ctx context.Context, in notificationEntry) {
 	title := clip(strings.TrimSpace(in.title), maxNotificationTitleRunes)
@@ -302,8 +345,8 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 	}
 	convTitle := in.conversationTitle
 	if convTitle == "" && in.machineID != "" && in.sessionID != "" {
-		if c, ok := s.session(ctx, in.machineID, in.sessionID); ok && strings.TrimSpace(c.Title) != "" {
-			convTitle = clip(strings.TrimSpace(c.Title), maxNotificationTitleRunes)
+		if c, ok := s.session(ctx, in.machineID, in.sessionID); ok {
+			convTitle = clip(notificationConversationTitle(c, s.settings(ctx).Main, s.lang(ctx)), maxNotificationTitleRunes)
 		}
 	}
 
@@ -329,7 +372,6 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 		PushID:               in.pushID,
 		PushLevel:            in.pushLevel,
 		DeliverySuppressWake: in.deliverySuppressWake,
-		Ack:                  assistantwire.UnhandledNotificationAck(),
 	}
 	if in.deliveryFailed {
 		rec.DeliveryFailed = true
@@ -356,9 +398,11 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 		rec.DeliveryReason = pending.reason
 		triggerFollowup = true
 	}
+	rec.Ack = startingAck(rec, in.needsOwner)
 	if idx := slices.IndexFunc(s.notifs.items, func(x assistantwire.NotificationRecord) bool { return x.ID == rec.ID }); idx >= 0 {
 		existing := s.notifs.items[idx]
-		if !rec.Ack.Handled() && existing.Ack.Handled() {
+		// The owner's (or the first write's) state stays, unless this write learns nobody was told.
+		if !rec.DeliveryFailed || existing.DeliveryFailed {
 			rec.Ack = existing.Ack
 		}
 		if !rec.DeliveryFailed && existing.DeliveryFailed {
@@ -542,6 +586,9 @@ func (s *Service) PushDeliveryFailed(ctx context.Context, ev PushDeliveryFailed)
 	if ev.Level != "" && s.notifs.items[idx].PushLevel == "" {
 		s.notifs.items[idx].PushLevel = ev.Level
 	}
+	if !s.notifs.items[idx].DeliveryFailed {
+		s.notifs.items[idx].Ack = assistantwire.UnhandledNotificationAck() // nobody was told: it needs the owner now
+	}
 	s.notifs.items[idx].DeliveryFailed = true
 	s.notifs.items[idx].DeliveryOutcome = outcome
 	s.notifs.items[idx].DeliveryReason = reason
@@ -608,10 +655,14 @@ func notificationCoversRun(items []assistantwire.NotificationRecord, run Schedul
 	return false
 }
 
-func runToNotification(run ScheduleRun, acked map[string]time.Time) assistantwire.NotificationRecord {
-	ack := assistantwire.UnhandledNotificationAck()
+func runToNotification(run ScheduleRun, acked, reopened map[string]time.Time) assistantwire.NotificationRecord {
+	var ack assistantwire.NotificationAck
 	if at, ok := acked[run.ID]; ok && !at.IsZero() {
 		ack = assistantwire.HandledNotificationAck(at)
+	} else if _, ok := reopened[run.ID]; ok || run.Status == runFailed {
+		ack = assistantwire.UnhandledNotificationAck()
+	} else {
+		ack = assistantwire.HandledNotificationAck(run.At) // ran and told nobody anything: nothing to do
 	}
 	return assistantwire.NotificationRecord{
 		ID:        assistantwire.NotificationID(runNotificationPrefix + run.ID),
@@ -652,10 +703,8 @@ func (s *Service) listNotifications(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	recorded := append([]assistantwire.NotificationRecord(nil), s.notifs.items...)
-	ackedRuns := make(map[string]time.Time, len(s.notifs.ackedRuns))
-	for k, v := range s.notifs.ackedRuns {
-		ackedRuns[k] = v
-	}
+	ackedRuns := maps.Clone(s.notifs.ackedRuns)
+	reopenedRuns := maps.Clone(s.notifs.reopenedRuns)
 	s.notifs.mu.Unlock()
 
 	// Merge recent scheduled runs that have no dedicated notification record yet (e.g., historical runs or
@@ -681,7 +730,7 @@ func (s *Service) listNotifications(w http.ResponseWriter, r *http.Request) {
 			if notificationCoversRun(recorded, run, prevAt, nextAt) {
 				continue
 			}
-			runEntries = append(runEntries, runToNotification(run, ackedRuns))
+			runEntries = append(runEntries, runToNotification(run, ackedRuns, reopenedRuns))
 		}
 		sc.mu.Unlock()
 	}
@@ -689,10 +738,17 @@ func (s *Service) listNotifications(w http.ResponseWriter, r *http.Request) {
 	out := make([]assistantwire.NotificationRecord, 0, len(recorded)+len(runEntries))
 	out = append(out, recorded...)
 	out = append(out, runEntries...)
+	main, lang := s.settings(ctx).Main, s.lang(ctx)
+	mainName := i18n.T(lang, "assistant-feishu_cards.main_chat")
 	for i := range out {
+		if main != "" && string(out[i].SessionID) == main {
+			// Named here, in the reader's language: records written before carry the node's title, the directory's name.
+			out[i].ConversationTitle = mainName
+			continue
+		}
 		if out[i].ConversationTitle == "" && out[i].MachineID != "" && out[i].SessionID != "" {
-			if c, ok := s.session(ctx, string(out[i].MachineID), string(out[i].SessionID)); ok && strings.TrimSpace(c.Title) != "" {
-				out[i].ConversationTitle = clip(strings.TrimSpace(c.Title), maxNotificationTitleRunes)
+			if c, ok := s.session(ctx, string(out[i].MachineID), string(out[i].SessionID)); ok {
+				out[i].ConversationTitle = clip(notificationConversationTitle(c, main, lang), maxNotificationTitleRunes)
 			}
 		}
 	}
@@ -776,23 +832,24 @@ func (s *Service) ackNotification(w http.ResponseWriter, r *http.Request) {
 		if s.notifs.ackedRuns == nil {
 			s.notifs.ackedRuns = map[string]time.Time{}
 		}
-		prevAt, hadPrev := s.notifs.ackedRuns[runID]
+		if s.notifs.reopenedRuns == nil {
+			s.notifs.reopenedRuns = map[string]time.Time{}
+		}
+		prevAcked, prevReopened := maps.Clone(s.notifs.ackedRuns), maps.Clone(s.notifs.reopenedRuns)
 		if state == assistantwire.NotificationAckHandled {
 			s.notifs.ackedRuns[runID] = now
+			delete(s.notifs.reopenedRuns, runID)
 		} else {
 			delete(s.notifs.ackedRuns, runID)
+			s.notifs.reopenedRuns[runID] = now
 		}
 		if err := s.saveNotificationsLocked(ctx, now); err != nil {
-			if hadPrev {
-				s.notifs.ackedRuns[runID] = prevAt
-			} else {
-				delete(s.notifs.ackedRuns, runID)
-			}
+			s.notifs.ackedRuns, s.notifs.reopenedRuns = prevAcked, prevReopened
 			s.notifs.mu.Unlock()
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
-		rec := runToNotification(foundRun, s.notifs.ackedRuns)
+		rec := runToNotification(foundRun, s.notifs.ackedRuns, s.notifs.reopenedRuns)
 		s.notifs.mu.Unlock()
 		s.broadcastEvent(ctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
 		apierr.WriteJSON(w, assistantwire.NotificationAckResponse{Notification: rec})

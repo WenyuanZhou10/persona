@@ -102,6 +102,12 @@ internal fun EntryProviderScope<NavKey>.shellWorkspaceBoardEntry(
             onOpenSettings = onOpenSettings,
         )
     }
+    shellCompareRunsEntry(
+        navigator = navigator,
+        session = session,
+        sessions = sessions,
+        mutes = mutes,
+    )
 }
 
 @Composable

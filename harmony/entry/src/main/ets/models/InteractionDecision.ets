@@ -1,4 +1,138 @@
 import { Decision, DecisionField, Wire } from './Wire';
+import type {
+  OutboundSenderState,
+  PermissionAnsweredEcho,
+  SenderOption
+} from '../core/OutboundSenders';
+import {
+  canUsePermissionOwnerPhrase,
+  isPermissionEditedTextBlank,
+  isPermissionTextEdited,
+  MAX_DENY_REASON_LENGTH,
+  outboundSenderErrorKey,
+  parseSenderOptions,
+  permissionAnsweredEcho,
+  permissionOccurrenceKey,
+  permissionOffersAlways,
+  resolveOutboundSenderState
+} from '../core/OutboundSenders';
+import type {
+  DelegatedQuestion,
+  DelegatedQuestionOption,
+  InteractionReansweredPayload,
+  InteractionResolutionInfo
+} from '../core/DelegateDecisions';
+
+export { outboundSenderErrorKey };
+
+export const SECRET_HANDOFF_TOOL: string = 'secret_handoff';
+export const SECRET_RUN_TOOL: string = 'secret_run';
+export const SECRET_HANDOFF_FEATURE: string = 'secret_handoff';
+export const SECRET_RUN_ENV_FEATURE: string = 'secret_run_env';
+export const SECRET_HANDOFF_REFUSED_CODE: string = 'secret_handoff_elsewhere';
+export const SECRET_RUN_ENV_REFUSED_CODE: string = 'secret_run_env_elsewhere';
+export const DELEGATED_KEPT_MAX: number = 50;
+
+export function secretResolveFeaturesHeader(
+  kind: string,
+  toolName: string,
+  toolInput: Record<string, Object> | undefined,
+  allow: boolean,
+  fromCard: boolean
+): string | undefined {
+  if (kind !== 'permission' || !allow || !fromCard) return undefined;
+  if (toolName === SECRET_HANDOFF_TOOL) return SECRET_HANDOFF_FEATURE;
+  if (toolName === SECRET_RUN_TOOL && toolInput && Wire.text(toolInput, 'delivery') === 'env') {
+    return SECRET_RUN_ENV_FEATURE;
+  }
+  return undefined;
+}
+
+export function extractOwnerApprovalPhrase(raw: Record<string, Object>): string {
+  const nested = Wire.object(raw, 'interaction');
+  const ix = Object.keys(nested).length > 0 ? nested : raw;
+  if (Wire.text(ix, 'kind') !== 'permission' || !Wire.bool(ix, 'owner_proposal')) return '';
+  if (Wire.text(ix, 'approval_batch_id').trim()) return '';
+  const phrases = ix['owner_approval_phrases'];
+  if (!Array.isArray(phrases)) return '';
+  for (const entry of phrases as Object[]) {
+    if (typeof entry === 'string' && entry.trim().length > 0) return entry;
+  }
+  return '';
+}
+
+export function buildOwnerApprovalReplyBody(
+  interactionId: string,
+  createdAt: string,
+  phrase: string,
+  eventId: string
+): Record<string, Object> {
+  const body = Wire.payload(['text', 'client_msg_id', 'approval_reply_to'], [phrase, eventId, interactionId]);
+  if (createdAt) body['approval_reply_created_at'] = createdAt;
+  return body;
+}
+
+function answersInRecord(value: Object | undefined): Record<string, string> {
+  const rec = Wire.record(value);
+  const out: Record<string, string> = Wire.payload([], []) as Record<string, string>;
+  Object.keys(rec).forEach((key: string) => {
+    const val = rec[key];
+    if (typeof val === 'string') out[key] = val;
+  });
+  return out;
+}
+
+export function parseResolutionInfo(raw: Record<string, Object>): InteractionResolutionInfo {
+  const res = Wire.object(raw, 'resolution');
+  const source = Object.keys(res).length > 0 ? res : raw;
+  return {
+    answered_by: Wire.text(source, 'answered_by'),
+    reason: typeof source['reason'] === 'string' ? (source['reason'] as string) : '',
+    answers: answersInRecord(source['answers'])
+  };
+}
+
+export function parseDelegatedQuestions(raw: Record<string, Object>): DelegatedQuestion[] {
+  const nested = Wire.object(raw, 'interaction');
+  const ix = Object.keys(nested).length > 0 ? nested : raw;
+  const questions: DelegatedQuestion[] = [];
+  for (const row of Wire.rows(ix, 'questions')) {
+    const question = Wire.text(row, 'question');
+    if (!question) continue;
+    const options: DelegatedQuestionOption[] = [];
+    for (const opt of Wire.rows(row, 'options')) {
+      const label = typeof opt['label'] === 'string' ? (opt['label'] as string) : '';
+      if (!label) continue;
+      const desc = typeof opt['description'] === 'string' ? (opt['description'] as string) : '';
+      options.push({ label, description: desc });
+    }
+    questions.push({
+      question,
+      header: Wire.text(row, 'header'),
+      multiSelect: Wire.bool(row, 'multi_select'),
+      options
+    });
+  }
+  return questions;
+}
+
+export function parseInteractionReansweredEvent(frame: Record<string, Object>): InteractionReansweredPayload | undefined {
+  if (Wire.text(frame, 'type') !== 'interaction_reanswered') return undefined;
+  const id = Wire.text(frame, 'id');
+  if (!id) return undefined;
+  const res = Wire.object(frame, 'resolution');
+  return { id, answers: answersInRecord(res['answers']) };
+}
+
+export function reanswerErrorKey(status: number, code: string, userMessage: string = ''): string {
+  if (status === 403) return 'delegate_error_answer_only';
+  if (status === 409) return 'delegate_error_not_delegated';
+  if (status === 400) return 'delegate_error_no_answer';
+  if (status === 502) return userMessage || 'delegate_error_not_sent';
+  if (status === 503 && code === 'assistant_offline') return 'delegate_error_assistant_offline';
+  if (status === 404 && (!code || code === 'http_error')) return 'delegate_error_unsupported';
+  return userMessage || 'delegate_error_failed';
+}
 
 /** A key is the value sent to a screen dialog; label is only what the person sees. */
 export class InteractionChoice {
@@ -49,6 +183,115 @@ function rawInteraction(request: Decision): Record<string, Object> {
   const root = Wire.parse(request.raw);
   const nested = Wire.object(root, 'interaction');
   return Object.keys(nested).length > 0 ? nested : root;
+}
+
+export function interactionRawData(request: Decision): Record<string, Object> {
+  return rawInteraction(request);
+}
+
+export function interactionToolInput(request: Decision): Record<string, Object> {
+  return Wire.object(rawInteraction(request), 'tool_input');
+}
+
+export function interactionIsSecretHandoff(request: Decision): boolean {
+  return request.kind === 'permission' && interactionToolName(request) === SECRET_HANDOFF_TOOL;
+}
+
+export function interactionIsSecretRun(request: Decision): boolean {
+  return request.kind === 'permission' && interactionToolName(request) === SECRET_RUN_TOOL;
+}
+
+export function interactionSenderOptions(request: Decision): SenderOption[] {
+  if (request.kind !== 'permission') return [];
+  return parseSenderOptions(rawInteraction(request)['sender_options']);
+}
+
+export function interactionHasSenderOptions(request: Decision): boolean {
+  return interactionSenderOptions(request).length > 0;
+}
+
+export function interactionDefaultSender(request: Decision): string {
+  if (request.kind !== 'permission') return '';
+  return Wire.text(rawInteraction(request), 'default_sender').trim();
+}
+
+export function interactionHasEditableText(request: Decision): boolean {
+  if (request.kind !== 'permission') return false;
+  const data = rawInteraction(request);
+  return Wire.has(data, 'editable_text') && typeof data['editable_text'] === 'string';
+}
+
+export function interactionEditableText(request: Decision): string {
+  if (!interactionHasEditableText(request)) return '';
+  return Wire.text(rawInteraction(request), 'editable_text');
+}
+
+export function interactionCreatedAt(request: Decision): string {
+  const outer = rawRecord(request);
+  const inner = Wire.object(outer, 'interaction');
+  return Wire.text(inner, 'created_at', Wire.text(outer, 'created_at'));
+}
+
+export function interactionOccurrenceKey(request: Decision): string {
+  const data = rawInteraction(request);
+  const machine = request.machine || Wire.text(data, 'machine_id');
+  const session = request.session || Wire.text(data, 'session_id');
+  return permissionOccurrenceKey(
+    machine,
+    session,
+    request.id,
+    interactionCreatedAt(request),
+    interactionSenderOptions(request),
+    interactionDefaultSender(request),
+    interactionHasEditableText(request),
+    interactionEditableText(request)
+  );
+}
+
+export function interactionSenderState(
+  request: Decision,
+  explicitKey: string = '',
+  loading: boolean = false
+): OutboundSenderState {
+  return resolveOutboundSenderState(
+    interactionSenderOptions(request),
+    interactionDefaultSender(request),
+    explicitKey,
+    loading,
+    interactionOccurrenceKey(request)
+  );
+}
+
+export function interactionRequiresCardInput(request: Decision): boolean {
+  const data = rawInteraction(request);
+  const tool = Wire.text(data, 'tool_name');
+  if (tool === SECRET_HANDOFF_TOOL || tool === SECRET_RUN_TOOL || Wire.bool(data, 'requires_input')) return true;
+  if (request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request))) return true;
+  return request.kind === 'permission' && request.fields.some((field: DecisionField) => field.required);
+}
+
+export function interactionAlwaysLabel(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'always_label').trim();
+}
+
+export function interactionOwnerApprovalPhrase(request: Decision): string {
+  return extractOwnerApprovalPhrase(rawInteraction(request));
+}
+
+export function interactionReason(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'reason').trim();
+}
+
+export function interactionRawScreenText(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'screen');
+}
+
+export function interactionScreenSecret(request: Decision): boolean {
+  return Wire.bool(rawInteraction(request), 'secret');
+}
+
+export function interactionHasScreenDialog(request: Decision): boolean {
+  return Object.keys(screenDialog(request)).length > 0;
 }
 
 export function interactionIsDelegated(request: Decision): boolean { return Wire.bool(rawInteraction(request),'delegating'); }
@@ -145,9 +388,62 @@ export function interactionPermissionSubject(request:Decision):string {
 export function interactionSessionAllowance(request:Decision):boolean {
   const data=rawInteraction(request), agent=Wire.text(data,'agent');
   if (request.kind!=='permission' || ['secret_run','secret_handoff'].includes(Wire.text(data,'tool_name'))) return false;
+  if (interactionHasSenderOptions(request) || interactionHasEditableText(request)) return false;
   if (Wire.has(data,'always_honored')) return Wire.bool(data,'always_honored');
   if (agent && agent!=='claude') return !!Wire.text(data,'always_label').trim();
   return !!request.session;
+}
+
+export function interactionPermissionOffersAlways(
+  request: Decision,
+  editedText: string | undefined = undefined,
+  denyReason: string = ''
+): boolean {
+  const hasSenders = interactionHasSenderOptions(request);
+  const hasEditable = interactionHasEditableText(request);
+  const textEdited = isPermissionTextEdited(hasEditable, interactionEditableText(request), editedText);
+  return permissionOffersAlways(
+    hasSenders,
+    hasEditable,
+    textEdited,
+    denyReason.trim().length > 0,
+    interactionSessionAllowance(request)
+  );
+}
+
+export function interactionCanUseOwnerApprovalPhrase(
+  request: Decision,
+  selectedSender: string = '',
+  editedText: string | undefined = undefined,
+  denyReason: string = ''
+): boolean {
+  const phrase = interactionOwnerApprovalPhrase(request);
+  if (!phrase) return false;
+  const hasSenders = interactionHasSenderOptions(request);
+  const hasEditable = interactionHasEditableText(request);
+  const originalEditable = interactionEditableText(request);
+  const textEdited = isPermissionTextEdited(hasEditable, originalEditable, editedText);
+  const blankEdit = isPermissionEditedTextBlank(hasEditable, originalEditable, editedText);
+  const state = interactionSenderState(request, selectedSender);
+  const canAllow = state.canSend && !blankEdit && denyReason.trim().length === 0;
+  return canUsePermissionOwnerPhrase(
+    phrase,
+    canAllow,
+    hasSenders,
+    interactionDefaultSender(request),
+    state.selectedKey,
+    textEdited
+  );
+}
+
+export function interactionPermissionAnsweredEcho(request: Decision): PermissionAnsweredEcho | undefined {
+  if (request.kind !== 'permission') return undefined;
+  const resolution = interactionHistoryResolution(request);
+  return permissionAnsweredEcho(
+    interactionSenderOptions(request),
+    interactionDefaultSender(request),
+    resolution
+  );
 }
 
 // A host-provided scope is literal text. Built-in scopes use the same descriptions as the iPhone.
@@ -179,12 +475,326 @@ export function firstBlockingDecision(requests: Decision[], selectedKind: string
     !isPersonaAskUserQuestion(request, selectedKind) && !['resolved', 'closed', 'dismissed', 'expired', 'cancelled', 'ended'].includes(request.status));
 }
 
+export interface DisplayAnswerOption {
+  text: string;
+  recommended: boolean;
+}
+
+export interface QuestionAnswerOptionInput {
+  label: string;
+}
+
+export interface QuestionAnswerItemInput {
+  question: string;
+  multi_select?: boolean;
+  options?: QuestionAnswerOptionInput[];
+}
+
+export interface QuestionAnswerInteractionInput {
+  kind: string;
+  questions: QuestionAnswerItemInput[];
+}
+
+export interface QuestionAnswerOperationInput {
+  action: 'pick_option' | 'advance' | 'submit';
+  page: number;
+  picks: Record<string, string[]>;
+  other: Record<string, string>;
+  sending: boolean;
+  option_index?: number;
+}
+
+export interface QuestionAnswerInput {
+  interaction: QuestionAnswerInteractionInput;
+  operation: QuestionAnswerOperationInput;
+}
+
+export interface QuestionAnswerResolution {
+  answers: Record<string, string>;
+}
+
+export interface QuestionAnswerTransition {
+  allowed: boolean;
+  page: number;
+  picks: Record<string, string[]>;
+  other: Record<string, string>;
+  resolution: QuestionAnswerResolution | null;
+}
+
+export interface InteractionAnswerCoreHooks {
+  projectAnswer?: (input: string) => string;
+  displayAnswer?: (label: string) => string;
+}
+
+const MAX_DISPLAY_OPTION_CACHE: number = 128;
+const displayOptionCache: Map<string, DisplayAnswerOption> = new Map<string, DisplayAnswerOption>();
+let interactionAnswerCoreHooks: InteractionAnswerCoreHooks = {};
+
+/** Binds optional native Rust projection hooks (`libpersona_core_ohos.so`) into `InteractionDecision`. */
+export function bindInteractionAnswerCoreHooks(hooks: InteractionAnswerCoreHooks): void {
+  const next: InteractionAnswerCoreHooks = {};
+  if (hooks.projectAnswer) next.projectAnswer = hooks.projectAnswer;
+  if (hooks.displayAnswer) next.displayAnswer = hooks.displayAnswer;
+  interactionAnswerCoreHooks = next;
+  displayOptionCache.clear();
+}
+
+/** Clears disposable option-label display cache on memory pressure. */
+export function clearInteractionDecisionCaches(): void {
+  displayOptionCache.clear();
+}
+
+function isAppleDisplayWhitespace(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200b) ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+function isAppleAnswerWhitespace(code: number): boolean {
+  return (
+    isAppleDisplayWhitespace(code) ||
+    code === 0x0a ||
+    code === 0x0b ||
+    code === 0x0c ||
+    code === 0x0d ||
+    code === 0x0085 ||
+    code === 0x2028 ||
+    code === 0x2029
+  );
+}
+
+function trimDisplayLabel(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && isAppleDisplayWhitespace(text.charCodeAt(start))) start++;
+  while (end > start && isAppleDisplayWhitespace(text.charCodeAt(end - 1))) end--;
+  return text.slice(start, end);
+}
+
+function trimAnswerText(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && isAppleAnswerWhitespace(text.charCodeAt(start))) start++;
+  while (end > start && isAppleAnswerWhitespace(text.charCodeAt(end - 1))) end--;
+  return text.slice(start, end);
+}
+
+function displayAnswerOptionFallback(label: string): DisplayAnswerOption {
+  const suffixes: string[] = [' (Recommended)', '(Recommended)', '（推荐）', '(推荐)'];
+  for (let i = 0; i < suffixes.length; i++) {
+    const suffix = suffixes[i];
+    if (label.endsWith(suffix)) {
+      return { text: trimDisplayLabel(label.slice(0, label.length - suffix.length)), recommended: true };
+    }
+  }
+  return { text: label, recommended: false };
+}
+
+/**
+ * Display-only suffix removal matching `persona_core::answer::display`.
+ * Delegates to `libpersona_core_ohos.so` (`coreDisplayAnswer`) when registered.
+ */
+export function displayAnswerOption(label: string): DisplayAnswerOption {
+  const cached = displayOptionCache.get(label);
+  if (cached !== undefined) {
+    return { text: cached.text, recommended: cached.recommended };
+  }
+  const hook = interactionAnswerCoreHooks.displayAnswer;
+  let resolved: DisplayAnswerOption | undefined;
+  if (hook) {
+    try {
+      const parsed = JSON.parse(hook(label)) as Record<string, Object>;
+      if (typeof parsed?.['text'] === 'string' && typeof parsed?.['recommended'] === 'boolean') {
+        resolved = { text: parsed['text'] as string, recommended: parsed['recommended'] as boolean };
+      }
+    } catch (_) {}
+  }
+  const entry = resolved ?? displayAnswerOptionFallback(label);
+  if (displayOptionCache.size >= MAX_DISPLAY_OPTION_CACHE) {
+    const oldest: string | undefined = displayOptionCache.keys().next().value;
+    if (oldest !== undefined) displayOptionCache.delete(oldest);
+  }
+  displayOptionCache.set(label, entry);
+  return { text: entry.text, recommended: entry.recommended };
+}
+
 /** Display only. The original label is the answer sent to the asking agent. */
 export function recommendedOptionTitle(value: string): string | undefined {
-  for (const suffix of ['(Recommended)', '（推荐）', '(推荐)']) {
-    if (value.endsWith(suffix)) return value.slice(0, value.length - suffix.length).trim();
+  const display = displayAnswerOption(value);
+  return display.recommended ? display.text : undefined;
+}
+
+function clonePicksRecord(source: Record<string, string[]>): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  const keys = Object.keys(source);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const values = source[key];
+    if (Array.isArray(values)) {
+      const unique: string[] = [];
+      for (let j = 0; j < values.length; j++) {
+        if (!unique.includes(values[j])) unique.push(values[j]);
+      }
+      unique.sort();
+      out[key] = unique;
+    }
   }
-  return undefined;
+  return out;
+}
+
+function cloneStringRecord(source: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  const keys = Object.keys(source);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    out[key] = source[key];
+  }
+  return out;
+}
+
+function resolveQuestionAnswerFallback(
+  question: QuestionAnswerItemInput,
+  picks: Record<string, string[]>,
+  other: Record<string, string>
+): string | undefined {
+  const rawOther = other[question.question];
+  if (typeof rawOther === 'string') {
+    const custom = trimAnswerText(rawOther);
+    if (custom.length > 0) return custom;
+  }
+  const picked = picks[question.question];
+  if (!picked || picked.length === 0) return undefined;
+  const options = question.options || [];
+  const ordered: string[] = [];
+  for (let i = 0; i < options.length; i++) {
+    const label = options[i].label;
+    if (picked.includes(label)) ordered.push(label);
+  }
+  return ordered.join(', ');
+}
+
+function projectQuestionAnswerFallback(input: QuestionAnswerInput): QuestionAnswerTransition | undefined {
+  if (input.interaction.kind !== 'question') return undefined;
+  const questions = input.interaction.questions || [];
+  const op = input.operation;
+  const next: QuestionAnswerTransition = {
+    allowed: false,
+    page: op.page,
+    picks: clonePicksRecord(op.picks || {}),
+    other: cloneStringRecord(op.other || {}),
+    resolution: null
+  };
+  if (op.sending) return next;
+  if (op.action === 'pick_option') {
+    if (op.page < 0 || op.page >= questions.length) return undefined;
+    const question = questions[op.page];
+    const options = question.options || [];
+    if (op.option_index === undefined || op.option_index < 0 || op.option_index >= options.length) return undefined;
+    const label = options[op.option_index].label;
+    next.allowed = true;
+    const current = next.picks[question.question] ? next.picks[question.question].slice() : [];
+    if (question.multi_select === true) {
+      const idx = current.indexOf(label);
+      if (idx >= 0) current.splice(idx, 1);
+      else current.push(label);
+      current.sort();
+      next.picks[question.question] = current;
+      return next;
+    }
+    next.picks[question.question] = [label];
+    next.other[question.question] = '';
+    if (questions.length > 1) {
+      next.page = Math.min(op.page + 1, questions.length - 1);
+      return next;
+    }
+  } else {
+    if (op.page < 0 || op.page >= questions.length) return undefined;
+    const question = questions[op.page];
+    if (resolveQuestionAnswerFallback(question, next.picks, next.other) === undefined) return next;
+    next.allowed = true;
+    let allAnswered = true;
+    for (let i = 0; i < questions.length; i++) {
+      if (resolveQuestionAnswerFallback(questions[i], next.picks, next.other) === undefined) {
+        allAnswered = false;
+        break;
+      }
+    }
+    if (op.action === 'advance' && op.page + 1 < questions.length && !allAnswered) {
+      next.page = op.page + 1;
+      return next;
+    }
+  }
+  for (let i = 0; i < questions.length; i++) {
+    if (resolveQuestionAnswerFallback(questions[i], next.picks, next.other) === undefined) {
+      next.page = i;
+      return next;
+    }
+  }
+  const answers: Record<string, string> = {};
+  for (let i = 0; i < questions.length; i++) {
+    const resolved = resolveQuestionAnswerFallback(questions[i], next.picks, next.other);
+    if (resolved === undefined) return undefined;
+    answers[questions[i].question] = resolved;
+  }
+  next.resolution = { answers };
+  return next;
+}
+
+function isPlainJsonObject(value: Object | undefined | null): boolean {
+  return value !== undefined && value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Pure question-answer state transition matching `persona_core::answer::project`.
+ * Delegates to `libpersona_core_ohos.so` (`coreProjectAnswer`) when registered.
+ * Returns `undefined` when the core reports a semantic no-transition error; falls back to TS on bridge errors.
+ */
+export function projectQuestionAnswer(input: QuestionAnswerInput): QuestionAnswerTransition | undefined {
+  const hook = interactionAnswerCoreHooks.projectAnswer;
+  if (hook) {
+    try {
+      const parsed = JSON.parse(hook(JSON.stringify(input))) as Record<string, Object>;
+      if (parsed &&
+          typeof parsed['allowed'] === 'boolean' &&
+          typeof parsed['page'] === 'number' &&
+          isPlainJsonObject(parsed['picks']) &&
+          isPlainJsonObject(parsed['other'])) {
+        return parsed as Object as QuestionAnswerTransition;
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes('no transition')) return undefined;
+    }
+  }
+  return projectQuestionAnswerFallback(input);
+}
+
+/** Projects one question-form action on a `Decision` via `coreProjectAnswer`. */
+export function projectDecisionQuestionStep(
+  request: Decision,
+  operation: QuestionAnswerOperationInput
+): QuestionAnswerTransition | undefined {
+  const data = rawInteraction(request);
+  const questions: QuestionAnswerItemInput[] = Wire.rows(data, 'questions').map(
+    (question: Record<string, Object>): QuestionAnswerItemInput => ({
+      question: Wire.text(question, 'question'),
+      multi_select: Wire.bool(question, 'multi_select'),
+      options: Wire.rows(question, 'options').map(
+        (opt: Record<string, Object>): QuestionAnswerOptionInput => ({ label: Wire.text(opt, 'label') })
+      )
+    })
+  );
+  return projectQuestionAnswer({
+    interaction: { kind: request.kind, questions },
+    operation
+  });
 }
 
 function decisionField(key: string, title: string, required: boolean, kind: string, choices: string[] = []): DecisionField {
@@ -407,6 +1017,9 @@ function convertedValue(field: InteractionSchemaField, value: Object): Object | 
 }
 
 function historyResolution(request: Decision): Record<string, Object> {
+  if (request.resolution && Object.keys(request.resolution).length > 0) {
+    return request.resolution;
+  }
   return Wire.object(rawRecord(request), 'resolution');
 }
 
@@ -555,12 +1168,35 @@ export function interactionResolution(request: Decision, action: string, values:
       if (!Wire.bool(data, 'can_cancel')) throw new Error('unsupported');
       return Wire.payload(['cancel'], [true]);
     }
-    const answers = Wire.payload([], []);
     const questions = Wire.rows(data, 'questions');
     if (questions.length === 0) throw new Error('request_updated');
+    const other: Record<string, string> = {};
+    const mappedQuestions: QuestionAnswerItemInput[] = questions.map(
+      (question: Record<string, Object>): QuestionAnswerItemInput => {
+        const key = Wire.text(question, 'question');
+        if (hasValue(values, key)) other[key] = String(values[key]);
+        return {
+          question: key,
+          multi_select: Wire.bool(question, 'multi_select'),
+          options: Wire.rows(question, 'options').map(
+            (opt: Record<string, Object>): QuestionAnswerOptionInput => ({ label: Wire.text(opt, 'label') })
+          )
+        };
+      }
+    );
+    const transition = projectQuestionAnswer({
+      interaction: { kind: 'question', questions: mappedQuestions },
+      operation: { action: 'submit', page: 0, picks: {}, other, sending: false }
+    });
+    const projectedAnswers = transition?.allowed ? transition.resolution?.answers : undefined;
+    if (!projectedAnswers || Object.keys(projectedAnswers).length !== questions.length) {
+      throw new Error('required');
+    }
+    const answers = Wire.payload([], []);
     questions.forEach((question: Record<string, Object>) => {
       const key = Wire.text(question, 'question');
-      if (hasValue(values, key) && String(values[key]).trim()) answers[key] = String(values[key]).trim();
+      const resolved = projectedAnswers[key];
+      if (typeof resolved === 'string' && resolved.length > 0) answers[key] = resolved;
     });
     if (Object.keys(answers).length !== questions.length) throw new Error('required');
     return Wire.payload(['answers'], [answers]);
@@ -578,8 +1214,35 @@ export function interactionResolution(request: Decision, action: string, values:
     return body;
   }
   if (request.kind === 'permission') {
+    const tool = Wire.text(data, 'tool_name');
+    if (tool === 'secret_handoff') {
+      const alwaysHandoff = action === 'allow_always';
+      if (alwaysHandoff && !Wire.text(data, 'always_label').trim()) throw new Error('unsupported');
+      if (!alwaysHandoff && action !== 'allow' && action !== 'approve' && action !== 'deny') throw new Error('unsupported');
+      const allowed = alwaysHandoff || action === 'allow' || action === 'approve';
+      if (allowed && Wire.rows(Wire.object(data, 'tool_input'), 'variables').filter((row: Record<string, Object>) => !!Wire.text(row, 'name')).length === 0) {
+        throw new Error('required');
+      }
+      const body = Wire.payload(['allow'], [allowed]);
+      if (alwaysHandoff) body['always'] = true;
+      return body;
+    }
+    const senderOptions = interactionSenderOptions(request);
+    const hasSenders = senderOptions.length > 0;
+    const defaultSender = interactionDefaultSender(request);
+    const hasEditable = interactionHasEditableText(request);
+    const originalEditable = interactionEditableText(request);
+    const rawEditedText = typeof values['edited_text'] === 'string' ? (values['edited_text'] as string) : undefined;
+    const textEdited = isPermissionTextEdited(hasEditable, originalEditable, rawEditedText);
+    const rawSelectedSender = typeof values['selected_sender'] === 'string' ? (values['selected_sender'] as string).trim() : '';
+
     const sessionAllowance=action==='allow_session';
-    if (sessionAllowance && !interactionSessionAllowance(request)) throw new Error('unsupported');
+    if (sessionAllowance) {
+      if (!interactionSessionAllowance(request) || hasSenders || hasEditable || textEdited || !!rawSelectedSender ||
+        (!hasEditable && values['edited_text'] !== undefined)) {
+        throw new Error('unsupported');
+      }
+    }
     if (!sessionAllowance && action !== 'allow' && action !== 'approve' && action !== 'deny') throw new Error('unsupported');
     const allowed = sessionAllowance || action === 'allow' || action === 'approve';
     const body = Wire.payload(['allow'], [allowed]);
@@ -591,13 +1254,47 @@ export function interactionResolution(request: Decision, action: string, values:
         if (hasValue(values, key) && String(value).trim()) filled[key] = String(value);
         else if (!Wire.bool(field, 'optional')) throw new Error('required');
       });
+      if (tool === 'secret_run' && fields.length === 0) throw new Error('required');
       if (fields.length > 0) body['values'] = filled;
+      if (!sessionAllowance) {
+        if (hasSenders) {
+          const candidateKey = Wire.has(values, 'selected_sender') ? rawSelectedSender : defaultSender;
+          if (!candidateKey) throw new Error('invalid_sender_selection');
+          const matched = senderOptions.find((opt: SenderOption) => opt.key === candidateKey);
+          if (!matched || matched.disabled) throw new Error('invalid_sender_selection');
+          body['selected_sender'] = matched.key;
+        } else if (rawSelectedSender) {
+          throw new Error('unsupported');
+        }
+        if (hasEditable) {
+          if (textEdited) {
+            if (fields.length > 0) throw new Error('unsupported');
+            const editedCandidate = rawEditedText || '';
+            if (!editedCandidate.trim()) throw new Error('required');
+            body['edited_text'] = editedCandidate;
+          }
+        } else if (values['edited_text'] !== undefined) {
+          throw new Error('unsupported');
+        }
+      }
+    } else if (tool !== 'secret_run') {
+      const reason = (Wire.text(values, 'message') || Wire.text(values, 'feedback')).trim();
+      if (reason.length > MAX_DENY_REASON_LENGTH) throw new Error('invalid_deny_reason');
+      if (reason) body['message'] = reason;
     }
     return body;
   }
   if (request.kind === 'screen') {
     const dialog = screenDialog(request), revision = Wire.text(dialog, 'rev');
     if (revision && (request.revision !== revision || expectedRevision !== revision)) throw new Error('request_updated');
+    if (action === 'keys') {
+      const keys = Wire.strings(values, 'keys');
+      if (keys.length === 0) throw new Error('required');
+      const body = Wire.payload(['keys'], [keys]);
+      const rawText = typeof values['text'] === 'string' ? (values['text'] as string) : '';
+      if (rawText.length > 0) body['text'] = rawText;
+      return body;
+    }
     if (action === 'submit') {
       if (!Wire.bool(dialog, 'multi')) throw new Error('unsupported');
       const selected = Wire.strings(values, 'options');
@@ -648,6 +1345,13 @@ export function interactionHistoryResolution(request: Decision): Record<string, 
     if (Wire.text(result, 'feedback')) safe['feedback'] = Wire.text(result, 'feedback');
   } else if (request.kind === 'permission') {
     if (Wire.has(result, 'allow')) safe['allow'] = result['allow'];
+    if (result['always'] === true) safe['always'] = true;
+    const selectedSender = Wire.text(result, 'selected_sender');
+    if (selectedSender) safe['selected_sender'] = selectedSender;
+    const editedText = Wire.text(result, 'edited_text');
+    if (editedText) safe['edited_text'] = editedText;
+    const message = Wire.text(result, 'message') || Wire.text(result, 'feedback');
+    if (message) safe['message'] = message;
   } else if (request.kind === 'screen') {
     const key = Wire.text(result, 'option'), choice = interactionScreenOptions(request).find((item: InteractionChoice) => item.key === key);
     if (choice) safe['option_label'] = choice.label;

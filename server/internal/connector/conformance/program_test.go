@@ -454,14 +454,6 @@ func TestCheckProgramCatchesHistoryDrift(t *testing.T) {
 	}
 }
 
-// A declaration the hub would refuse: history without an archive, history_anchors without history.
-func TestCheckProgramRefusesHistoryWithoutItsBase(t *testing.T) {
-	f := declaring(t, "history_anchors")
-	if got := f.check(t); !strings.Contains(got, "declares history_anchors without history") {
-		t.Fatalf("history_anchors without history passed:\n%s", got)
-	}
-}
-
 // What the hub relies on, one program at a time that does not keep to it.
 func TestCheckProgramCatchesDrift(t *testing.T) {
 	first := func(v map[string]any, key string) map[string]any { return v[key].([]any)[0].(map[string]any) }

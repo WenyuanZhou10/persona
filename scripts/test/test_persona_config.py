@@ -257,7 +257,8 @@ class SigningProfileConfigTests(unittest.TestCase):
         self.assertEqual(signing.TARGET_GROUPS[signing.LIVE], config.app_group(cfg))
         self.assertIn('APP_GROUPS', signing.TARGETS[signing.WATCH][2])
         self.assertIn('APP_GROUPS', signing.TARGETS[signing.WATCH_WIDGETS][2])
-        profile = {'attributes': {'profileState': 'ACTIVE', 'profileContent': 'fixture'}}
+        profile = {'attributes': {'name': 'Fixture Watch Profile', 'profileType': 'IOS_APP_STORE',
+                                  'profileState': 'ACTIVE', 'profileContent': 'fixture'}}
         with patch.object(signing, 'get_all', return_value=[profile]), \
              patch.object(signing, 'groups', return_value=[config.app_group(cfg)]):
             signing.profile('fixture-id', 'Fixture Watch Profile', 'fixture-cert', check_only=True,

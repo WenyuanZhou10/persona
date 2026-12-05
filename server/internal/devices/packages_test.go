@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/update/updatetest"
 )
@@ -1085,6 +1086,7 @@ func TestQueuedRecordNeverResumesAsAFallback(t *testing.T) {
 
 // A download that cannot be made (the site away) says so, not that the build did not check out.
 func TestADownloadThatCannotBeMadeSaysTheSiteIsAway(t *testing.T) {
+	testkit.Slow(t, "waits out the 2 s and 4 s download retry back-offs")
 	plat := otherOS + "-" + otherArch
 	site := newFakeRelease(t)
 	site.publish(t, "v9-1", overlapping("v9-1", 9), true, map[string]string{"personad-" + plat: updatetest.Program(t, "personad", otherOS, otherArch)})

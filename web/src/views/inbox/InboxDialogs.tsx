@@ -1,35 +1,33 @@
 // What can be done with one item besides reading it (docs/assistant/inbox.md "Item actions"): "AI draft reply" (a reply in the
 // user's voice, edited and sent from here) and "Hand to AI" (the item as <persona-context> to Persona or a running agent;
 // Persona's main conversation may then write back to the item).
-import { defaultManager, ownerHeaders } from "../../lib/manager-choice";
+import { defaultManager } from "../../lib/manager-choice";
 import { BindingDialog } from "../../features/external-sources/BindingDialog";
 import type { ExternalSourceBindingEditorProps } from "../../features/external-sources/ExternalSourceBindingEditor";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, errorText } from "../../lib/api";
-import { startConversation } from "../../lib/assistant-start";
-import { adoptConversation, askPersonaOf, noteSent, sendToSession } from "../../lib/outbox";
-import { baseName, sessionTitle, stateOf, uuid } from "../../lib/format";
-import { agentDraft, connectorReference, handOffToMain, isLark, itemKey, itemPath, itemRequest, keepDropped, sendReply, useDroppedChanges, setDone, unsentReplies, type InboxItem } from "../../lib/inbox";
+import { api, errorText } from "../../lib/api";
+import { sendToSession } from "../../lib/outbox";
+import { baseName, sessionTitle, stateOf } from "../../lib/format";
+import { agentDraft, connectorReference, isLark, itemKey, itemPath, itemRequest, keepDropped, sendReply, useDroppedChanges, setDone, unsentReplies, type InboxItem } from "../../lib/inbox";
 import { conversationChoices, conversationChoicesInMenu, sessionTargetPath, startTarget, storedHandOffTarget, type ConversationChoice, type HandOffTarget } from "../../lib/inbox-handoff";
 import { docChangeKey, docChangeLine, HANDOFF_PRESETS, handOffContext, handOffMessage, keptChanges, openInboxConversation, recordHandOff } from "../../lib/inbox-page";
-import { isTransient } from "../../lib/ops";
 import { hasFinePointer } from "../../lib/viewport";
 import { machineWithHub } from "../../lib/mesh";
-import { conversationPage } from "../../lib/conversation-page";
 import { navigate } from "../../lib/router";
 import { openNewAgent } from "../../lib/new-agent";
-import { refreshAssistant, useStore } from "../../lib/store";
+import { useStore } from "../../lib/store";
 import type { Machine, Session } from "../../lib/types";
 import { agentTarget, storedConversationPath } from "../../lib/handoff-memory";
 import { t } from "../../i18n";
-import { Button, cx, Dialog, Loading, Spinner, toast } from "../../ui/atoms";
+import { Button, cx, Dialog, Loading, Spinner } from "../../ui/atoms";
 import { StatusMark } from "../../ui/StatusMark";
 import { Icon } from "../../ui/icons";
 import { Spark } from "./InboxParts";
 import { useItemReadOnly } from "./item-write-gate";
 import { handOffAgents, Target, TARGET_SUB } from "./HandOffTargets";
+import { handoffContent } from "./handoff-content";
 import { hasConversationOverflow, otherConversationChoices, readHandoffConversations, useRememberedConversation } from "./handoff-conversations";
-import { queueHandOff, recallInboxHandOff, rememberInboxHandOff, targetName } from "./handoff-send";
+import { handOffs, queueHandOff, recallInboxHandOff, rememberInboxHandOff, targetName } from "./handoff-send";
 import { OutboundSenderPicker, useOutboundSenderSelection, useOutboundToneAdapt } from "../chat/outbound-sender";
 import { invalidateInboxSenders, isEligibleInboxSenderItem, isSenderInvalidationCode, useInboxSenders } from "./outbound-senders";
 
@@ -270,7 +268,6 @@ function LastTime() {
 
 /** The hub may have taken a hand-off it gave no answer for: the same one asked again is sent once. Any other answer is
  *  kept under its client_id, so a retry after it needs a new one. */
-const mayHaveGone = (e: unknown) => isTransient(e) || (e instanceof ApiError && (e.code === "assistant_in_doubt" || e.code === "assistant_offline"));
 
 /** The offered agent at "<machine>/<session>", if it is still offered. */
 function listedAgent(sessions: Record<string, Session[]>, machines: Machine[], path: string): Session | undefined {
@@ -304,8 +301,6 @@ export function HandOffDialog({ item, page, onClose, presets = HANDOFF_PRESETS }
   const [expanded, setExpanded] = useState(false);
   const [allConversations, setAllConversations] = useState<ConversationChoice[]>();
   const [conversationError, setConversationError] = useState("");
-  // The main conversation's hand-off being tried: the same text again after no answer is the same hand-off.
-  const attempt = useRef<{ text: string; id: string } | null>(null);
 
   // The 8 agents worked on most recently, on computers that are online now, and the one this source went to last time.
   const agents = useMemo(() => {
@@ -364,74 +359,26 @@ export function HandOffDialog({ item, page, onClose, presets = HANDOFF_PRESETS }
   const send = async () => {
     if (busy || checkingTarget) return;
     const instruction = ask.trim() || presets[0] || "";
-    if (target.kind === "conversation") {
-      // The same outbox and Retry / View feedback as the bar, without a second wait after Send in the dialog.
-      queueHandOff(item, target, { text: instruction }, { sendNow: true, markDone });
+    if (target.kind !== "agent") {
+      const job = queueHandOff(item, target, { text: instruction }, { sendNow: true, markDone, page });
+      const from = location.href;
       onClose();
+      handOffs.view(job, () => location.href === from);
       return;
     }
     setBusy(true);
     setError("");
     try {
-      const full = await api<InboxItem>(itemPath(item.id), { headers: itemRequest(item) });
-      const text = handOffMessage({ ...item, ...full }, instruction);
-      if (target.kind === "main") {
-        const id = attempt.current?.text === text ? attempt.current.id : uuid();
-        attempt.current = { text, id };
-        let to;
-        try {
-          to = await handOffToMain(item, text, id);
-        } catch (e) {
-          if (!(e instanceof ApiError && (e.status === 404 || e.status === 405))) {
-            if (!mayHaveGone(e)) attempt.current = null;
-            throw e;
-          }
-          // An older hub or manager: the text goes to the main conversation as before, nothing to write back to.
-          // A failure after it opens shows there with "Retry".
-          const { sent } = await askPersonaOf(item.manager, text);
-          remember();
-          onClose();
-          void sent.then((ok) => {
-            if (ok && markDone) void setDone(item, true);
-          });
-          return;
-        }
-        // its requests (feed, stop…) go to the item's manager; its page opens it there, the current assistant unchanged
-        adoptConversation(item.manager, to.session_id, to.machine_id);
-        noteSent(to.machine_id, to.session_id, { text, inboxItemId: item.id });
-        void refreshAssistant().catch(() => {});
-        remember();
-        toast(t("inbox-inboxdialogs.handed_to_persona"), "ok");
-        onClose();
-        navigate(conversationPage(to.session_id, to.machine_id, item.manager));
-        if (markDone) void setDone(item, true);
-        return;
-      }
-      if (target.kind === "agent") {
-        // the conversation opens at once with the message on its way; a failure shows there with "Retry"
-        remember();
-        onClose();
-        navigate({ name: "session", mid: target.machine_id, sid: target.session_id });
-        void sendToSession(target.machine_id, target.session_id, { text }).then((ok) => {
-          if (!ok) return;
-          void recordHandOff(item, target, "agent", target.title);
-          if (markDone) void setDone(item, true);
-        });
-        return;
-      }
-      // Persona here is the item's own manager's (docs/assistant/managers.md "Clients"), whatever assistant is current;
-      // the conversation opens as itself and the current assistant stays
-      const r = await startConversation({ prompt: text }, ownerHeaders(item.manager));
-      void recordHandOff(item, r.session, "conversation", r.session.title);
-      // its requests (feed, stop…) go to that manager whatever the page shows later
-      adoptConversation(item.manager, r.session.session_id, r.session.machine_id);
-      noteSent(r.session.machine_id, r.session.session_id, { text });
-      void refreshAssistant().catch(() => {});
-      if (markDone) void setDone(item, true);
+      const full = await handoffContent(item, page);
+      const text = handOffMessage(full, instruction);
       remember();
-      toast(t("inbox-inboxdialogs.handed_to_persona"), "ok");
       onClose();
-      navigate(conversationPage(r.session.session_id, r.session.machine_id, item.manager));
+      navigate({ name: "session", mid: target.machine_id, sid: target.session_id });
+      void sendToSession(target.machine_id, target.session_id, { text }).then((ok) => {
+        if (!ok) return;
+        void recordHandOff(item, target, "agent", target.title);
+        if (markDone) void setDone(item, true);
+      });
     } catch (e) {
       setError(errorText(e));
     } finally {

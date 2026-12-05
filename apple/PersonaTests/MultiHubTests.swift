@@ -180,6 +180,40 @@ struct MultiHubTests {
         #expect(model.openChat == newer)
     }
 
+    /// Regression for multi-hub DeployRow (#22225): Redeploy on a machine belonging to a secondary hub group must call
+    /// `model.api(machine.group)` rather than the default hub `model.api`.
+    @MainActor @Test func deployRowTargetsOwningHubGroupNotDefaultHub() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "deploy-row-\(UUID().uuidString)")
+        let defaultHub = FakeHub(url: "http://127.0.0.1:1")
+        let workHub = FakeHub(url: "http://127.0.0.1:2")
+        defaultHub.on("POST", "/api/v1/machines/node-work/deploy", json: #"{"ok":true}"#)
+        workHub.on("POST", "/api/v1/machines/node-work/deploy", json: #"{"ok":true}"#)
+
+        let model = AppModel(stateFolder: folder)
+        model.registry = HubRegistry(hubs: [
+            Self.hub("default", group: "", hubID: "H0", url: "http://127.0.0.1:1"),
+            Self.hub("work", group: "g1", hubID: "H1", url: "http://127.0.0.1:2"),
+        ])
+        model.linkHooksForTests = (transport: try #require(defaultHub.client.transport), socket: { SyncSocket() })
+        model.buildLinks()
+        model.link("g1")?.transportForTests = workHub.client.transport
+
+        var machine = try JSON.decoder.decode(Machine.self, from: Data(#"{"id":"node-work","name":"Work Mac","kind":"ssh","online":true}"#.utf8))
+        machine.group = "g1"
+
+        let dispatched = try await DeployRow.deploy(machine, in: model)
+        #expect(dispatched)
+        #expect(workHub.sent("POST", "/api/v1/machines/node-work/deploy").count == 1)
+        #expect(defaultHub.sent("POST", "/api/v1/machines/node-work/deploy").isEmpty)
+
+        // Unknown hub group returns false without falling back to the default hub.
+        var orphan = machine
+        orphan.group = "missing-group"
+        let orphanDispatched = try await DeployRow.deploy(orphan, in: model)
+        #expect(!orphanDispatched)
+        #expect(defaultHub.sent("POST", "/api/v1/machines/node-work/deploy").isEmpty)
+    }
+
     @Test func candidatesArePairedHubsThenTheMeshAddresses() {
         var b = Self.hub("b", group: "g1", hubID: "B", url: "http://127.0.0.1:18761")
         b.mesh = [MeshHub(hubID: "B", endpoints: ["http://127.0.0.1:18761"]),

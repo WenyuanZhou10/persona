@@ -70,19 +70,14 @@ func TestPreparedClearCodexKeepsIDOrRefusesMissingThread(t *testing.T) {
 			name = "rollout removed"
 		}
 		t.Run(name, func(t *testing.T) {
-			fakeCodexHome(t, testThread)
-			trace := t.TempDir()
-			t.Setenv("PERSONA_FAKE_CODEX_TRACE", trace)
-			t.Setenv("PERSONA_FAKE_CODEX_COMPLETE", "1")
-			rollout := filepath.Join(trace, "rollout-2026-01-01T00-00-00-"+testThread+".jsonl")
-			if err := os.WriteFile(rollout, []byte(`{"type":"session_meta","payload":{"id":"`+testThread+`"}}`+"\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("PERSONA_FAKE_CODEX_PATH", rollout)
-			n := codexTestNode(t)
-			withFakeHub(t, n)
-			t.Cleanup(n.stopAllAssistants)
+			n, trace := offlineCodexProcessTest(t, testThread)
+			n.configureCodex(proto.CodexConfig{})
+			t.Setenv("CODEX_HOME", n.legacyCodexHome())
 			id := prepareClearSegment(t, n, "codex", t.TempDir(), "gpt-5")
+			source, ok := n.codexSource(id)
+			if !ok || !fileExists(source.path) {
+				t.Fatalf("prepared Codex thread has no rollout: %+v", source)
+			}
 			startPath := filepath.Join(trace, "thread-start")
 			start, err := os.ReadFile(startPath)
 			if err != nil || !strings.Contains(string(start), `"model":"gpt-5"`) || !strings.Contains(string(start), `"sandbox":"read-only"`) || !strings.Contains(string(start), "Follow this direction's policy.") {
@@ -97,16 +92,17 @@ func TestPreparedClearCodexKeepsIDOrRefusesMissingThread(t *testing.T) {
 				t.Fatal(err)
 			}
 			cold := codexTestNode(t)
+			cold.codices = newCodexRegistry()
+			fixtureCodexIndex(cold.codices)
+			cold.configureCodex(proto.CodexConfig{LegacyHome: source.home})
 			withFakeHub(t, cold)
 			t.Cleanup(cold.stopAllAssistants)
 			state, _ := n.state.get(id)
 			cold.state.merge(map[string]sessionState{id: state})
 			if missing {
-				if err := os.Remove(rollout); err != nil {
+				if err := os.Remove(source.path); err != nil {
 					t.Fatal(err)
 				}
-			} else {
-				cold.setPath(id, rollout) // what the new node learns while listing persisted rollouts
 			}
 			raw, err := sendPreparedClear(t, cold, id, false)
 			if missing {

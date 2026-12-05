@@ -763,7 +763,17 @@ extension APIClient {
     func deleteInboxPolicy(_ id: String) async throws { try await delete("/api/v1/inbox/policies/" + id) }
 
     private struct InboxText: Codable { var text: String }
-    private struct InboxReplyBody: Encodable { var text: String; var changes: [InboxItem.DocChange]?; var card: String? }
+    private struct InboxReplyBody: Encodable {
+        var text: String
+        var changes: [InboxItem.DocChange]?
+        var card: String?
+        var selectedSender: String?
+
+        enum CodingKeys: String, CodingKey {
+            case text, changes, card
+            case selectedSender = "selected_sender"
+        }
+    }
     private struct InboxHandoffBody: Encodable { var text: String; var clientID: String
         enum CodingKeys: String, CodingKey { case text, clientID = "client_id" }
     }
@@ -802,11 +812,28 @@ extension APIClient {
         try await post("/api/v1/inbox/" + id + "/draft", body: InboxDraftBody(instruction: instruction), timeout: 90, as: InboxText.self).text
     }
 
+    /// Scope identifier isolating cached `/senders` responses by hub URL, manager, and messaging account.
+    var outboundSenderScope: String {
+        "\(config.url.absoluteString)#\(managerID ?? "")#\(larkAccount.map(String.init) ?? "")"
+    }
+
+    /// Queries the available outbound sender identities for an inbox reply/suggestion item (`GET /api/v1/inbox/{id}/senders`).
+    func inboxSenders(_ id: String, version: Int? = nil) async throws -> OutboundSendersResponse {
+        var query: [String: String] = [:]
+        if let version { query["version"] = String(version) }
+        let encodedID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])) ?? id
+        let data = try await request("GET", "/api/v1/inbox/" + encodedID + "/senders", query: query)
+        return try JSON.decoder.decode(OutboundSendersResponse.self, from: data)
+    }
+
     /// Sends the user's reply (in the Feishu chat, as a mail reply, or as a comment in the document, moving the rows'
     /// status in `changes` first) and files the item as done. `card`: Send on that message card, which the hub sends once
     /// and refuses for an item handled since (409 `inbox_item_done`, #4797).
-    func inboxReply(_ id: String, text: String, changes: [InboxItem.DocChange] = [], card: String? = nil) async throws {
-        try await post("/api/v1/inbox/" + id + "/reply", body: InboxReplyBody(text: text, changes: changes.isEmpty ? nil : changes, card: card),
+    func inboxReply(_ id: String, text: String, changes: [InboxItem.DocChange] = [], card: String? = nil, selectedSender: String? = nil) async throws {
+        let sender = selectedSender?.trimmingCharacters(in: .whitespacesAndNewlines)
+        try await post("/api/v1/inbox/" + id + "/reply",
+                       body: InboxReplyBody(text: text, changes: changes.isEmpty ? nil : changes, card: card,
+                                            selectedSender: sender?.isEmpty == false ? sender : nil),
                        timeout: 60)
     }
 

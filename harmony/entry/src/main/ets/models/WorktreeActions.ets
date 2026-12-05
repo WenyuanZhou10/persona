@@ -4,6 +4,20 @@ import type { MutationRecord } from './MutationStore';
 import { ProjectWorktree } from './ProjectCatalog';
 import { ResourceRow, Wire } from './Wire';
 import { HttpFailure } from '../platform/HubTransport';
+import type {
+  AgentWorktreeStatus,
+  AgentWorktreeAdded,
+  AgentWorktreeRemoved
+} from '../core/AgentWorktree';
+import {
+  buildWorktreeStatusBody,
+  buildWorktreeAddBody,
+  buildWorktreeRemoveBody,
+  parseWorktreeStatus,
+  parseWorktreeAdded,
+  parseWorktreeRemoved,
+  isWorktreeInUseCode
+} from '../core/AgentWorktree';
 
 export class WorktreeChange {
   action: string = '';
@@ -752,5 +766,62 @@ export class WorktreeActions {
       if (this.current(rev)) this.error = this.failure(error as Error);
       return undefined;
     } finally { submittingRoutes.delete(lane); if (this.revision === rev) this.busy = false; }
+  }
+
+  static async queryAgentWorktreeStatus(owner: ClientModel, machineId: string, cwd: string, kind: string = ''): Promise<AgentWorktreeStatus> {
+    if (!owner.connected || !machineId || !cwd.trim()) throw new Error('offline');
+    const path = '/api/v1/machines/' + encodeURIComponent(machineId) + '/worktree/status';
+    const raw = await owner.repo().call(path, 'POST', buildWorktreeStatusBody(cwd, kind));
+    return parseWorktreeStatus(raw);
+  }
+
+  static async createAgentWorktree(
+    owner: ClientModel,
+    machineId: string,
+    cwd: string,
+    branch: string = '',
+    nameHint: string = '',
+    kind: string = '',
+    locale: string = ''
+  ): Promise<AgentWorktreeAdded> {
+    if (!owner.connected || !machineId || !cwd.trim()) throw new Error('offline');
+    const path = '/api/v1/machines/' + encodeURIComponent(machineId) + '/worktree/add';
+    const body = buildWorktreeAddBody(cwd, nameHint, branch, kind, locale);
+    const raw = await owner.repo().call(path, 'POST', body, util.generateRandomUUID());
+    return parseWorktreeAdded(raw);
+  }
+
+  static async removeAgentWorktree(
+    owner: ClientModel,
+    machineId: string,
+    worktreePath: string,
+    kind: string = '',
+    deleteBranch: boolean = false,
+    force: boolean = false,
+    maxInUseRetries: number = 6,
+    retryDelayMs: number = 1000
+  ): Promise<AgentWorktreeRemoved> {
+    if (!owner.connected || !machineId || !worktreePath.trim()) throw new Error('offline');
+    const path = '/api/v1/machines/' + encodeURIComponent(machineId) + '/worktree/remove';
+    const body = buildWorktreeRemoveBody(worktreePath, deleteBranch, force, kind);
+    let attempts = 0;
+    while (true) {
+      try {
+        const raw = await owner.repo().call(path, 'POST', body, util.generateRandomUUID());
+        return parseWorktreeRemoved(raw);
+      } catch (err) {
+        const failure = err as Object as Record<string, Object>;
+        const code = err instanceof HttpFailure ? err.code : Wire.text(failure, 'code', err instanceof Error ? err.message : '');
+        const msg = err instanceof Error ? err.message : code;
+        if (attempts < maxInUseRetries && isWorktreeInUseCode(code || msg)) {
+          attempts++;
+          if (retryDelayMs > 0) {
+            await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
+          }
+          continue;
+        }
+        throw err as Error;
+      }
+    }
   }
 }

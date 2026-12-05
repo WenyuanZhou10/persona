@@ -67,6 +67,7 @@ var (
 const (
 	turnDone        = "done"
 	turnLoopNoop    = "loop_noop"
+	turnPlaceholder = "placeholder"
 	turnInterrupted = "interrupted"
 	turnBefore      = "before"
 )
@@ -163,6 +164,8 @@ type taskTurn struct {
 	// Silent: the turn, taken up as interrupted, had no output at all (proto.TurnErrorNoOutput, or
 	// proto.TurnErrorStopped when Persona's Stop interrupted it): what the Agent's row says of it (silent_turns.go).
 	Silent string `json:"silent,omitempty"`
+	// Placeholder: the streak of consecutive placeholder-only turns this one continues (supervise_placeholder_resume.go).
+	Placeholder *placeholderStreak `json:"placeholder,omitempty"`
 }
 
 // turnJudged is the judgment written for a turn: the judge's check, the error when it could not say (the supervisor
@@ -387,6 +390,8 @@ type turnsState struct {
 	// closed: the sessions whose transcript showed their turn closed, at the row it was read at: an unknown status
 	// there is a stopped agent (rowsProven).
 	closed map[SessionRef]turnLook
+	// placeholderFails counts consecutive transient send failures for one placeholder turn (supervise_placeholder_resume.go).
+	placeholderFails map[placeholderFailKey]int
 }
 
 // judgmentOut counts the done judgments of a task being made, and what runs once the last one has ended.
@@ -607,6 +612,11 @@ func (s *Service) pruneTurns(ctx context.Context) {
 		delete(b.doc.Turns, id)
 		delete(b.doc.CloseDeclines, id)
 		delete(b.tries, id)
+		for key := range b.placeholderFails {
+			if key.Todo == id {
+				delete(b.placeholderFails, key)
+			}
+		}
 		for key := range b.looked {
 			if key.Todo == id {
 				delete(b.closed, SessionRef{MachineID: key.Machine, SessionID: key.Session})
@@ -701,6 +711,11 @@ func (s *Service) takeTurnAs(ctx context.Context, t Todo, last proto.Session, it
 	}
 	b.doc.Turns[t.ID] = fresh
 	delete(b.tries, t.ID)
+	for key := range b.placeholderFails {
+		if key.Todo == t.ID {
+			delete(b.placeholderFails, key)
+		}
+	}
 	s.saveTurnsLocked(ctx)
 	return fresh, false
 }

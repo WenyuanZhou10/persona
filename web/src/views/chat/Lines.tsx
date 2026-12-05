@@ -17,7 +17,7 @@ import { Button, cx, Dialog } from "../../ui/atoms";
 import { ErrorDetailsText, ErrorNotice } from "../../ui/ErrorNotice";
 import { Icon } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
-import { SegmentView } from "./SegmentView";
+import { SegmentView, type RenderTraceInput } from "./SegmentView";
 import { LatestReplyId } from "./latest-message-time";
 import { CompactDivider } from "./Steps";
 import { t } from "../../i18n";
@@ -29,6 +29,7 @@ import { OverlayBoundary } from "../LazyOverlay";
 export const APIErrorDetails = lazyPage(() => import("./APIErrorDetails").then((m) => m.APIErrorDetails));
 export const RefusalNotice = lazyPage(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
 const EmptyResponse = lazy(() => import("./EmptyResponse"));
+const SupervisionTrace = lazy(() => import("./SupervisionTrace"));
 
 export interface LineProps {
   line: ChatLine;
@@ -52,6 +53,7 @@ export interface LineProps {
   exhausted?: RecoveryExhaustedView | null;
   /** Inside an opened supervision trace, show complete injected inputs. */
   trace?: boolean;
+  renderTraceInput?: RenderTraceInput;
   /** A finished exchange before the last two may skip drawing off screen (SegmentView `offscreen`). */
   offscreen?: (section: HTMLElement) => () => void;
   /** The latest finished reply, when this line contains it. */
@@ -77,7 +79,7 @@ export const ChatLineView = memo(function ChatLineView(props: LineProps) {
   );
 });
 
-function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, offscreen, busy, retryEmpty, dockTurnClock, liveLabel }: LineProps) {
+function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, renderTraceInput, offscreen, busy, retryEmpty, dockTurnClock, liveLabel }: LineProps) {
   switch (line.kind) {
     case "supervision":
       return <SupervisionLine line={line} mid={mid} sid={sid} streaming={streaming} expandFold={expandFold} assistant={assistant} dockTurnClock={dockTurnClock} liveLabel={liveLabel} />;
@@ -86,6 +88,7 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
         <SegmentView
           seg={line.seg}
           trace={trace}
+          renderTraceInput={renderTraceInput}
           live={line.live}
           mid={mid}
           sid={sid}
@@ -142,9 +145,7 @@ function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLin
         <span className="min-w-0 truncate">{t(line.source ? (line.live ? "chat-lines.background_running" : "chat-lines.background_done") : line.live ? "chat-lines.supervision_running" : "chat-lines.supervision_done")}</span>
         <Icon name="chevronRight" size={14} className="shrink-0" style={{ transform: open ? "rotate(90deg)" : undefined }} />
       </button>
-      {open && <div className="flex min-w-0 flex-col gap-3 border-l-2 border-tool-rail pl-3" data-supervision-trace>
-        {line.lines.map((child) => <LineBody key={child.id} {...props} line={child} dockTurnClock={("live" in child && child.live && props.dockTurnClock) || undefined} liveLabel={("live" in child && child.live && props.liveLabel) || undefined} streaming={child === line.lines.at(-1) || (child.kind === "segment" && child.live) ? props.streaming : undefined} trace />)}
-      </div>}
+      {open && <Suspense fallback={null}><SupervisionTrace line={line} {...props} renderLine={LineBody} /></Suspense>}
     </section>
   );
 }

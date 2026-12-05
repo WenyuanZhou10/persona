@@ -35,6 +35,7 @@ func (n *Node) invalidateAssistantLarkLocked() {
 func denyAssistantLark(cfg proto.AssistantLark) proto.AssistantLark {
 	deny := []proto.LarkRule{{Method: "*", Path: "**", Action: "deny"}}
 	cfg.Rules = deny
+	cfg.Policy = proto.CommandGatePolicy{}
 	cfg.Gates = slices.Clone(cfg.Gates)
 	for i := range cfg.Gates {
 		cfg.Gates[i].Rules = deny

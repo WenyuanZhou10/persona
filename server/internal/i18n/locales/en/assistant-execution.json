@@ -50,5 +50,11 @@
   "err_link_direction": "Unknown link direction \"{direction}\". Use \"to\" or \"from\".",
   "err_discovery": "Could not refresh models. Check the connection settings and try again.",
   "err_channel_not_extension": "Channel \"{channel}\" is not managed by an extension.",
-  "err_extension_channel_unavailable": "Extension channel \"{channel}\" is not ready ({reason})."
+  "err_extension_channel_unavailable": "Extension channel \"{channel}\" is not ready ({reason}).",
+  "bridge_experimental_label": "compatibility bridge (experimental)",
+  "catalog_more_models": "{count} more",
+  "refusal_more_models": "{count} more (check with a2a_sessions)",
+  "refusal_model_not_found": "Model {model} is not available here. Available models: {models}.",
+  "refusal_model_ambiguous": "{model} matches multiple models: {candidates}. Pick one and retry. Available models: {models}.",
+  "refusal_alternatives": "Other runnable combinations: {alternatives}."
 }

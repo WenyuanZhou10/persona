@@ -1453,8 +1453,12 @@ func outboxRows(b larksyncwire.Binding, res larksyncwire.Result, now time.Time) 
 		if len(sources) == 0 {
 			sources = []kbwire.SourceRef{{Channel: larksyncwire.ConnectorID, Binding: b.Key, Account: b.AccountID, SeenAt: now}}
 		}
+		var signals []string
+		if kind == "docs" {
+			signals = kbwire.CanonicalSignals(d.Signals)
+		}
 		it := kbwire.Item{Kind: kind, Source: larksyncwire.ConnectorID, ID: safeID(token), Title: d.Title, URL: d.URL, At: d.At,
-			Note: d.Note, Seen: now, CanonicalKey: d.Key, Aliases: d.Aliases, Revision: d.Revision, BodyHash: d.BodyHash, Content: d.Body,
+			Note: d.Note, Seen: now, Signals: signals, CanonicalKey: d.Key, Aliases: d.Aliases, Revision: d.Revision, BodyHash: d.BodyHash, Content: d.Body,
 			Sources: sources}
 		raw, err := json.Marshal(it)
 		if err != nil {

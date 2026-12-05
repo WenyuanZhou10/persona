@@ -6,12 +6,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/procinfo"
 )
 
 const (
@@ -107,9 +106,7 @@ func traexPaneTitles(p host.Agent) []string {
 
 func traexLogStart(pid int) (time.Time, bool) {
 	if runtime.GOOS == "windows" {
-		raw, ok := strings.CutPrefix(osproc.Identify(pid).Start, "ft:")
-		ns, err := strconv.ParseInt(raw, 10, 64)
-		return time.Unix(0, ns), ok && err == nil
+		return procinfo.WindowsStartMarkTime(procinfo.StartMark(pid))
 	}
 	t, ok := agyProcessStart(pid)
 	if ok && runtime.GOOS == "linux" {

@@ -14,7 +14,9 @@ func TestReadCodexFixtures(t *testing.T) {
 	}{
 		{"codex-0.153.4-empty-120", CodexComposer, ""},
 		{"codex-0.163.0-empty-120", CodexComposer, ""},
+		{"codex-0.174.0-empty-120", CodexComposer, ""},
 		{"codex-0.153.4-draft-120", CodexComposer, "half typed draft"},
+		{"codex-0.174.0-draft-120", CodexComposer, "check the build"},
 		{"codex-0.153.4-slash-popup-120", CodexComposer, "/plan"},
 		{"codex-0.163.0-slash-popup-120", CodexComposer, "/plan"},
 		{"codex-0.163.0-plan-answered-120", CodexComposer, ""},
@@ -412,5 +414,237 @@ func TestCodexNativeQueuedQuestionWrappedFooter(t *testing.T) {
 		if ReadCodex(text+"\n  unexpected editor").Question != nil {
 			t.Fatal("unknown trailing editor accepted")
 		}
+	}
+}
+
+// Codex 0.174+ frames the composer between column-0 horizontal rules and may render the status bar
+// and footer hints indented or at column 0, including wrapped status rows on narrow panes.
+func TestReadCodex0174RuledComposer(t *testing.T) {
+	const rule = "──────────────────────────────────────────────────────\n"
+	footers := []struct {
+		name   string
+		footer string
+	}{
+		{"unindented_status", "GPT-6.2-Sol max · /path/to/repo\n"},
+		{"unindented_home_status", "GPT-6.2-Sol max · ~\n"},
+		{"unindented_tilde_path", "GPT-6.2-Sol max · ~/workspace/project\n"},
+		{"unindented_status_and_shortcuts", "GPT-6.2-Sol max · /path/to/repo\n← for agents · ? for shortcuts\n"},
+		{"unindented_status_and_warning", "GPT-6.2-Sol max · ~/workspace/project  ⚠ 1 warning · f2 to view\n"},
+		{"indented_status_only", "  GPT-6.2-Sol max · /path/to/repo\n"},
+		{"indented_status_and_full_footer", "  GPT-6.2-Sol max · /path/to/repo\n  ← for agents · ? for shortcuts                 ⚠ 1 warning · f2 to view\n"},
+		{"indented_status_and_warning_only", "  GPT-6.2-Sol max · /path/to/repo\n                                                 ⚠ 1 warning · f2 to view\n"},
+		{"indented_status_and_plan_mode", "  GPT-6.2-Sol medium · /path/to/repo\n                                                                Plan mode\n"},
+		{"indented_status_and_shortcuts_close", "  GPT-6.2-Sol medium · /path/to/repo\n  ? / esc close\n"},
+		{"narrow_indented_wrapped_status", "  gpt-5.4 medium · /path/to/very-long-\n  project\n  ← for agents      ⚠ 1 warning · f2 to view\n"},
+		{"narrow_unindented_midpath_wrap", "GPT-6.2-Sol max · /path/to/very-long-\nworkspace-dir\n"},
+		{"narrow_unindented_wrap_before_path", "GPT-6.2-Sol max Fast ·\n/path/to/a-very-long-worktree/project\n← for agents · ? for shortcuts\n"},
+		{"narrow_unindented_wrap_before_dot", "GPT-6.2-Sol max Fast\n· ~/workspace/project · Main [default]\n"},
+		{"narrow_unindented_three_row_status", "GPT-6.2-Sol max · ~/workspace/project\n· Review the integration plan\n· Main [default]\n← for agents · ? for shortcuts\n"},
+		{"empty_footer", ""},
+	}
+	for _, f := range footers {
+		for _, tc := range []struct {
+			name     string
+			composer string
+			want     string
+		}{
+			{"empty_placeholder", "› Ask Codex to do anything\n", ""},
+			{"empty_followup", "› Ask a follow-up question\n", ""},
+			{"empty_bare", "›\n", ""},
+			{"empty_dim_ansi", "\x1b[1m\x1b[39m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n", ""},
+			{"empty_wrapped_plain", "› Ask Codex to\n  do anything\n", ""},
+			{"typed_placeholder_colored", "\x1b[1m›\x1b[0m \x1b[37mAsk Codex to do anything\x1b[0m\n", CodexPlaceholder},
+			{"single_line_draft", "› check the build\n", "check the build"},
+			{"multiline_draft", "› check the build\n  and keep my changes\n", "check the build\nand keep my changes"},
+			{"multiline_blank_paragraph", "› first paragraph\n\n  second paragraph\n", "first paragraph\n\nsecond paragraph"},
+			{"trailing_blank_before_rule", "› say hi\n\n", "say hi"},
+			{"draft_with_indented_rule_and_footer_text", "› keep this text\n  ──────────────\n  GPT-6.2-Sol max · /path/to/repo\n  tab to queue message\n  and this final line\n",
+				"keep this text\n──────────────\nGPT-6.2-Sol max · /path/to/repo\ntab to queue message\nand this final line"},
+		} {
+			t.Run(f.name+"/"+tc.name, func(t *testing.T) {
+				s := ReadCodex("• Done.\n\n" + rule + tc.composer + rule + f.footer)
+				if s.View != CodexComposer || s.Draft != tc.want {
+					t.Fatalf("view=%q draft=%q, want composer draft %q", s.View, s.Draft, tc.want)
+				}
+			})
+		}
+	}
+
+	t.Run("slash_popup_above_top_rule", func(t *testing.T) {
+		screen := "› /plan  switch to Plan mode\n" + rule + "› /plan\n" + rule + "  GPT-6.2-Sol max · /path/to/repo\n"
+		if s := ReadCodex(screen); s.View != CodexComposer || s.Draft != "/plan" {
+			t.Fatalf("slash popup: %+v", s)
+		}
+	})
+
+	t.Run("top_rule_clipped_off_top", func(t *testing.T) {
+		screen := "› long draft first line\n  second line\n" + rule + "GPT-6.2-Sol max · /path/to/repo\n"
+		if s := ReadCodex(screen); s.View != CodexComposer || s.Draft != "long draft first line\nsecond line" {
+			t.Fatalf("clipped top rule: %+v", s)
+		}
+	})
+}
+
+func TestReadCodex0174WorkingAndFooterVariants(t *testing.T) {
+	const rule = "──────────────────────────────────────────────────────\n"
+	for _, tc := range []struct {
+		name       string
+		screen     string
+		wantDraft  string
+		working    bool
+		compacting bool
+	}{
+		{
+			name:   "idle_unindented_status",
+			screen: "• Done.\n\n" + rule + "› Ask Codex to do anything\n" + rule + "GPT-6.2-Sol max · /path/to/repo\n",
+		},
+		{
+			name:    "working_bullet_above_rule",
+			screen:  "• Working (2s • esc to interrupt)\n\n" + rule + "› Ask Codex to do anything\n" + rule + "GPT-6.2-Sol max · /path/to/repo\n",
+			working: true,
+		},
+		{
+			name:    "working_hollow_spinner_above_rule",
+			screen:  "◦ Reconnecting... 2/5 (1s • esc to interrupt)\n\n" + rule + "› Ask Codex to do anything\n" + rule + "  GPT-6.2-Sol max · /path/to/repo\n",
+			working: true,
+		},
+		{
+			name:       "compacting_above_rule",
+			screen:     "• Compacting context\n\n" + rule + "› Ask Codex to do anything\n" + rule + "GPT-6.2-Sol max · /path/to/repo\n",
+			working:    true,
+			compacting: true,
+		},
+		{
+			name:    "working_unindented_single_row_queue",
+			screen:  rule + "› Ask Codex to do anything\n" + rule + "GPT-6.2-Sol max · /path/to/repo · tab to queue message\n",
+			working: true,
+		},
+		{
+			name:    "working_unindented_two_row_queue",
+			screen:  rule + "› Ask Codex to do anything\n" + rule + "GPT-6.2-Sol max · /path/to/repo\ntab to queue message\n",
+			working: true,
+		},
+		{
+			name:    "working_indented_agents_and_queue",
+			screen:  rule + "› Ask Codex to do anything\n" + rule + "  GPT-6.2-Sol max · ~/workspace/project\n  ← for agents · tab to queue message\n",
+			working: true,
+		},
+		{
+			name:      "draft_containing_queue_hint_is_not_working",
+			screen:    "• Done.\n\n" + rule + "› keep this\n  GPT-6.2-Sol max · /path/to/repo · tab to queue message\n" + rule + "GPT-6.2-Sol max · /path/to/repo\n",
+			wantDraft: "keep this\nGPT-6.2-Sol max · /path/to/repo · tab to queue message",
+			working:   false,
+		},
+		{
+			name:    "history_containing_queue_hint_is_not_working",
+			screen:  "› GPT-6.2-Sol max · /path/to/repo · tab to queue message\n\n• Noted.\n\n" + rule + "› Ask Codex to do anything\n" + rule + "GPT-6.2-Sol max · /path/to/repo\n",
+			working: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := ReadCodex(tc.screen)
+			if s.View != CodexComposer || s.Draft != tc.wantDraft || s.Working != tc.working || s.Compacting != tc.compacting {
+				t.Fatalf("got %+v, want composer draft=%q working=%v compacting=%v", s, tc.wantDraft, tc.working, tc.compacting)
+			}
+		})
+	}
+}
+
+func TestReadCodex0174NegativesAndDialogs(t *testing.T) {
+	const rule = "──────────────────────────────────────────────────────\n"
+
+	for _, tc := range []struct {
+		name   string
+		screen string
+		want   string
+	}{
+		{
+			name:   "history_bullet_and_markdown_rule",
+			screen: "› summarize the diff\n\n• Here is the summary:\n" + rule + "All tests passed.\n",
+			want:   CodexUnknown,
+		},
+		{
+			name:   "history_followed_by_rule_and_bullet",
+			screen: "› check this section\n" + rule + "• Output after rule\n",
+			want:   CodexUnknown,
+		},
+		{
+			name:   "history_followed_by_bare_rule",
+			screen: "› summarize this\n" + rule,
+			want:   CodexUnknown,
+		},
+		{
+			name:   "ruled_history_with_bullet_inside",
+			screen: rule + "› user message\n• agent reply\n" + rule,
+			want:   CodexUnknown,
+		},
+		{
+			name:   "ruled_block_followed_by_bullet",
+			screen: rule + "› some quoted line\n" + rule + "• Done.\n",
+			want:   CodexUnknown,
+		},
+		{
+			name:   "ruled_block_status_followed_by_bullet",
+			screen: rule + "› some quoted line\n" + rule + "GPT-6.2-Sol max · /path/to/repo\n• Done.\n",
+			want:   CodexUnknown,
+		},
+		{
+			name:   "history_bullet_between_prompt_and_status_rule",
+			screen: "› show footer format\n\n• Example:\n" + rule + "GPT-6.2-Sol max · /path/to/repo\n",
+			want:   CodexUnknown,
+		},
+		{
+			name: "model_picker_0174",
+			screen: "  Select Model and Effort\n\n\n" +
+				"› 1. GPT-6.2-Sol    Fast, go-to model for coding and everyday work.\n" +
+				"  2. GPT-6.2-Astra  Our most capable model for complex coding.\n" +
+				"↓\n" +
+				"  enter select · esc back\n",
+			want: CodexDialog,
+		},
+		{
+			name: "signin_screen_0174",
+			screen: "  Welcome to Codex, OpenAI's command-line coding agent\n\n  Choose how you want to use Codex.\n\n" +
+				"> 1. Sign in with ChatGPT\n  2. Sign in with Device Code\n\n  Press enter to continue\n",
+			want: CodexDialog,
+		},
+		{
+			name: "approval_under_history_rule",
+			screen: "› run git status\n\n• Summary\n" + rule + "\n" +
+				"  Would you like to run the following command?\n\n  Reason: Check repo state\n\n  $ git status\n\n" +
+				"› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n",
+			want: CodexApproval,
+		},
+		{
+			name: "plan_in_history_above_0174_composer",
+			screen: "  Implement this plan?\n› 1. Yes, implement this plan\n  2. No, stay in Plan mode\n\n• Done.\n\n" +
+				rule + "› Ask a follow-up question\n" + rule + "GPT-6.2-Sol max · /path/to/repo\n",
+			want: CodexComposer,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := ReadCodex(tc.screen)
+			if s.View != tc.want {
+				t.Fatalf("view=%q, want %q: %+v", s.View, tc.want, s)
+			}
+			if tc.name == "model_picker_0174" {
+				if head := CodexDialogHead(tc.screen); head != "Select Model and Effort" {
+					t.Fatalf("CodexDialogHead=%q, want Select Model and Effort", head)
+				}
+			}
+			if tc.name == "plan_in_history_above_0174_composer" && s.Draft != "" {
+				t.Fatalf("draft=%q, want empty", s.Draft)
+			}
+		})
+	}
+
+	// Markdown numbered list + blockquote above a 0.174 ruled composer must never read as a dialog.
+	mdScreen := "› 1. Summarize checks\n\n• Summary:\n\n1. Check\n   > 1. Item one\n   > Press Enter to confirm.\n\n" +
+		"  Worked for 12s • 3:37 PM\n\n" + rule + "› Ask Codex to do anything\n" + rule + "GPT-6.2-Sol max · /path/to/repo\n"
+	if Choosing(mdScreen) || ParseDialog(mdScreen) != nil || DialogHead(mdScreen) != "" {
+		t.Fatalf("idle 0.174 composer misread as dialog")
+	}
+	if s := ReadCodex(mdScreen); s.View != CodexComposer || s.Draft != "" {
+		t.Fatalf("ReadCodex(mdScreen) = %+v, want empty composer", s)
 	}
 }

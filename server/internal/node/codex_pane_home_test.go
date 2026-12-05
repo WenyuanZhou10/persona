@@ -124,8 +124,11 @@ func TestHerdrRefreshIsolatesBlockedRolloutFromOtherAgents(t *testing.T) {
 	lock.mu.Lock()
 	var once sync.Once
 	release := func() { once.Do(lock.mu.Unlock) }
-	defer release()
-	go n.indexCodexHome(slow, time.Now().Add(codexHomeListWait))
+	defer func() {
+		release()
+		waitCodexIndexIdle(n)
+	}()
+	n.indexCodexHome(slow, time.Time{})
 	done := make(chan []proto.Session, 1)
 	go func() { done <- n.sessionList(context.Background(), false) }()
 	select {

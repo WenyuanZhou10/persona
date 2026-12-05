@@ -25,6 +25,7 @@ fun Session.keepingDetails(old: Session?): Session {
         subagents = subagents ?: old.subagents,
         workflows = workflows ?: old.workflows,
         queued = queued ?: old.queued,
+        queuedRelayed = if (queued == null) old.queuedRelayed else queuedRelayed,
         ports = ports ?: old.ports,
         suggestion = suggestion ?: old.suggestion,
         suggestionRisky = if (suggestion == null) old.suggestionRisky else suggestionRisky,

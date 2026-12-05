@@ -3,6 +3,7 @@ package larksync
 import (
 	"context"
 	"math/rand/v2"
+	"os"
 	"sync"
 	"time"
 )
@@ -64,8 +65,21 @@ type bucket struct {
 	last   time.Time
 }
 
+// unthrottledEnv set to "1" lifts every family's rate, so that no request waits for the limiter. It is for the
+// extension manager's tests (their TestMain sets it): they run this module's real sync through the manager's routes
+// against a fake open platform, which has no quota, and they are about what the sync reads, not its pace. The
+// limiter's own tests here set the rates they need. A hub never sets it.
+const unthrottledEnv = "PERSONA_TEST_LARKSYNC_UNTHROTTLED"
+
 func newLimiter(now func() time.Time) *limiter {
-	return &limiter{now: now, rates: familyRates, buckets: map[string]*bucket{}}
+	rates := familyRates
+	if os.Getenv(unthrottledEnv) == "1" {
+		rates = map[string]float64{}
+		for fam := range familyRates {
+			rates[fam] = 1e6
+		}
+	}
+	return &limiter{now: now, rates: rates, buckets: map[string]*bucket{}}
 }
 
 // reserve takes one token from family's bucket and returns how long to wait before the request may go.

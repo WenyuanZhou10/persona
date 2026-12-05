@@ -139,7 +139,7 @@ nonisolated struct APIError: LocalizedError, Sendable {
                 ? String(localized: "This computer is offline: Persona Link isn't running, or the computer is asleep.")
                 : String(localized: "The connection to this computer dropped. Reconnect it and check whether your last action went through before retrying.")
         case "timeout": String(localized: "The request timed out. Try again later.")
-        default: nil
+        default: OutboundSenderError.localizedMessage(status: status, code: code, message: message)
         }
     }
 
@@ -778,10 +778,12 @@ nonisolated struct APIClient: Sendable {
         var clearFloorSeq: Int?
         var fromSeq: Int?
         var tailBranches: [BranchSummary]?
+        /// True when the hub served a degraded fallback snapshot rather than the authoritative transcript tail.
+        var fallback: Bool?
         /// A page counted back from the end (no from: it does not continue anything).
         var span: ItemSpan { ItemSpan(history: history, from: nil, to: toSeq, clearFloorSeq: clearFloorSeq) }
         enum CodingKeys: String, CodingKey {
-            case items, history
+            case items, history, fallback
             case fromSeq = "from_seq", clearFloorSeq = "clear_floor_seq"
             case hasMore = "has_more", toSeq = "to_seq", tailBranches = "tail_branches"
         }
@@ -1342,9 +1344,10 @@ nonisolated struct APIClient: Sendable {
         var toSeq: Int?
         var tailBranches: [BranchSummary]?
         var clearFloorSeq: Int?
+        var fallback: Bool?
         var span: ItemSpan { ItemSpan(history: history, from: fromSeq, to: toSeq, clearFloorSeq: clearFloorSeq) }
         enum CodingKeys: String, CodingKey {
-            case items, history
+            case items, history, fallback
             case clearFloorSeq = "clear_floor_seq"
             case moreAfter = "more_after", fromSeq = "from_seq", toSeq = "to_seq", tailBranches = "tail_branches"
         }
@@ -1622,7 +1625,15 @@ nonisolated struct APIClient: Sendable {
         if ansi { q["format"] = "ansi" }
         return try await get(sp(k) + "/screen", query: q)
     }
-    func close(_ k: SessionKey) async throws { try await post(sp(k) + "/close") }
+    /// `terminalToken`: the user confirmed closing what a refusal said the stopped Agent's terminal holds now (its
+    /// `close_token`, #22965); the computer closes it only while it still holds the same.
+    func close(_ k: SessionKey, terminalToken: String? = nil) async throws {
+        if let terminalToken {
+            try await post(sp(k) + "/close", body: ["terminal_token": terminalToken])
+        } else {
+            try await post(sp(k) + "/close")
+        }
+    }
     /// Closes a headless Persona conversation so its next start uses the configured model (#4489, docs/protocol/protocol.md
     /// 「Going back to the configured model」). Claims nothing: the session's `model_restore` says it is pending.
     func restoreModel(_ k: SessionKey) async throws { try await post(sp(k) + "/restore-model") }
@@ -2985,6 +2996,9 @@ extension APIClient {
         var sortByActivity: Bool? = nil
         var showFilter: Bool? = nil
         var hideAgentIntroducedUnread: Bool? = nil
+        /// The Agents list's order every device follows (#18750): `priority`, `updated` or `structural`, "" while nobody
+        /// chose one; nil from an older hub, where the app keeps its own (`AgentsDisplayStore.sort`, #21953).
+        var sort: String? = nil
 
         enum CodingKeys: String, CodingKey {
             case showBotmux = "show_botmux"
@@ -2993,6 +3007,7 @@ extension APIClient {
             case sortByActivity = "sort_by_activity"
             case showFilter = "show_filter"
             case hideAgentIntroducedUnread = "hide_agent_introduced_unread"
+            case sort
         }
     }
 
@@ -3011,6 +3026,11 @@ extension APIClient {
     }
 
     func setAgentsHideAgentIntroducedUnread(_ enabled: Bool) async throws -> AgentsDisplaySettings { try await putAgentsDisplay(["hide_agent_introduced_unread": enabled]) }
+
+    /// Saves the Agents list's order on the hub (`PUT {"sort": word}`, #18750), returning the acknowledged values.
+    func setAgentsSort(_ word: String) async throws -> AgentsDisplaySettings {
+        try JSON.decoder.decode(AgentsDisplaySettings.self, from: await request("PUT", "/api/v1/agents/display-settings", body: ["sort": word]))
+    }
 
     static let agentAutonameFeature = "agent_autoname"
 

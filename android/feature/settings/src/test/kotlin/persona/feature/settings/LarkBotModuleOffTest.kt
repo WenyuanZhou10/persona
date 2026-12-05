@@ -289,9 +289,11 @@ class LarkBotModuleOffTest {
     }
 
     /**
-     * Stored Lark data stays listed and readable because nothing that lists or opens it can see the flag: in the app's
-     * sources `HubModule.Lark` is named only by Settings' [LarkBotEntry]. The Inbox, Messages, the readers and the
-     * Lark connector keep following `LarkFeatures` alone.
+     * Stored Lark data stays listed and readable because nothing that lists or opens it can see the flag: the app's
+     * sources name `HubModule.Lark` only in Settings' [LarkBotEntry] (the bot connector row) and in the Inbox source
+     * visibility gate added by #17772 (`InboxScreen.larkOffered`, which ORs the stored Lark feature availability with
+     * the module flag so an unavailable empty source is hidden). The Inbox, Messages, the readers and the Lark
+     * connector keep following `LarkFeatures` alone.
      */
     @Test fun onlySettingsLarkBotEntryReadsTheModuleFlag() {
         val root = generateSequence(File("").absoluteFile) { it.parentFile }.first { File(it, "settings.gradle.kts").isFile }
@@ -299,8 +301,14 @@ class LarkBotModuleOffTest {
             .onEnter { it.name != "build" && it.name != ".gradle" }
             .filter { it.isFile && it.extension == "kt" && "${File.separator}src${File.separator}main${File.separator}" in it.path }
             .filter { "HubModule.Lark" in it.readText() }
-            .map { it.relativeTo(root).invariantSeparatorsPath }.toList()
-        assertEquals(listOf("feature/settings/src/main/kotlin/persona/feature/settings/LarkBotEntry.kt"), readers)
+            .map { it.relativeTo(root).invariantSeparatorsPath }.toList().sorted()
+        assertEquals(
+            listOf(
+                "feature/inbox/src/main/kotlin/persona/feature/inbox/InboxScreen.kt",
+                "feature/settings/src/main/kotlin/persona/feature/settings/LarkBotEntry.kt",
+            ),
+            readers,
+        )
     }
 }
 

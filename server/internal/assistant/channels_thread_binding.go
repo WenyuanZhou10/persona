@@ -45,15 +45,15 @@ func (s *Service) threadBindingCurrent(r threadBindingRef) bool {
 	return s.chans.bindingCurrent(r)
 }
 
-func (s *Service) resolveThreadBindingLocked(ctx context.Context, id string, m channel.Message, v channel.View, v2 bool, save func(string, channelPrefs) error) (threadBindingRef, error) {
+func (s *Service) resolveThreadBindingLocked(ctx context.Context, id string, m channel.Message, v channel.View, save func(string, channelPrefs) error) (threadBindingRef, error) {
 	c := &s.chans
 	s.loadChannelsLocked(ctx)
 	if !c.loaded {
 		return threadBindingRef{}, errChannelsUnread
 	}
 	p := c.prefsForUpdate(id)
-	ref := threadBindingRef{channel: id, channelGeneration: c.bindings.generation(id), idleTTL: channelThreadIdleTTL(v2, &p)}
-	keys := threadRouting(v, p.ThreadMode, v2).keys(m)
+	ref := threadBindingRef{channel: id, channelGeneration: c.bindings.generation(id), idleTTL: channelThreadIdleTTL(p.ThreadIdleHours)}
+	keys := threadRouting(v, p.ThreadMode).keys(m)
 	if keys.primary == "" {
 		return ref, nil
 	}
@@ -103,7 +103,6 @@ func (s *Service) resolveThreadTopicLocked(ref threadBindingRef, p channelPrefs,
 	if len(p.ThreadTopics.Aliases) > channelThreadsKeep {
 		return threadBindingRef{}, errChannelTopicsBusy
 	}
-	p.Threads = p.ThreadTopics.legacyBindings()
 	if err := save(ref.channel, p); err != nil {
 		return threadBindingRef{}, err
 	}
@@ -111,9 +110,9 @@ func (s *Service) resolveThreadTopicLocked(ref threadBindingRef, p channelPrefs,
 	return ref, nil
 }
 
-func channelThreadIdleTTL(v2 bool, p *channelPrefs) time.Duration {
-	if v2 && p.ThreadIdleHours > 0 {
-		return time.Duration(min(p.ThreadIdleHours, channel.MaxThreadIdleHours)) * time.Hour
+func channelThreadIdleTTL(hours int) time.Duration {
+	if hours > 0 {
+		return time.Duration(min(hours, channel.MaxThreadIdleHours)) * time.Hour
 	}
 	return channelThreadsKeepFor
 }
@@ -155,7 +154,6 @@ func (c *channelsBook) refreshedThreadPrefs(r threadBindingRef, machine, session
 	topic.Binding = channelThread{MachineID: machine, SessionID: session, At: now}
 	p.ThreadTopics.Entities[r.topic] = topic
 	c.pruneThreadTopics(r, p, now)
-	p.Threads = p.ThreadTopics.legacyBindings()
 	return p, true
 }
 
@@ -186,12 +184,11 @@ func (c *channelsBook) resetThreadPrefs(r threadBindingRef) (channelPrefs, uint6
 	topic.Generation++
 	topic.Binding = channelThread{At: c.clock().UTC()}
 	p.ThreadTopics.Entities[r.topic] = topic
-	p.Threads = p.ThreadTopics.legacyBindings()
 	return p, topic.Generation, true
 }
 
 func (c *channelsBook) pruneThreadTopics(r threadBindingRef, p channelPrefs, now time.Time) {
-	keepFor := max(channelThreadsKeepFor, channelThreadIdleTTL(true, &p))
+	keepFor := max(channelThreadsKeepFor, channelThreadIdleTTL(p.ThreadIdleHours))
 	p.ThreadTopics.prune(now, keepFor, func(id channelTopicID) bool {
 		return id == r.topic || c.topicQueued(r.channel, id)
 	})

@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -22,6 +23,17 @@ import (
 // extension_name). The apps already out there still call /api/v1/plugins/… and /api/v1/admin/plugins…: those paths are
 // rewritten to the new ones and answered with the keys they have always read, and every such call is counted, so the
 // compatibility layer can go once nobody calls it (kept at least until 2027-05-05).
+
+func extensionConfigExpectedRevision(reg *extension.Registry, snapshot *extension.Extension, raw json.RawMessage) (string, error) {
+	if raw == nil {
+		// Older editors provide no draft revision. Use the revision of the record this request is editing.
+		_, revision := reg.ConfigSnapshot(snapshot)
+		return revision, nil
+	}
+	var revision string
+	err := json.Unmarshal(raw, &revision)
+	return revision, err
+}
 
 // legacyExtensionsKey marks a request that came in under an old path.
 type legacyExtensionsKey struct{}
@@ -164,8 +176,10 @@ type legacyUIPlace struct {
 	// Group as on the new path: an app old enough for these keys reads no group and ignores it
 	Group *extension.UIGroup `json:"group,omitempty"`
 	// IconColor as on the new path; such an app ignores it too
-	IconColor  string `json:"icon_color,omitempty"`
-	NavIconURL string `json:"nav_icon_url,omitempty"`
+	IconColor  string                  `json:"icon_color,omitempty"`
+	NavIconURL string                  `json:"nav_icon_url,omitempty"`
+	WebBundle  *extwire.WebBundlePlace `json:"-"`
+	FallbackUI string                  `json:"-"`
 }
 
 func legacyUIPlaces(us []UIPlace) []legacyUIPlace {

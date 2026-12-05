@@ -286,7 +286,10 @@ nonisolated enum AssistantNotificationsLogic {
             guard !id.isEmpty, seen.insert(id).inserted else { continue }
             let title = trimmed(rec.title) ?? trimmed(rec.taskTitle) ?? trimmed(rec.conversationTitle) ?? ""
             let summary = trimmed(rec.body)
-            let sourceLabel = trimmed(rec.conversationTitle) ?? trimmed(rec.taskTitle)
+            // The task's name before its conversation's title, which is the task's prompt; none when it only repeats the
+            // title (the row then says what kind of notification it is).
+            let source = trimmed(rec.taskTitle) ?? trimmed(rec.conversationTitle)
+            let sourceLabel = source == title ? nil : source
             out.append(AssistantNotificationEntry(
                 id: id,
                 record: rec,

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -10,31 +12,7 @@ import (
 
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func addExternalWatch(t *testing.T, f externalRoutingFixture, id w.ExternalWatchID, input w.ExternalWatchInput) w.ExternalWatch {
-	t.Helper()
-	got, err := f.store.CreateExternalWatch(t.Context(), id, input, time.Now().UTC())
-	if err != nil {
-		t.Fatalf("CreateExternalWatch(%s): %v", id, err)
-	}
-	return got
-}
-
-func registerWatchSession(f externalRoutingFixture, session string) {
-	f.hub.mu.Lock()
-	defer f.hub.mu.Unlock()
-	if f.hub.known == nil {
-		f.hub.known = map[string]bool{}
-	}
-	f.hub.known[session] = true
-	f.hub.sessions["server"] = append(f.hub.sessions["server"], proto.Session{
-		SessionID: session,
-		Assistant: true,
-		Status:    proto.StatusIdle,
-	})
-}
 
 func TestExternalWatchDirectPushMatchesDeterministicallyWithZeroModelCalls(t *testing.T) {
 	f := newExternalRoutingFixture(t)
@@ -488,9 +466,9 @@ func TestExternalWatchCoexistsWithDirectionRoutingWithoutCallingTriage(t *testin
 		return nil, nil
 	}
 
-	now := f.collect(t, w.InboxSource{ID: "push", Things: []connector.InboxThing{
-		externalPush("alerts", "c1", "Critical database alert"),
-	}})
+	alert := externalPush("alerts", "c1", "Critical database alert")
+	alert.Tier = connector.TierAction
+	now := f.collect(t, w.InboxSource{ID: "push", Things: []connector.InboxThing{alert}})
 	// Watch fires immediately even while direction digest waits 60m.
 	f.sweep(t, now)
 	f.hub.mu.Lock()

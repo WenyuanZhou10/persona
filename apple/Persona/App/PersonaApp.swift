@@ -709,7 +709,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     return
                 }
                 if let ixID, let resolution = NotificationActions.resolution(action: action, text: text),
-                   NotificationActions.answerable(ixID, occurrence: ixCreatedAt, among: AppModel.shared.pendingInteractions) {
+                   NotificationActions.answerable(ixID, occurrence: ixCreatedAt, action: action, among: AppModel.shared.pendingInteractions) {
                     // A button on the notification: settle it in the background, the app stays where it is. A card its
                     // task's supervisor holds is not settled from here: the tap opens its session below, as a plain tap does.
                     AppDelegate.resolveFromNotification(ixID, group: key?.group ?? ref?.group, resolution, occurrence: ixCreatedAt, action: action, done: done)

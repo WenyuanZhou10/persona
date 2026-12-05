@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 func pinOf(srv *httptest.Server) string {
@@ -985,6 +987,7 @@ func TestLinkMovesToAPairingItFindsWhileWritingLinkJSON(t *testing.T) {
 
 // A new pairing that keeps the token (another computer id, pin or trust) is followed as well.
 func TestLinkFollowsANewPairingWithTheSameToken(t *testing.T) {
+	testkit.Slow(t, "waits out the 2 s pairing check for each of three changes")
 	for _, tc := range []struct {
 		name   string
 		change func(*Config)

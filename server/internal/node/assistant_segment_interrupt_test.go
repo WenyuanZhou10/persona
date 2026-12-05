@@ -137,6 +137,77 @@ func TestClearSegmentWithoutOwnedTurnRefuses(t *testing.T) {
 	}
 }
 
+func TestClearSegmentAlternateProfileUsesRawThreadID(t *testing.T) {
+	const rawThread = "019a0000-2000-7000-8000-333333333312"
+	customHome := sessionScopePath(t.TempDir())
+	n := codexTestNode(t)
+	withFakeHub(t, n)
+	p, c, f := newFakeCodex(t, n, t.TempDir())
+	public := codexSourceID(customHome, rawThread, n.codexHome())
+	c.resumeSource = codexSource{home: customHome, thread: rawThread}
+	n.state.put(public, sessionState{Launcher: "codex", Cwd: p.cwd})
+	f.mu.Lock()
+	f.results["initialize"] = map[string]string{"codexHome": customHome}
+	f.results["thread/resume"] = map[string]any{"thread": map[string]string{"id": rawThread}}
+	f.results["thread/backgroundTerminals/list"] = map[string]any{"data": []any{}}
+	f.results["thread/read"] = map[string]any{"thread": map[string]any{"id": rawThread, "status": map[string]string{"type": "active"}}}
+	f.mu.Unlock()
+	if err := c.start(t.Context(), public, p.cwd, true); err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	n.procs[public] = p
+	n.mu.Unlock()
+	codexEvent(t, c, "turn/started", map[string]any{"threadId": rawThread, "turn": map[string]any{"id": "turn-1"}})
+
+	data, err := nodeCall(t, n, "assistant.segment.turn", map[string]any{"session_id": public})
+	if err != nil {
+		t.Fatalf("assistant.segment.turn(%s): %v", public, err)
+	}
+	var turn struct {
+		Status    string    `json:"status"`
+		TurnID    string    `json:"turn_id"`
+		Reason    string    `json:"reason"`
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if json.Unmarshal(data, &turn) != nil {
+		t.Fatalf("unmarshal turn state: %s", data)
+	}
+	if turn.Status != proto.StatusWorking || turn.TurnID != "turn-1" || turn.Reason != "" {
+		t.Fatalf("got %+v, want working + turn-1 + no reason", turn)
+	}
+
+	req := map[string]any{"session_id": public, "expected_turn_id": turn.TurnID, "expires_at": turn.ExpiresAt}
+	go func() {
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-t.Context().Done():
+				return
+			case <-tick.C:
+				if len(f.sent("turn/interrupt")) != 0 {
+					_ = f.push(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": rawThread, "turn": map[string]string{"id": "turn-1", "status": "interrupted"}}})
+					return
+				}
+			}
+		}
+	}()
+	data, err = nodeCall(t, n, "assistant.segment.interrupt", req)
+	var result struct{ Settled bool }
+	if err != nil || json.Unmarshal(data, &result) != nil || !result.Settled {
+		t.Fatalf("interrupt: %s, %v", data, err)
+	}
+	reads := f.sent("thread/read")
+	interrupts := f.sent("turn/interrupt")
+	if len(reads) != 1 || string(reads[0].Params) != `{"includeTurns":false,"threadId":"`+rawThread+`"}` {
+		t.Fatalf("thread/read calls: %v", reads)
+	}
+	if len(interrupts) != 1 || string(interrupts[0].Params) != `{"threadId":"`+rawThread+`","turnId":"turn-1"}` {
+		t.Fatalf("turn/interrupt calls: %v", interrupts)
+	}
+}
+
 func TestClearSegmentRetireRefusesQueuedInputAndPendingCard(t *testing.T) {
 	for _, kind := range []string{"queued input", "pending card"} {
 		t.Run(kind, func(t *testing.T) {

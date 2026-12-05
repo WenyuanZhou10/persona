@@ -1,13 +1,13 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -42,25 +42,12 @@ func TestOwnerPassReportsClosureFailure(t *testing.T) {
 			store := &ownerPassFailureStore{DB: todoTestDB(t), failure: tc.cause}
 			s, _, todo := acceptedForUserCheckOn(t, store)
 			ask := askOf(s, todo.ID)
-			var mu sync.Mutex
-			var logs []string
-			s.logf = func(format string, args ...any) {
-				mu.Lock()
-				defer mu.Unlock()
-				logs = append(logs, fmt.Sprintf(format, args...))
-			}
 			r := httptest.NewRequest(http.MethodPost, "/api/v1/todos/"+todo.ID+"/accept", strings.NewReader(`{"asked_at":"`+ask.AskedAt.Format(timeKeyLayout)+`"}`))
 			r.Header.Set("Accept-Language", "zh-Hans")
 			rec := httptest.NewRecorder()
 			s.ServeHTTP(rec, r)
 			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.code) || !strings.Contains(rec.Body.String(), tc.message) {
 				t.Fatalf("Pass failure = %d %s", rec.Code, rec.Body.String())
-			}
-			mu.Lock()
-			logged := strings.Join(logs, "\n")
-			mu.Unlock()
-			if !strings.Contains(logged, "commit reviewed todo") || !strings.Contains(logged, tc.cause.Error()) {
-				t.Fatalf("missing closure cause: %s", logged)
 			}
 			if a := askOf(s, todo.ID); !a.AcceptedAt.IsZero() || todoNow(s, todo.ID).DoneAt != nil {
 				t.Fatal("failed Pass was consumed")

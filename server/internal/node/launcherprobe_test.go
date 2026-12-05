@@ -371,7 +371,7 @@ func checkWithFakeClaude(t *testing.T, script string, timeout time.Duration) pro
 // A check that runs out of time says what was printed before it did: the upstream's error, not only that no answer
 // came. Keys and gateway addresses stay out of it.
 func TestLauncherCheckTimeoutCarriesTheLastLines(t *testing.T) {
-	r := checkWithFakeClaude(t, `echo 'API Error: 402 {"error":"insufficient credits"} from https://gateway.example.com/v1 key sk-ant-api03-Abc123Def456Ghi789Jkl012'
+	r := checkWithFakeClaude(t, fakeClaudeSignedIn+`echo 'API Error: 402 {"error":"insufficient credits"} from https://gateway.example.com/v1 key sk-ant-api03-Abc123Def456Ghi789Jkl012'
 sleep 30
 `, 3*time.Second)
 	if r.OK || !strings.Contains(r.Error, "秒内没有回答；最后的输出：") || !strings.Contains(r.Error, "402") || !strings.Contains(r.Error, "insufficient credits") {
@@ -385,7 +385,7 @@ sleep 30
 // A check that printed nothing before its time ran out says how the command ended, so a command that never started
 // is told from an upstream that never answered.
 func TestLauncherCheckTimeoutWithoutOutputSaysHowItEnded(t *testing.T) {
-	r := checkWithFakeClaude(t, "sleep 30\n", 3*time.Second)
+	r := checkWithFakeClaude(t, fakeClaudeSignedIn+"sleep 30\n", 3*time.Second)
 	if r.OK || !strings.Contains(r.Error, "秒内没有回答；") {
 		t.Fatalf("timeout error: %q", r.Error)
 	}

@@ -27,6 +27,8 @@ import {
   resolveFiledSessionStanding,
   shownFiledSessions
 } from '../core/Directions';
+import type { AssistantLeaderInfo } from '../core/MultiComputerLaunch';
+import { indexLeaderMachines } from '../core/MultiComputerLaunch';
 import { ClientModel } from '../models/ClientModel';
 import { ResourceRow, Wire } from '../models/Wire';
 import { HttpFailure } from '../platform/HubTransport';
@@ -50,6 +52,7 @@ export struct DirectionsSheet {
   @Local private pressedDirId: string = '';
   @Local private loadError: string = '';
   @Local private directions: DirectionNode[] = [];
+  @Local private leaderMachines: Record<string, string> = {};
   @Local private selectedId: string = '';
 
   // Direction Detail state
@@ -89,6 +92,7 @@ export struct DirectionsSheet {
 
   @Monitor('model', 'model.connected', 'model.profile')
   onModelChanged(): void {
+    this.leaderMachines = {};
     void this.loadTree();
   }
 
@@ -99,6 +103,7 @@ export struct DirectionsSheet {
   private async loadTree(): Promise<void> {
     const owner = this.model;
     const rev = ++this.treeRevision;
+    this.leaderMachines = {};
     if (!owner.connected && !owner.demo) {
       this.loading = false;
       this.loadError = tr('offline');
@@ -119,6 +124,10 @@ export struct DirectionsSheet {
       if (!this.mounted || rev !== this.treeRevision || owner !== this.model || !owner.owns(generation, scope)) return;
       this.supported = true;
       this.directions = parseDirectionTreeResponse(res).directions;
+      owner.fetchAssistantLeaders().then((leaders: AssistantLeaderInfo[]) => {
+        if (!this.mounted || rev !== this.treeRevision || owner !== this.model || !owner.owns(generation, scope)) return;
+        this.leaderMachines = indexLeaderMachines(leaders);
+      }).catch(() => {});
       if (this.initialDirectionId && !this.selectedId && this.directions.some((d: DirectionNode) => d.id === this.initialDirectionId)) {
         this.openDirection(this.initialDirectionId);
       }
@@ -222,6 +231,10 @@ export struct DirectionsSheet {
       (!machineId || r.machine === machineId) && (r.session || r.id) === sessionId
     );
     return row ? (row.state || Wire.text(row.data(), 'status')) : '';
+  }
+
+  private directionMachineId(dir: DirectionNode): string {
+    return dir.machine_id || this.leaderMachines[dir.id] || '';
   }
 
   private dotColor(standing: DirectionStandingInfo): ResourceColor {
@@ -359,8 +372,14 @@ export struct DirectionsSheet {
                     .maxLines(this.env.fontScale >= 1.25 ? 2 : 1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-                  if (dir.counts.needs_you > 0 || directionActiveCount(dir) > 0 || directionDoneCount(dir) > 0) {
+                  if (dir.counts.needs_you > 0 || directionActiveCount(dir) > 0 || directionDoneCount(dir) > 0 || !!this.directionMachineId(dir)) {
                     Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceSm), cross: LengthMetrics.vp(Tokens.spaceSm) } }) {
+                      if (this.directionMachineId(dir)) {
+                        PersonaStatusPill({
+                          tone: 'neutral',
+                          label: tr('launch_computer_leader_on').replace('{name}', this.model.machineName(this.directionMachineId(dir)))
+                        })
+                      }
                       if (dir.counts.needs_you > 0) {
                         PersonaStatusPill({
                           tone: 'needs',

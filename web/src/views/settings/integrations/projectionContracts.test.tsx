@@ -5,13 +5,13 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { initI18n, t } from "../../../i18n";
 import { setPairedToken } from "../../../lib/api";
 import type { ExtensionAuth } from "../../../lib/extension-auth";
-import { readIntegrationDetail, readIntegrationsCatalog } from "../../../lib/integrations-projection";
+import { readIntegrationDetail, readIntegrationsCatalog, readProjectedConnectors } from "../../../lib/integrations-projection";
 import { integrationManagerID, integrationResourceID, type IntegrationCatalogItem } from "../../../lib/integrations-projection-wire";
 import { MANAGER_HEADER, resetManagerChoice } from "../../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../../lib/managers";
 import { bindScopedAssistant, ownedAssistant } from "../../../lib/scoped-assistant-api";
 import { projectedCatalogItem } from "./projectedCatalog";
-import { editableSection, projectedSections } from "./projectedDetail";
+import { projectedDetailModel } from "./projectedDetail";
 import { useDetailConnectors } from "./useDetailConnectors";
 import { useExtensionAuthSync } from "./useExtensionAuthSync";
 import { useIntegrationCatalogProjection, useIntegrationDetailProjection, useIntegrationProjectionMode } from "./useIntegrationProjection";
@@ -60,7 +60,7 @@ afterEach(() => {
 
 function SteamConnection({ manager, name }: { manager: string; name: string }) {
   const { client } = useScopedAssistant(ownedAssistant(manager), "extension", id);
-  const connectors = useDetailConnectors([id], manager, true);
+  const connectors = useDetailConnectors([id], manager, readProjectedConnectors);
   const [auth, onAuth] = useState<ExtensionAuth>({ title: "Steam sign-in", state: "signed_out" });
   const authChanged = useExtensionAuthSync({
     id, client, auth, onAuth, onSync: () => void connectors.load({ fresh: true }),
@@ -124,6 +124,7 @@ function ProjectionProbe({ manager = work.id }: { manager?: string }) {
     <button onClick={mode.retry}>Retry capability</button>
     <output data-catalog>{list.error ?? (list.value ? list.value.items.map((row) => row.name).join(",") || "empty" : "loading")}</output>
     <output data-detail>{detail.error ?? detail.value?.item.name ?? "loading"}</output>
+    <output data-snapshot>{detail.value?.item.name}</output>
     <button onClick={() => { list.refresh(); detail.refresh(); }}>Retry reads</button>
   </div>;
 }
@@ -224,6 +225,52 @@ it("confirms both catalog and detail after a write while the earlier projection 
   expect(shown("detail")).toBe("Updated extension");
 });
 
+it.each([403, 404])("keeps a same-owner snapshot on 503 and discards it on %i", async (denial) => {
+  let status = 200;
+  const paths: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+    if (path.endsWith("/managers")) return Response.json(workRoster);
+    paths.push(path);
+    if (status !== 200) return Response.json({ error: "Read refused" }, { status });
+    return Response.json(path.endsWith("/integrations") ? catalog : { item, sections: [], availability: [] });
+  }));
+  await render(<ProjectionProbe />);
+  expect(shown("snapshot")).toBe("Steam");
+  const retry = () => act(async () => host.querySelectorAll("button")[1].click());
+  status = 503;
+  await retry();
+  expect(shown("snapshot")).toBe("Steam");
+  expect(shown("detail")).toBeTruthy();
+  status = denial;
+  await retry();
+  expect(shown("snapshot")).toBe("");
+  expect(shown("detail")).toBeTruthy();
+  expect(paths.every((path) => path.startsWith("/api/v1/assistant/integrations"))).toBe(true);
+  status = 200;
+  await retry();
+  expect(shown("snapshot")).toBe("Steam");
+});
+
+it("does not publish a late detail from a different owner with the same resource id", async () => {
+  const both = { ...workRoster, managers: [{ ...home, integrations_projection_v1: true }, work] };
+  setRoster(both);
+  const late = deferred<Response>();
+  const homeItem = { ...item, name: "Home Steam", ref: { ...item.ref, manager: integrationManagerID(home.id) } };
+  const answer = (row: typeof item) => Response.json({ item: row, sections: [], availability: [] });
+  vi.stubGlobal("fetch", (path: string, init?: RequestInit) => {
+    if (path.endsWith("/managers")) return Promise.resolve(Response.json(both));
+    const owner = new Headers(init?.headers).get(MANAGER_HEADER);
+    if (path.endsWith("/integrations")) return Promise.resolve(Response.json({ ...catalog, items: [owner === home.id ? homeItem : item] }));
+    return owner === work.id ? late.promise : Promise.resolve(answer(homeItem));
+  });
+  await render(<ProjectionProbe manager={work.id} />);
+  expect(shown("snapshot")).toBe("");
+  await render(<ProjectionProbe manager={home.id} />);
+  expect(shown("snapshot")).toBe("Home Steam");
+  await act(async () => late.resolve(answer(item)));
+  expect(shown("snapshot")).toBe("Home Steam");
+});
+
 it("negotiates legacy fallback only after confirming the Hub has no roster", async () => {
   resetRoster();
   const roster = deferred<Response>();
@@ -252,12 +299,12 @@ it("uses the Hub's alert count and severity and keeps file-managed credential fi
   expect(legacyRow.subscriptionAlert).toBeUndefined();
 
   const detail = await readIntegrationDetail(client, "extension", id);
-  const projection = { detail, refresh: vi.fn(), loading: false };
-  const [fileManaged, legacy] = projectedSections(projection, "connection");
-  expect(fileManaged.credentials_read_only).toBe(true);
-  expect(editableSection(fileManaged)).toBe(true);
+  const [fileManaged, legacy] = detail.sections;
+  const model = projectedDetailModel({ ...detail, sections: [{ ...fileManaged, ref: { ...fileManaged.ref, kind: "service" } }] }, vi.fn(), false);
+  expect(model.credentialsReadOnly).toBe(true);
+  expect(model.canEdit("connection", "service")).toBe(true);
   expect(legacy.credentials_read_only).toBeUndefined();
-  expect(projection.detail.item.subscription_alert).toEqual(withAlert.subscription_alert);
+  expect(detail.item.subscription_alert).toEqual(withAlert.subscription_alert);
 });
 
 it("maps projected needs_setup items to neutral idle tone without an orange alert", () => {

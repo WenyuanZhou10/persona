@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -192,6 +193,7 @@ type ccPluginCompaction struct {
 
 // ccPluginRegistry is every session whose plugin polled this node since it started; its zero value is ready.
 type ccPluginRegistry struct {
+	refreshed      atomic.Int64 // last immediate process refresh, Unix nanoseconds
 	mu             sync.Mutex
 	sessions       map[string]*ccPluginSession
 	queued         map[string]ccPluginQueuedSettings
@@ -755,6 +757,14 @@ func (n *Node) ccPluginRequest(ctx context.Context, c net.Conn, method, path str
 		return http.StatusForbidden, map[string]any{"error": "peer_unknown", "retry_ms": ccPluginOtherRetry.Milliseconds()}
 	}
 	claude, ok := n.liveClaudeOf(pid)
+	if !ok || claude.SessionID != in.SessionID {
+		now, last := time.Now().UnixNano(), n.ccPlugins.refreshed.Load()
+		if now-last >= int64(2*time.Second) && n.ccPlugins.refreshed.CompareAndSwap(last, now) {
+			// Bypass the ordinary 30-second discovery cache and shared process snapshot.
+			n.refreshClaudeDirsOnce(true, nil)
+			claude, ok = n.liveClaudeOf(pid)
+		}
+	}
 	if !ok || claude.SessionID != in.SessionID {
 		return http.StatusForbidden, map[string]any{"error": "not_this_session", "retry_ms": ccPluginStrangerRetry.Milliseconds()}
 	}

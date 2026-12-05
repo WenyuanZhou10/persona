@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -16,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -83,12 +86,7 @@ func (s *conversationTopicReadFailureStore) AssistantConversationTopics(context.
 
 func conversationTopicIntegrationFixture(t *testing.T) (*Service, *fakeHub, *db.DB, *historyRuntime, *conversationTopicIntegrationModel) {
 	t.Helper()
-	return conversationTopicIntegrationFixtureWithLog(t)
-}
-
-func conversationTopicIntegrationFixtureWithLog(t *testing.T, logs ...func(string, ...any)) (*Service, *fakeHub, *db.DB, *historyRuntime, *conversationTopicIntegrationModel) {
-	t.Helper()
-	s, f, d, runtime := historyFixture(t, logs...)
+	s, f, d, runtime := historyFixture(t)
 	if err := d.AdoptConversation(t.Context(), "server", "side-chat", "one", "claude", "h1"); err != nil {
 		t.Fatal(err)
 	}
@@ -318,6 +316,93 @@ func TestConversationTopicsPersistentIncludesMainAndLeaders(t *testing.T) {
 	setSettings(t, s, func(cfg *Settings) { cfg.Main, cfg.Leaders = "side-chat", nil })
 	if read := conversationTopicReadHTTP(t, s); !read.Board.Persistent {
 		t.Fatal("the main conversation was not marked persistent")
+	}
+}
+
+type conversationTopicsDeviceMemoStore struct {
+	*memHistoryStore
+	*memConversationTopicStore
+}
+
+func (m *conversationTopicsDeviceMemoStore) ApplyAssistantConversationTopicUserAdd(ctx context.Context, key db.AssistantConversationTopicKey,
+	version int64, topic db.AssistantConversationTopicRow) (*db.AssistantConversationTopicSnapshot, error) {
+	snapshot, err := m.AssistantConversationTopics(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	return m.ApplyAssistantConversationTopicsAutomatic(ctx, key, version, snapshot.Board, append(snapshot.Topics, topic))
+}
+
+func TestConversationTopicsRequestDeviceMemo(t *testing.T) {
+	const topicCount = 20
+	const path = "/api/v1/assistant/conversations/main-chat/topics"
+	var logical db.LogicalConversation
+	if err := json.Unmarshal([]byte(`{"machine_id":"server","session_id":"main-chat","history":"h1","epoch":1,"projection_version":1,"segments":[{"id":"seg-1","ordinal":1,"machine_id":"server","session_id":"main-chat","source_history":"h1","state":"active"}]}`), &logical); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := &db.AssistantConversationTopicSnapshot{Board: db.AssistantConversationTopicBoardRow{Version: 1, Freshness: "fresh"}}
+	items := make([]proto.Item, topicCount)
+	for i := range items {
+		items[i] = proto.Item{ID: fmt.Sprintf("item-%d", i+1), Seq: i + 1, TS: conversationTopicTestAt, Role: "user", Kind: proto.KindText, Text: "Discuss the release"}
+		snapshot.Topics = append(snapshot.Topics, db.AssistantConversationTopicRow{
+			LogicalConversationID: "main-chat", ID: fmt.Sprintf("topic-%d", i+1), Title: "Release topic",
+			Status: "needs_action", SourceItemID: items[i].ID, UpdatedAt: conversationTopicTestAt,
+		})
+	}
+	store := &conversationTopicsDeviceMemoStore{
+		memHistoryStore:           newMemHistoryStore(),
+		memConversationTopicStore: &memConversationTopicStore{logical: &logical, snapshot: snapshot},
+	}
+	// Durable history makes both checks of every source look up the machine's online state (#22794).
+	if err := store.PutConversationPage(t.Context(), db.ConversationPage{
+		MachineID: "server", SessionID: "main-chat", History: "h1", Revision: 100,
+		FromSeq: 1, ThroughSeq: len(items), Tail: true, Items: items,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeHub().withMachine()
+	f.ownModels = true
+	f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+	s := newServiceOn(t, f, store)
+	if _, err := s.updateSettings(t.Context(), func(cfg *Settings) error { cfg.Main = "main-chat"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	s.noteConversationSpaces(t.Context(), []db.ConversationSpace{{MachineID: "server", SessionID: "main-chat"}})
+
+	for _, tc := range []struct {
+		method, path, body string
+		wantTopics         int
+	}{
+		{http.MethodGet, path, "", topicCount},
+		{http.MethodPost, path + "/items", `{"expected_version":1,"id":"added","title":"Added topic","source_item_id":"item-1"}`, topicCount + 1},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			var calls []DeviceCall
+			ctx := context.WithValue(t.Context(), deviceCallsForTest{}, &calls)
+			r := httptest.NewRequestWithContext(ctx, tc.method, tc.path, strings.NewReader(tc.body))
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			var read assistantwire.ConversationTopicsRead
+			if err := json.Unmarshal(w.Body.Bytes(), &read); err != nil || w.Code != http.StatusOK || read.Board == nil ||
+				!read.Board.Persistent || len(read.Board.Topics) != tc.wantTopics {
+				t.Fatalf("topic response = %d %s (decode: %v)", w.Code, w.Body, err)
+			}
+			for _, topic := range read.Board.Topics {
+				wantPath := deeplink.At(deeplink.ConversationOf("main-chat", "server", s.id), string(topic.SourceItemID))
+				if topic.SourceState != assistantwire.ConversationTopicSourceAvailable || topic.SourcePath != wantPath {
+					t.Errorf("topic %s source = %s %q, want available %q", topic.ID, topic.SourceState, topic.SourcePath, wantPath)
+				}
+			}
+			reads := 0
+			for _, call := range calls {
+				if call.Method == DeviceDevicesList {
+					reads++
+				}
+			}
+			if reads != 1 {
+				t.Fatalf("devices.list calls = %d, want 1 for %d topics", reads, tc.wantTopics)
+			}
+		})
 	}
 }
 
@@ -1524,5 +1609,293 @@ func TestConversationTopicsRestoreAtCapIsRejected(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("seed-02 missing from patch response: %+v", read.Board.Topics)
+	}
+}
+
+func TestConversationTopicsFullBoardEchoedOverCapAdvancesInPostgres(t *testing.T) {
+	s, f, d, runtime, model := conversationTopicIntegrationFixture(t)
+	ctx := t.Context()
+	now := conversationTopicTestAt
+
+	runtime.items = []proto.Item{
+		{ID: "item-1", Seq: 1, TS: now, Role: "user", Kind: proto.KindText, Text: "Initial batch"},
+	}
+	resolved, err := s.resolveConversationTopics(ctx, "server", "side-chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed 30 live topics (8 automatic resolved + 22 automatic needs_action).
+	seedTopics := make([]db.AssistantConversationTopicRow, db.AssistantConversationTopicsMost)
+	for i := range seedTopics {
+		row := db.AssistantConversationTopicRow{
+			LogicalConversationID: resolved.key.LogicalConversationID,
+			ID:                    fmt.Sprintf("seed-%02d", i),
+			Title:                 fmt.Sprintf("Seed topic %02d", i),
+			Status:                "needs_action",
+			SourceItemID:          "item-1",
+			UpdatedAt:             now.Add(time.Duration(i) * time.Second),
+		}
+		if i < 8 {
+			row.Status = "resolved"
+			row.Resolution = fmt.Sprintf("Resolved #%d.", i)
+		}
+		seedTopics[i] = row
+	}
+	seedBoard := db.AssistantConversationTopicBoardRow{
+		LogicalConversationID: resolved.key.LogicalConversationID,
+		MachineID:             resolved.key.MachineID,
+		Space:                 resolved.key.Space,
+		Goal:                  "Track long conversation",
+		CoveredThroughItemID:  "item-1",
+		CoveredThroughSeq:     1,
+		History:               resolved.logical.History,
+		Epoch:                 resolved.logical.Epoch,
+		ProjectionVersion:     resolved.logical.ProjectionVersion,
+		Freshness:             "fresh",
+		UpdatedAt:             now,
+	}
+	snap, err := d.ApplyAssistantConversationTopicsAutomatic(ctx, resolved.key, 0, seedBoard, seedTopics)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Owner overrides seed-00 (oldest resolved — must never be evicted), deletes seed-01 (tombstone), and adds one owner refill so live count is 30 again plus 1 tombstone.
+	if w := conversationTopicHTTP(t, s, http.MethodPatch, "/api/v1/assistant/conversations/side-chat/topics/items/seed-00",
+		fmt.Sprintf(`{"expected_version":%d,"title":"Owner pinned resolved","status":"resolved","resolution":"Owner confirmed."}`, snap.Board.Version)); w.Code != http.StatusOK {
+		t.Fatalf("owner patch seed-00: %d %s", w.Code, w.Body)
+	}
+	snap, err = d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := conversationTopicHTTP(t, s, http.MethodPatch, "/api/v1/assistant/conversations/side-chat/topics/items/seed-01",
+		fmt.Sprintf(`{"expected_version":%d,"deleted":true}`, snap.Board.Version)); w.Code != http.StatusOK {
+		t.Fatalf("owner delete seed-01: %d %s", w.Code, w.Body)
+	}
+	snap, err = d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := conversationTopicHTTP(t, s, http.MethodPost, "/api/v1/assistant/conversations/side-chat/topics/items",
+		fmt.Sprintf(`{"expected_version":%d,"id":"owner-refill","title":"Owner refill","status":"needs_action"}`, snap.Board.Version)); w.Code != http.StatusOK {
+		t.Fatalf("owner refill add: %d %s", w.Code, w.Body)
+	}
+
+	// Append new history and have the model echo ALL 30 current live topics (updating one) plus 3 brand-new topics (33 total > 30).
+	runtime.mu.Lock()
+	runtime.items = append(runtime.items,
+		proto.Item{ID: "item-2", Seq: 2, TS: now.Add(time.Minute), Role: "user", Kind: proto.KindText, Text: "New work item 2"},
+		proto.Item{ID: "item-3", Seq: 3, TS: now.Add(2 * time.Minute), Role: "user", Kind: proto.KindText, Text: "New work item 3"},
+	)
+	runtime.mu.Unlock()
+	f.setSessions("server", proto.Session{SessionID: "side-chat", Assistant: true, Archived: true, Rev: 101})
+
+	model.fn = func(req ai.Request) (conversationTopicModelResult, error) {
+		var in conversationTopicModelInput
+		if err := json.Unmarshal([]byte(req.Messages[0].Content), &in); err != nil {
+			return conversationTopicModelResult{}, err
+		}
+		topics := make([]conversationTopicModelTopic, 0, len(in.Current)+3)
+		for _, cur := range in.Current {
+			if cur.ID == "seed-10" {
+				cur.Title = "Updated seed topic 10"
+			}
+			topics = append(topics, cur)
+		}
+		topics = append(topics,
+			conversationTopicModelTopic{ID: "fresh-1", Title: "Follow up on item 2", Status: "needs_action", SourceItemID: "m1"},
+			conversationTopicModelTopic{ID: "fresh-2", Title: "Follow up on item 3a", Status: "needs_action", SourceItemID: "m2"},
+			conversationTopicModelTopic{ID: "fresh-3", Title: "Follow up on item 3b", Status: "needs_action", SourceItemID: "m2"},
+		)
+		return conversationTopicModelResult{Goal: "Track long conversation", Topics: topics}, nil
+	}
+
+	if err := s.organizeConversationTopics(ctx, resolved); err != nil {
+		t.Fatal(err)
+	}
+	after, err := d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Board.Freshness != "fresh" || after.Board.LastError != "" || after.Board.CoveredThroughSeq != 3 || after.Board.CoveredThroughItemID != "item-3" {
+		t.Fatalf("full-board echoed over-cap proposal stalled: %+v", after.Board)
+	}
+	byID := map[string]db.AssistantConversationTopicRow{}
+	liveCount, tombstones := 0, 0
+	for _, row := range after.Topics {
+		byID[row.ID] = row
+		if row.DeletedAt != nil {
+			tombstones++
+		} else {
+			liveCount++
+		}
+	}
+	if liveCount != db.AssistantConversationTopicsMost || tombstones != 1 {
+		t.Fatalf("live=%d tombstones=%d, want 30 and 1", liveCount, tombstones)
+	}
+	for _, evicted := range []string{"seed-02", "seed-03", "seed-04"} {
+		if _, exists := byID[evicted]; exists {
+			t.Fatalf("oldest automatic resolved %s should have been evicted", evicted)
+		}
+	}
+	if !byID["seed-00"].UserOverride || byID["seed-00"].Title != "Owner pinned resolved" {
+		t.Fatalf("owner override seed-00 altered: %+v", byID["seed-00"])
+	}
+	if !byID["owner-refill"].UserOverride {
+		t.Fatalf("owner override owner-refill missing or altered: %+v", byID["owner-refill"])
+	}
+	if byID["seed-01"].DeletedAt == nil {
+		t.Fatalf("owner tombstone seed-01 lost: %+v", byID["seed-01"])
+	}
+	if byID["seed-10"].Title != "Updated seed topic 10" {
+		t.Fatalf("updated seed-10 lost edit: %+v", byID["seed-10"])
+	}
+	for _, added := range []string{"fresh-1", "fresh-2", "fresh-3"} {
+		if _, exists := byID[added]; !exists {
+			t.Fatalf("new topic %s missing after eviction", added)
+		}
+	}
+}
+
+func TestConversationTopicsAllUserOverridesLimitBackoffAndOwnerRecovery(t *testing.T) {
+	s, f, d, runtime, model := conversationTopicIntegrationFixture(t)
+	ctx := t.Context()
+	now := conversationTopicTestAt
+	s.conversationTopicWorkers.now = func() time.Time { return now }
+
+	runtime.items = []proto.Item{
+		{ID: "item-1", Seq: 1, TS: now, Role: "user", Kind: proto.KindText, Text: "Initial batch"},
+	}
+	resolved, err := s.resolveConversationTopics(ctx, "server", "side-chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Owner fills all 30 live slots with user_override=true topics.
+	for i := range db.AssistantConversationTopicsMost {
+		w := conversationTopicHTTP(t, s, http.MethodPost, "/api/v1/assistant/conversations/side-chat/topics/items",
+			fmt.Sprintf(`{"expected_version":%d,"id":"owner-%02d","title":"Owner topic %02d","status":"resolved","resolution":"Owner pinned."}`, i, i, i))
+		if w.Code != http.StatusOK {
+			t.Fatalf("seed owner-%02d: %d %s", i, w.Code, w.Body)
+		}
+	}
+
+	// New history arrives and the model proposes 1 new topic against 30 user_override rows -> ErrAssistantConversationTopicLimit.
+	runtime.mu.Lock()
+	runtime.items = append(runtime.items,
+		proto.Item{ID: "item-2", Seq: 2, TS: now.Add(time.Minute), Role: "user", Kind: proto.KindText, Text: "New decision"},
+	)
+	runtime.mu.Unlock()
+	f.setSessions("server", proto.Session{SessionID: "side-chat", Assistant: true, Archived: true, Rev: 101})
+
+	model.fn = func(req ai.Request) (conversationTopicModelResult, error) {
+		var in conversationTopicModelInput
+		if err := json.Unmarshal([]byte(req.Messages[0].Content), &in); err != nil {
+			return conversationTopicModelResult{}, err
+		}
+		last := in.New[len(in.New)-1]
+		return conversationTopicModelResult{
+			Goal: "Pinned board",
+			Topics: []conversationTopicModelTopic{{
+				ID:           "auto-overflow",
+				Title:        "Overflow automatic topic",
+				Status:       "needs_action",
+				SourceItemID: last.ItemID,
+			}},
+		}, nil
+	}
+
+	if err := s.organizeConversationTopics(ctx, resolved); err != nil {
+		t.Fatal(err)
+	}
+	if model.Calls() != 1 {
+		t.Fatalf("calls = %d, want 1", model.Calls())
+	}
+	snap, err := d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil || snap.Board.Freshness != "error" || snap.Board.LastError != string(assistantwire.ConversationTopicReconcileFailed) {
+		t.Fatalf("pinned limit board = %+v, %v", snap, err)
+	}
+
+	// Deterministic limit failure jumps straight to conversationTopicErrorBackoffMax (15m), not 30s.
+	now = now.Add(5 * time.Minute)
+	if err := s.organizeConversationTopics(ctx, resolved); err != nil {
+		t.Fatal(err)
+	}
+	if model.Calls() != 1 {
+		t.Fatalf("pinned limit backoff did not hold past 30s (at 5m): calls = %d", model.Calls())
+	}
+
+	// Incoming messages and generation changes do not burn model calls while all 30 live slots remain user_override.
+	runtime.mu.Lock()
+	runtime.items = append(runtime.items,
+		proto.Item{ID: "item-3", Seq: 3, TS: now.Add(time.Minute), Role: "user", Kind: proto.KindText, Text: "Another turn"},
+	)
+	runtime.history = "h2-pinned"
+	runtime.mu.Unlock()
+	f.setSessions("server", proto.Session{SessionID: "side-chat", Assistant: true, Archived: true, Rev: 102})
+	if err := d.ObserveConversationSource(ctx, "server", "side-chat", "h2-pinned"); err != nil {
+		t.Fatal(err)
+	}
+	s.conversationTopicsItems("server", json.RawMessage(`{"session_id":"side-chat"}`))
+	snapStillError, err := d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil || snapStillError.Board.Freshness != "error" || snapStillError.Board.LastError != string(assistantwire.ConversationTopicReconcileFailed) {
+		t.Fatalf("session.items cleared pinned limit error prematurely: %+v, %v", snapStillError, err)
+	}
+	resolved2, err := s.resolveConversationTopics(ctx, "server", "side-chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.organizeConversationTopics(ctx, resolved2); err != nil {
+		t.Fatal(err)
+	}
+	if model.Calls() != 1 {
+		t.Fatalf("pinned limit backoff did not hold across new items/generation: calls = %d", model.Calls())
+	}
+
+	// Manual force refresh wakes immediately even during pinned-limit backoff.
+	if _, err := s.organizeConversationTopicsWithOptions(ctx, resolved2, true); err != nil {
+		t.Fatal(err)
+	}
+	if model.Calls() != 2 {
+		t.Fatalf("manual force refresh did not wake during pinned-limit backoff: calls = %d", model.Calls())
+	}
+
+	// Owner deletes one user_override topic to free a live slot -> backoff clears immediately and organization succeeds.
+	snapBeforeDelete, err := d.AssistantConversationTopics(ctx, resolved2.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := conversationTopicHTTP(t, s, http.MethodPatch, "/api/v1/assistant/conversations/side-chat/topics/items/owner-00",
+		fmt.Sprintf(`{"expected_version":%d,"deleted":true}`, snapBeforeDelete.Board.Version)); w.Code != http.StatusOK {
+		t.Fatalf("owner delete owner-00: %d %s", w.Code, w.Body)
+	}
+	if err := s.organizeConversationTopics(ctx, resolved2); err != nil {
+		t.Fatal(err)
+	}
+	if model.Calls() != 3 {
+		t.Fatalf("owner deletion did not clear pinned-limit backoff immediately: calls = %d", model.Calls())
+	}
+	recovered, err := d.AssistantConversationTopics(ctx, resolved2.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered.Board.Freshness != "fresh" || recovered.Board.LastError != "" || recovered.Board.CoveredThroughSeq != 3 {
+		t.Fatalf("board did not recover after owner freed a slot: %+v", recovered.Board)
+	}
+	liveAfter, tombstonesAfter := 0, 0
+	hasAuto := false
+	for _, row := range recovered.Topics {
+		if row.DeletedAt != nil {
+			tombstonesAfter++
+		} else {
+			liveAfter++
+		}
+		if row.ID == "auto-overflow" {
+			hasAuto = true
+		}
+	}
+	if liveAfter != db.AssistantConversationTopicsMost || tombstonesAfter != 1 || !hasAuto {
+		t.Fatalf("recovered topics live=%d tombstones=%d hasAuto=%v", liveAfter, tombstonesAfter, hasAuto)
 	}
 }

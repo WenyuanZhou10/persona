@@ -76,7 +76,7 @@ func TestGuestProcessFlags(t *testing.T) {
 // Started as a guest: a new conversation with its tools kept in its state, never the warm spare, its process started
 // with the guest's flags; a later message keeps it on what it started on whatever launcher or runtime it names.
 func TestGuestConversationStarts(t *testing.T) {
-	fakeClaudeHome(t, "for a in \"$@\"; do printf ' [%s]' \"$a\"; done > \"$HOME/args-$$\"\nread line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"for a in \"$@\"; do printf ' [%s]' \"$a\"; done > \"$HOME/args-$$\"\nread line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	cwd := t.TempDir()
@@ -379,7 +379,7 @@ func assertGuestSettings(t *testing.T, line, file, cwd string) {
 // model switch, a restart) load only the project's setting sources, on its own settings, which keep the user's and the
 // home's CLAUDE.md files out and turn auto memory off. An ordinary conversation keeps the user's setup.
 func TestExtensionGuestCarriesNoneOfTheOwnersSetup(t *testing.T) {
-	fakeClaudeHome(t, "for a in \"$@\"; do printf ' [%s]' \"$a\"; done > \"$HOME/args-$$\"\nread line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"for a in \"$@\"; do printf ' [%s]' \"$a\"; done > \"$HOME/args-$$\"\nread line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	n := codexTestNode(t)
 	n.dir = filepath.Join(os.Getenv("HOME"), ".persona")
 	if err := os.MkdirAll(n.dir, 0o700); err != nil {
@@ -516,13 +516,16 @@ func TestGuestDeleteRemovesOnlyARoom(t *testing.T) {
 // spelling of the state directory, and its state.
 func TestMeetingRoomIsAnAssistantConversation(t *testing.T) {
 	rec := "0f8fad5b-d9cb-469f-a165-70867728950e"
+	own := ownPersonaFor("/home/me")
 	for _, base := range []string{"-home-me--persona-guest-meeting-" + rec, "-home-me-" + nonAlnum.ReplaceAllString(compat.StateDir, "-") + "-guest-meeting-" + rec} {
-		if !isAssistantProject(base, "-home-me--persona-assistant") {
+		if !own.assistantProject(base) {
 			t.Errorf("%s is not an assistant's", base)
 		}
 	}
-	for _, base := range []string{"-home-me--persona-guest", "-home-me-code-guest-meeting-notes", "-home-me--persona-guest-meeting-x"} {
-		if isAssistantProject(base, "-home-me--persona-assistant") {
+	// Another home's room is another Persona's (#22961).
+	for _, base := range []string{"-home-me--persona-guest", "-home-me-code-guest-meeting-notes", "-home-me--persona-guest-meeting-x",
+		"-home-other--persona-guest-meeting-" + rec} {
+		if own.assistantProject(base) {
 			t.Errorf("%s is an assistant's", base)
 		}
 	}
@@ -682,7 +685,7 @@ func TestMeetingRoomByItsDirectory(t *testing.T) {
 // manager's humanStart): once it started, the node expects that message under the conversation's id, as sent before it
 // was typed and after nothing, ties it to the conversation's first user line and tags that line's items with it.
 func TestANewConversationsFirstMessageIDIsTiedOnceItStarted(t *testing.T) {
-	fakeClaudeHome(t, "read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	const text = "Fix the release CI with my token."
@@ -717,7 +720,7 @@ func TestANewConversationsFirstMessageIDIsTiedOnceItStarted(t *testing.T) {
 // chat): the node expects that message in the transcript under the id, as a session.send's, and a start asked again
 // is that conversation.
 func TestNewSessionIDFirstMessageID(t *testing.T) {
-	fakeClaudeHome(t, "read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	id := "7d4a3c1e-1111-4222-8333-444455556666"

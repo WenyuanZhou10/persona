@@ -23,6 +23,8 @@
   "explicit_switch_required": "Use the conversation’s model panel to confirm a connection switch before continuing on another engine.",
   "switch_expired_notice": "Switching “{title}” to {target} did not finish within {limit}, so it went back to {source} and takes messages again. Messages sent meanwhile are delivered there. You can try the switch again later.",
   "switch_expired_untitled": "a conversation",
+  "switch_rejected_notice": "Switching “{title}” to {target} failed ({reason}), so it stayed on {source} and takes messages again.",
+  "switch_rejected_notice_no_reason": "Switching “{title}” to {target} failed, so it stayed on {source} and takes messages again.",
   "switching": "This conversation is moving to another launcher, so it can’t take messages for a moment. Nothing was delivered; your message can be sent again once the switch finishes. A switch that does not finish is rolled back within a few minutes.",
   "target_unhealthy": "Cannot switch to {launcher}: launcher health is {state}{reason}.",
   "target_unhealthy_alternatives": "Cannot switch to {launcher}: launcher health is {state}{reason}. Try a healthy launcher instead: {alternatives}."

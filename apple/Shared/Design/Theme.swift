@@ -1301,7 +1301,7 @@ nonisolated enum Theme {
 }
 
 extension AgentState {
-    var label: String {
+    nonisolated var label: String {
         switch self {
         case .needsYou: StateName.needsYou.text
         case .working: StateName.working.text

@@ -551,7 +551,7 @@ func (w *todoTopologyWrite) collectRepoLinks(ctx context.Context, todoID string,
 				Title: link.Title,
 				Role:  role,
 			}
-			if repository.IsExtensionProvider(row.SourceSnapshot.Identity.Provider) {
+			if repository.IsCustomProvider(row.SourceSnapshot.Identity.Provider) {
 				linkCopy := link
 				linkCopy.Role = role
 				in.Resolved = &repository.ResolvedLink{

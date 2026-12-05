@@ -533,6 +533,47 @@ func TestTaskPlansMadeSince(t *testing.T) {
 	}
 }
 
+func TestStartedTaskPlansForTodo(t *testing.T) {
+	database, ctx := open(t), t.Context()
+	todoID := fmt.Sprintf("plan_binding_%d", time.Now().UnixNano())
+	for _, fixture := range []struct {
+		name  string
+		state string
+		key   string
+		value string
+	}{
+		{"first", "started", "todo_id", todoID},
+		{"second", "started", "todo_id", todoID},
+		{"other", "started", "todo_id", todoID + "_other"},
+		{"intent", "started", "reuse_todo", todoID},
+		{"dismissed", "dismissed", "todo_id", todoID},
+		{"open", "open", "todo_id", todoID},
+	} {
+		tasks, err := json.Marshal([]map[string]string{{"title": "First task"}, {fixture.key: fixture.value}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := time.Now()
+		if err := database.CreateTaskPlan(ctx, TaskPlanRow{ID: todoID + "_" + fixture.name, Conversation: fixture.name,
+			Tasks: tasks, State: fixture.state, CreatedAt: at, UpdatedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows, err := database.StartedTaskPlansForTodo(ctx, todoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		got[row.ID] = true
+	}
+	want := map[string]bool{todoID + "_first": true, todoID + "_second": true}
+	if len(rows) != len(want) || !reflect.DeepEqual(got, want) {
+		t.Fatalf("exact started bindings: got %v, want %v", got, want)
+	}
+}
+
 func TestOpenTaskPlans(t *testing.T) {
 	d := open(t)
 	ctx := context.Background()

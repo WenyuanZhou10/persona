@@ -2,6 +2,7 @@
 // wire.ts). As iOS's VoiceWire.swift: an unknown frame comes back as `other`, a missing or odd field falls back to its
 // default, so a newer extension never breaks an older page. Only a call uses them, so they load with its code
 // (call-stack.ts, #3461), not with the first screen.
+import { otherManager } from "../../lib/manager-choice";
 import {
   DEFAULT_INPUT_RATE, DEFAULT_OUTPUT_RATE,
   type VoiceFrame, type VoiceStart, type VoiceTargetInfo,
@@ -148,8 +149,11 @@ function cleanPrefix(raw: string): string {
 
 /** The call's socket: the extension's `/ws` under the hub's extension routes, on this page's own origin and sub-path,
  *  with the browser's token in the query (a browser cannot set a header on a WebSocket; the hub takes `?token=` and
- *  strips it before forwarding, as it does for /api/v1/ws). */
-export function voiceSocketURL(loc: { protocol: string; host: string }, base: string, root: string, extensionID: string, token: string): string {
+ *  strips it before forwarding, as it does for /api/v1/ws). When the extension runs on a non-default manager, `?manager=`
+ *  routes the WebSocket to that manager (docs/protocol/protocol.md "Per-manager routing"). */
+export function voiceSocketURL(loc: { protocol: string; host: string }, base: string, root: string, extensionID: string, token: string, manager?: string): string {
   const scheme = loc.protocol === "https:" ? "wss:" : "ws:";
-  return `${scheme}//${loc.host}${cleanPrefix(base)}/api/v1${cleanPrefix(root)}/${encodeURIComponent(extensionID)}/ws?token=${encodeURIComponent(token)}`;
+  const other = otherManager(manager);
+  const query = `token=${encodeURIComponent(token)}${other ? `&manager=${encodeURIComponent(other)}` : ""}`;
+  return `${scheme}//${loc.host}${cleanPrefix(base)}/api/v1${cleanPrefix(root)}/${encodeURIComponent(extensionID)}/ws?${query}`;
 }

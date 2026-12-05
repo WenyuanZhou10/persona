@@ -26,35 +26,60 @@ import (
 //
 // The row stays the companion's: its history and search keep it, and a message to it goes to the companion as before,
 // which makes the conversation Persona's.
+//
+// A conversation whose lock is held while no pane the node knows runs it is open in agy in a terminal no engine runs
+// (Warp, Terminal…). When that agy was started with a language-server token the node can read (`personad agy`,
+// agyoutside.go), a message goes to it and the row stays as it is. Otherwise the node refuses to drive it
+// (agy_in_terminal, agypresence.go): nothing can reach that agy's language server (#22517). Its row is listed view only
+// with a reason, so the app says so before a message is typed rather than after it fails. Any row of the companion's,
+// whoever started it, as the refusal is; not while the companion itself runs a turn on it.
 
-// markAgyExited lists the companion's rows whose agy CLI exited as offline (above).
+// markAgyExited lists the companion's rows whose agy CLI exited as offline, and those an agy in an unknown terminal
+// has open as view only (above).
 func (n *Node) markAgyExited(list []proto.Session) {
-	native := n.runtimes.agyNativeRows()
-	if len(native) == 0 {
+	companion := n.runtimes.agyCompanionRows() // its rows, each true when agy_native
+	if len(companion) == 0 {
 		return
 	}
 	root := n.agyDataRoot()
 	var rows []int
 	var conversations, locks []string
+	var inRoot []bool // the conversation is in agy's default directory, the only one whose exits are marked
 	for i := range list {
 		s := &list[i]
-		if !native[s.SessionID] || s.PaneID != "" || s.StartedByPersona || s.Starting || !agyAtRest(s.Status) ||
-			s.Assistant || n.runtimeAssistant(s.SessionID) {
+		if s.PaneID != "" || s.Starting || s.Assistant || n.runtimeAssistant(s.SessionID) {
 			continue
 		}
 		conversation, ok := agyConversationID(s.SessionID)
-		if !ok {
+		if _, listed := companion[s.SessionID]; !ok || !listed {
 			continue
 		}
+		dir := n.agyRootKnownFor(conversation)
 		rows = append(rows, i)
 		conversations = append(conversations, conversation)
-		locks = append(locks, filepath.Join(root, "presence", conversation+".lock"))
+		locks = append(locks, filepath.Join(dir, "presence", conversation+".lock"))
+		inRoot = append(inRoot, dir == root)
 	}
 	if len(rows) == 0 {
 		return
 	}
+	var panes map[string]agyLivePane // read once, and only when a lock is held
+	now := agyPresenceNow()
 	for k, state := range agyPresenceLockSweep(locks) {
 		s := &list[rows[k]]
+		if state == agyLockHeld {
+			if panes == nil {
+				panes = n.agyLivePanes()
+			}
+			if _, inPane := panes[conversations[k]]; !inPane && !n.runtimes.agyCompanionOwnsWrite(conversations[k], now, now) &&
+				!n.agyOutsideReachable(conversations[k]) {
+				agyInTerminalRow(s)
+			}
+			continue
+		}
+		if !inRoot[k] || !companion[s.SessionID] || s.StartedByPersona || !agyAtRest(s.Status) {
+			continue
+		}
 		switch state {
 		case agyLockFree:
 		case agyLockMissing:
@@ -68,6 +93,16 @@ func (n *Node) markAgyExited(list []proto.Session) {
 		s.Status = proto.StatusOffline
 		s.Background = nil // its tasks ended with the agy that ran them
 	}
+}
+
+// agyInTerminalRow lists s view only: no sending, no stopping, and why.
+func agyInTerminalRow(s *proto.Session) {
+	caps := proto.SessionCapabilities{Read: true}
+	if s.Capabilities != nil {
+		caps = *s.Capabilities // the runtime's own row may be shared with its list
+	}
+	caps.Send, caps.Interrupt = false, false
+	s.Capabilities, s.ReadOnlyReason = &caps, proto.ReadOnlyAgyTerminal
 }
 
 // agyAtRest: the companion lists the row as not running (done, idle, or a state it cannot tell).

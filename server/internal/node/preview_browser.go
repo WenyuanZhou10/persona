@@ -18,6 +18,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // previewBrowserEnv names a browser to use instead of looking for one.
@@ -267,7 +270,7 @@ func startPreviewBrowser(ctx context.Context) (*previewBrowser, error) {
 	}
 	args := browserArgs(profile)
 	b, v, err := connectBrowser(ctx, bin, args)
-	if err != nil && strings.Contains(err.Error(), "No usable sandbox") && !slices.Contains(args, "--no-sandbox") {
+	if noUsableSandbox(err) && !slices.Contains(args, "--no-sandbox") {
 		// Linux without unprivileged user namespaces for this build (Ubuntu's AppArmor rule lets only the packaged
 		// Chrome have them, not a Chromium Playwright downloaded): as Playwright does there, without the sandbox
 		b, v, err = connectBrowser(ctx, bin, append([]string{"--no-sandbox"}, args...))
@@ -331,13 +334,82 @@ func connectBrowser(ctx context.Context, bin browserBin, args []string) (*previe
 	var v browserVersion
 	if err := b.cdp.call(sctx, "", "Browser.getVersion", nil, &v); err != nil {
 		stop()
-		if tail := strings.TrimSpace(b.stderr.String()); tail != "" {
-			return nil, v, fmt.Errorf("%s did not answer: %v: %s", bin.name, err, lastLines(tail, 4))
-		}
-		return nil, v, fmt.Errorf("%s did not answer: %v", bin.name, err)
+		return nil, v, &browserNoAnswer{name: bin.name, err: err, stderr: strings.TrimSpace(b.stderr.String())}
 	}
 	return b, v, nil
 }
+
+// browserNoAnswer: the browser started but did not answer, with what it wrote (the tail stderr keeps), so the caller
+// can read all of it rather than the few lines the message shows (#22415).
+type browserNoAnswer struct {
+	name   string
+	err    error
+	stderr string
+}
+
+func (e *browserNoAnswer) Error() string {
+	if e.stderr == "" {
+		return fmt.Sprintf("%s did not answer: %v", e.name, e.err)
+	}
+	return fmt.Sprintf("%s did not answer: %v: %s", e.name, e.err, crashReason(e.stderr))
+}
+
+func (e *browserNoAnswer) Unwrap() error { return e.err }
+
+// noUsableSandbox: the browser refused to start for want of a sandbox it can use, wherever in its output it said so:
+// on Linux the line comes before the stack dump of the abort that follows it.
+func noUsableSandbox(err error) bool {
+	var na *browserNoAnswer
+	return errors.As(err, &na) && strings.Contains(na.stderr, "No usable sandbox")
+}
+
+// crashReasonMax caps the browser's own words in a start error.
+const crashReasonMax = 600
+
+// crashReason is the last few lines a browser wrote before any crash dump: Chromium on Linux follows the FATAL line
+// of an abort with a stack trace and the CPU's registers, which say nothing to the person reading the error (#22415).
+// Output that is all dump keeps its last lines. At most crashReasonMax bytes.
+func crashReason(stderr string) string {
+	lines := strings.Split(strings.TrimRight(stderr, "\n"), "\n")
+	var before []string
+	for _, l := range lines {
+		if crashDumpLine(l) {
+			break
+		}
+		if strings.TrimSpace(l) != "" {
+			before = append(before, l)
+		}
+	}
+	reason := lastLines(stderr, 4)
+	if len(before) > 0 {
+		reason = strings.Join(before[max(0, len(before)-4):], "\n")
+	}
+	if len(reason) > crashReasonMax {
+		cut := crashReasonMax
+		for cut > 0 && !utf8.RuneStart(reason[cut]) {
+			cut--
+		}
+		reason = reason[:cut] + "…"
+	}
+	return reason
+}
+
+// crashDumpLine: a line that starts the dump Chromium writes when it aborts: a stack frame, the signal, the task
+// trace, crash keys, a register line ("dx: 0000000000000006 ax: …") or the end marker.
+func crashDumpLine(l string) bool {
+	t := strings.TrimSpace(l)
+	switch {
+	case strings.HasPrefix(t, "Received signal"), strings.HasPrefix(t, "Task trace:"), strings.HasPrefix(t, "Crash keys:"),
+		strings.HasPrefix(t, "Stack trace:"), strings.HasPrefix(t, "[end of stack trace]"):
+		return true
+	}
+	return stackFrameLine.MatchString(t) || registerLine.MatchString(t)
+}
+
+var (
+	stackFrameLine = lazyre.New(`^#\d+ 0x[0-9a-f]+`)
+	registerLine   = lazyre.New(`^[a-z0-9]{1,4}: [0-9a-f]{8,16}(\s|$)`)
+)
 
 type browserVersion struct {
 	Product string `json:"product"`

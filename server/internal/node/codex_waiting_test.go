@@ -593,6 +593,37 @@ func TestCodexStartScreens(t *testing.T) {
 	}
 }
 
+func TestWaitCodexBox0174(t *testing.T) {
+	withCodexWaits(t)
+	n, f, _, _ := codexStartHerdr(t, time.Hour)
+	for _, tc := range []struct {
+		name, screen string
+	}{
+		{
+			name: "unindented_status",
+			screen: "──────────────────────────────────────────────────────\n" +
+				"› Ask Codex to do anything\n" +
+				"──────────────────────────────────────────────────────\n" +
+				"GPT-6.2-Sol max · /path/to/repo\n",
+		},
+		{
+			name: "indented_status_and_shortcuts",
+			screen: "──────────────────────────────────────────────────────\n" +
+				"› Ask Codex to do anything\n" +
+				"──────────────────────────────────────────────────────\n" +
+				"  GPT-6.2-Sol max · /path/to/repo\n" +
+				"  ← for agents · ? for shortcuts\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.setScreen("w1:p2", tc.screen)
+			if err := n.waitCodexBox(context.Background(), "w1:p2", time.Second); err != nil {
+				t.Fatalf("waitCodexBox failed: %v", err)
+			}
+		})
+	}
+}
+
 func TestCodexMessageShown(t *testing.T) {
 	screen := "• Done.\n\n› fix the flaky test in the scheduler and\n  run the suite twice\n  第二行\n\n• Working (1s • esc to interrupt)\n\n› Ask Codex to do anything\n"
 	for _, c := range []struct {

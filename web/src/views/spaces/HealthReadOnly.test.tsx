@@ -11,6 +11,8 @@ const hub = vi.hoisted(() => ({
   chatReadOnly: undefined as boolean | undefined,
   chatAt: undefined as string | undefined,
   tracksSupported: true,
+  // the hub's built-in track as it really stores it: no title or icon of its own
+  bareTrack: false,
 }));
 
 vi.hoisted(() => {
@@ -29,7 +31,7 @@ vi.mock("../../lib/api", async (orig) => {
     api: (path: string, init?: { method?: string }) => {
       const method = init?.method ?? "GET";
       hub.calls.push({ path, method });
-      if (path === "/assistant/tracks") return Promise.resolve(hub.tracksSupported ? { tracks: [track] } : {});
+      if (path === "/assistant/tracks") return Promise.resolve(hub.tracksSupported ? { tracks: [hub.bareTrack ? { ...track, title: "", icon: "" } : track] } : {});
       if (path === "/assistant?space=health") return Promise.resolve({ machine_id: "mac", conversations: [{ machine_id: "mac", session_id: "c1", title: "Sleep review", space: "health", updated_at: "2026-11-20T08:00:00Z" }] });
       if (path === "/machines/mac/health/reports") return Promise.resolve({ reports: [{ name: "annual", title: "Annual checkup", path: "/reports/annual.pdf", record_path: "/reports/annual.md", size: 1200, modified_at: "2026-11-20T08:00:00Z" }] });
       if (path === "/assistant/memory?space=health") return Promise.resolve({ files: [{ name: "MEMORY.md", content: "- [Sleep pattern](sleep.md) — nightly routine" }, { name: "sleep.md", content: "---\ndescription: nightly routine\n---\nUsually wakes at 07:00." }] });
@@ -76,6 +78,7 @@ beforeEach(() => {
   hub.chatReadOnly = undefined;
   hub.chatAt = undefined;
   hub.tracksSupported = true;
+  hub.bareTrack = false;
   resetModulesForTest();
   resetTracksForTest();
   localStorage.clear();
@@ -97,7 +100,7 @@ describe("Health's default-panel archive", () => {
     hub.tracksSupported = false;
     act(() => root.render(<Space slug="health" fresh onToggleSidebar={() => {}} />));
     await flush();
-    expect(host.querySelector("h1")?.textContent).toBe("Health");
+    expect(host.querySelector("h1")?.textContent).toBe(t("sidebar.nav_health"));
     expect(host.querySelector('[data-testid="health-readonly-note"]')?.textContent).toBe(t("spaces.health_read_only"));
     expect(host.textContent).toContain("Sleep review");
     expect(host.textContent).toContain("Annual checkup");
@@ -120,6 +123,14 @@ describe("Health's default-panel archive", () => {
     await flush();
     expect(document.body.textContent).toContain("Usually wakes at 07:00.");
     expect(hub.calls.filter((c) => c.method !== "GET")).toEqual([]);
+  });
+
+  it("names the hub's built-in track Health, not its slug, when the hub stores it without a title", async () => {
+    hub.bareTrack = true;
+    act(() => root.render(<Space slug="health" fresh onToggleSidebar={() => {}} />));
+    await flush();
+    expect(host.querySelector("h1")?.textContent).toBe(t("sidebar.nav_health"));
+    expect(host.querySelector("h2")?.textContent).toBe(t("sidebar.nav_health"));
   });
 
   it("opens a stored conversation in read-only mode and keeps history navigation but not New or category writes", async () => {

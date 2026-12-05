@@ -41,6 +41,11 @@ type WeeklyReviewPort interface {
 	// AgentLines are the Agents' turns that ended in [from, to): each Agent's name, its directory and the one line the
 	// turn's triage wrote (what it concluded, or what it waits for).
 	AgentLines(ctx context.Context, from, to time.Time, limit int) ([]WeeklyReviewAgentLine, error)
+	// OwnerAgentWords are what the owner sent to their Agents from their own app in [from, to), with each Agent's name
+	// and directory. Only their own app's sends count (#22076): what another Agent or Persona itself sent an Agent is
+	// not the owner's words, and the Agent-message route cannot prove who wrote what it delivers. The Health space and
+	// the assistant's own conversations are left out.
+	OwnerAgentWords(ctx context.Context, from, to time.Time, limit int) ([]WeeklyReviewAgentWords, error)
 	// ChatDays are the knowledge base's chats and mail threads with messages on the local dates [from, to) touches,
 	// one entry a chat and date, its lines as written ("HH:MM sender: text"), at most maxBytes in all.
 	ChatDays(ctx context.Context, from, to time.Time, maxBytes int) ([]WeeklyReviewChatDay, error)
@@ -115,6 +120,14 @@ type WeeklyReviewWords struct {
 	At           time.Time
 	Conversation string
 	Text         string
+}
+
+// WeeklyReviewAgentWords is one message the owner sent to an Agent from their own app.
+type WeeklyReviewAgentWords struct {
+	At    time.Time
+	Agent string
+	Dir   string
+	Text  string
 }
 
 // WeeklyReviewAgentLine is one Agent turn's conclusion.

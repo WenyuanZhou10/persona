@@ -5,6 +5,7 @@ import { readFileSync, existsSync } from 'node:fs';
 
 registerHooks({
   resolve(specifier, context, next) {
+    if (specifier.endsWith('.so')) return {url:'client-boundary-so:'+specifier,shortCircuit:true};
     if (specifier.startsWith('@kit.')) return {url:'client-boundary:'+specifier,shortCircuit:true};
     if (context.parentURL?.includes('/entry/src/main/ets/') && specifier.startsWith('.')) {
       const base = new URL(specifier + (specifier.endsWith('.ts') || specifier.endsWith('.ets') ? '' : '.ets'), context.parentURL);
@@ -14,6 +15,7 @@ registerHooks({
     return next(specifier, context);
   },
   load(url, context, next) {
+    if (url.startsWith('client-boundary-so:')) return {format:'module',shortCircuit:true,source:'export default undefined;'};
     if (url.startsWith('client-boundary:')) return {format:'module',shortCircuit:true,source:`
       export const common = {};
       export const bundleManager = {getBundleInfoForSelf(){return {name:'com.example.persona'};}};
@@ -75,11 +77,28 @@ test('a gap heard during a pending latest page is fetched after it completes', a
 });
 
 test('a failed latest page releases the fill gate for a later gap', async () => {
-  const {model,calls,gate} = fixture();
-  model.reducer.restore({items:[{id:'1#0',seq:1,role:'assistant',kind:'text',text:'cached'}],covered:1,history:'h',hasMore:false,loadedOnce:true});
-  const initial = model.latest();
+  const calls = [];
+  let reads = 0;
+  const gate = {};
+  gate.promise = new Promise((resolve, reject) => { gate.resolve = resolve; gate.reject = reject; });
+  const repository = {
+    async call(path) {
+      calls.push(path);
+      if (path.includes('after_seq=')) {
+        const after = Number(new URLSearchParams(path.split('?')[1]).get('after_seq'));
+        return {items:[{id:`${after + 1}#0`,seq:after + 1,role:'assistant',kind:'text',text:'filled'}],history:'h',from_seq:after,to_seq:after + 1};
+      }
+      if (++reads === 1) return {items:[{id:'1#0',seq:1,role:'assistant',kind:'text',text:'anchored'}],history:'h',to_seq:1,has_more:false};
+      return gate.promise;
+    },
+    transport: {send() {}},
+  };
+  const model = new TranscriptModel({machine:'machine-one',session:'session-one',id:'session-one'}, repository,
+    {async get(){return '';},async put(){return true;}}, 'test', () => {}, error => { throw error; });
+  await model.latest();
+  const refresh = model.latest();
   gate.reject(new Error('synthetic offline'));
-  await assert.rejects(initial);
+  await assert.rejects(refresh);
   model.receive({type:'items',machine_id:'machine-one',session_id:'session-one',items:[{id:'4#0',seq:4,role:'assistant',kind:'text',text:'later'}],history:'h',from_seq:3,to_seq:4});
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(calls.some(path => path.includes('after_seq=')));
@@ -216,8 +235,8 @@ test('live reply frames replace in place, stay out of saved history and hand off
   const push=(seq,item)=>model.receive({...target,type:'items',history:'h',from_seq:seq-1,to_seq:seq,items:[{id:String(seq)+'#0',seq,...item}]});
   push(1,{role:'user',kind:'text',text:'Please check'});
   model.receive({...target,type:'delta',session_id:'wrong',text:'foreign'}); delta('first'); delta('first'); delta('first line');
-  assert.deepEqual(seen,['first','first line']); assert.equal(stored.length,1);
-  delta(''); assert.equal(seen.at(-1),'first line');
+  assert.deepEqual(seen,['first']); assert.equal(stored.length,1);
+  delta(''); assert.deepEqual(seen,['first','first line']);
   push(2,{role:'assistant',kind:'text',text:'first line'}); assert.equal(seen.at(-1),'');
   const originalItems = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(model.reducer),'items').get;
   Object.defineProperty(model.reducer,'items',{configurable:true,get(){throw new Error('copied raw history on a text-only delta');}});

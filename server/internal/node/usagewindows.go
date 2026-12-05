@@ -48,20 +48,20 @@ const (
 )
 
 type usageWindowsState struct {
-	round        sync.Mutex // one refreshUsageWindows at a time: the schedule's and usage.windows.refresh's
-	restore      sync.Once
-	disk         sync.Mutex // orders saves and removal without holding mu during disk writes
-	mu           sync.Mutex
-	off          bool // the hub said usage_windows false
-	cancel       context.CancelFunc
-	at           time.Time
-	accounts     map[string]proto.UsageNodeAccount // by reporting source
-	dirty        bool                              // accounts need saving
-	scanRestored bool                              // still need to scan local files over the restored samples
-	scanGen            uint64                      // bumps on completed local/poll scans so concurrent snapshots keep runtime updates
-	builtinAgyInferred bool                        // current built-in runtime:agy entry came from local-status backfill (legacy companion)
-	claudeProbes       map[string]claudeUsageProbe // by realPath(configDir): last probe time and next reset
-	agyProbes          map[string]agyUsageProbe    // by launcher name
+	round              sync.Mutex // one refreshUsageWindows at a time: the schedule's and usage.windows.refresh's
+	restore            sync.Once
+	disk               sync.Mutex // orders saves and removal without holding mu during disk writes
+	mu                 sync.Mutex
+	off                bool // the hub said usage_windows false
+	cancel             context.CancelFunc
+	at                 time.Time
+	accounts           map[string]proto.UsageNodeAccount // by reporting source
+	dirty              bool                              // accounts need saving
+	scanRestored       bool                              // still need to scan local files over the restored samples
+	scanGen            uint64                            // bumps on completed local/poll scans so concurrent snapshots keep runtime updates
+	builtinAgyInferred bool                              // current built-in runtime:agy entry came from local-status backfill (legacy companion)
+	claudeProbes       map[string]claudeUsageProbe       // by realPath(configDir): last probe time and next reset
+	agyProbes          map[string]agyUsageProbe          // by launcher name
 }
 
 // setUsageWindows is the hub's word (node.configure usage_windows): whether the node reads the windows at all. Off

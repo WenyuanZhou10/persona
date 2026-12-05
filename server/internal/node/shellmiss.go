@@ -135,6 +135,15 @@ func localShellMiss(line string, known func(string) bool, startFile string) (she
 	if shell == "" && (startFile == "" || prefix != startFile) {
 		return shellMiss{}, false
 	}
+	// Match the known path before splitting fields: a Windows drive colon belongs to the path, and gettext may
+	// put a space before the message separator. A suffix such as .old must still name a different file.
+	if tail, ok := strings.CutPrefix(strings.TrimSpace(rest), startFile); shell != "" && startFile != "" && ok && known(startFile) {
+		for _, separator := range []string{":", "："} {
+			if reason, ok := strings.CutPrefix(strings.TrimSpace(tail), separator); ok && strings.TrimSpace(reason) != "" {
+				return shellMiss{Word: startFile, Kind: missNoSuchFile, Shell: shell, Line: line}, true
+			}
+		}
+	}
 	parts := strings.FieldsFunc(rest, func(r rune) bool { return r == ':' || r == '：' })
 	word, others := "", 0
 	for _, part := range parts {
@@ -183,6 +192,36 @@ func parseShellMiss(line string) (shellMiss, bool) {
 	return shellMiss{}, false
 }
 
+// startFileShellMiss handles Bash errors that name the exact start file. A drive colon or spaces in its path do not
+// fit the ordinary shell-error patterns.
+func startFileShellMiss(line, startFile string, known func(string) bool) (shellMiss, bool) {
+	if startFile == "" {
+		return shellMiss{}, false
+	}
+	line = strings.TrimSpace(line)
+	if rest, ok := strings.CutPrefix(line, startFile+": "); ok {
+		if m, ok := parseShellMiss("bash: " + rest); ok {
+			m.Line = line
+			return m, true
+		}
+		if known != nil {
+			if m, ok := localShellMiss("bash: "+rest, known, ""); ok {
+				m.Line = line
+				return m, true
+			}
+		}
+	}
+	if prefix, rest, ok := cutShellPrefix(line); ok && shellPrefix(prefix) != "" {
+		if reason, ok := strings.CutPrefix(strings.TrimSpace(rest), startFile+": "); ok {
+			if m, ok := parseShellMiss(prefix + ": /start-file: " + reason); ok {
+				m.Word, m.Line = startFile, line
+				return m, true
+			}
+		}
+	}
+	return shellMiss{}, false
+}
+
 // shellMissAt is a not-found line on a start's screen, and whether it comes after the last line holding the start's
 // anchor: a shell slow to read its rc file has the terminal echo the typed command first, then prints the rc file's
 // own lines, then its prompt and the command again; only what comes after that is the command's.
@@ -224,6 +263,8 @@ func shellMisses(screen, anchor string, known func(string) bool, startFile strin
 			continue
 		}
 		if m, ok := parseShellMiss(lines[i]); ok {
+			out = append(out, shellMissAt{m, i > last})
+		} else if m, ok := startFileShellMiss(lines[i], startFile, known); ok {
 			out = append(out, shellMissAt{m, i > last})
 		} else if known != nil {
 			if m, ok := localShellMiss(lines[i], known, startFile); ok {
@@ -379,6 +420,10 @@ func (n *Node) probeFor(ctx context.Context, id, launcher string, shells []strin
 	}
 	shell := ""
 	for _, sh := range shells {
+		if sh == windowsGitBashShell {
+			shell = "bash"
+			break
+		}
 		if sh != "" { // herdr on Windows names none
 			shell = strings.TrimSuffix(strings.TrimPrefix(filepath.Base(sh), "-"), ".exe")
 			break

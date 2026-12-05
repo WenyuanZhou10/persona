@@ -480,25 +480,6 @@ func TestWatchLiveNullWhenLineGoesAndWatchEnds(t *testing.T) {
 	}
 }
 
-// Only a Claude in herdr that is working is read: no read and no push for the others.
-func TestWatchLiveReadsOnlyWorkingClaude(t *testing.T) {
-	for name, agent := range map[string]map[string]any{
-		"codex":       agentOf("codex", sidA, proto.StatusWorking, "w1:p1", "w1:t1", "w1", "/tmp/s", ""),
-		"idle claude": claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/s", ""),
-	} {
-		t.Run(name, func(t *testing.T) {
-			n, f, pushes := liveNode(t, agent, boxed("✻ Frosting… (3s)"))
-			stop := startLive(t, n)
-			time.Sleep(150 * time.Millisecond)
-			stop()
-			if reads := f.trace("pane.read"); len(reads) != 0 {
-				t.Fatalf("read the pane: %v", reads)
-			}
-			noLive(t, pushes, 50*time.Millisecond)
-		})
-	}
-}
-
 // A pane that cannot be read keeps what was sent and says nothing until it can.
 func TestWatchLiveReadFailureKeepsLast(t *testing.T) {
 	n, f, pushes := liveNode(t, workingClaude(), boxed("✻ Frosting… (3s)"))

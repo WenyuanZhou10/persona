@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -34,11 +35,24 @@ func (s *Service) memoryDreamLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			run, cancel := context.WithTimeout(ctx, 90*time.Second)
-			s.memoryDream(run)
-			cancel()
+			s.memoryDreamTick(ctx)
 		}
 	}
+}
+
+// memoryDreamTick runs both daily dreaming passes independently with separate timeout budgets
+// and separate durable progress keys, so an early return in main-chat memory dreaming (e.g.
+// no new main-session user text) never blocks communication_style distillation.
+func (s *Service) memoryDreamTick(ctx context.Context) {
+	run, cancel := context.WithTimeout(ctx, 90*time.Second)
+	s.memoryDream(run)
+	cancel()
+	if ctx.Err() != nil {
+		return
+	}
+	styleRun, styleCancel := context.WithTimeout(ctx, memoryDreamStyleTimeout)
+	s.memoryDreamStyle(styleRun)
+	styleCancel()
 }
 
 // memoryDreamingOn reports the effective memory dreaming switch: an explicit saved setting wins,
@@ -207,7 +221,7 @@ func memoryDreamMessages(items []proto.Item, after int) ([]string, int) {
 		}
 		text := msg.Text
 		if len(text) > memoryDreamMessageBytes {
-			text = clipBytes(text, memoryDreamMessageBytes-len(memoryDreamExcerptSuffix)) + memoryDreamExcerptSuffix
+			text = knowledge.ClipBytes(text, memoryDreamMessageBytes-len(memoryDreamExcerptSuffix)) + memoryDreamExcerptSuffix
 		}
 		if it.Seq != groupSeq && (left <= 0 || len(text) > left) {
 			break

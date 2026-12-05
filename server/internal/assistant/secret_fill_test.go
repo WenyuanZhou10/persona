@@ -111,8 +111,24 @@ func TestSecretFillReadyNeedsTheGateAndTheNode(t *testing.T) {
 	r.devs.mu.Lock()
 	r.devs.without["box"] = true
 	r.devs.mu.Unlock()
-	if err := r.s.SecretFillReady(context.Background(), "box"); err == nil || !strings.Contains(err.Error(), "cannot fill secrets") {
-		t.Fatalf("a node without the capability: %v", err)
+	if err := r.s.SecretFillReady(context.Background(), "box"); err == nil ||
+		!strings.Contains(err.Error(), "Box runs a Persona Link older than this, so no secret can be filled there: update Persona on it") {
+		t.Fatalf("a resident node without the capability: %v", err)
+	}
+	// The hub starts its node over ssh: the answer says to install Persona Link (its resident node) and reconnect.
+	r.devs.mu.Lock()
+	r.devs.stdio["box"] = true
+	r.devs.mu.Unlock()
+	if err := r.s.SecretFillReady(context.Background(), "box"); err == nil || !strings.Contains(err.Error(), "Box has no resident node") ||
+		!strings.Contains(err.Error(), "install Persona Link on Box") || !strings.Contains(err.Error(), "reconnect it on the Machines page") {
+		t.Fatalf("no resident node: %v", err)
+	}
+	// Offline: said as such, not as a node to install.
+	r.f.mu.Lock()
+	r.f.devices[1].Reachable, r.f.devices[1].Online = false, false
+	r.f.mu.Unlock()
+	if err := r.s.SecretFillReady(context.Background(), "box"); err == nil || !strings.Contains(err.Error(), "Box is not connected right now") {
+		t.Fatalf("offline: %v", err)
 	}
 	r.devs.mu.Lock()
 	r.devs.foreign["box"] = true

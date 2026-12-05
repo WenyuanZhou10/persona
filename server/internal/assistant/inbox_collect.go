@@ -75,6 +75,27 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	b.batch = newInboxBatch()
 	if r.Replay {
 		b.batch.only = map[string]bool{}
+	} else {
+		for _, src := range r.Sources {
+			if src.Off || src.ReadError != "" {
+				continue
+			}
+			if src.Group {
+				if !b.settleGrouped[src.ID] {
+					if b.settleGrouped == nil {
+						b.settleGrouped = map[string]bool{}
+					}
+					b.settleGrouped[src.ID] = true
+					delete(b.settleNoGroup, src.ID)
+				}
+			} else {
+				delete(b.settleGrouped, src.ID)
+				if b.settleNoGroup == nil {
+					b.settleNoGroup = map[string]bool{}
+				}
+				b.settleNoGroup[src.ID] = true
+			}
+		}
 	}
 	b.mu.Unlock()
 	var changed []*InboxItem

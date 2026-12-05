@@ -1,7 +1,8 @@
 import { BASE } from "../../lib/base";
-import { integrationQuery, readIntegrationsAddress } from "./integrations-route";
+import { integrationHref } from "../../lib/settings-href";
+import { decodeIntegrationsRoute, isIntegrationTab } from "./integrations/compat/legacy-routes";
 import { MODELS_VIEW_PARAM, requestedModelsPage } from "./models-pages";
-import { ASSISTANT_TABS, itemIsPage, settingsAt, settingsHref, type Tab } from "./nav";
+import { itemIsPage, settingsAt, settingsHref, type Tab } from "./nav";
 
 // Separate hubs served under different proxy prefixes on the same origin.
 const STORAGE_KEY = `persona.settings.lastPage${BASE ? `:${BASE}` : ""}`;
@@ -29,36 +30,36 @@ export function sanitizeSettingsDestination(path: string, search: string, hash =
   const { tab, sub } = settingsAt(search);
   if (!tab) return null;
   const query = new URLSearchParams(search);
-  const integration = readIntegrationsAddress(search)?.route;
-  const view = integration?.view;
-  if (view?.kind === "unavailable") return null;
-
-  // Reopening Settings follows the current assistant. This also reduces owned links saved by older clients.
-  if (integration?.scope.kind === "owned" && ASSISTANT_TABS.has(tab)) {
-    return { href: settingsHref(tab, null, true), tab, followsAssistant: false };
+  if (isIntegrationTab(tab)) {
+    const replay = new URLSearchParams();
+    for (const key of ["manager", "filter", "flow", "integration"]) {
+      for (const value of query.getAll(key)) replay.append(key, value);
+    }
+    const oauthReturn = query.has("code") || query.has("error");
+    const route = decodeIntegrationsRoute(tab, oauthReturn && tab === "sources" ? null : sub, replay);
+    if (route.view.kind === "unavailable") return null;
+    // Reopening Settings follows the current assistant, including when v1 stored an owned link.
+    const owned = route.scope.kind === "owned";
+    const source = route.view.kind === "source" ? route.view.state : undefined;
+    // A live legacy redirect may already have copied the state into the integration parameter.
+    const discardSource = source !== undefined && (oauthReturn || !isSourcePageState(source));
+    const { view, filter } = owned ? decodeIntegrationsRoute(tab, null)
+      : discardSource ? decodeIntegrationsRoute("sources", null, replay) : route;
+    return {
+      href: integrationHref(view, undefined, filter),
+      tab: "integrations" as const,
+      followsAssistant: !owned && !!sub && view.kind !== "list" && view.kind !== "data-flow",
+    };
   }
   const owner = tab === "hub" ? query.get("manager") : undefined;
-  const sourcePage = tab === "sources" && view?.kind === "source" && isSourcePageState(view.state);
-  const item = (itemIsPage(tab) && view?.kind !== "list") || sourcePage ? sub : null;
-  const href = settingsHref(tab, item, true, owner);
-  const extras = new URLSearchParams();
+  const href = settingsHref(tab, itemIsPage(tab) ? sub : null, true, owner);
   // Settings › Models is pages (models-pages.ts): the page stays, named, even where only the open use (dropped above,
   // so its dialog does not reopen) or a section's anchor (not stored) said which it was.
   const modelsPage = tab === "models" ? requestedModelsPage(search, hash, sub) : null;
-  if (modelsPage) extras.set(MODELS_VIEW_PARAM, modelsPage);
-  if (integration) {
-    if (query.has("filter")) extras.set("filter", integration.filter);
-    if (view?.kind === "data-flow" && view.tab && query.has("flow")) extras.set("flow", view.tab);
-    // Preserve a recognized alias for a legacy page shared by multiple unified views.
-    if (tab !== "integrations" && query.has("integration")) {
-      const hint = integrationQuery(integration, false).get("integration");
-      if (hint) extras.set("integration", hint);
-    }
-  }
   return {
-    href: extras.size ? `${href}&${extras}` : href,
+    href: modelsPage ? `${href}&${MODELS_VIEW_PARAM}=${modelsPage}` : href,
     tab,
-    followsAssistant: Boolean(item && ASSISTANT_TABS.has(tab)),
+    followsAssistant: false,
   };
 }
 

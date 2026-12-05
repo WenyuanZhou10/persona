@@ -21,6 +21,12 @@ import (
 var Routes = []string{
 	"/api/v1/extensions",
 	"/api/v1/extensions/",
+	"GET " + webBundlePath,
+	"POST " + webBundlePath + "/review",
+	"POST " + webBundlePath + "/authorize",
+	"POST " + webBundlePath + "/revoke",
+	"GET " + webBundleRuntimePath + "/payload",
+	"POST " + webBundleRuntimePath + "/actions/{action}",
 	"/api/v1/extensions/-/web-shells",
 	"/api/v1/admin/extensions",
 	"/api/v1/admin/extensions/",
@@ -31,6 +37,8 @@ var Routes = []string{
 	"/api/v1/bots/",
 	"/api/v1/channels/{id}/bind",
 	"/api/v1/mail/",
+	"GET /api/v1/settings/inbox-twin",
+	"PUT /api/v1/settings/inbox-twin",
 	"/api/v1/imessage",
 	"/api/v1/imessage/",
 	"/api/v1/agents",
@@ -81,12 +89,14 @@ var KeptRoutes = []string{
 	"/api/v1/extensions/-/shortcuts",
 	"/api/v1/extensions/-/triage-templates",
 	"/api/v1/extensions/-/web-shells",
+	"/api/v1/extensions/-/notification-categories",
 }
 
 // Headers the hub sets on a relayed request: who asked, as its auth found it. Any the client sent are dropped.
 const (
 	HeaderHub            = "X-Persona-Hub"
 	HeaderClient         = "X-Persona-Client"          // sanitized client platform/version ("web/1", "ios-app/3.0+400", …)
+	HeaderUIPlatform     = "X-Persona-UI-Platform"     // the platform in the hub's kept UI list key
 	HeaderDevice         = "X-Persona-Device"          // the device token's id ("" for the master token)
 	HeaderDeviceName     = "X-Persona-Device-Name"     // its name
 	HeaderRole           = wire.HeaderRole             // full | answer | extension | … (the Go SDK has it too)
@@ -267,6 +277,20 @@ type Report struct {
 	// and its hello carries the modules marker: On adds module.<id> to the features, !On removes the built-in module's
 	// flag of the same id (the installed provider decides). An older manager sends none, and an older hub ignores them.
 	Modules []ModuleProvider `json:"modules,omitempty"`
+	// InboxAgentPrefixesDeclared: InboxAgentPrefixes lists the active trigger prefixes configured on this manager's
+	// Lark extension (empty falls back to "/agent"). InboxAgentPrefixesUnreadable means extension settings could not
+	// be loaded or parsed, so restricted inbox replies targeting this manager fail closed. Older managers omit
+	// InboxAgentPrefixesDeclared and fall back to "/agent" at the hub.
+	InboxAgentPrefixesDeclared   bool     `json:"inbox_agent_prefixes_declared,omitempty"`
+	InboxAgentPrefixes           []string `json:"inbox_agent_prefixes,omitempty"`
+	InboxAgentPrefixesUnreadable bool     `json:"inbox_agent_prefixes_unreadable,omitempty"`
+	// NotifyCategoriesDeclared: NotifyCategories lists every enabled extension's declared notification categories
+	// (contributes.notification_categories, #13402) with the owner's current contribution switch and the category's
+	// priority, titles in the manager's default language. The hub resolves POST /api/v1/notify's `category` against
+	// the report of the caller's manager: a switched-off category is muted, and the priority is the alert's default
+	// push level. An older manager omits both fields, so the hub checks categories neither and accepts them as today.
+	NotifyCategoriesDeclared bool                     `json:"notify_categories_declared,omitempty"`
+	NotifyCategories         []ExtensionAlertCategory `json:"notify_categories,omitempty"`
 }
 
 // ModuleID is a module's id (module.<id> is its flag).

@@ -35,6 +35,7 @@ type codexConn struct {
 	p            *assistantProc
 	key          string // what the persona MCP server reports as its session until the thread exists (resolveAssistantKey)
 	memDir       string // the assistant's memory, shared with Claude (codexMemoryPrompt)
+	resumeSource codexSource
 	nextID       int64
 	writeMessage func([]byte) error
 	ended        <-chan struct{}
@@ -49,6 +50,7 @@ type codexConn struct {
 	turnID              string                        // the turn running, "" when idle
 	endedTurnID         string                        // the turn that already completed; its late started is not a new turn
 	files               map[string][]string           // fileChange item id → paths, for the approval card
+	refuseAsks          bool                          // role-change detach: deny late server asks instead of registering them
 	closed              bool
 	threadID            string
 	speedModel          string

@@ -18,10 +18,41 @@ import (
 // Retries that give a real model or hub time to recover wait a millisecond here: the fakes answer a retry as they
 // answered the first try, so the real pause (three seconds for the done judge, half a second per phone tool list) only
 // added about a minute and a half to the package's run (#7644). The tests of the retries themselves set their own.
+//
+// Waits that give a real agent, node or transcript time to show something are shorter here too: a screen card's head
+// start for the card its agent asks for itself, a missing launcher's rediscovery (its budget and polls), and the
+// re-reads of a supervision message's transcript. A fake shows at once what it will ever show, so the forty tests that
+// only pass through one of these waited out about seventy seconds for nothing. A test about one of them gives itself
+// the product's value (productionWait) or sets its own.
 func TestMain(m *testing.M) {
 	inboxMemoVerify = true
 	taskDoneRetryAfter, phoneToolRetry = time.Millisecond, time.Millisecond
+	screenCardCodexWait, screenCardHookWait = 100*time.Millisecond, 100*time.Millisecond
+	launcherRecoverySecond, launcherRecoveryPoll = 250*time.Millisecond, 250*time.Millisecond
+	supervisionConfirmDelays = []time.Duration{15 * time.Millisecond, 35 * time.Millisecond, 50 * time.Millisecond}
 	os.Exit(testhome.Main(func() int { return staleListedCheck(dbtest.Main(m)) }))
+}
+
+// productionWaits are the waits TestMain shortens, as the product has them: package variables are set before TestMain
+// runs.
+var productionWaits = map[*time.Duration]time.Duration{
+	&screenCardCodexWait:    screenCardCodexWait,
+	&screenCardHookWait:     screenCardHookWait,
+	&launcherRecoverySecond: launcherRecoverySecond,
+	&launcherRecoveryPoll:   launcherRecoveryPoll,
+}
+
+// productionWait gives a test about one of the waits TestMain shortens the product's value, and the shortened one back
+// after it.
+func productionWait(t testing.TB, wait *time.Duration) {
+	t.Helper()
+	prod, ok := productionWaits[wait]
+	if !ok {
+		t.Fatal("productionWait: not a wait TestMain shortens")
+	}
+	old := *wait
+	*wait = prod
+	t.Cleanup(func() { *wait = old })
 }
 
 // staleListedCheck fails a run in which a GET listed an item from bytes that were not its encoding any more.

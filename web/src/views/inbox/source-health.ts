@@ -12,7 +12,7 @@ import type { SourcesGraph } from "../../lib/sources-graph";
 import { onHubEvent, useLarkOn, useStore } from "../../lib/store";
 import { isSubscriptionAlertState, listSubscriptions, subscriptionSourceState, useInboxSourcesGraphShown, useInboxSourcesShown, useSubscriptionsShown } from "../../lib/subscriptions";
 import { documentPage, latestRequest, visiblePoll } from "../../lib/visible-poll";
-import { integrationHref, integrationScope, type IntegrationView } from "../settings/integrations-route";
+import { integrationHref, type IntegrationView } from "../../lib/settings-href";
 import type { LarkGatewaySummary } from "../settings/integrations/catalog";
 import { projectedIntegrationView } from "../settings/integrations/projectedCatalog";
 import { useScopedAssistant } from "../settings/integrations/useScopedAssistant";
@@ -138,7 +138,7 @@ export function useInboxSourceIssues(): { href: string; name: string }[] {
     const { health } = snapshot;
     const problems = new Map<string, string>();
     for (const { name, view } of HEALTH_READS.flatMap((kind) => health[kind] ?? [])) {
-      const href = integrationHref({ scope: integrationScope(manager), view, filter: "all" });
+      const href = integrationHref(view, manager);
       if (!problems.has(href)) problems.set(href, name);
     }
     return [...problems].map(([href, name]) => ({ href, name }));

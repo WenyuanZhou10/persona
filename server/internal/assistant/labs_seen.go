@@ -66,16 +66,22 @@ func (s *Service) putLabsSeen(w http.ResponseWriter, ctx context.Context, ids []
 			return err
 		})
 		if err != nil {
-			status := http.StatusInternalServerError
-			if errors.Is(err, errLabsSeenLimit) {
-				status = http.StatusBadRequest
+			switch {
+			case errors.Is(err, errAssistantSettingsUnread):
+				apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+			case errors.Is(err, errLabsSeenLimit):
+				apierr.Write(w, http.StatusBadRequest, err)
+			default:
+				apierr.Write(w, http.StatusInternalServerError, err)
 			}
-			apierr.Write(w, status, err)
 			return
 		}
 		if changed {
 			s.publishLabsSeen(ctx, saved.LabsSeen)
 		}
+	} else if _, ok := s.settingsLastGood(ctx); !ok {
+		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+		return
 	}
 	apierr.WriteJSON(w, s.view(ctx, false))
 }

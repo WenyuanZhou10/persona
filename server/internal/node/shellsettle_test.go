@@ -2,9 +2,11 @@ package node
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +16,48 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+func TestShellProgramRecognizesWindowsPaths(t *testing.T) {
+	for _, name := range []string{
+		"C:/Program Files/Git/bin/bash.exe",
+		`C:\Program Files\Git\usr\bin\bash.exe`,
+		"bash.exe", "BASH.EXE", "-bash", "/bin/sh", "PWSh.EXE",
+	} {
+		want := runtime.GOOS == "windows" || name == "-bash" || name == "/bin/sh"
+		if got := shellProgram(name); got != want {
+			t.Errorf("shellProgram(%q) on %s = %t, want %t", name, runtime.GOOS, got, want)
+		}
+	}
+	for _, name := range []string{"powershell.exe", "cmd.exe", "claude.exe", "bash.exe.bak", ""} {
+		if shellProgram(name) {
+			t.Errorf("%q was unexpectedly recognized as a shell", name)
+		}
+	}
+}
+
+func TestShellSettlesOnWindowsGitBash(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("the foreground fixture reports a Windows executable")
+	}
+	n, f, _ := herdrNode(t)
+	watchShell(n)
+	f.setScreen("w1:p2", "bash$ ")
+	f.handle("pane.process_info", func(map[string]any) any {
+		return foreground([2]string{"bash.exe", "C:/Program Files/Git/bin/bash.exe"})
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	began := time.Now()
+	if err := n.settleShell(ctx, "w1:p2"); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(began); elapsed < shellQuietFor || elapsed >= 3*time.Second {
+		t.Fatalf("shell settled after %v", elapsed)
+	}
+	if len(f.trace("pane.process_info")) == 0 {
+		t.Fatal("shell settled without checking the foreground")
+	}
+}
 
 // The last lines a fresh shell's startup files leave on screen while they wait for a key, and prompts that do not.
 func TestShellQuestion(t *testing.T) {

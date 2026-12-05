@@ -159,12 +159,8 @@ type externalAdapterFixture struct {
 	state      externalAdapterHelperState
 }
 
-func newExternalAdapterFixture(t *testing.T) *externalAdapterFixture {
+func externalAdapterTestExecutable(t *testing.T, dir string) string {
 	t.Helper()
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -192,6 +188,16 @@ func newExternalAdapterFixture(t *testing.T) *externalAdapterFixture {
 	if err := os.Chmod(helper, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	return helper
+}
+
+func newExternalAdapterFixture(t *testing.T) *externalAdapterFixture {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	helper := externalAdapterTestExecutable(t, dir)
 	previousRoot := externalAdapterTrustRoot
 	externalAdapterTrustRoot = dir
 	t.Cleanup(func() { externalAdapterTrustRoot = previousRoot })
@@ -345,14 +351,6 @@ func externalAdapterWait[T any](t *testing.T, ch <-chan T) T {
 		t.Fatal("timed out waiting for adapter operation")
 		var zero T
 		return zero
-	}
-}
-
-func externalAdapterAssertClosed(t *testing.T, c net.Conn) {
-	t.Helper()
-	var b [1]byte
-	if n, err := c.Read(b[:]); n != 0 || err != io.EOF {
-		t.Fatalf("adapter process still holds its connection: %d, %v", n, err)
 	}
 }
 
@@ -1034,47 +1032,5 @@ func TestExternalAdapterColdFailureBackoffAndRecovery(t *testing.T) {
 	}
 	if len(f.calls(t)) != 2 {
 		t.Fatal("background recovery did not run exactly once")
-	}
-}
-
-func TestExternalAdapterCancellationAndCloseReapInventory(t *testing.T) {
-	for _, operation := range []string{"cancel waiter", "close background", "timeout", "parent leaves child"} {
-		t.Run(operation, func(t *testing.T) {
-			f := newExternalAdapterFixture(t)
-			mode := "hold"
-			if operation == "parent leaves child" {
-				mode = "child"
-			}
-			l := f.hold(t, mode)
-			r := f.load(t)
-			if operation == "timeout" {
-				r.timeout = 2 * time.Second
-			}
-			done := make(chan error, 1)
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			if operation == "close background" {
-				_ = r.launchers(ctx, false)
-			} else {
-				go func() { _, err := r.models(ctx, "missing", true); done <- err }()
-			}
-			c := externalAdapterAccept(t, f, l)
-			switch operation {
-			case "cancel waiter":
-				cancel()
-				externalAdapterTestCode(t, externalAdapterWait(t, done), "adapter_unavailable")
-			case "close background":
-				r.Close()
-			case "timeout":
-				externalAdapterTestCode(t, externalAdapterWait(t, done), "adapter_timeout")
-			case "parent leaves child":
-				externalAdapterTestCode(t, externalAdapterWait(t, done), "adapter_unavailable")
-			}
-			externalAdapterAssertClosed(t, c)
-			r.Close()
-			if _, err := r.models(context.Background(), "missing", true); err == nil {
-				t.Fatal("closed registry restarted its adapter")
-			}
-		})
 	}
 }

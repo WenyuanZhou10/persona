@@ -14,7 +14,6 @@
   "instruction_placeholder": "Ask AI to change the tone, key points…",
   "instruction_label": "Ask AI to revise",
   "rewrite": "Rewrite",
-  "handed_to_persona": "Handed to Persona",
   "handoff_title": "Hand to AI",
   "also_done": "Also mark as done",
   "ask_label": "What should it do",

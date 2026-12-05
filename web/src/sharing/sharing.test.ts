@@ -130,7 +130,7 @@ describe("sharing uses the frozen HTTP contract", () => {
     expect(isoTime("2026-02-30T10:00")).toBe("");
     expect(isoTime("275761-01-01T00:00")).toBe("");
     expect(isoTime("2026-12-05T10:30")).toBe(new Date("2026-12-05T10:30").toISOString());
-    expect(localTime("+010000-01-01T00:00:00.000Z")).toBe("");
+    expect(localTime("+010000-01-02T00:00:00.000Z")).toBe("");
     expect(localTime("-000001-01-01T00:00:00.000Z")).toBe("");
 
     const validFuture = new Date(Date.now() + 86400000).toISOString();

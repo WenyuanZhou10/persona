@@ -233,7 +233,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 			out.State = append(out.State, projectEntries...)
 		}
 	}
-	if e, err := s.kbGet(ctx); err == nil && e != nil {
+	if e, err := s.knowledge.Get(ctx); err == nil && e != nil {
 		for _, slug := range slugs {
 			project := e.FindProject(slug)
 			if project == nil || !project.Live() {
@@ -353,6 +353,14 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 		data = s.compactRecoverySource(ctx, p)
 	} else if pins := s.compactRecoveryPins(ctx, p); len(pins) > 0 {
 		data.Pins = pins
+	}
+	if p.RecoveryOnly {
+		if entry, ok := s.conversationTopicsRecoveryEntry(ctx, p.MachineID, p.SessionID); ok {
+			state := make([]prompts.RecoveryEntry, 0, len(data.State)+1)
+			state = append(state, entry)
+			state = append(state, data.State...)
+			data.State = state
+		}
 	}
 	return ContextResult{RecoveryID: p.RecoveryID, Recovery: assembleCompactRecovery(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget)}
 }

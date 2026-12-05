@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // fakeCaffeinate stands in for /usr/bin/caffeinate: it writes its arguments down and holds for its -t.
@@ -31,6 +33,7 @@ func fakeCaffeinate(t *testing.T) (log string) {
 
 // An operation keeps the Mac awake for a while and no longer; the live screen as long as it is open, then not at all.
 func TestTheMacStaysAwakeWhileOperatedOrWatched(t *testing.T) {
+	testkit.Slow(t, "waits out the 4 s awake window twice")
 	log := fakeCaffeinate(t)
 	var a awakeHold
 	t.Cleanup(func() { a.mu.Lock(); a.opsUntil, a.watching = time.Time{}, 0; a.reconcile(); a.mu.Unlock() })
@@ -152,6 +155,7 @@ func TestLockScreen(t *testing.T) {
 // "No auto-lock while the extension is on": held for its window, renewed by each word from the hub, let go when off, by itself when the
 // hub says nothing more.
 func TestNoLockHoldsUntilLetGoOrRunOut(t *testing.T) {
+	testkit.Slow(t, "waits for the 2 s no-lock window to run out")
 	log := fakeCaffeinate(t)
 	old := noLockFor
 	noLockFor = 2 * time.Second

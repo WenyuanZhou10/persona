@@ -106,6 +106,9 @@ func (s *Service) pendingBoardDecisions(ctx context.Context, rows []listedTodo) 
 			continue
 		}
 		round, err := s.askRound(ctx, row.ID, row.Ask.AskedAt.Format(timeKeyLayout))
+		if err != nil {
+			rejectTodoListCache(ctx)
+		}
 		if err != nil || round == nil {
 			continue
 		}

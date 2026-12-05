@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 type fitInput struct {
@@ -56,6 +57,7 @@ func fitInputs(t *testing.T) []fitInput {
 // The memo answers exactly as FitNative, errors included, whatever the order of
 // the inputs; and the inputs differ in every key the memo compares.
 func TestPageFitMemoMatchesFitNative(t *testing.T) {
+	testkit.Slow(t, "fits every example view in every slot, UI version and language, in four orders")
 	inputs := fitInputs(t)
 	want := map[int]string{}
 	differs := map[string]bool{}

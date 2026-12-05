@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -117,9 +117,12 @@ type PlanTask struct {
 	RetryFromAllowAll bool   `json:"retry_from_allow_all,omitempty"`
 	// Ultracode: the agent starts with Claude Code's ultracode on (#12). A pointer so that an edit from the card can
 	// turn it off, and one from a client that does not know it keeps the assistant's choice.
-	Ultracode        *bool `json:"ultracode,omitempty"`
-	Readonly         bool  `json:"readonly,omitempty"`
-	MultiIssueReport bool  `json:"multi_issue_report,omitempty"`
+	Ultracode *bool `json:"ultracode,omitempty"`
+	// AgyMode: optional Antigravity execution mode ("boost", "goal", "teamwork", or "" to opt out). A pointer so that
+	// an edit from the card can clear it, and a client that omits the field keeps the assistant's choice.
+	AgyMode          *string `json:"agy_mode,omitempty"`
+	Readonly         bool    `json:"readonly,omitempty"`
+	MultiIssueReport bool    `json:"multi_issue_report,omitempty"`
 	// UserRequested: the user asked for this very task in the turn that planned it (#2559); with
 	// assistant.start_requested_tasks on it starts without the card's "Start".
 	UserRequested bool `json:"user_requested,omitempty"`
@@ -255,7 +258,10 @@ type PlanTask struct {
 	// StartOpID is the durable idempotency key for this planned task's in-flight/latest session.start RPC,
 	// persisted before dispatch so automatic retries and manual task_retry reconcile via start.status (#21106).
 	// Hub-owned; incoming tool arguments and plan edits clear or ignore it.
-	StartOpID string `json:"start_op_id,omitempty"`
+	StartOpID       string `json:"start_op_id,omitempty"`
+	startAttempt    *taskStartAttempt
+	reconnectReplay bool
+	startSince      time.Time
 	// preStartSessionIDs and startAttemptAt capture the pre-start session snapshot and start time once on the
 	// first attempt so late-arriving sessions can still be identified across automatic retries (#21106). Never serialized.
 	preStartSessionIDs map[string]bool
@@ -620,8 +626,9 @@ func (s *Service) conversationPlans(ctx context.Context, conversation string) ([
 // storedPlanTask keeps the dispatch guard and admission failure provenance out of client plans.
 type storedPlanTask struct {
 	PlanTask
-	Run                  *db.TodoRun `json:"todo_run,omitempty"`
-	AutomaticStartFailed bool        `json:"automatic_start_failed,omitempty"`
+	Run                  *db.TodoRun       `json:"todo_run,omitempty"`
+	AutomaticStartFailed bool              `json:"automatic_start_failed,omitempty"`
+	StartAttempt         *taskStartAttempt `json:"start_attempt,omitempty"`
 }
 
 func marshalPlanTasks(tasks []PlanTask) json.RawMessage {
@@ -629,7 +636,7 @@ func marshalPlanTasks(tasks []PlanTask) json.RawMessage {
 	if tasks != nil {
 		stored = make([]storedPlanTask, len(tasks))
 		for i, task := range tasks {
-			stored[i] = storedPlanTask{PlanTask: task, Run: task.run, AutomaticStartFailed: task.automaticStartFailed}
+			stored[i] = storedPlanTask{PlanTask: task, Run: task.run, AutomaticStartFailed: task.automaticStartFailed, StartAttempt: task.startAttempt}
 		}
 	}
 	raw, _ := json.Marshal(stored)
@@ -646,6 +653,7 @@ func planFromRow(row db.TaskPlanRow) *TaskPlan {
 			p.Tasks[i] = task.PlanTask
 			p.Tasks[i].run = task.Run
 			p.Tasks[i].automaticStartFailed = task.AutomaticStartFailed
+			p.Tasks[i].startAttempt = task.StartAttempt
 		}
 	}
 	p.Resolution = planResolution(p)
@@ -714,8 +722,10 @@ func (s *Service) patchPlanTask(ctx context.Context, planID string, i int, chang
 				return nil, err
 			}
 			task.run = task.Run
+			task.startAttempt = task.StartAttempt
 			change(&task.PlanTask)
 			task.Run = task.run
+			task.StartAttempt = task.startAttempt
 			return json.Marshal(task)
 		})
 		if errors.Is(err, db.ErrTaskPlanNotFound) {
@@ -861,13 +871,7 @@ func (s *Service) feedItems(ctx context.Context, conversation string, since time
 	if err != nil {
 		return nil, err
 	}
-	for i, item := range items {
-		items[i] = s.presentFeedItem(ctx, readTaskNotice(item), nil)
-	}
-	s.settleCards(ctx, items)
-	s.fileCards(ctx, items)
-	items = s.filterArchivedFeed(ctx, conversation, items)
-	return s.resolveInterruptions(ctx, conversation, items), nil
+	return s.resolveInterruptions(ctx, conversation, s.shownFeed(ctx, conversation, items)), nil
 }
 
 // rawFeed is feedItems as stored, with nothing worked out on reading.
@@ -1498,21 +1502,13 @@ func (s *Service) taskRoutes() {
 	})
 	s.handleTodoAndTask("POST /api/v1/todos/{id}/start/answer", assistantwire.RouteTaskStartAnswer, s.postTaskStartAnswer)
 	s.handle("GET /api/v1/assistant/conversations/{id}/feed", func(w http.ResponseWriter, r *http.Request) {
-		var since time.Time
-		if s := r.URL.Query().Get("since"); s != "" {
-			t, err := time.Parse(time.RFC3339Nano, s)
-			if err != nil {
-				apierr.Write(w, http.StatusBadRequest, fmt.Errorf("since: %v", err))
-				return
-			}
-			since = t
-		}
 		query := r.URL.Query()
-		paginated := query.Get("paginate") == "1" || query.Has("cursor")
-		if query.Has("cursor") && (query.Get("cursor") == "" || query.Has("since")) {
-			apierr.Write(w, http.StatusBadRequest, errFeedCursor)
+		read, err := feedwindow.Parse(query, r.Header, decisionNow()) // since, cursor, or the bounded default (#23048)
+		if err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		since, paginated := read.Since(), read.Paginated()
 		// Continuation pages may opt out of repeating the conversation-wide snapshot (views, view_actions,
 		// view_blocks, and main pending plans) that page 1 already delivered. Honored only with cursor so
 		// first-page reads and legacy clients without snapshot=0 stay unchanged.
@@ -1523,7 +1519,7 @@ func (s *Service) taskRoutes() {
 			apierr.Write(w, http.StatusNotFound, errNoSuchConversation)
 			return
 		}
-		window, err := s.feedClearWindow(r.Context(), r.PathValue("id"), query.Get("before_clear") == "1")
+		window, err := s.feedClearWindow(r.Context(), r.PathValue("id"), read.BeforeClear())
 		if err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
@@ -1532,13 +1528,16 @@ func (s *Service) taskRoutes() {
 		var nextCursor string
 		if paginated || window.at != nil {
 			ctx := context.WithValue(r.Context(), feedClearWindowKey{}, window)
-			items, nextCursor, err = s.pagedFeed(ctx, r.PathValue("id"), since, query.Get("cursor"))
+			items, nextCursor, err = s.pagedFeed(ctx, r.PathValue("id"), since, read.Cursor())
 		} else {
 			items, err = s.feedItems(r.Context(), r.PathValue("id"), since)
 		}
+		if err == nil && read.Bounded() {
+			items, err = s.openFeed(r.Context(), r.PathValue("id"), since, window.at, items)
+		}
 		if err != nil {
 			status := http.StatusServiceUnavailable
-			if errors.Is(err, errFeedCursor) {
+			if errors.Is(err, feedwindow.ErrCursor) {
 				status = http.StatusBadRequest
 			}
 			apierr.Write(w, status, err)

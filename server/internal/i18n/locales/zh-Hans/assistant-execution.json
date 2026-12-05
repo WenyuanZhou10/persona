@@ -50,5 +50,11 @@
   "err_link_direction": "未知的关联方向“{direction}”。请使用“to”或“from”。",
   "err_discovery": "无法刷新模型清单，请检查连接设置后重试。",
   "err_channel_not_extension": "渠道「{channel}」不是插件托管的活渠道。",
-  "err_extension_channel_unavailable": "插件渠道「{channel}」暂未就绪（{reason}）。"
+  "err_extension_channel_unavailable": "插件渠道「{channel}」暂未就绪（{reason}）。",
+  "bridge_experimental_label": "兼容桥（实验）",
+  "catalog_more_models": "还有 {count} 个",
+  "refusal_more_models": "还有 {count} 个，用 a2a_sessions 查",
+  "refusal_model_not_found": "模型 {model} 在此不可用。可选模型：{models}。",
+  "refusal_model_ambiguous": "{model} 对应多个模型：{candidates}。请选其中一个重发。可选模型：{models}。",
+  "refusal_alternatives": "其他可运行组合：{alternatives}。"
 }

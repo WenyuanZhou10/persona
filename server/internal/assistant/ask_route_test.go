@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,17 +35,37 @@ func newRouteEnv(t *testing.T, st Store, leaders bool) *routeEnv {
 	return newRouteEnvWith(t, st, leaders, nil)
 }
 
+func newRouteEnvWithAgentDirs(t *testing.T, st Store, leaders bool, agentDirs *memAgentDirs) *routeEnv {
+	t.Helper()
+	return newRouteEnvBuilt(t, st, leaders, nil, agentDirs)
+}
+
 // newRouteEnvWith is newRouteEnv with server's first session list (conv1, lead1) changed by server before anything
 // reads it: a background sessions pass can read the list, then act on it after the test has moved on (#18868).
 func newRouteEnvWith(t *testing.T, st Store, leaders bool, server func(convs []proto.Session)) *routeEnv {
+	t.Helper()
+	return newRouteEnvBuilt(t, st, leaders, server, nil)
+}
+
+func newRouteEnvBuilt(t *testing.T, st Store, leaders bool, server func(convs []proto.Session), agentDirs *memAgentDirs) *routeEnv {
 	t.Helper()
 	old := askHoldFor
 	t.Cleanup(func() { askHoldFor = old }) // after the fleet drains below (Cleanup is LIFO), never beside a late digest
 	var ft *fleetTest
 	if st == nil {
 		ft = newFleetTest(t)
+		if agentDirs != nil {
+			ft.s.agentDirs = agentDirs
+		}
 	} else {
-		ft = newFleetTestOn(t, st)
+		var mutate func(*Options)
+		if agentDirs != nil {
+			mutate = func(o *Options) { o.AgentDirs = agentDirs }
+		}
+		ft = newFleetTestOn(t, st, mutate)
+	}
+	if agentDirs != nil {
+		agentDirs.bind(ft.s)
 	}
 	s, f := ft.s, ft.f
 	shortSupervise(t, s)
@@ -70,6 +91,9 @@ func newRouteEnvWith(t *testing.T, st Store, leaders bool, server func(convs []p
 	supervisor := "conv1"
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MachineID = "conv1", "server"
+		// Exercise the full supervisor routing paths (leader, side and standalone Agents);
+		// ask_owner_test.go clears this field to verify the production default (main_only).
+		v.AgentCardSupervision = agentCardSupervisionAll
 		if leaders {
 			v.Leaders, supervisor = []string{"lead1"}, "lead1"
 		} else {
@@ -678,7 +702,7 @@ func TestUserApproval(t *testing.T) {
 			t.Errorf("%s %s %s: the user's = %v, want %v (%q)", tc.ix.ToolName, tc.ix.ToolInput, tc.ix.Plan, got, tc.user, userApproval(tc.ix))
 		}
 	}
-	for _, w := range userApprovalWords {
+	for _, w := range ownercard.ApprovalWords {
 		if !slices.Contains(riskyWords, w) {
 			t.Errorf("%q is not one of riskyWords", w)
 		}
@@ -1654,9 +1678,10 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 			want:    []string{"conv1"},
 		},
 		{
-			name:    "non_main_space",
+			// Custody (design section 3.3.2): a conversation in a space supervises the tasks it dispatched.
+			name:    "space_conversation_supervises",
 			session: &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Space: "health", Status: proto.StatusIdle},
-			want:    []string{"conv1"},
+			want:    []string{"side1"},
 		},
 		{
 			name: "runtime_without_supervision_policy",

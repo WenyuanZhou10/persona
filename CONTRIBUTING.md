@@ -119,6 +119,9 @@ couldn't run (a missing toolchain, no device) rather than leaving them out.
 - **UI uses only the design system's tokens and components**, and an existing screen's look doesn't change except for a
   bug fix or a requested change; a new look is a new style or theme color ([`docs/design/DESIGN_SYSTEM.md`](docs/design/DESIGN_SYSTEM.md)).
 - **Server logic goes into the managers**, not the hub ([`docs/server/architecture.md`](docs/server/architecture.md)).
+- **New assistant code goes into a module or its component package**, never a new file or `Service` field in the root
+  package `server/internal/assistant` ([`docs/server/architecture.md`](docs/server/architecture.md),
+  "The assistant root package").
 - Pitfalls others already hit are in [`docs/lessons/`](docs/lessons/README.md); read the file for your area first.
 
 ## Working with an AI Agent

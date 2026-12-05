@@ -8,6 +8,11 @@
 // A new build reloads the page by itself when nothing would be lost: the page is idle (no key or pointer for a while,
 // or hidden), no text field has a draft and no dialog or menu is open. Otherwise a toast that stays says so, with a
 // button that reloads at once; the check keeps waiting for a quiet moment and reloads then.
+//
+// Something live that a reload would end holds it (holdReload, #22594): a meeting recorded in this page looks idle to
+// the checks above (nobody types, the tab is often hidden), and a reload would end it behind the owner's back. While held
+// the page never reloads by itself; the toast says why (the holder's words) and the reload comes once the last hold goes
+// and the page is quiet.
 import { BASE } from "./base";
 import { onHello } from "./store";
 
@@ -55,11 +60,14 @@ export interface Calm {
   overlay: boolean;
   /** Milliseconds since the last key, pointer or wheel. */
   quietMs: number;
+  /** Why something live holds the reload now (holdReload), in the holder's words; none while nothing does. */
+  held?: string;
 }
 
-/** Whether the page may reload itself now: never over a draft or an open dialog; else when hidden or left alone. */
+/** Whether the page may reload itself now: never over a draft, an open dialog or something live that holds it; else
+ *  when hidden or left alone. */
 export function mayReload(c: Calm): boolean {
-  if (c.draft || c.overlay) return false;
+  if (c.draft || c.overlay || c.held) return false;
   return c.hidden || c.quietMs >= QUIET_MS;
 }
 
@@ -92,10 +100,26 @@ export function quietMs(): number {
   return Date.now() - lastInput;
 }
 
+const holds = new Map<symbol, () => string>();
+
+/** Holds this page's own reloads (a new build's, a language another tab picked) while something live would be lost,
+ *  `why` saying so in the update's toast; returns the release. The newest hold's words are shown. */
+export function holdReload(why: () => string): () => void {
+  const key = Symbol("hold");
+  holds.set(key, why);
+  return () => void holds.delete(key);
+}
+
+/** The newest hold's words, none without a hold. */
+export function reloadHeld(): string | undefined {
+  const last = [...holds.values()].at(-1);
+  return last?.();
+}
+
 /** This page's calm now: whether it may reload itself (mayReload) for a new build or a language another tab picked
  *  (lib/language-sync.ts). */
 export function pageCalm(): Calm {
-  return { hidden: document.visibilityState === "hidden", draft: hasDraft(document), overlay: hasOverlay(document), quietMs: quietMs() };
+  return { hidden: document.visibilityState === "hidden", draft: hasDraft(document), overlay: hasOverlay(document), quietMs: quietMs(), held: reloadHeld() };
 }
 
 /** What the checker needs from the world; tests swap it. */
@@ -104,7 +128,8 @@ export interface NewVersionDeps {
   fetchShell: () => Promise<string>;
   calm: () => Calm;
   reload: () => void;
-  notify: (reloadNow: () => void) => void;
+  /** Says a new build waits, with the reload at hand; `held`: what holds it (holdReload), in the holder's words. */
+  notify: (reloadNow: () => void, held?: string) => void;
   now: () => number;
 }
 
@@ -123,10 +148,11 @@ export function newVersionChecker(deps: NewVersionDeps) {
   };
   const tick = () => {
     if (!waiting || gone) return;
-    if (mayReload(deps.calm())) return reloadNow();
+    const calm = deps.calm();
+    if (mayReload(calm)) return reloadNow();
     if (!told) {
       told = true;
-      deps.notify(reloadNow);
+      deps.notify(reloadNow, calm.held);
     }
   };
   const check = async (force = false) => {
@@ -160,7 +186,7 @@ export function runningEntry(doc: Document): string | null {
   return null;
 }
 
-function begin(notify: (reloadNow: () => void) => void) {
+function begin(notify: (reloadNow: () => void, held?: string) => void) {
   if (!import.meta.env.PROD || typeof document === "undefined") return;
   const running = runningEntry(document);
   if (!running) return;
@@ -192,7 +218,7 @@ function begin(notify: (reloadNow: () => void) => void) {
 }
 
 /** From main.tsx: starts checking in a built page (never under Vite's dev server, whose modules aren't a build). */
-export function startNewVersion(notify: (reloadNow: () => void) => void) {
+export function startNewVersion(notify: (reloadNow: () => void, held?: string) => void) {
   const checker = begin(notify);
   // a hub that came back (a restart, a deploy) is asked at once
   if (checker) onHello(() => void checker.check(true));

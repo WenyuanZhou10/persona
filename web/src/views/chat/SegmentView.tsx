@@ -15,6 +15,7 @@ import { usageKey } from "../../lib/turn-usage";
 import type { Item } from "../../lib/types";
 import { ENGINE_SWITCH_KIND } from "../../lib/engine-switch";
 import { isApprovalResult } from "../../lib/injected";
+import { parseInternalCardReview } from "../../lib/internal-card-review";
 import { planCardStep, turnWorkId, workBlocks, type ToolStep, type WorkNode } from "../../lib/work-groups";
 import { NO_WORKFLOW_CALLS } from "../../lib/workflows";
 import { channelOf, useChannels } from "../../lib/channel-source";
@@ -32,7 +33,7 @@ import { SourceMessage } from "./SourceMessage";
 import { ContextGroup } from "./ContextGroup";
 import type { InlineBubbleContent } from "./InlineUserBubble";
 import { ForwardBlock, ForwardCards } from "./ForwardCard";
-import { AttachedPhotos } from "./AttachedPhotos";
+import { AttachedPhotos } from "./LazyPhotos";
 import { useFullText } from "./FullText";
 import { LazyFileCards, LazyReplyFiles } from "./LazyFileCards";
 import { LazyReplyPorts, LazyTurnChanges, LazyTurnImages } from "./LazyTurnExtras";
@@ -44,7 +45,7 @@ import type { ContextRef } from "../../lib/links";
 import { useIsLatestMessage } from "./latest-message-time";
 import { QuoteStack } from "./Quote";
 import { PathText } from "../../ui/PathLinks";
-import { MessagePictures, Thumb } from "./Steps";
+import { MessagePictures } from "./Steps";
 import { useFoldScroll } from "./fold-scroll";
 import { useChatContext } from "./chat-context";
 import { useFreshWords } from "./fresh-words";
@@ -58,7 +59,7 @@ import { t } from "../../i18n";
 import { useMessageFeedback } from "../../lib/message-send";
 import { segmentItemIds } from "../../lib/chat-search";
 import { useReveal } from "./search-reveal";
-import { inOpenedFold, useWorkGroupExpansion } from "./expanded";
+import { inOpenedFold, useExpanded, useWorkGroupExpansion } from "./expanded";
 
 // a finished reply's Sources row (#9132): its chunk loads only for a turn that looked something up on the web
 const TurnSources = lazy(() => import("./TurnSources").then((m) => ({ default: m.TurnSources })));
@@ -264,8 +265,8 @@ export function UserBubble({ msg, mid, sid, pending, sendState, dimmed, gutterSt
   ) : render();
 }
 
-/** The bubble's words, folded to ten lines past fourteen; the fold scrolls (the wheel, a trackpad, a finger), with a
- *  fade at its bottom while there is more (fold-scroll.ts). `dimmed` (offline waiting or failed/in-doubt): 0.6 opacity,
+/** The bubble's words, folded to ten lines past fourteen; the fold scrolls (the wheel, a trackpad, a finger), fading
+ *  each edge that has more past it (fold-scroll.tsx). `dimmed` (offline waiting or failed/in-doubt): 0.6 opacity,
  *  the same fold. A leading `> ` block ("Quote") is a folded quote card at its top instead of `>` lines (Quote.tsx). */
 function BubbleText({ text, quotes, forwards, blocks, fromCard, ts, mid, sid, own, dimmed, gutterState, gutterProcessing, inline }: {
   text: string; quotes?: string[]; forwards: Context[]; blocks: Context[]; fromCard?: string;
@@ -295,7 +296,7 @@ function BubbleText({ text, quotes, forwards, blocks, fromCard, ts, mid, sid, ow
     <div
       ref={ref}
       {...fold}
-      className={`text-[length:var(--chat-body)] leading-[1.6] whitespace-pre-wrap [overflow-wrap:anywhere] ${folded ? `${FOLDED} user-bubble-fade` : ""}`}
+      className={`text-[length:var(--chat-body)] leading-[1.6] whitespace-pre-wrap [overflow-wrap:anywhere] ${folded ? FOLDED : ""}`}
       data-folded={folded || undefined}
       data-bubble-text
     >
@@ -445,6 +446,8 @@ function LiveAnswerPosition({ target, children }: { target: RefObject<HTMLDivEle
   return ready ? createPortal(children, host) : null;
 }
 
+export type RenderTraceInput = (user: UserMessage, mid: string, sid: string) => ReactNode;
+
 export const SegmentView = memo(function SegmentView({
   seg,
   live,
@@ -455,6 +458,7 @@ export const SegmentView = memo(function SegmentView({
   expandFold,
   beforeWords,
   trace,
+  renderTraceInput,
   offscreen,
   busy,
   dockTurnClock,
@@ -471,15 +475,16 @@ export const SegmentView = memo(function SegmentView({
   expandFold: (f: Item) => Promise<boolean | void>;
   /** Drawn between the work and the agent's last words (the wakes chip, #3783); above the work while it is live. */
   beforeWords?: ReactNode;
-  /** An opened supervision round shows its original input instead of the injected hint. */
+  /** A supervision round draws its transcript without foreground reply extras. */
   trace?: boolean;
+  renderTraceInput?: RenderTraceInput;
   /** A finished exchange before the last two: off screen it is not drawn (the `seg-cv` class), and the chat watches its
    *  height through this (ChatView `watchSegment`, returning the unwatch) to keep the view still when it changes. */
   offscreen?: (section: HTMLElement) => () => void;
   /** The chat's last exchange while its turn is still running. A pending next prompt does not make the
    *  completed previous exchange busy: its reply actions and displayed translation remain usable. */
   busy?: boolean;
-  /** The dock owns the live turn's elapsed clock; finished exchanges never receive this state. */
+  /** The dock already gives feedback for a foreground turn with no work to disclose. */
   dockTurnClock?: boolean;
   /** Semantic stage label for a live foreground turn summary, forwarded into WorkGroup. */
   liveLabel?: string;
@@ -488,7 +493,7 @@ export const SegmentView = memo(function SegmentView({
   const own = useMemo(() => exchangeSteps(seg), [seg]);
   // A long chat creates every section and its estimate up front, but not every rich body. Once drawn (including while it
   // was live or among the final two) an exchange stays mounted: scrolling cannot throw away a menu, focus or selection.
-  const defer = offscreen && windowHistory && typeof IntersectionObserver !== "undefined";
+  const defer = !trace && offscreen && windowHistory && typeof IntersectionObserver !== "undefined";
   const revealIds = useMemo(() => segmentItemIds(seg), [seg]);
   const revealed = useReveal(scope, revealIds, () => {});
   const [near, setNear] = useState(false);
@@ -511,8 +516,8 @@ export const SegmentView = memo(function SegmentView({
   const p = useMemo<WorkProps>(() => {
     const agent = (s: ToolStep) =>
       isNestedSubagentStep(s) ? nestedSubagentStatus(subagentFor(subagents, s.use)) : agentStatus(s.result, subagentFor(subagents, s.use), live, s.use.tool_use_id ? tasks.notes.get(s.use.tool_use_id) : undefined);
-    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, turnLive: live, plan, hideClock: dockTurnClock, liveLabel: live ? liveLabel : undefined };
-  }, [mid, sid, scope, expandFold, subagents, tasks, live, seg.id, workflowCalls, trace, lineStyle, plan, dockTurnClock, liveLabel]);
+    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, turnLive: live, plan, liveLabel: live ? liveLabel : undefined };
+  }, [mid, sid, scope, expandFold, subagents, tasks, live, seg.id, workflowCalls, trace, lineStyle, plan, liveLabel]);
   const identity = segmentIdentity(seg);
   const workOpen = useWorkGroupExpansion(live || seg.cut ? `${scope}${turnWorkId(identity)}` : undefined, live);
   const wasLive = useRef(live);
@@ -543,7 +548,7 @@ export const SegmentView = memo(function SegmentView({
   // block, and not at all when the block was all they said.
   const noCloseout = closeoutSegment === seg.id && streaming === undefined;
   const working = live && (streaming === undefined || batchedWords) && !nodes.some((n) => n.kind === "group" && n.live);
-  // When the dock bar already shows the foreground turn's Working… status and elapsed timer, skip the empty non-expandable
+  // When the dock bar already shows the foreground turn's status, skip the empty non-expandable
   // stream placeholder unless batched live text is streaming above it (#12380).
   const liveRow = working && (!dockTurnClock || streaming !== undefined) && <WorkGroup g={{ kind: "group", id: `work-live-${seg.id}`, children: [], live: true, startedAt: Date.parse(turnStart ?? "") || undefined }} p={p} />;
   const imageStrip = images.length > 0 && <LazyTurnImages images={images} mid={mid} sid={sid} cwd={getSession(mid, sid)?.cwd} />;
@@ -629,9 +634,9 @@ export const SegmentView = memo(function SegmentView({
   // `contain-intrinsic-block-size: auto`, and the later rich mount starts from a different height than the old body did.
   const placeholder = useMemo(() => {
     if (mounted) return "";
-    const user = trace && seg.user?.rawInput && !approvalResult ? seg.user.rawInput.map((i) => i.text) : seg.user?.promotedRelay ? [] : [seg.user?.text, ...(seg.user?.contexts.map((c) => c.text) ?? [])];
+    const user = seg.user?.promotedRelay ? [] : [seg.user?.text, ...(seg.user?.contexts.map((c) => c.text) ?? [])];
     return [...user, ...own.flatMap((s) => s.kind === "tool" ? [toolChip(s.use), s.result?.text] : [s.item.text])].filter(Boolean).join("\n");
-  }, [approvalResult, mounted, own, seg.user, trace]);
+  }, [mounted, own, seg.user]);
   const latestAnswer = (latestItem || streaming !== undefined) && (
     <Suspense key="latest-text" fallback={null}>
       <LatestAnswer item={streaming === undefined ? latestItem : undefined} streaming={streaming} mid={mid} sid={sid}
@@ -640,14 +645,19 @@ export const SegmentView = memo(function SegmentView({
     </Suspense>
   );
   const moveAnswer = latestAnswer && wasLive.current && typeof document !== "undefined";
-  return (
-    <section ref={box} className={offscreen ? "seg-cv flex flex-col gap-3.5" : "flex flex-col gap-3.5"} style={guess} data-segment data-comment-turn={seg.user?.id}>
-      {mounted ? <Fragment>
+  const internalReview = useMemo(() => (!trace ? parseInternalCardReview(seg.user) : null), [trace, seg.user]);
+  const [reviewOpen, setReviewOpen] = useExpanded(`${scope}review:${seg.id}`);
+  useReveal(scope, internalReview ? revealIds : [], () => {
+    if (reviewOpen) return;
+    setReviewOpen(true);
+    return () => setReviewOpen(false);
+  });
+  const segmentBody = (
+    <Fragment>
       {/* the first message the conversation's new engine got (#5054): the switch divider above it, the user's words below */}
       {seg.engineSwitch && <EngineSwitchDivider sw={seg.engineSwitch} id={seg.id} item={switchItem(seg)} mid={mid} sid={sid} />}
-      {seg.user && (trace && seg.user.rawInput && !seg.user.promptHidden && !seg.user.sourceInTrace && !approvalResult
-        ? <RawInjectedInput items={seg.user.rawInput} mid={mid} sid={sid} />
-        : approvalResult || seg.user.injected?.kind === "extension_event"
+      {seg.user && (renderTraceInput?.(seg.user, mid, sid) ?? (
+          approvalResult || seg.user.injected?.kind === "extension_event"
           ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
           : seg.user.source ? <SourceMessage msg={seg.user} mid={mid} sid={sid} />
           : seg.user.injected ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
@@ -655,7 +665,7 @@ export const SegmentView = memo(function SegmentView({
           : seg.user.parts ? <MergedBubble msg={seg.user} mid={mid} sid={sid} />
           : seg.user.from ? <PeerMessage msg={seg.user} mid={mid} sid={sid} />
           : isLoopTick(seg.user) ? <LoopTick msg={seg.user} />
-          : <UserBubble msg={seg.user} mid={mid} sid={sid} />)}
+          : <UserBubble msg={seg.user} mid={mid} sid={sid} />))}
       {/* the reply below came from another model than the one before it (cindy: after the message that started it) */}
       {seg.modelChange && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} />}
       {live && <Fragment key="before-words">{beforeWords}</Fragment>}
@@ -673,7 +683,32 @@ export const SegmentView = memo(function SegmentView({
       {own.some(botmuxStep) && <Suspense key="botmux-replies" fallback={null}><BotmuxPart steps={own} mid={mid} /></Suspense>}
       {sourced && <Suspense key="turn-sources" fallback={null}><TurnSources steps={own} /></Suspense>}
       {changes && <LazyTurnChanges key="turn-changes" changes={changes} mid={mid} sid={sid} cwd={cwd} />}
-      </Fragment> : <div className="whitespace-pre-wrap" style={{ blockSize: "var(--seg-est)" }} data-segment-placeholder>{placeholder}</div>}
+    </Fragment>
+  );
+  return (
+    <section ref={box} className={offscreen ? "seg-cv flex flex-col gap-3.5" : "flex flex-col gap-3.5"} style={guess} data-segment data-comment-turn={seg.user?.id}>
+      {mounted ? (
+        internalReview ? (
+          <div data-internal-card-review={internalReview.source} className="rounded-control border border-line bg-inset/60 px-3 py-2">
+            <button
+              type="button"
+              aria-expanded={reviewOpen}
+              onClick={() => setReviewOpen((v) => !v)}
+              className="flex w-full items-center gap-2 text-left text-label text-ink-2 transition-colors hover:text-ink"
+            >
+              <Icon name="eye" size={13} stroke={2} className="shrink-0 text-ink-3" />
+              <span className="min-w-0 flex-1 truncate">
+                {t(live ? "chat-delegate.review_turn_live" : "chat-delegate.review_turn_done", { source: internalReview.source })}
+              </span>
+              <span className="shrink-0 text-submeta text-ink-3">{t(reviewOpen ? "chat-segmentview.collapse" : "chat-segmentview.expand")}</span>
+              <Icon name="chevron" size={11} className={cx("shrink-0 text-ink-3 transition-transform duration-150", reviewOpen && "rotate-180")} />
+            </button>
+            {reviewOpen && <div className="mt-2.5 flex flex-col gap-3.5 border-t border-line pt-2.5">{segmentBody}</div>}
+          </div>
+        ) : (
+          segmentBody
+        )
+      ) : <div className="whitespace-pre-wrap" style={{ blockSize: "var(--seg-est)" }} data-segment-placeholder>{placeholder}</div>}
     </section>
   );
 });
@@ -694,23 +729,4 @@ function botmuxStep(s: Step): boolean {
 /** The message's transcript item that carried the switch's block (its rest is fetched from it when the hub cut it). */
 function switchItem(seg: Segment): Item | undefined {
   return seg.user?.rawInput?.find((i) => i.kind === "text" && i.text?.includes(`kind="${ENGINE_SWITCH_KIND}"`));
-}
-
-function RawInjectedInput({ items, mid, sid }: { items: Item[]; mid: string; sid: string }) {
-  return (
-    <div className="flex min-w-0 flex-col gap-1" data-supervision-input>
-      <span className="text-[length:var(--chat-secondary)] text-ink-3">{t("chat-lines.supervision_input")}</span>
-      {items.map((item) => item.kind === "image" ? <Thumb key={item.id} item={item} mid={mid} sid={sid} /> : <RawInjectedText key={item.id} item={item} mid={mid} sid={sid} />)}
-    </div>
-  );
-}
-
-function RawInjectedText({ item, mid, sid }: { item: Item; mid: string; sid: string }) {
-  const full = useFullText(item, mid, sid);
-  return (
-    <div data-items={item.id}>
-      <pre className="rounded-card bg-inset p-3 text-[length:var(--chat-secondary)] whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">{full.text}</pre>
-      {full.more}
-    </div>
-  );
 }

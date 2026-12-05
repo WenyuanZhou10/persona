@@ -110,7 +110,7 @@ func TestBusStoreErrorIsThrottled(t *testing.T) {
 	h.cfg.Security.AuthFailures = 3
 	var lines atomic.Int32
 	h.logger = log.New(writerFunc(func(p []byte) (int, error) {
-		if strings.Contains(string(p), "looking the token up") {
+		if strings.Contains(string(p), "connection refused") { // flakyIdents' error
 			lines.Add(1)
 		}
 		return len(p), nil

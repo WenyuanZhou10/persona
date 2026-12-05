@@ -11,12 +11,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // A work agent (pi, the Cursor CLI, the Antigravity CLI) starts in a herdr pane with the model the start names, and
 // herdr is told which agent it is. The first message is not an argument of the command. pi also gets --approve: nobody is
 // at the pane to answer its project Trust prompt (#9462).
 func TestWorkAgentStartTypesTheModel(t *testing.T) {
+	testkit.Slow(t, "waits out the 1 s abandoned-start wait in each case")
 	for _, tc := range []struct{ kind, program, model, mode, want string }{
 		{piAgent, "pi", "ag-chat/cursor/grok-4.7", "", "HERDR_AGENT=pi pi --model ag-chat/cursor/grok-4.7 --approve"},
 		{cursorAgent, "cursor-agent", "cursor/grok-4.7", "", "HERDR_AGENT=cursor cursor-agent --model cursor/grok-4.7"},

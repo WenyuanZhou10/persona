@@ -1,11 +1,17 @@
 # Lessons: extension settings lifecycle
 
+- Extension UI discovery and the hub's kept answers must use the same normalized platform (#22675). The desktop
+  shell uses Web even when its render body says `desktop`. Keep that old render context for undeclared pages.
+  Separate the platform-specific lists from the unfiltered list and use the same fallback resolution on a direct open.
+
 - Installed extension ids can collide with connector or channel ids under one assistant (#17762). Use the live
   host registration when it exists and an unambiguous contribution of the matching resource type next. Check both
   before using an older producer's equal id, so a built-in connector or a second claimant keeps its own settings.
 
 - A registry reload can recover basic display metadata from a manifest that failed strict parsing (#18424).
   Validate setup links as the guide itself is decoded so that the recovery path can only project validated guides.
+
+- Copying a local package directory erases a file's hard-link count (#22675). Check the opened source file before staging and check page links again when a preview commits, even if its content fingerprint would match. Keep the verified bytes with the page snapshot so edits to the package cannot change what later review reads.
 
 - A computer's extension sync must not prune other computers using an old configuration snapshot (#15433). A snapshot can pass the registry-current check, then be overtaken by a configuration change while another computer completes its sync. Read the current selected-computers list under the node-state lock before pruning: this preserves newly selected computers' `running` or `outdated` rows and still cleans unselected rows for computers removed from the fleet. A deterministic old-snapshot regression checks both contracts without sleeps; multi-CPU repeats exercise the original fan-out race.
 
@@ -27,7 +33,7 @@
 - The paused automatic-upgrade switch still represents the saved preference. Do not render it off because the extension is disabled, and do not submit a dirty configuration draft when changing lifecycle preferences. Manager-bound market checks and permission previews must use the same manager as the settings page, including global automatic-upgrade reads.
 - Mirror saves replace both fields, so retire the whole form on credential-generation or manager changes and bind each request to that captured context. A read waiting behind a dispatched write must check its own context again before sending; the original write may still commit. Name the selected manager in both header and query because the hub gives the header precedence over the query. Exercise shared synthetic server state through the real REST client, including late authentication and proxy responses.
 - Extension-summary UI tests must count only the current assistant's share of the merged mock list (#9759). `MOCK_EXTENSIONS=1` stamps built-ins once per installed manager; the default Settings page owns `manager == "assistant"` and unstamped legacy items. The loaded usage card can also push later extension rows below the viewport: scroll until the lazy rows exist, then scroll back before opening Example Notes; waiting alone cannot create an off-screen row.
-- A new `NavIcon` is a hub feature first, not just an extension change. The hub checks a manifest's `ui.icon` against the icon list compiled into it (`wire.NavIcons`, generated from `schema/extension/view.schema.json`), so an extension that names an icon the deployed hub does not know fails to load whole. Put the icon in the schema and in every client, ship a hub build that carries it, and only then release the extension that names it; until then the package keeps the old icon.
+- A new `NavIcon` is a hub feature first, not just an extension change. The hub checks a manifest's `ui.icon` against the icon list compiled into it (`wire.NavIcons`, equal to `schema/extension/view.schema.json`'s enum: `TestNavIconsMatchViewSchema`), so an extension that names an icon the deployed hub does not know fails to load whole. Put the icon in the schema and in every client, ship a hub build that carries it, and only then release the extension that names it; until then the package keeps the old icon.
 - A node-only extension's top-level `status` is not the hub process's. An on-call `runtime` parks as `stopped` when idle and a manifest with only a `node` section gets a declaration-only `running`, while the program that does the work runs on computers (#7457). In `extmgr.view`, aggregate from `nodes` (`nodeStatus`, `node_status` counts) whenever the hub runs no live process of its own, and keep `disabled` / `needs_setup` / `incompatible` as the hub says them. Clients read the one aggregate line with localized plural wording and must not re-derive the rule from per-machine rows.
 - A polled bind response replaces the client's entire prompt (#12688). Keep actionable setup diagnostics in the manager's credential-bound state rather than a request-local string. Persist only the safe outcome needed for localization; regenerate the hint and console URL for every pair poll without retrying remote configuration. Clear the outcome on pairing or credential replacement, and discard results from older credentials saves, including a save of the same app and secret. Carry the actual commit receipt out of the locked save instead of looking up the current sealed value afterward: another save can finish during post-save hooks. Check the pairing lifecycle too, since owner can change from empty to paired and back while configuration is pending. Roll back rejected writes before acknowledging them; when clearing setup guidance as part of an owner commit, restore it if that write fails so the redemption transaction can restore its owner and code.
 
@@ -37,6 +43,21 @@
 - A display profile can outlive its connection and inherit the built-in Assistant's defaults (#17699). Bind an
   extension's read authorization to the connection that validated its route and token. Legacy owner trust comes
   from that connection's own snapshot. A partial snapshot without a profile or a reconnect requires fresh evidence.
+
+## Custom Web page authorization
+
+- A package can return to an earlier digest after rollback or reinstall. Fence review completions by activation and
+  grants by receipt and revision. A confirmation carries the grant that opened it, including across revocation and
+  reauthorization of the same digest. Persist package lineage with the registry transaction so a disconnected manager
+  can prove that a restored digest is a new activation. Keep the revision of each page whose sealed contents and
+  backend binding are unchanged.
+- A full credential may belong to a Hub token or an unenrolled device. Verify live owner enrollment at the Hub and
+  carry a one-use proof bound to the exact page decision across the manager relay.
+- Send the Hub status's opaque revision and digest with every decision. The receipt stays bound to its page
+  activation when owner revocation advances the revision. A client can still show the verified report after revoke.
+- Keep a custom page's declarative alias on the declarative renderer and action route. Dispatch its privileged
+  actions only with the running instance's exact grant. A frame's browser-trusted click can authorize one
+  synchronous worker callback. Startup, hover, timers and promise continuations cannot borrow it.
 
 ## Settings recovery and connector identity
 

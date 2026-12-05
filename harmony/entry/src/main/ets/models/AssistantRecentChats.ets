@@ -2,6 +2,268 @@ import type { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
 import { relativeActivityDate } from '../core/PhoneDate';
 
+export interface CoreRecentSetupRecord {
+  machine: string;
+  cwd: string;
+  launcher: string;
+  model: string;
+  agent_type: string;
+  mode: string;
+  effort: string;
+  at: string;
+}
+
+export interface CoreRecentMachineRecord {
+  id: string;
+  online: boolean;
+}
+
+export interface CoreRecentSetupCardRecord {
+  index: number;
+  online: boolean;
+}
+
+export interface RecentsCoreHooks {
+  projectRecents?: (input: string) => string;
+}
+
+const MAX_CORE_RECENT_CONVERSATIONS: number = 10;
+const MAX_CORE_RECENT_SETUPS: number = 20;
+const MAX_CORE_RECENT_SETUP_CARDS: number = 3;
+
+let recentsCoreHooks: RecentsCoreHooks = {};
+
+/** Binds optional native Rust projection hook (`coreProjectRecents`) into `AssistantRecentChats`. */
+export function bindRecentsCoreHooks(hooks: RecentsCoreHooks): void {
+  const next: RecentsCoreHooks = {};
+  if (hooks.projectRecents) next.projectRecents = hooks.projectRecents;
+  recentsCoreHooks = next;
+}
+
+interface RecentsOpenInput {
+  before: string[];
+  opened: string;
+}
+
+interface RecentsShownInput {
+  entries: string[];
+  current: string;
+  existing: string[];
+  limit: number;
+}
+
+interface RecentsRecordSetupInput {
+  before: CoreRecentSetupRecord[];
+  setup: CoreRecentSetupRecord;
+}
+
+interface RecentsSetupCardsInput {
+  entries: CoreRecentSetupRecord[];
+  machines: CoreRecentMachineRecord[];
+}
+
+interface RecentsSetupModelInput {
+  entries: CoreRecentSetupRecord[];
+  machine: string;
+  launcher: string;
+}
+
+interface RecentsRequestEnvelope {
+  domain: string;
+  operation: string;
+  input: Object;
+}
+
+function cloneCoreRecentSetup(s: CoreRecentSetupRecord): CoreRecentSetupRecord {
+  return {
+    machine: s.machine,
+    cwd: s.cwd,
+    launcher: s.launcher,
+    model: s.model,
+    agent_type: s.agent_type,
+    mode: s.mode,
+    effort: s.effort,
+    at: s.at
+  };
+}
+
+function unwrapRecentsOutput(raw: string): Record<string, Object> | undefined {
+  if (!raw) return undefined;
+  let parsed: Object;
+  try {
+    parsed = JSON.parse(raw) as Object;
+  } catch (_) {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const record = parsed as Record<string, Object>;
+  if (Wire.has(record, 'Err')) return undefined;
+  if (Wire.has(record, 'Ok')) {
+    const inner = record['Ok'];
+    if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return undefined;
+    return inner as Record<string, Object>;
+  }
+  return record;
+}
+
+function callCoreRecents(domain: string, operation: string, input: Object): Record<string, Object> | undefined {
+  const hook = recentsCoreHooks.projectRecents;
+  if (!hook) return undefined;
+  try {
+    const envelope: RecentsRequestEnvelope = { domain, operation, input };
+    return unwrapRecentsOutput(hook(JSON.stringify(envelope)));
+  } catch (_) {
+    return undefined;
+  }
+}
+
+/** Records an opened conversation key at the front of the bounded MRU list (max 10). */
+export function recordRecentConversation(before: readonly string[], opened: string): string[] {
+  const payload: RecentsOpenInput = {
+    before: Array.from(before),
+    opened
+  };
+  const projected = callCoreRecents('recent_conversations', 'open', payload);
+  if (projected && Array.isArray(projected['after'])) {
+    return (projected['after'] as Object[]).map((item: Object): string => String(item));
+  }
+  if (!opened) return Array.from(before);
+  const out: string[] = [opened];
+  for (let i = 0; i < before.length && out.length < MAX_CORE_RECENT_CONVERSATIONS; i++) {
+    if (before[i] !== opened) out.push(before[i]);
+  }
+  return out;
+}
+
+/** Selects up to `limit` existing recent conversation keys, skipping `current`. */
+export function selectShownRecentConversations(
+  entries: readonly string[],
+  current: string,
+  existing: readonly string[],
+  limit: number
+): string[] {
+  const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
+  const payload: RecentsShownInput = {
+    entries: Array.from(entries),
+    current,
+    existing: Array.from(existing),
+    limit: safeLimit
+  };
+  const projected = callCoreRecents('recent_conversations', 'shown', payload);
+  if (projected && Array.isArray(projected['shown'])) {
+    return (projected['shown'] as Object[]).map((item: Object): string => String(item));
+  }
+  const known = new Set<string>(existing);
+  const shown: string[] = [];
+  for (let i = 0; i < entries.length && shown.length < safeLimit; i++) {
+    const key = entries[i];
+    if (key !== current && known.has(key)) shown.push(key);
+  }
+  return shown;
+}
+
+function sameCoreRecentSetup(a: CoreRecentSetupRecord, b: CoreRecentSetupRecord): boolean {
+  return (
+    a.machine === b.machine &&
+    a.cwd === b.cwd &&
+    a.launcher === b.launcher &&
+    a.model === b.model &&
+    a.agent_type === b.agent_type &&
+    a.mode === b.mode &&
+    a.effort === b.effort
+  );
+}
+
+/** Records a New Agent setup at the front, deduplicating by setup identity (ignoring `at`), capped at 20. */
+export function recordRecentSetupCore(
+  before: readonly CoreRecentSetupRecord[],
+  setup: CoreRecentSetupRecord
+): CoreRecentSetupRecord[] {
+  const payload: RecentsRecordSetupInput = {
+    before: Array.from(before),
+    setup
+  };
+  const projected = callCoreRecents('recent_setups', 'record', payload);
+  if (projected && Array.isArray(projected['after'])) {
+    return (projected['after'] as Object[]).map((entry: Object): CoreRecentSetupRecord => {
+      const rec = Wire.record(entry);
+      return {
+        machine: Wire.text(rec, 'machine'),
+        cwd: Wire.text(rec, 'cwd'),
+        launcher: Wire.text(rec, 'launcher'),
+        model: Wire.text(rec, 'model'),
+        agent_type: Wire.text(rec, 'agent_type'),
+        mode: Wire.text(rec, 'mode'),
+        effort: Wire.text(rec, 'effort'),
+        at: Wire.text(rec, 'at')
+      };
+    });
+  }
+  const out: CoreRecentSetupRecord[] = [cloneCoreRecentSetup(setup)];
+  for (let i = 0; i < before.length && out.length < MAX_CORE_RECENT_SETUPS; i++) {
+    if (!sameCoreRecentSetup(before[i], setup)) out.push(cloneCoreRecentSetup(before[i]));
+  }
+  return out;
+}
+
+/** Selects up to 3 recent-setup card indices for known machines with online status. */
+export function selectRecentSetupCardsCore(
+  entries: readonly CoreRecentSetupRecord[],
+  machines: readonly CoreRecentMachineRecord[]
+): CoreRecentSetupCardRecord[] {
+  const payload: RecentsSetupCardsInput = {
+    entries: Array.from(entries),
+    machines: Array.from(machines)
+  };
+  const projected = callCoreRecents('recent_setups', 'cards', payload);
+  if (projected && Array.isArray(projected['cards'])) {
+    return (projected['cards'] as Object[]).map((entry: Object): CoreRecentSetupCardRecord => {
+      const rec = Wire.record(entry);
+      return {
+        index: Wire.number(rec, 'index'),
+        online: Wire.bool(rec, 'online')
+      };
+    });
+  }
+  const onlineMap = new Map<string, boolean>();
+  for (let i = 0; i < machines.length; i++) {
+    if (!onlineMap.has(machines[i].id)) onlineMap.set(machines[i].id, machines[i].online);
+  }
+  const cards: CoreRecentSetupCardRecord[] = [];
+  for (let i = 0; i < entries.length && cards.length < MAX_CORE_RECENT_SETUP_CARDS; i++) {
+    const status = onlineMap.get(entries[i].machine);
+    if (status !== undefined) cards.push({ index: i, online: status });
+  }
+  return cards;
+}
+
+/** Looks up the latest recorded model for a given `(machine, launcher)` pair. */
+export function lookupRecentSetupModelCore(
+  entries: readonly CoreRecentSetupRecord[],
+  machine: string,
+  launcher: string
+): string {
+  const payload: RecentsSetupModelInput = {
+    entries: Array.from(entries),
+    machine,
+    launcher
+  };
+  const projected = callCoreRecents('recent_setups', 'model', payload);
+  if (projected && typeof projected['model'] === 'string') {
+    return projected['model'] as string;
+  }
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i].machine === machine && entries[i].launcher === launcher) {
+      return entries[i].model;
+    }
+  }
+  return '';
+}
+
+function isAsideOrigin(data: Record<string, Object>): boolean {
+  return Wire.text(data, 'origin').trim() === 'aside';
+}
+
 // Older Hubs identify a scheduled conversation through its task and run history.
 // A task that continues the conversation it came from leaves that conversation in Recent.
 export class ScheduledChatOrigins {
@@ -114,8 +376,10 @@ export function allAssistantChatGroups(conversations: ResourceRow[], main: strin
   manager: string, supportsOrigin: boolean, history: ScheduledChatOrigins): AllChatGroup[] {
   const all = newestChats(conversations.filter((row: ResourceRow) => {
     const id = row.session || row.id;
+    const data = row.data();
     return id.length > 0 && (!row.group || row.group === group) && (!row.manager || row.manager === manager) &&
-      !(id === main && (!mainMachine || row.machine === mainMachine)) && !Wire.bool(row.data(), 'archived');
+      !(id === main && (!mainMachine || row.machine === mainMachine)) && !Wire.bool(data, 'archived') &&
+      !isAsideOrigin(data);
   }));
   const supported = supportsOrigin || all.some((row: ResourceRow) => typeof row.data()['origin'] === 'string');
   const mine: ResourceRow[] = [], bySource = new Map<string,ResourceRow[]>();
@@ -161,7 +425,7 @@ export function assistantSidebarChats(conversations: ResourceRow[], main: string
     if (!id || row.group && row.group !== group || row.manager && row.manager !== manager ||
         id === main && (!mainMachine || row.machine === mainMachine)) continue;
     const data = row.data();
-    if (Wire.bool(data,'archived')) continue;
+    if (Wire.bool(data, 'archived') || isAsideOrigin(data)) continue;
     if (leaders.includes(id) && id !== main) {
       if (!leadRows.has(id)) leadRows.set(id,row);
       continue;
@@ -173,7 +437,7 @@ export function assistantSidebarChats(conversations: ResourceRow[], main: string
     const row = leadRows.get(id);
     if (row) { result.directions.push(row); leadRows.delete(id); }
   }
-  result.recent = newestChats(result.recent).slice(0,5);
+  result.recent = newestChats(result.recent).slice(0, 5);
   return result;
 }
 

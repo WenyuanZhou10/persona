@@ -1,9 +1,11 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import { PhoneTodoStartSection } from './PhoneTodoStartSection';
-import { TodoWorkspace } from '../models/TodoWorkspace';
+import { TodoWorkspace, TodoWorkspaceItem } from '../models/TodoWorkspace';
 import { PhoneTodoDetailEditor } from '../models/PhoneTodoDetailEditor';
+import { toastCenter } from '../models/ToastCenter';
 import { ResourceRow, Wire } from '../models/Wire';
 import { tr } from '../design/Strings';
+import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Colors } from '../design/Colors';
@@ -11,6 +13,7 @@ import { Motion } from '../design/Motion';
 import { Haptics } from '../platform/Haptics';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { relativeActivityDate } from '../core/PhoneDate';
+import { NeedsYouPulseDot, WorkingArcSpinner } from './StatusMotionMarks';
 
 @ComponentV2
 export struct PhoneTodoDetailForm {
@@ -22,6 +25,7 @@ export struct PhoneTodoDetailForm {
   @Param tone: ResourceColor = Colors.link;
   @Param statusLine:string = '';
   @BuilderParam statusMenu: () => void;
+  @Event onOpenSubtask: (subtask: TodoWorkspaceItem) => void = () => {};
 
   private metric(normal: number, largest: number): number { return PhoneStyle.formSize(normal,largest,nativeEnvironment.fontScale); }
   private canChange(field: string): boolean {
@@ -95,6 +99,148 @@ export struct PhoneTodoDetailForm {
   }
 
   private isNeedsYou(): boolean { return this.status === tr('needs_you'); }
+
+  private subtaskState(child: TodoWorkspaceItem): string {
+    if (this.workspace.subtaskWaiting(child)) return 'waiting';
+    return this.workspace.state(child);
+  }
+
+  private subtaskStatusLabel(child: TodoWorkspaceItem): string {
+    const st = this.subtaskState(child);
+    if (st === 'waiting') return tr('todo_subtask_waiting');
+    return tr(['needs_you', 'working'].includes(st) ? st : 'todo_state_' + st);
+  }
+
+  private subtaskStatusTint(child: TodoWorkspaceItem): ResourceColor {
+    const st = this.subtaskState(child);
+    if (st === 'needs_you') return Colors.needs;
+    if (st === 'working' || st === 'waiting') return Colors.working;
+    if (st === 'checking') return Colors.unread;
+    return Colors.secondary;
+  }
+
+  private async toggleSubtaskDone(child: TodoWorkspaceItem): Promise<void> {
+    if (!this.workspace.detailEditable() || this.workspace.saving || child.startError) return;
+    const nextDone = !child.isDone();
+    if (nextDone) Haptics.success(); else Haptics.tap();
+    const ok = await this.workspace.setDone(child, nextDone, true);
+    if (!ok) return;
+    const msg = tr(nextDone ? 'todo_toggled_done_toast' : 'todo_toggled_open_toast').replace('{title}', child.title);
+    toastCenter.success(msg, tr('ks_undo'), () => {
+      const latest = this.workspace.items.find((item: TodoWorkspaceItem) => item.id === child.id && item.manager === child.manager) || child;
+      void this.workspace.setDone(latest, !nextDone, true);
+    });
+  }
+
+  @Builder subtasksSection() {
+    Column({ space: Tokens.spaceS }) {
+      Text(tr('todo_detail_subtasks').replace('{n}', String(this.workspace.subtasksFor(this.workspace.selected).length)))
+        .fontSize(Tokens.typeSize('sectionHeader', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('sectionHeader'))
+        .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+        .fontWeight(600)
+        .fontColor(Colors.secondary)
+        .padding({ left: Tokens.spaceXs })
+        .id('todo.detail.subtasks.header')
+
+      Column({ space: 0 }) {
+        ForEach(this.workspace.subtasksFor(this.workspace.selected), (child: TodoWorkspaceItem, idx: number) => {
+          if (idx > 0) this.rule(Tokens.controlBar + Tokens.spaceM)
+          Row({ space: Tokens.spaceS }) {
+            Button({ type: ButtonType.Normal }) {
+              Stack() {
+                if (child.isDone() && !child.startError) {
+                  SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.onAction])
+                }
+              }
+                .width(20)
+                .height(20)
+                .borderRadius(Tokens.radiusCapsule)
+                .border({
+                  width: 1.4,
+                  color: child.isDone() && !child.startError ? Colors.positive : Colors.secondary,
+                  radius: Tokens.radiusCapsule
+                })
+                .backgroundColor(child.isDone() && !child.startError ? Colors.positive : Color.Transparent)
+            }
+              .width(Tokens.controlBar)
+              .height(Tokens.controlBar)
+              .padding(0)
+              .backgroundColor(Color.Transparent)
+              .enabled(this.workspace.detailEditable() && !this.workspace.saving && !child.startError)
+              .accessibilityText(tr(child.isDone() ? 'reopen' : 'todo_complete') + ' · ' + child.title)
+              .onClick(() => { void this.toggleSubtaskDone(child); })
+              .id('todo.detail.subtask.tick.' + child.id)
+
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: Tokens.spaceS }) {
+                Column({ space: Tokens.spaceXxs }) {
+                  Text(child.title)
+                    .fontSize(Tokens.typeSize('cardTitle', nativeEnvironment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('cardTitle'))
+                    .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(child.isDone() ? Colors.secondary : Colors.ink)
+                    .decoration({ type: child.isDone() ? TextDecorationType.LineThrough : TextDecorationType.None })
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Row({ space: Tokens.spaceXs }) {
+                    if (this.subtaskState(child) === 'working') {
+                      WorkingArcSpinner({ diameter: 10, tint: Colors.workingMark, surface: Color.Transparent, showCoreDot: true })
+                    } else if (this.subtaskState(child) === 'needs_you') {
+                      NeedsYouPulseDot({ dotSize: 6, tint: Colors.needsMark, surface: Colors.surface, bordered: false })
+                    } else {
+                      Circle().width(6).height(6).fill(this.subtaskStatusTint(child))
+                    }
+                    Text(this.subtaskStatusLabel(child))
+                      .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('label'))
+                      .maxFontScale(Tokens.typeMaxScale('label'))
+                      .fontColor(this.subtaskStatusTint(child))
+                  }
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+
+                SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary]).accessibilityLevel('no')
+              }
+              .width('100%')
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .padding({ top: Tokens.spaceXs, bottom: Tokens.spaceXs, right: Tokens.spaceL })
+            }
+              .layoutWeight(1)
+              .padding(0)
+              .backgroundColor(Color.Transparent)
+              .onClick(() => {
+                Haptics.selection();
+                this.onOpenSubtask(child);
+              })
+              .id('todo.detail.subtask.open.' + child.id)
+          }
+          .width('100%')
+          .padding({ left: Tokens.spaceXs })
+        }, (child: TodoWorkspaceItem, idx: number) => [
+          child.id,
+          idx > 0 ? 'd' : 'f',
+          child.title,
+          String(child.isDone()),
+          child.startError,
+          this.subtaskState(child),
+          this.workspace.detailEditable() ? 'e' : 'r',
+          child.updatedAt
+        ].join('|'))
+      }
+      .width('100%')
+      .backgroundColor(Colors.surface)
+      .borderRadius(PhoneStyle.cardRadius)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
+      .clip(true)
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .id('todo.detail.subtasks')
+  }
   @Builder statusPill() {
     Text(this.status).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
       .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(600)
@@ -264,6 +410,8 @@ export struct PhoneTodoDetailForm {
         .animation(Motion.layout(nativeEnvironment.reduceMotion))
       if (this.workspace.selected.startError || this.workspace.selected.origin && !this.workspace.selected.agents.length)
         PhoneTodoStartSection({workspace:this.workspace})
+      if (this.workspace.subtasksFor(this.workspace.selected).length > 0)
+        this.subtasksSection()
     }.width('100%').alignItems(HorizontalAlign.Start).padding({top:0})
   }
 }

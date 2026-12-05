@@ -42,6 +42,16 @@ const flush = async () => {
   }
 };
 
+// The load-failed view is its own on-demand chunk (#22192): wait for it instead of counting on a fixed number of ticks.
+const untilShown = async (what: () => boolean) => {
+  const deadline = Date.now() + 10_000;
+  while (!what() && Date.now() < deadline) {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+  }
+};
+
 beforeEach(() => {
   reset();
   host = document.createElement("div");
@@ -68,6 +78,7 @@ describe("PersonaAssistant 主对话 hub 读失败 (#5174)", () => {
       root.render(<PersonaAssistant onToggleSidebar={() => {}} />);
     });
     await flush();
+    await untilShown(() => host.textContent?.includes("无法加载主对话") ?? false);
 
     expect(host.textContent).not.toContain("有什么我可以帮你的？");
     expect(host.textContent).toContain("无法加载主对话：HTTP 503: Service Unavailable");
@@ -95,6 +106,7 @@ describe("PersonaAssistant 主对话 hub 读失败 (#5174)", () => {
       root.render(<PersonaAssistant onToggleSidebar={() => {}} />);
     });
     await flush();
+    await untilShown(() => [...host.querySelectorAll("button")].some((b) => b.textContent?.includes("重试")));
 
     const retryBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("重试"))!;
     expect(retryBtn).toBeDefined();

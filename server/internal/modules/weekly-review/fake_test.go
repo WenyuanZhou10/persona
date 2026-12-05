@@ -31,6 +31,7 @@ type fakePort struct {
 	// The digests' reading: what each source holds (each call gives the window's), the calls, and the model's
 	// answers by system prompt kind ("digest", "narrative").
 	words      []modapi.WeeklyReviewWords
+	agentWords []modapi.WeeklyReviewAgentWords
 	agents     []modapi.WeeklyReviewAgentLine
 	chats      []modapi.WeeklyReviewChatDay
 	lines      []modapi.WeeklyReviewLogLine
@@ -209,6 +210,10 @@ func within[T any](items []T, at func(T) time.Time, from, to time.Time) []T {
 
 func (p *fakePort) OwnerWords(_ context.Context, from, to time.Time, _ int) ([]modapi.WeeklyReviewWords, error) {
 	return within(p.words, func(w modapi.WeeklyReviewWords) time.Time { return w.At }, from, to), p.read()
+}
+
+func (p *fakePort) OwnerAgentWords(_ context.Context, from, to time.Time, _ int) ([]modapi.WeeklyReviewAgentWords, error) {
+	return within(p.agentWords, func(w modapi.WeeklyReviewAgentWords) time.Time { return w.At }, from, to), p.read()
 }
 
 func (p *fakePort) AgentLines(_ context.Context, from, to time.Time, _ int) ([]modapi.WeeklyReviewAgentLine, error) {

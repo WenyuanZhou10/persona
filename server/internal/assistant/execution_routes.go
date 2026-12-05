@@ -247,11 +247,8 @@ func (s *Service) executionRoutes() {
 	s.handle("GET /api/v1/execution/catalog", func(w http.ResponseWriter, r *http.Request) {
 		purpose := strings.TrimSpace(r.URL.Query().Get("purpose"))
 		d := s.execDeclFor(r.Context(), purpose)
-		out := d.catalog()
-		if machine := strings.TrimSpace(r.URL.Query().Get("machine")); machine != "" {
-			out.Verdicts = d.verdicts(machine, s.requestLang(r))
-		}
-		apierr.WriteJSON(w, out)
+		machine := strings.TrimSpace(r.URL.Query().Get("machine"))
+		apierr.WriteJSON(w, d.executionCatalog(machine, s.requestLang(r)))
 	})
 	s.handle("POST /api/v1/execution/validate", func(w http.ResponseWriter, r *http.Request) {
 		var in proto.ExecutionValidateRequest

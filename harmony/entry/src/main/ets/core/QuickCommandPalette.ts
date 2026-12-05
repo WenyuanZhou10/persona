@@ -74,6 +74,7 @@ export interface QuickCommandLabels {
   readonly allChats?: string;
   readonly openSpaces?: string;
   readonly openDirections?: string;
+  readonly openNotifications?: string;
   readonly openPushIntercepts?: string;
   readonly openOwnerApproval?: string;
   readonly openStorageMap?: string;
@@ -100,6 +101,8 @@ export interface QuickCommandBuildOptions {
   readonly showAllChats?: boolean;
   readonly showSpaces?: boolean;
   readonly showDirections?: boolean;
+  readonly showNotifications?: boolean;
+  readonly unhandledNotificationCount?: number;
   readonly showPushIntercepts?: boolean;
   readonly showOwnerApproval?: boolean;
   readonly showStorageMap?: boolean;
@@ -566,6 +569,23 @@ function buildActionEntries(
       iconKey: 'directions',
       actionId: 'open_directions',
       keywords: ['directions', 'pinned', 'tree', 'filed', '方向', '常驻', 'ディレクション']
+    });
+  }
+
+  if (options.showNotifications === true) {
+    const unread = options.unhandledNotificationCount && options.unhandledNotificationCount > 0
+      ? options.unhandledNotificationCount
+      : 0;
+    candidates.push({
+      id: 'action:open_notifications',
+      category: 'actions',
+      title: labels?.openNotifications || 'Notifications',
+      subtitle: '',
+      badge: unread > 0 ? (unread > 99 ? '99+' : String(unread)) : '',
+      tone: unread > 0 ? 'needs_you' : 'accent',
+      iconKey: 'notifications',
+      actionId: 'open_notifications',
+      keywords: ['notifications', 'alerts', 'briefing', 'silent', 'held', '通知', '提醒', '通知センター']
     });
   }
 

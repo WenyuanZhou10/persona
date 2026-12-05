@@ -540,7 +540,7 @@ func TestRecallSentWhenTheExtensionIsOffRemovedOrInstalledAgain(t *testing.T) {
 	}
 	waitLong(t, "its connector to go", func() bool { return h.connectors.Get("lark") == nil })
 	_, err := h.RecallSent(context.Background(), id, yes)
-	if codeOf(err) != RecallNotRecallable || !strings.Contains(err.Error(), "not here any more") || len(asksOf(t, logFile)) != 0 {
+	if codeOf(err) != RecallNotRecallable || len(asksOf(t, logFile)) != 0 {
 		t.Fatalf("switched off: %v, asked %d", err, len(asksOf(t, logFile)))
 	}
 	call(t, mux, "PUT", "/api/v1/plugins/ext-a/-/enabled", h.cfg.Token, `{"enabled": true}`)

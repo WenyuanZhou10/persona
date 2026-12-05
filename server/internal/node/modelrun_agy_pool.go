@@ -1864,9 +1864,11 @@ func (w *agyWarmWorker) runTurn(
 		finalModel = p.Model
 	}
 	ans = proto.ModelRunAnswer{
-		Text:  strings.TrimSuffix(turn.getText(), "\n"),
-		Model: cmp.Or(p.Model, finalModel),
-		Usage: mapAgyACPUsage(promptRes.Usage),
+		Text:      strings.TrimSuffix(turn.getText(), "\n"),
+		Model:     cmp.Or(p.Model, finalModel),
+		Usage:     mapAgyACPUsage(promptRes.Usage),
+		Truncated: promptRes.StopReason == "max_tokens",
+		Refused:   promptRes.StopReason == "refusal",
 	}
 	if p.Model == "" && finalModel != "" {
 		ans.Model = finalModel
@@ -1876,8 +1878,34 @@ func (w *agyWarmWorker) runTurn(
 			ans.Model = finalModel
 		}
 	}
-	// An answer that is agy's quota or sign-in error line is returned as before, but its worker is not reused (#17860).
-	return ans, false, closeOK && !agyAccountTrouble(ans.Text), true, nil
+	// A refusal is returned as a structured Refused answer so callers map it to ai.ErrRefused, and its worker is
+	// evicted immediately rather than reused (#22224).
+	if ans.Refused {
+		return ans, false, false, true, nil
+	}
+	zeroUsage := promptRes.Usage == nil || ans.Usage == (aiwire.Usage{})
+	if strings.TrimSpace(ans.Text) == "" {
+		if zeroUsage {
+			// A poisoned warm worker commonly ends a turn with empty text and nil/zero usage: evict it immediately
+			// and fall back to a clean cold run (unless the caller's deadline has already expired).
+			if ctx.Err() != nil {
+				return proto.ModelRunAnswer{}, false, false, false, timedOut
+			}
+			return proto.ModelRunAnswer{}, true, false, false, nil
+		}
+		if ans.Truncated {
+			// The model exhausted max_tokens (e.g. during reasoning) before emitting visible text; propagate
+			// Truncated so ai.Client.JSONRequest can retry with more room.
+			return ans, false, closeOK, true, nil
+		}
+		// Non-zero usage with empty text on a non-truncated turn: never report result=ok with empty text, and evict
+		// the worker in case its session/stream state is degraded.
+		return proto.ModelRunAnswer{}, false, false, true, errors.New("model.run: agy returned empty response")
+	}
+	// An answer that is a CLI error line/sentinel is returned so the manager classifies it uniformly, but its worker
+	// is never reused (#17860, #22224).
+	cliErrKind, _ := proto.CLIErrorKind(ans.Text)
+	return ans, false, closeOK && cliErrKind == "", true, nil
 }
 
 func (w *agyWarmWorker) closeAndCleanSession(sid string) bool {
@@ -1916,9 +1944,9 @@ func isAgyTimeoutErr(ctx context.Context, err error) bool {
 }
 
 // isAgyNormalStopReason reports whether an ACP session/prompt stopReason is a normal terminal stop.
-// Matching cold CLI semantics (which returns any SUCCESS result), empty/omitted, end_turn,
-// max_tokens, max_turn_requests, and refusal preserve the aggregated text and warm worker;
-// cancelled or unknown stop reasons fail closed and destroy the worker.
+// Empty/omitted, end_turn, max_tokens, max_turn_requests, and refusal return structured answers (with
+// max_tokens setting Truncated and refusal setting Refused and evicting the warm worker); cancelled or
+// unknown stop reasons fail closed and destroy the worker.
 func isAgyNormalStopReason(stopReason string) bool {
 	switch stopReason {
 	case "", "end_turn", "max_tokens", "max_turn_requests", "refusal":

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -31,13 +32,19 @@ func (s *Service) startDefaultsPreviewRoutes() {
 				Readonly   bool   `json:"readonly,omitempty"`
 				Supervisor string `json:"supervisor,omitempty"`
 				DoneWhen   int    `json:"done_when,omitempty"`
+				Origin     string `json:"origin,omitempty"`
+				Guest      bool   `json:"guest,omitempty"`
+				Workload   string `json:"workload,omitempty"`
+				Permission string `json:"permission,omitempty"`
+				WorkMode   string `json:"work_mode,omitempty"`
 			} `json:"task"`
 			Caller struct {
-				Launcher  string `json:"launcher,omitempty"`
-				Model     string `json:"model,omitempty"`
-				Tier      string `json:"tier,omitempty"`
-				Effort    string `json:"effort,omitempty"`
-				Ultracode *bool  `json:"ultracode,omitempty"`
+				Launcher  string  `json:"launcher,omitempty"`
+				Model     string  `json:"model,omitempty"`
+				Tier      string  `json:"tier,omitempty"`
+				Effort    string  `json:"effort,omitempty"`
+				Ultracode *bool   `json:"ultracode,omitempty"`
+				AgyMode   *string `json:"agy_mode,omitempty"`
 			} `json:"caller"`
 			StartDefaults *StartDefaultsPolicy `json:"start_defaults,omitempty"`
 		}
@@ -73,6 +80,51 @@ func (s *Service) startDefaultsPreviewRoutes() {
 			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("assistant-start_defaults_preview.field_nonnegative", i18n.Args{"field": i18n.Verbatim("task.done_when")}))
 			return
 		}
+		origin := strings.TrimSpace(in.Task.Origin)
+		if origin == "origin:"+OriginInbox {
+			origin = OriginInbox
+		}
+		allowedOrigins := []string{OriginUser, OriginChannel, OriginInbox, OriginTask, OriginSpawned, OriginLarkAgent, OriginExtension, OriginWeeklyReview, OriginAside}
+		if origin != "" && !slices.Contains(allowedOrigins, origin) {
+			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("assistant-start_defaults_preview.field_one_of", i18n.Args{
+				"field": i18n.Verbatim("task.origin"), "values": i18n.Verbatim(strings.Join(allowedOrigins, ", ")),
+			}))
+			return
+		}
+		workload := strings.ToLower(strings.TrimSpace(in.Task.Workload))
+		allowedWorkloads := []string{"light", "standard", "heavy"}
+		if workload != "" && !slices.Contains(allowedWorkloads, workload) {
+			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("assistant-start_defaults_preview.field_one_of", i18n.Args{
+				"field": i18n.Verbatim("task.workload"), "values": i18n.Verbatim(strings.Join(allowedWorkloads, ", ")),
+			}))
+			return
+		}
+		permission := strings.TrimSpace(in.Task.Permission)
+		if permission != "" && !slices.Contains(proto.PermissionModes, permission) {
+			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("assistant-start_defaults_preview.field_one_of", i18n.Args{
+				"field": i18n.Verbatim("task.permission"), "values": i18n.Verbatim(strings.Join(proto.PermissionModes, ", ")),
+			}))
+			return
+		}
+		workMode := strings.TrimSpace(in.Task.WorkMode)
+		allowedWorkModes := []string{"execute", "research", "coordinate"}
+		if workMode != "" && !slices.Contains(allowedWorkModes, workMode) {
+			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("assistant-start_defaults_preview.field_one_of", i18n.Args{
+				"field": i18n.Verbatim("task.work_mode"), "values": i18n.Verbatim(strings.Join(allowedWorkModes, ", ")),
+			}))
+			return
+		}
+		var callerAgyMode *string
+		if in.Caller.AgyMode != nil {
+			v := strings.TrimSpace(*in.Caller.AgyMode)
+			if !agentprompt.ValidAgyMode(v) {
+				apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("assistant-start_defaults_preview.field_one_of", i18n.Args{
+					"field": i18n.Verbatim("caller.agy_mode"), "values": i18n.Verbatim(strings.Join(agentprompt.AgyModes, ", ")),
+				}))
+				return
+			}
+			callerAgyMode = &v
+		}
 		policy := in.StartDefaults
 		if policy != nil {
 			// A draft is never stored: validate it as the owner's write would, but with no expiry requirement. An empty
@@ -92,11 +144,12 @@ func (s *Service) startDefaultsPreviewRoutes() {
 			// as a real start reads it, so an empty role cannot silently dodge a worker-scoped rule.
 			Machine: m.ID, Role: in.Task.Role, Readonly: in.Task.Readonly,
 			Supervisor: in.Task.Supervisor, DoneWhen: in.Task.DoneWhen,
+			Origin: origin, Guest: in.Task.Guest, Workload: workload, Permission: permission, WorkMode: workMode,
 		}
 		if facts.Role == "" {
 			facts.Role = "worker"
 		}
-		out, status, err := s.previewStartDefaults(ctx, policy, facts, in.Caller.Launcher, in.Caller.Model, in.Caller.Tier, in.Caller.Effort, in.Caller.Ultracode)
+		out, status, err := s.previewStartDefaults(ctx, policy, facts, in.Caller.Launcher, in.Caller.Model, in.Caller.Tier, in.Caller.Effort, in.Caller.Ultracode, callerAgyMode)
 		if err != nil {
 			var re *rpc.Error
 			if errors.As(err, &re) {
@@ -141,7 +194,7 @@ func startDefaultsPreviewErrorStatus(err error) int {
 // which is exactly the no-policy start (the Codex default goal still applies). The illustrative start goes through the
 // same read-only resolve -> machine fit -> speed validation as a plan edit, so goal, effort and ultracode follow the
 // fitted agent. It performs only reads; the nonzero status accompanies an error and is otherwise zero.
-func (s *Service) previewStartDefaults(ctx context.Context, policy *StartDefaultsPolicy, facts StartFacts, launcher, model, tier, effort string, ultracode *bool) (map[string]any, int, error) {
+func (s *Service) previewStartDefaults(ctx context.Context, policy *StartDefaultsPolicy, facts StartFacts, launcher, model, tier, effort string, ultracode *bool, agyMode *string) (map[string]any, int, error) {
 	out := map[string]any{"matched": false}
 	var d StartDefaults
 	matched := false
@@ -192,6 +245,11 @@ func (s *Service) previewStartDefaults(ctx context.Context, policy *StartDefault
 	}
 	if err := checkStartSpeed(params, fit, ""); err != nil {
 		return nil, http.StatusBadRequest, err
+	}
+	if facts.Permission == "" && !facts.Readonly {
+		if configuredMode, _ := params["permission_mode"].(string); configuredMode == "plan" && fit.supportsPermissionMode("plan") {
+			facts.Permission = "plan"
+		}
 	}
 	agent := fit.agent
 	if vocab := previewEffortVocab(agent); previewTask.Effort != "" && !slices.Contains(vocab, previewTask.Effort) {
@@ -248,6 +306,10 @@ func (s *Service) previewStartDefaults(ctx context.Context, policy *StartDefault
 	if d.Ultracode != nil && *d.Ultracode && agent == "claude" && ultracode != nil {
 		callerWins = append(callerWins, "ultracode")
 	}
+	effAgyMode, agyIgnored := resolveStartDefaultsAgyMode(d.AgyMode, facts, agent)
+	if effAgyMode != "" && agyMode != nil {
+		callerWins = append(callerWins, "agy_mode")
+	}
 	if callerNamedLaunch && len(d.Presets) > 0 {
 		out["preset_blocked_by_caller"] = true
 	}
@@ -292,6 +354,12 @@ func (s *Service) previewStartDefaults(ctx context.Context, policy *StartDefault
 		if d.Ultracode != nil && *d.Ultracode {
 			out["ultracode"] = true
 		}
+	}
+	// agy_mode reaches Antigravity starts only and obeys the same safety guardrails as startTaskAgent.
+	if effAgyMode != "" {
+		out["agy_mode"] = effAgyMode
+	} else if agyIgnored != "" {
+		out["agy_mode_ignored_reason"] = agyIgnored
 	}
 	if len(callerWins) > 0 {
 		out["caller_wins"] = callerWins

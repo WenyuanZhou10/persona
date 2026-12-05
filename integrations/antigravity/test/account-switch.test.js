@@ -202,6 +202,57 @@ test('the keychain identity reads the secret only when the item dates change, an
   assert.notEqual(await read(), first, 'another account is')
 })
 
+test('unreadable keychain secret falls back to cdat only so hourly mdat refreshes do not flap, while preserving sign-out and new cdat transitions', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-keychain-cdat-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const calls = join(dir, 'calls')
+  const state = join(dir, 'state')
+  const program = join(dir, 'security')
+  writeFileSync(program, [
+    '#!/bin/sh',
+    `echo "$@" >> '${calls}'`,
+    `mode=$(sed -n 1p '${state}')`,
+    `cdat=$(sed -n 2p '${state}')`,
+    `mdat=$(sed -n 3p '${state}')`,
+    'if [ "$mode" = "none" ]; then exit 44; fi',
+    'case "$*" in',
+    '  *" -w") exit 1 ;;',
+    '  *) [ -n "$cdat" ] && echo "    \\"cdat\\"<timedate>=0x00  \\"${cdat}\\\\000\\""; echo "    \\"mdat\\"<timedate>=0x00  \\"${mdat}\\\\000\\"" ;;',
+    'esac',
+  ].join('\n') + '\n')
+  chmodSync(program, 0o755)
+  const setState = (mode, cdat, mdat) => writeFileSync(state, `${mode}\n${cdat}\n${mdat}\n`)
+  const secretReads = () => readFileSync(calls, 'utf8').trim().split('\n').filter((line) => line.endsWith(' -w')).length
+  const read = credentialStampReader({ agyDir: dir, keychain: true, platform: 'darwin', security: { program } })
+
+  setState('present', '20261112163904Z', '20261202055253Z')
+  const first = await read()
+  assert.equal(first, 'file:none keychain:cdat:20261112163904Z')
+  assert.equal(await read(), first)
+  assert.equal(secretReads(), 1, 'unchanged dates reuse cdat fallback without re-running security -w')
+
+  // Hourly access-token refresh changes mdat while cdat stays constant -> stamp stays identical.
+  setState('present', '20261112163904Z', '20261202065253Z')
+  assert.equal(await read(), first)
+  setState('present', '20261112163904Z', '20261202075253Z')
+  assert.equal(await read(), first)
+  assert.equal(secretReads(), 3)
+
+  // Sign-out (exit 44) transitions cleanly to keychain:none.
+  setState('none', '', '')
+  assert.equal(await read(), 'file:none keychain:none')
+
+  // Re-signing in with a newly created item (new cdat) changes the stamp.
+  setState('present', '20261203120000Z', '20261203120000Z')
+  const second = await read()
+  assert.equal(second, 'file:none keychain:cdat:20261203120000Z')
+  assert.notEqual(second, first)
+
+  // Missing cdat falls back to full dates stamp without crashing.
+  setState('present', '', '20261203130000Z')
+  assert.equal(await read(), 'file:none keychain::20261203130000Z')
+})
+
 test('the keychain stamp is the item dates from security, never its secret', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-keychain-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -502,7 +553,9 @@ test('genuine intentional switch back A -> B -> A works when old-A exited before
   await f1.send(id1, 'On B')
   await f1.replied(id1, 'OK (second)')
   const pidB1 = f1.processes().find((pid) => pid !== pidA1)
-  assert.equal(f1.alive(pidB1), true)
+  // B ran as its own process. It may already have idled out: sharedAcpIdleMs is 120 ms here so that old A exits
+  // before the switch, and a slow runner can pass that between the reply and this line.
+  assert.ok(pidB1, 'the B turn ran in a new agy process')
 
   f1.signIn('first', {}, tokenA)
   await until('intentional B -> A switch replaces B immediately when no A was alive during A -> B', () => !f1.alive(pidB1), WAIT)

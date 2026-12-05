@@ -47,7 +47,9 @@ Each source has its own switch in the settings, all on by default:
 - `assistant`: when the owner wrote to one of Persona's conversations, from the reply-wait events
   ([availability](north-star.md)); times only, never the conversation or the text. Those events are kept 30 days.
 - `conversations`: what the owner wrote to Persona's conversations, from the chat search index; slash commands, a
-  conversation hidden from extensions (a health one among them) and the Health space are left out.
+  conversation hidden from extensions (a health one among them) and the Health space are left out, and so is what
+  Persona delivered there for someone else (another conversation, a notice, A2A, an extension; the index keeps none of
+  it, #22046).
 - `agents`: the one line the triage writes at the end of each Agent turn (`session_work_events`, kept 30 days), with the
   Agent's name and directory; the assistant's own conversations and every space's sessions are left out.
 - `chats`: the knowledge base's chats and mail threads with messages on the window's dates.

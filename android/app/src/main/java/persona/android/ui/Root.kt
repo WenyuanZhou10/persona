@@ -237,7 +237,9 @@ private fun PersonaRootContent(
                                 StarredMessagesHost(displayed.savedPromptsConnection) {
                                     OverviewPreferencesHost(displayed.savedPromptsConnection, displayed.identity) {
                                         WorkspaceBoardHost(displayed.savedPromptsConnection, displayed.identity) {
-                                            PersonaShell(displayed, openNavigation, services.copy(connection = displayed.connection, sessions = displayed.sessions, demo = displayed.demo != null), remember(shell) { AppShellHost(shell) })
+                                            CompareRunsHost(displayed) {
+                                                PersonaShell(displayed, openNavigation, services.copy(connection = displayed.connection, sessions = displayed.sessions, demo = displayed.demo != null), remember(shell) { AppShellHost(shell) })
+                                            }
                                         }
                                     }
                                 }

@@ -131,6 +131,8 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `api` (version 1) | `api.` | `id`, `prefix` (one path segment), `features?`, `events?`, `receipts?` (`[{method, path, kind}]`: writes that need send receipts) | `runtime.http`, `on_startup`; with `events`, the process must speak the protocol | A block of App-facing API `/api/v1/<prefix>/…`, see "App API" below |
 | `assistant` (version 1) | `assistant.` | `id`, `title?` (≤ 40 characters, for the contribution switch), `skills?` (directories in the package, each with `SKILL.md`), `instructions?` (an `.md` in the package), `gate?` (a `.json` in the package: the gate for one command in a skill) | These files exist in the package; `gate` requires `skills`, and when credentials are needed the process speaks the protocol | The assistant's skills, instructions and command gates, see "Assistant" below |
 | `mcp_servers` (version 1) | `mcp.` | `id` (`a-z0-9_-`, cannot be `persona` or the legacy server name), `title?` (≤ 40 characters, for the contribution switch), `command`, `env?`, `args?`, `requires?`, `allow?`, `deny?` | Declarative is enough; the command is installed on the computer that runs the assistant | One more MCP server for the Claude assistant (tool names `mcp__<id>__*`), see "MCP servers" below |
+| `mcp_tools` (version 1) | `mcp_tools.` | `id` (the tool's name, prefix rule), `description`, `input_schema`, `access` (`read`/`write`), `agents?` | Process speaks the protocol | Assistant tools; see "Assistant tools (`mcp_tools`, #13401)" |
+| `prompt_sections` (version 1) | `prompt_sections.` | `id`, `files` (language → an `.md` file in the package; `zh-Hans` or `en` at least; each UTF-8 and at most 6 KB), `tools?` (names of this extension's `mcp_tools`); at most 3 sections | Declarative is enough; the files exist in the package and pass the install checks | Sections of the assistant's instructions; declared and checked at install, rendering comes in a following #13401 PR; see "Assistant prompt sections (`prompt_sections`, #13401)" |
 | `ui` (version 13) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
 | `agent_sources` (version 1) | `agentsrc.` | `id` (`a-z0-9_-`, also the source segment of session ids `<id>:<sessionKey>`), `name`, `providers?` (`a-z0-9_`, e.g. `grok_bot`) | Process speaks the protocol, `on_startup` | Personal Agents on the Agents page (the hub has no sources of its own; all come from extensions), see "Personal Agent sources" below |
 | `channel` (version 1) | `channel.` | `id` (`^[a-z][a-z0-9_]{0,31}$`, cannot be 8 hex digits), `name`, `kind` (`im`), `connector?` (binding and status come from this connector of the same extension), `bind?` (`qr` / `code` / `fields`), `description?`, `capabilities` (receive images / files / voice, `format`, `max_text`, `asks`, `push`, `typing`, `progress`, `threads`) | Process speaks the protocol; `on_startup` when there is no `connector` | A channel for talking to Persona: the hub runs the shared pipeline (into the chat, tracking the turn, sending the answer back, questions), and the extension only talks to the IM; see [channels.md](channels.md) |
@@ -144,6 +146,8 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `agent_filters` (version 1) | — | `id`, `title?` (≤ 40 characters), `when?` (name of a boolean field in the config), `agents?` (`claude` / `codex`), `originators?`, `added_dirs?`, `first_message_prefixes?` (at least one kind) | Declarative is enough | Which Agent sessions on your computers stay out of Agents, see "Agent filters" below |
 | `tunnels` (version 1) | — | `id`, `name` (1–40 characters, the row title in App settings) | Pure declaration; `configuration` must have a required `string` field `target_host`; `target_port` and `ssh_port`, if present, must be `integer` | When the phone cannot reach the hub address, connect through the App's built-in tunnel core; see "In-App tunnels" below |
 | `routine_facts` (version 1) | `routine_facts.` | `id`, `title` (1–80 characters) | RPC runtime, permission `routine_facts` | Facts and report sections for scheduled briefings, collected with the contribution ID, local date and report language; see "Facts and report sections for scheduled routines" below |
+| `schedules` (version 1, #13402) | `schedule.` | `id` (`^[a-z0-9][a-z0-9_-]{0,31}$`), `title` (1–80 characters), exactly one of `every_minutes` (integer 5–10080) or `cron` (a 5-field rule or alias, read in the owner's time zone, runs at least 5 minutes apart), `durable?` (boolean); at most 8 jobs | Process speaks the protocol (RPC) | Jobs the extension manager runs on a schedule through `schedule.run`; the install preview discloses them as "Runs on a schedule" with each job's title and rule words, and each job appears as a contribution with the existing per-contribution switch; see "Scheduled jobs (#13402)" below |
+| `notification_categories` (version 1, #13402) | — | `id` (`^[a-z0-9][a-z0-9_-]{0,31}$`), `title` (1–40 characters), `priority?` (`P0`/`P1`/`P2`, default `P1`, the same grading as `POST /api/v1/notify` `push_level`); at most 16 categories | Declarative; needs `permissions.hub` containing `notify`, or the legacy full-hub grant `hub_api: true` with no named `hub` scopes | Kinds of alerts the owner can switch off one by one through the existing per-contribution switch (later the Extension alerts section of Settings › Notifications); the install preview shows "Sends these kinds of alerts" with the titles, translated via `l10n`; see "Notification categories (#13402)" below |
 | `inbox_scopes` (version 1) | `inbox_scope.` | `id`, `name` (1–40 characters) | RPC runtime | Named sets of connector channels the Inbox can be narrowed to, asked with `inbox_scope.list` and `inbox_scope.channels`; see "Inbox scopes" below |
 | `messaging` (version 1, #2138) | — | `id` (`^[a-z][a-z0-9_]{0,31}$`, also the source id in API paths and events), `name`, `icon?`, `capabilities?`, `composer_modes?`, `settings_ui?` (an `extension_page` from the same extension), `links?` | `runtime.http`, with `on_startup` in `activation_events` | The App's **Messages** entry: conversations, chats and sending all go through `/api/v1/messaging/<id>/…`, drawn by the App with shared native messaging components; see [extension-messaging.md](extension-messaging.md) |
 | `error_reports` (version 1, #5533) | `error_reports.` | `id`, `sources?` (`hub` / `manager` / `web` / `android` / `ios` / `mac` / `watch` / `vision`; omitted means all) | Process speaks the protocol, `on_startup`, permission `error_reports` | The hub's and the devices' errors and crashes, scrubbed, given to the program as `error_reports.deliver`; see "Error reports" below |
@@ -278,6 +282,7 @@ Lives at the root of the extension package. Example (a connector for a fictional
 | `name` | Yes | 1–40 characters |
 | `version` | Yes | `MAJOR.MINOR.PATCH` (may carry `-pre`, not `+build`); upgrades only go up |
 | `description`, `publisher`, `homepage` | No | `homepage` must be https |
+| `clients` | No | Client platforms where the extension's UI is available. Use a non-empty list of distinct values from `web`, `ios`, `mac` and `android`. Omit to support all four. See "Client support and fallback pages" |
 | `tags` | No | Tags shown and searched in the marketplace (#2424, previously in the extension repository's `market.json`): at most 16, each 1–24 characters. Written only in the source manifest: the manifests inside packages and marketplace indexes drop it (both SDKs also drop it when answering `manifest`, since the program embeds the source manifest), and the tags go in the index entry's `tags` (see "Extension marketplace"), because hubs from before this field read manifests strictly and refuse to install when they see `tags` |
 | `icon` | No | Source-only bundled logo metadata (#5461): `assets/icon.png`. Strip it from packaged, catalog `manifest`, and runtime manifest responses; the catalog entry carries `icon` beside `manifest`. PNG only, square 256–4096 pixels, at most 2 MiB; 512×512 recommended. A repository using `market.json` may put this source metadata there. See "Bundled catalog artwork" below. |
 | `engines.persona` | No | A range of hub build numbers, only `>=N`, `<N` and combinations; if not satisfied it can't be installed, and installed ones are marked `incompatible`. Development builds (build number 0) are not checked; a warning is given |
@@ -345,7 +350,7 @@ would make the extension uninstallable on older hubs, while files they do not re
   marketplace catalog items (from the index entry's `l10n`, see "Extension marketplace"; the search also matches every translation's name and
   description) and install / upgrade previews (the name and description of the preview's `manifest`). What gets approved and installed, the
   permission digest and the official-provenance check do not change with the language. `ui.<contribution id>` (#8712) translates a page's
-  title (and the extension's name beside it) in `GET /api/v1/extensions/-/ui` and the details' `ui`, and `groups.<group id>` a `nav_page`'s sidebar group's title (#9071); other contribution titles (navigation
+  title (and the extension's name beside it) in `GET /api/v1/extensions/-/ui` and the details' `ui`, and `groups.<group id>` a `nav_page`'s sidebar group's title (#9071); `schedules.<job id>` (#13402) translates a scheduled job's title in the install/upgrade preview's "Runs on a schedule" line and in the extension's Automatic runs section (at most 80 characters); `notification_categories.<category id>` (#13402) translates an alert category's title in the install preview's "Sends these kinds of alerts" line and in the later Extension alerts list (at most 40 characters). Other contribution titles (navigation
   entries' badges, shortcuts, themes) have one language for now. A built-in extension written in English carries its translations itself
   (`Registry.AddBuiltinTranslated`: the iPhone and Volcengine speech extensions).
 - **Checks**: a file is at most 64 KB, `name` 1–40 characters, any other string at most 2000. A file that does not check out (not JSON, a
@@ -489,6 +494,8 @@ Following Chrome: declared explicitly, shown in full at install time, and an upg
 | `auth_relay` | `true` | Completes sign-in links for your Agents (#5644); needed by `contributes.auth_relay` | Given only links its contributions name, from your own computers, printed by the Agent's own command in its last turn; the contribution still starts off until you turn it on, see [auth-relay.md](../operations/auth-relay.md) |
 | Sends messages as you (implied by `contributes.connectors[].sends_as_user`) | — | A connector of this extension sends messages in your name on its own, without the hub's confirmation card (#5278); shown with the connector's name | Not written in `permissions`; shown on install, and an upgrade that makes another connector send as you needs your consent again (it is part of the digest you agree to). It lets the connector report its sends with `sent.record`; it does not check the sends themselves |
 | Give skills to the Agents on all your computers (implied by `contributes.skills[].agents`) | — | The Agents Persona starts on each of your computers get these skills beside Persona's own (listing each skill's title) | Not written in `permissions`; shown on install, and an upgrade that gives the Agents another skill needs your consent again (it is part of the digest you agree to). Takes effect only for a package from the official market or one under `personad extension dev`, see "Skills for Agents on every computer" |
+| Runs on a schedule (implied by `contributes.schedules`) | — | The extension declares up to 8 jobs (`every_minutes` 5–10080 or a `cron` rule at least 5 minutes apart) that its manager runs on its own through `schedule.run` (#13402); the install line lists each job's title and rule words, such as "Water reminders (Every 30 minutes)" | Not written in `permissions`; shown at install as "Runs on a schedule" and the job ids are part of the permission digest (`schedules`, omitted when the manifest has none so every other digest stays byte-identical). An upgrade that adds a job id asks again with "Runs on a new schedule"; changing only an existing job's timing or title does not. Each job also has the existing per-contribution switch; see "Scheduled jobs (#13402)" |
+| Sends kinds of alerts (implied by `contributes.notification_categories`) | — | The extension declares up to 16 alert categories, each with an `id`, a `title` of 1–40 characters and an optional `priority` (`P0`/`P1`/`P2`, default `P1`, the same grading as `push_level`) for the alerts it sends through `POST /api/v1/notify` (#13402); the install line lists the category titles | The point itself requires `permissions.hub: ["notify"]` (named `notify` is required even if `hub_api` is also set alongside other scopes) or the legacy full-hub grant `hub_api: true` with no named scopes. The categories are **shown at install but not agreed to**: they are not in the permission digest and an upgrade that adds a category asks for nothing, because a category only labels alerts the notify scope already allows. Each category is a contribution `<point>/<id>` with the existing per-contribution switch, which later becomes the owner's mute for that kind of alert; see "Notification categories (#13402)" |
 | Take back messages it sent in your name (implied by `contributes.connectors[].capabilities` having `recall`) | — | A connector of this extension can take back a message it sent in your name, when you ask for that in the App and confirm (#5278); shown with the connector's name | Not written in `permissions`; **shown on install and in its details, but not asked for**: it is not in the digest you agree to and an upgrade that adds it does not ask again, because the hub asks the program only after you asked for that recall, and it gives the program nothing it can start itself. See "Taking back what it sent: `recall`" below |
 | Shown in the App (implied by `ui` with `nav_page` / `overview_card` / `machine_section` / `inbox_item`) | — | Shows its own UI in the main navigation, the overview, machine details and Inbox item details (listing each place's title) | Like events, not written in `permissions`; counted per contribution into the "It can" list and permission summary shown before install; an upgrade that adds a place needs consent again, see "UI slots", "Permissions" |
 | Secrets (implied by `secrets`) | — | Uses the secrets you fill in | Each extension gets only its own |
@@ -652,8 +659,8 @@ To call the hub's HTTP API, an extension lists the scopes it uses in `permission
 | `push.grading` | Manage its push grading layer and preview grading decisions | `GET` / `PUT` / `DELETE /api/v1/push/grading/layer` (the extension's own persisted grading layer only; another extension's or manager's layer gets 403) and `POST /api/v1/push/grading/preview` (read-only decision preview without writing state). Never modifies the owner's `hub.ln_mode` switch or bypasses active owner attention modes, and is removed automatically when the extension is disabled, uninstalled or drops the scope. Granted by name only, not covered by the legacy `hub_api` or every-scope grant |
 | `assistant.ask` | Start chats with Persona and read chat activity | `GET /api/v1/assistant`, `POST /api/v1/assistant/conversations`, `GET …/conversations/{id}/feed`; never the health space's chats, nor what a feed holds of a to-do it is not shown (see "Never shown to extensions") |
 | `todos.read` | See to-dos | `GET /api/v1/todos`, `GET /api/v1/todos/{id}`, `GET /api/v1/todos/places`, `GET /api/v1/todos/{id}/decisions`, `GET /api/v1/todos/{id}/repositories`, `GET /api/v1/todos/{id}/timeline`. From a manager naming `todo_timeline`, the to-do's conversation too: the timeline, and on `GET /api/v1/todos/{id}` its latest rounds, recap and results (what the owner told its runs and their turn summaries), less what "Never shown to extensions" leaves out. Never a to-do it is not shown (same section): it is not listed, and every route of it answers 404 |
-| `leaders.read` | See directions and what they report | `GET /api/v1/assistant/leaders`; the events `leader.changed` and `leader.report` (see "Leader events"). Does not permit writes |
-| `leaders.write` | Create directions and report their progress | `POST /api/v1/assistant/directions` and `POST /api/v1/assistant/directions/{id}/progress` only. Does not imply `leaders.read`; direction names, notes, ends and to-do aggregation are unchanged |
+| `leaders.read` | See directions and what they report | `GET /api/v1/assistant/leaders` and `GET /api/v1/assistant/directions/{id}`; the events `leader.changed` and `leader.report` (see "Leader events"). Directions, sessions and ended tasks in spaces hidden from extensions stay hidden (404 on a hidden direction). Does not permit writes |
+| `leaders.write` | Create directions, report their progress, and file sessions | `POST /api/v1/assistant/directions`, `POST /api/v1/assistant/directions/{id}/progress`, and `PUT /api/v1/assistant/sessions/{mid}/{sid}/direction` only. Sessions and directions in spaces hidden from extensions stay hidden (404). Does not imply `leaders.read`; direction names, notes, ends and to-do aggregation are unchanged |
 | `assistant.dispatch_policy` | Read and change the assistant dispatch policy | `GET` / `PUT /api/v1/assistant/dispatch-policy`; a policy written by an extension must expire within one hour (see "Dispatch policy") |
 | `assistant.start_defaults` | Read the Agent presets and set the defaults task Agents start with | `GET /api/v1/assistant/worker-presets`, `GET` / `PUT /api/v1/assistant/start-defaults`, `POST /api/v1/assistant/start-defaults/preview` (read-only: what a policy would do for a task, nothing stored or started); a policy written by an extension must expire within one hour ([assistant.md](../assistant/assistant.md) "Start defaults"). Not covered by the legacy `hub_api` full access: it can raise what task Agents spend (a preset, effort `max`, ultracode), so an extension gets it only by naming it, as `agents.permission_mode` |
 | `dispatch.guard` | Read and change the explicit-target dispatch guard and narrow the affected conversations' tools | `GET` / `PUT /api/v1/assistant/dispatch-guard`; an extension-written enabled policy must expire within one hour ([assistant.md](../assistant/assistant.md) "Explicit dispatch guard"). Granted by name only, not by the legacy every-scope grant |
@@ -669,6 +676,7 @@ To call the hub's HTTP API, an extension lists the scopes it uses in `permission
 | `assistant.entries.write` | Add, replace and withdraw rules of the managed rulebooks the owner set up | `assistant.entries.write` and `assistant.entries.withdraw` RPCs only, no route; granted by name, never by the legacy full-hub grant; see "Managed rulebooks" |
 | `assistant.memory.read` | Read what Persona remembers about you (read-only; another track's memory only as the user lets this extension read it) | No HTTP route: the `assistant.memory` RPC (see "Assistant memory"). Writing and deleting memory stay with full credentials; `assistant.read` does not include it |
 | `assistant.events` | Tell your Persona main chat what it observes (events it can pass on to you; it cannot start or change chats) | No HTTP route: the `assistant.event` RPC (see "Assistant events"). Neither `assistant.ask` nor `assistant.read` includes it |
+| `conversations.quiet_write` | Leave quiet bookkeeping notes in your Persona chats without waking them (never starts or reads chats, never private spaces) | `POST /api/v1/assistant/conversations/{id}/quiet-messages`. Granted by name only (excluded from legacy full-hub tokens). Respects protected-space isolation: targeting a protected space or a conversation whose space cannot be verified returns 404 |
 | `lark.messages.read` | Receive newly synced Lark message metadata events | No HTTP route: gates the `lark.messages` event (see "Lark message events"). Carries binding, chat ID, message ID, sender open ID, time and type — never message bodies. Granted by name only, not covered by the legacy `hub_api` or every-scope grant |
 | `health.archive.read` | Read the Apple Health records backed up to the hub | The Health archive's reads: `GET /api/v1/assistant/health/archive/changes`, `…/samples`, `…/status`, `…/settings`, `…/batches/{id}` of the token's manager; never uploads or the switch (`docs/assistant/health-archive.md`). Granted by name only, not covered by the legacy `hub_api` or every-scope grant; a scoped device token can hold it too |
 | `models` | Use the model you pick for it in Settings › Model configuration (never the key) | No HTTP route: the `model.complete` RPC (see "Model calls"). Not covered by the legacy `hub_api` full access |
@@ -764,8 +772,8 @@ so the extension does not need to read the hub's or the manager's data directory
 | `kb.owner` | `{}` | `{name,aliases,handles:[{kind,value}]}` | `kb.read` |
 | `kb.put_recording` | `{id,started_at,title?,ended_at?,language?,minutes?,transcript?,projects?,meeting?}` | `{id,revision,created?,unchanged?,minutes_version?}`: the extension's own recording ("Writing recordings and minutes" below) | `kb.write` |
 | `kb.put_doc` | `{id,title,body,summary?,category?,tags?,sensitive?,at?,projects?,expected_revision?}` | `{id,revision,created?,unchanged?,sensitive?,category?,modified_at?}`: the extension's own controlled document under `docs/` | `kb.write` |
-| `kb.import_checkpoint` | `{}` | `{state,approval,read,written}`: the progress of the one chat import `kb.import_provider` binds to this installation ([knowledge.md](../assistant/knowledge.md) "Reading a selected import from an extension"); `permission_denied` for any other installation, and without the knowledge-history module's importer | `kb.import_status` |
-| `kb.sent_markers` | `{day,approval,after?}` | `{markers:[{n,sent_by,recalled_at?}],next_after?}`: up to 100 marked line numbers of that chat's day, with no message text | `kb.import_status` and `sent.read` |
+| `kb.import_checkpoint` | `{}` | `{state,approval,read,written}`: the progress of the one chat import `kb.import_provider` binds to this installation ([knowledge.md](../assistant/knowledge.md) "Reading a selected import from an extension"); `permission_denied` for any other installation or without a host-held approved plan. Since K2 (#16266) the projection is the core consent slice, so it answers with the knowledge-history module compiled out or switched off for an import the host still holds | `kb.import_status` |
+| `kb.sent_markers` | `{day,approval,after?}` | `{markers:[{n,sent_by,recalled_at?}],next_after?}`: up to 100 marked line numbers of that chat's day, with no message text; while the driver is the in-tree module it also requires that module's importer seam (K3–K5 move the driver to an installed provider) | `kb.import_status` and `sent.read` |
 
 The params, answers, error codes and events are described in `schema/extension/kb.schema.json`; the Go SDK has them as `ext.Hub`'s `KBList`, `KBRecent`, `KBGet`, `KBDay`, `KBSearch`, `KBUpdate`, `KBPutRecording`, `KBPutDoc`, `KBOwner`, `KBImportCheckpoint` and `KBSentMarkers`.
 
@@ -1102,6 +1110,95 @@ Collect from a local snapshot when possible. The host calls up to eight sources 
 ID order, concurrently, with a shared two-second deadline and a 32 KiB limit on each response.
 Late or invalid responses are omitted from that run. Rendering an existing briefing uses its saved content.
 
+### Scheduled jobs (#13402)
+
+An extension can declare jobs the extension manager runs on its own, without the owner opening the extension: for example a health reminder every 30 minutes or a weekday morning digest. A job is a `schedules` contribution (point version 1, namespace `schedule`, requires an RPC runtime):
+
+```json
+{
+  "contributes": {
+    "schedules": [
+      {"id": "water", "title": "Water reminders", "every_minutes": 30},
+      {"id": "digest", "title": "Morning check", "cron": "0 7 * * 1-5", "durable": true}
+    ]
+  }
+}
+```
+
+Each item has:
+
+- `id`: `^[a-z0-9][a-z0-9_-]{0,31}$`, unique within the point in the manifest and across installed extensions like other contribution ids.
+- `title`: 1–80 characters of plain text, shown to the owner and translatable with `l10n/<lang>.json` under `schedules.<id>`.
+- Exactly one timing: `every_minutes`, an integer from 5 to 10080 (5 minutes to 7 days), or `cron`, a 1–120 character standard 5-field rule (`minute hour day-of-month month day-of-week`) or one of the aliases `@hourly`, `@daily` / `@midnight`, `@weekly`, `@monthly`, `@yearly` / `@annually`. The rule is read in the owner's time zone and two runs are always at least 5 minutes apart (the same shared `cronrule` parser and minimum as the assistant's Scheduled tasks); `@every`, a seconds field and a `TZ=` prefix are refused.
+- `durable?`: optional boolean (default false). A durable occurrence that ends interrupted or unavailable is retried with the same run id (at most 3 attempts); a non-durable occurrence is recorded once.
+
+A manifest declares at most 8 jobs. The hub validates every item strictly (unknown fields and out-of-range or unparsable rules fail the install or upgrade with an error naming the job), and the JSON schema in `schema/extension/manifest.schema.json` (`ScheduleItem`) carries the same limits and generates the wire types for every client.
+
+Consent and switches: schedules are an agreed permission. The install preview shows a **Runs on a schedule** line in the request language, listing each job as `title (rule words)` — interval minutes that divide a day or an hour read as days or hours ("Every 30 minutes", "Every hour", "Every 2 days"), and a cron rule uses the shared cron description ("At 09:00, Monday through Friday"), falling back to "On a custom schedule". The job ids are part of the permission digest (`schedules`, sorted; omitted when the manifest declares none, so digests of existing manifests are unchanged). An upgrade that adds a job id shows **Runs on a new schedule** naming only the new jobs and needs confirmation; changing only an existing job's `every_minutes`, `cron` or `durable`, or its title, asks again for nothing. Each job is itself a contribution `<point>/<id>` and appears in the extension's contributions list with the existing per-contribution switch; switching a job off (or disabling the extension) stops it while keeping its declaration and history.
+
+#### When a job is on
+
+The extension manager keeps one row per declared job in the `extension_schedules` table (primary key `(extension, contribution)`, with the trigger identity, the first/next due time, the pause mark, the fenced lease and the newest-first run history capped at 20 records). Its scheduler reconciles those rows with the registry on every registry change and every 30 seconds. A job is armed — its row inserted or refreshed with `trigger` (`every:<n>` or `cron:<expr>`; the `durable` flag is deliberately not part of the identity) and `next_due` — only when every runnable condition holds (design 7.1):
+
+- the extension is listed by the registry, so it is installed and not dormant because its module is switched off;
+- the extension's master switch is on (`Record.Enabled`);
+- the registry reports no compatibility problem for it (`Extension.Problem == ""`: an incompatible engine, a missing package or another cannot-run blocker), and `Registry.Missing` is empty — the same readiness answer the extension list shows as `needs setup`: a required secret or configuration value that is absent or rejected by the schema after an upgrade, or a dependency that is not ready. Needs setup is computed independently of `Problem`, so both gates must pass;
+- its manifest runtime speaks the process protocol (`Runtime.SpeaksRPC()`);
+- the job's own contribution switch is on, so the item is in the effective manifest `Manifest.Schedules()` (the manifest with switched-off contributions removed);
+- its rule parses with the same `cronrule` parser and the 5-minute minimum gap used at validation.
+
+The first due time is the current instant plus `every_minutes` for an interval, or the next cron match after now in the owner's time zone. The reconcile transitions (design 7.2) are:
+
+- **Paused, row and history kept:** the extension is disabled, the job's contribution is switched off, the extension needs setup or has a problem, its module is off (dormant), or an upgrade drops the job. The row gets `paused_at = now` and `next_due` cleared; nothing runs and the extension's data is untouched. A repeated reconcile keeps the first pause time.
+- **Re-armed from now without catch-up:** the extension is re-enabled, the contribution switched back on, setup resolved, the module switched on, or the job present again after a rollback. The paused row is armed again with `next_due` computed at the current instant, so the time it was off is never made up.
+- **Trigger changed by an upgrade:** `every_minutes` or `cron` changed for an existing job id re-arms from now under the new canonical trigger; the run history is kept because `installed_at` is unchanged. Changing only `durable` does not re-arm.
+- **Reinstall with a new `installed_at`:** the row is armed afresh and the store empties its run history (the upsert resets history when `installed_at` differs).
+- **Deleted on uninstall or rename:** an uninstalled extension's rows are deleted explicitly — they are host bookkeeping, not the owner's data, and the extension's own data still follows its `keep_data` choice. A rename commits a new public id and keeps the old id only as a committed alias on the new record; the change hook deletes the old id's rows, and the new id's jobs arm under the new registry id. The delete is serialized with the reconcile's arm/pause phase on the scheduler's operation lock, and before arming each stale job reconcile revalidates the **exact** registry slot (`Registry.SnapshotExact`, rejecting a snapshot whose `Record.ID` differs from the job's key) rather than the alias-canonicalizing `Registry.Snapshot`. Without the exact check, a reconcile that snapshotted the old id before a real rename would resolve the old alias to the renamed successor, pass the runnable gates and re-create a live row under the retired id; the exact check makes that stale job skip. The uninstall interleaving is covered by `TestScheduleReconcileUninstallDeleteAtomic` and the real market-rename interleaving by `TestScheduleReconcileRenameDeleteAtomic`.
+
+The loop starts only after the manager has loaded its extensions (it waits on the manager's `started` gate), wakes immediately on a registry change through a one-slot coalescing kick, and otherwise reconciles on the 30-second beat; its sleep is the earliest `next_due` of a non-paused row (or `lease_until` of a leased row) minus now, capped to 30 seconds and floored at one second. A manager whose store has no `extension_schedules` table logs once and idles. A mesh member reconciles the same way and keeps its rows; it only skips claiming runs, as the assistant's scheduled tasks do on members.
+
+This slice lands the declaration, consent and disclosure (above) and the arm/pause/delete loop described here; it never claims a row and never calls `schedule.run`. Claiming occurrences under the database lease, dispatching the run to the extension's program, recording outcomes and the owner-facing Automatic runs details are the later #13402 slices; until the runner lands, no declared job is dispatched.
+
+**Writing the program.** The SDK dispatches `schedule.run` by the job's contribution id. Register one runner per declared job in `ext.Program.Schedules` (Go) or `program.schedules` (TypeScript):
+
+```go
+func main() {
+	ext.Main(ext.Program{
+		ID: "water-reminders", Version: "1.0.0", Manifest: manifest,
+		Schedules: map[string]ext.ScheduleRunner{
+			"water": func(ctx context.Context, hub *ext.Hub, p wire.ScheduleRunParams) (wire.ScheduleRunResult, error) {
+				// p.Run is this occurrence's stable identity; a durable retry repeats it with p.Attempt 2 or 3.
+				if err := sendWaterReminder(ctx, hub, p); err != nil {
+					return wire.ScheduleRunResult{}, &ext.Error{Code: "reminder_failed", Message: err.Error()}
+				}
+				return wire.ScheduleRunResult{}, nil // ScheduleRunResult is reserved: a success answers {}
+			},
+		},
+	})
+}
+```
+
+```ts
+import { main } from "@persona/extension";
+
+main({
+  id: "water-reminders",
+  version: "1.0.0",
+  schedules: {
+    async water({ run, due, attempt, language, time_zone, hub }) {
+      await sendWaterReminder(hub, { run, due, attempt, language, time_zone });
+      return {}; // ScheduleRunResult is reserved for later additive fields
+    },
+  },
+});
+```
+
+Every call carries `ScheduleRunParams`, all required: `contribution` (the job id), `run` (1–64 characters, the occurrence's opaque identity, for example `20261204T070000Z-3fa9c1`), `due` (RFC 3339), `attempt` (integer 1–3), `language` (`en`, `zh-Hans` or `ja`, the owner's) and `time_zone` (the owner's IANA zone). The runner also receives the SDK hub (`*ext.Hub` in Go, `hub` on the TypeScript request), so it can call the hub or send alerts with the program's existing token and scopes; the schedule call grants no new authority.
+
+Do bounded work within the host's call timeout (30 seconds, or 2 minutes for connector extensions). Treat `run` as the occurrence's identity: a durable job's retry dispatches the same `run` with a higher `attempt`, so make the effect idempotent on it. A successful run returns `ScheduleRunResult`, an empty object reserved for later additive fields. A failed run returns a JSON-RPC error with a stable code (Go `*ext.Error{Code: …}`, TypeScript `ExtError`); the host keeps only the code and never stores the message, which may contain private text. The SDK answers `no_contribution` for a call to an id the program did not register and `unknown_method` for any other `schedule.*` method. A host that does not support the `schedules` point has no scheduler and never calls `schedule.run`, so the same program works on older hosts.
+
+The SDK side of the contract is implemented in both SDKs and the Deno adapter is regenerated from the TypeScript SDK. The manager-side scheduler that arms rows, claims occurrences with a database lease and makes the `schedule.run` calls, together with the owner-facing Automatic runs details, lands in the remaining #13402 slices; until that host runner is deployed, a declared job is not invoked.
+
 ### Inbox scopes
 
 An extension that knows which conversations an Agent handles can let the owner narrow the Inbox to them. It names
@@ -1380,16 +1477,17 @@ always did. With any of them it pages back through the whole history by time:
 | `kind` | One kind: `question`, `plan`, `permission`, `screen`… |
 | `machine_id`, `session_id`, `limit` | As before; `limit` is 100 by default, at most 500 |
 
-The answer is `{"interactions": [{interaction, status, resolution?, resolved_at?, reanswerable?}], next_before?, next_before_id?}`,
+The answer is `{"interactions": [{interaction, status, resolution?, resolved_at?, reanswerable?, ended_by?, answered_via?}], next_before?, next_before_id?}`,
 newest first; the cursor is there while a page came back full. `interaction` carries the questions, their options and descriptions,
 and the plan or the permission asked for; `resolution` the answers (`answers`, keyed by question), who answered when it was not the
 user in an app (`answered_by`, with `reason`), and how a permission or plan ended. `reanswerable` marks an answer the assistant gave
-on the user's behalf that the user may still change ("Change answer"). A daily reader passes `since`; a first read walks back with the
-cursor.
+on the user's behalf that the user may still change ("Change answer"). `ended_by` and `answered_via` say who or what ended the card and
+how it was answered: on a device, by an extension, with a credential that names no device, or in a chat channel
+(`docs/protocol/protocol.md` "Who answered a card"). A daily reader passes `since`; a first read walks back with the cursor.
 
 An extension's token is never shown a private card, one of the health space, or one whose space cannot be told, and a card's
-`resolution.values` (what was filled into its fields on the phone, such as a password) is left out (see "Never shown to
-extensions"). A page may then hold fewer cards than `limit` while the cursor still says there is more.
+`resolution.values` (what was filled into its fields on the phone, such as a password) and the answering device's id and name in
+`answered_via` are left out (see "Never shown to extensions"). A page may then hold fewer cards than `limit` while the cursor still says there is more.
 
 #### Recommendations and who decided
 
@@ -1501,8 +1599,9 @@ and the extensions' `agent.needs_you` / `agent.finished` / `agent.changed` event
   dropped once it is told in it (judged again as the events are; kept in the manager's settings across restarts, #12216,
   and a closed task's outcome stays in the to-do's decisions).
   A chat's feed (`assistant.ask`) leaves out the same: the items, plans and task cards of such a to-do, a plan with a task in
-  the space, every answered card, and the digests that gather many to-dos and cards at once (a routine's `brief`, the
-  Today card).
+  the space, and every answered card. A routine's `brief` and the Today card stay in a visible conversation's feed with
+  their rows filtered fail-closed by the same rule (hiding rows for hidden or untold to-dos, private or hidden-space
+  cards and sessions, hidden routines and provider contributions, #12216).
   A manager from before #10941 lists such a to-do as any other, and the hub cannot tell which manager it relays to.
 
 The apps' and devices' credentials are not affected.
@@ -2240,6 +2339,10 @@ A GitHub marketplace can commit installable archives alongside its catalog: no R
 
 When a higher version needs a newer hub, the catalog also returns `latest_incompatible_version` and `latest_incompatible_reason` in the request's language. The active release and its `problem` describe what the hub can install today.
 
+Optional `clients` comes from the selected release's manifest. The installed extension list and detail return the declaration from
+the installed release. Client support describes where the extension's UI is available. Installation and management still use the
+hub's package, permissions and engine checks.
+
 The same three optional metadata fields appear on installed `ExtensionView` (`GET /api/v1/extensions`) and `ExtensionDetail`
 (`GET /api/v1/extensions/{id}/-/`), resolved from that installation's exact `market:<market id>/<extension id>` origin.
 Local, built-in, removed-market, missing-entry and quarantined installations do not borrow another source's logo or count.
@@ -2759,7 +2862,7 @@ manifest can ask for four things. A hub from before them refuses the manifest, s
 
 Code: `extension/configured.go`, `extension/egress` (`Target`, `dialConfigured`, `Proxy.Check`), `extmgr/extension_settings_check.go`,
 `sdk/go/ext/settings_check.go`; the Web prefill is `web/src/lib/extension-ui.ts`, `web/src/lib/settings-prefill.ts`,
-`web/src/lib/extensions.ts`, `web/src/views/settings/Extensions.tsx`; Apple's settings pages
+`web/src/lib/extensions.ts`, `web/src/views/settings/IntegrationDetail.tsx`; Apple's settings pages
 `apple/Persona/Views/Settings/ExtensionsModel.swift`, `ExtensionUIModel.swift`.
 
 ## The hub's API
@@ -2770,6 +2873,7 @@ The `-` endpoints below exist only when `features` in `/health` and hello includ
 | Endpoint | Who can call | Notes |
 | --- | --- | --- |
 | `GET /api/v1/extensions` | Any device | `{"extensions": [ExtensionView], "can_install"}`. `ExtensionView`: the old `id`, `name`, `kind` (the first extension point; voice extensions are still `voice`, connectors are `connectors`), `status`, `error`, plus `version`, `source`, `enabled`, `description`, `contributes` (extension point → id), `needs_setup` (what is still missing, human-readable), `warnings` |
+| `GET /api/v1/extensions/-/notification-categories` | Full-access devices only (an extension token gets 403; scope `-`) | `{"categories": [ExtensionAlertCategory]}`: one row per declared `notification_categories` item of every enabled extension — `{extension, extension_name, id, title, priority (`P0`/`P1`/`P2`), enabled, can_disable}` — with localized names and titles, sorted by localized extension name then extension id and manifest order within an extension; `enabled` mirrors the `notification_categories/<id>` contribution switch and `can_disable` is false for read-only hub.json extensions; an empty list when there are none. A kept route: the hub serves the last answer while the manager is away. See "Notification categories (#13402)" |
 | `GET /api/v1/extensions/{id}/-/` | Full-access devices | Details extend `ExtensionView` with `publisher`, `homepage`, `origin`, `previous_version`, `rollback` (`{available, version?, target?}`: the server-computed Roll back affordance, using the same acceptance as the rollback endpoint; `target` is `previous` for the prior package version or `builtin` for the yielded compiled-in predecessor, including the anchor-less state where `previous_version` is empty — #21926), `read_only`, `form` (`{fields: [{name, type, title, description, section?, default, required, enum: [{value, title}], format, pattern, min_length, max_length, minimum, maximum, step, items, min_items, max_items, unique_items, fields, secret?, clears_secret?}]}`), `config`, `secrets: [{name, title, description, required, set, section?, list?, entry_title?}]`, optional `setup_guide` (see "Setup guide"), and `permissions` (a few human-readable lines). `?entry_lists=1` retains entry-list form fields and dynamic secret rows. Without it, the response filters these fields and rows and includes raw config (see [protocol.md](../protocol/protocol.md), "Extension entry-list settings"). Ones from manager.json omit `config` and `secrets`. The master token over loopback and the admin UI also receive `data_dir` when the program has a data directory on the manager's machine. This includes attached packages and excludes extensions installed from `remote:`, hub.json or manager.json and extensions with no program on the manager |
 | `PUT /api/v1/extensions/{id}/-/enabled` `{enabled}` | Full-access devices | Returns the details; enabling an extension that uses the Inbox and has no fallback while **Message triage** cannot be called returns 409 `needs_triage_model` ("General Inbox rules" above); the same for install and upgrade |
 | `PUT /api/v1/extensions/{id}/-/config` `{config}` | Full-access devices | Replaces the whole thing; not matching the schema returns 400 `{code: "invalid_config", field, message}`. Capable entry editors add `entry_lists=1`; without it, current entry arrays are preserved server-side while ordinary fields save |
@@ -2872,6 +2976,120 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
   - **Card**: the confirmation card's title is `title`; the extension can answer `assistant.summary {contribution, summary}` → `{summary}` to replace ids in the card with names (left as-is if they cannot be resolved).
   - **Space** (#6003): every assistant process has `PERSONA_SPACE` in its environment: `health` in the health space (`docs/assistant/health.md`), `main` everywhere else, decided by the conversation's directory when the node starts the process (`assistantSpace` in `node/larkgate_env.go`). An extension's skills and commands reach every space; a command meant for one space checks this rather than its working directory, which a `cd` in front of the command changes without a confirmation. Overriding it takes `PERSONA_SPACE=… <command>`, which the gate does not let through unless the gate lists the variable in `allowed_env`, so it goes to the normal permission prompt. Next to it, `PERSONA_TRACK_KIND` names the kind of the conversation's track (#13472, `docs/assistant/health.md` "Tracks and kinds"): `orchestration` in the main space, `space` in the health space and a domain space, a user's kind in a track of that kind; a command may serve some kinds only. It is missing when the node was not told the kind (an older node or manager, or a process resumed before its directory was prepared since the node started), which such a command takes as unknown. Beside both, `PERSONA_CATEGORIES` carries the conversation's sorted comma-separated information categories (#13246, `docs/assistant/health.md` "Information categories"): empty (`PERSONA_CATEGORIES=`) for general, `health` in the health space, or comma-separated names such as `emotion,finance`. It is omitted when unknown (an older node or manager, a directory not prepared since the node started, a turn waiting to be tagged, or an unreadable store), which a command treats as sensitive. Agents never inherit `PERSONA_TRACK_KIND` or `PERSONA_CATEGORIES`.
   - The gate file is read in strict mode and checked at install time (the script must be inside a skill); credentials cannot start with `PERSONA_` / `PERSONA_` or be `PATH`.
+
+### Assistant tools (`mcp_tools`, #13401)
+
+A package declares the tools its program serves to the assistant in `contributes.mcp_tools` (extension point version 1; the program must speak the extension protocol). Each item is one tool the model may call, using the same shape as a built-in module's `modapi.Info` `mcp_tools` slot. The manifest is checked while it is parsed and the tools are shown and agreed to on the install page (see "Consent at install" below). Read tools are offered to main-space assistant conversations and allowed coding Agents and called through `mcp_tools.call` (see "Serving the read tools" below); write tools are offered to main-space assistant conversations only and every use asks the owner through a card before the one-shot `mcp_tools.do` (see "Serving the write tools" below).
+
+```json
+"contributes": {
+  "mcp_tools": [
+    {"id": "examplenotes_find", "description": "Find notes whose title or text has the words.",
+     "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+     "access": "read", "agents": true},
+    {"id": "examplenotes_save", "description": "Save a new note.",
+     "input_schema": {"type": "object", "properties": {"title": {"type": "string"}, "text": {"type": "string"}}, "required": ["title", "text"]},
+     "access": "write"}
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id` | The tool's name, the one the model calls. It must start with the extension id with every `-` removed followed by `_` (`example-notes` → `examplenotes_`), with at least one more character after the prefix; the whole name matches `^[a-z][a-z0-9_]{0,63}$` (a letter first, only `a-z0-9_`, at most 64 characters). A name equal to one of the hub's current or older tool names — the tables in `server/internal/compat` (`Tool`, `LegacyTool` and the fully qualified MCP names `MCPToolIdentity` resolves) — is refused. |
+| `description` | What the tool does, for the model: 1–2000 characters and not blank. It is translated in `l10n/<language>.json` under the key `mcp_tools.<name>.description`; the usual translation chain applies and an untranslated description keeps the manifest's own text. |
+| `input_schema` | The tool's parameters as a JSON Schema object whose root `type` is `"object"`, at most 16 KB as written. It must have no empty `enum` and no enum containing an empty string (and no `required` name missing from that node's own `properties`), the rules `server/internal/toolschema` enforces because a stricter model API such as Gemini rejects a whole session over one such schema. The hub checks the shape at install and never reads the schema's values. |
+| `access` | `read` (the tool only reads) or `write` (it acts on the user's behalf: sends, changes, deletes). Required. |
+| `agents?` | `true` says the coding Agents Persona starts get the tool too; without it only the assistant's conversations get it. In v1 only a **read** tool reaches Agents: `agents: true` on a `write` tool is accepted and recorded in the digest, but write tools never go to coding Agents (the assistant still gets every tool and each write use asks the owner). The rule that the Agents flag is honoured only for a package from the official marketplace or one under `personad extension dev` is applied when the tools are served. |
+
+The limits are 16 tools per manifest, a 2000-character description per tool and a 16 KB `input_schema` per tool. Each item is decoded strictly, so an unknown field is refused: in particular there is no `output_schema` in v1 (Persona's MCP server answers with text and images, not structured content), and a manifest that names one does not parse.
+
+A manifest without `mcp_tools` is unchanged: it validates and digests exactly as before, because the digest's `mcp_tools` field is `omitempty` and empty for such a manifest. An older hub that does not know the point installs the package with an unknown-point warning and no tools, as for any newer extension point (see the end of "Extension points" above); a package that needs the new hub can raise `engines.persona`.
+
+#### Consent at install
+
+The declared tools are part of what the owner agrees to, with the same treatment `skills[].agents` got in #20470. The install page lists every tool by its name. When the manifest declares write tools, the `mcp_tools` line's detail names both the full tool list and the write ones and says Persona asks before each use of a write tool. A second line, keyed `mcp_tools_agents`, lists the read tools marked `agents` that the coding Agents on the owner's computers get too; its detail notes that only a package from the official marketplace gives tools to Agents. Agent eligibility is the effective rule `agents && access == read`, not the raw flag: a write tool that also sets `agents: true` stays on the `mcp_tools` line as a write tool with the per-use confirmation wording, but it is absent from the `mcp_tools_agents` line and is not offered to Agents in v1. The lines are server-built and localized in `server/internal/i18n/locales/*/extension-permissions.json` under the `mcp_tools_*` keys, so every client's generic permission renderer shows them without a client change.
+
+The permission digest (`extension.Digest`, carried by the preview and checked against the preview when the install plan commits) holds `mcp_tools: ["<name>:<access>[:agents]", …]`: each tool's name, its `read` or `write` access and the optional `:agents` flag, sorted and de-duplicated. The field is appended after `agent_skills` with `omitempty`, so every digest of a manifest without tools is byte-identical to the digest before this point existed (a unit test pins one such fixture).
+
+An upgrade asks again exactly when the tool set widens: a tool is added, a tool changes from `read` to `write`, or a tool becomes Agent-eligible under `agents && access == read` — either a read tool's `agents` flag turns on, or a `write` tool carrying `agents: true` changes to `read` with the flag still set (it then reaches Agents for the first time). Removing a tool, changing `write` to `read` without an Agents flag, or clearing `agents` never asks again; turning a read tool into a write while `agents` stays on narrows Agent eligibility and adds no Agents line (the read->write change is itself an assistant-side widening). The `Added` permission lines and `MorePermissions` encode the same widening test.
+
+The `agents` flag is honoured only for a package from the official marketplace or one run under `personad extension dev`, the same `agentSkillsAllowed` rule as `skills[].agents`. Any other package's tools reach the assistant conversations only and the ignored flag is logged. Write tools never go to coding Agents in v1.
+
+#### Names and reserved families
+
+Every tool name follows the prefix rule in the table above and matches `^[a-z][a-z0-9_]{0,63}$`. At install the hub refuses a name equal to one of its own assistant tool names: the manager reserves `prompts.ToolNames()` on the registry under the `mcp_tools` point while attaching the extension registry (`server/internal/extmgr/extensions.go`). It also refuses every name whose family is a built-in family. A tool's family is the name up to and including its first `_` (`kb_search` and `kb_newthing` are both family `kb_`; `ask_more` is family `ask_`, like the built-in `ask_user`), or the name plus `_` when it has no underscore. A name equal to a current or older hub tool name in `server/internal/compat` (`Tool`, `LegacyTool`, `MCPToolIdentity`) is refused at parse time as well. The family check runs in the preview conflict check (`conflictsCandidates`) and again when an install plan commits (`validatePlan`), so a reservation made after the preview is still refused.
+
+At run time a connector tool or a built-in assistant tool with the same name wins over an extension's tool and the extension's tool is dropped and logged once; an earlier extension's duplicate wins over a later one. The install-time reservations and family checks mean a new extension cannot claim a built-in name or family in the first place.
+
+#### Calls
+
+The program speaks the same JSON-lines extension protocol as the other plugin-side points; the contract is `schema/extension/mcp_tools.schema.json`, generated into the Go SDK (`sdk/go/wire`) and the TypeScript SDK (`sdk/ts/src/wire.ts`) only — the web, Apple and Android wire copies do not carry a plugin-side schema. The namespace is `mcp_tools`. Every call's `contribution` is the declared tool's id (`contributes.mcp_tools[].id`, the tool name), and `args` is the model's arguments as a JSON object the tool's `input_schema` describes; the hub forwards the bytes unread. The optional `categories`, `conversation_id` and `origin_device_id` carry the calling conversation's context with the same meaning as for connector calls.
+
+| Method | Params | Result | Use |
+| --- | --- | --- | --- |
+| `mcp_tools.call` | `MCPToolCallParams`: required `contribution`; optional `args`, `categories`, `conversation_id`, `origin_device_id` | `MCPToolCallResult`: required `text`; optional `images` (connector tool images) and `views` (at most 4) | Runs a `read` tool with the model's arguments. `images` and `views` are `call` only. |
+| `mcp_tools.describe` | `MCPToolCallParams` (same fields) | `MCPToolDescribeResult`: required `summary` (1–2000 characters, non-blank) | For a `write` tool: returns the card text the owner approves before anything is written. The call has no side effect; an error refuses the write before the card is shown. |
+| `mcp_tools.do` | `MCPToolDoParams`: the `MCPToolCallParams` fields plus required `request_id` (1–64 characters) | `MCPToolCallResult` (`text`; `images`/`views` are ignored on `do`) | Runs the approved `write` once, with the very arguments the card showed and the hub's `request_id`. |
+
+`mcp_tools.do` runs exactly once per `request_id`: the manager sends it only after the owner approves the `mcp_tools.describe` card, never retries a call, and never resends a `do` for the same `request_id`; an uncertain outcome is reported as uncertain instead of being retried. The three calls exist in the main assistant track only, so the schema has no `track` or `track_kind` field. Model-facing tool errors stay English code and message strings in the program, as connector errors do.
+
+Go authors prove a program answers the calls with `exttest.CheckMCPTools(t, manifest, exttest.Serve(t, program))` (`sdk/go/exttest`): it starts the in-process fake hub as `CheckConnectors` does, expects `no_contribution` from `mcp_tools.call` naming a tool the manifest does not declare (sent through `Host.Call`, so its parameters are held to the schema too), calls `mcp_tools.call` with `args` `{}` for every read tool and `mcp_tools.describe` with `{}` for every write tool, accepts a refusal with any non-empty code other than `unknown_method` and `no_contribution` (a backend that cannot run on the test machine is fine; an ordinary error that serializes to an empty code is rejected), holds every message to the generated schema via `Host.Call`, and never calls `mcp_tools.do`. The server-side method constants are `extwire.MCPToolsCallMethod`, `extwire.MCPToolsDescribeMethod` and `extwire.MCPToolsDoMethod`; the SDK namespace constant is `ext.MCPToolsNamespace`.
+
+#### Serving the read tools
+
+The manager carries every enabled extension's switched-on `access: read` `mcp_tools` item in the same tool list as the connectors (`extmgr.Manager.AgentTools`, `CallTool`, `ToolAccess`), so every runtime on `personad mcp` sees and calls them alike. Claude Code and Codex both reach that list through `personad mcp` (`node/assistant_codex_spawn.go` spawns the same MCP server); there is no hub route, node change or `personad mcp` change, and the hub only relays.
+
+- **Who gets the tools.** Assistant conversations in the main space (`agentCallerSpace` is empty) get every offered read tool, including one with `agents: true`. Coding Agents get only the read tools marked `agents` from a package the `agentSkillsAllowed` rule allows — a package from the official marketplace whose market spec is the official one, or one under `personad extension dev` (`SourceDev`). Any other package's `agents: true` is honoured for the assistant only and the omission is logged once per tool.
+- **Main space only.** The assistant drops these tools from a health, domain or other space conversation's list and refuses a call from such a conversation with `<tool> is not offered in this conversation`. Guests, meeting rooms, group guests and supervision rounds (the `roundTools` allowlist) never receive them; side chats and Inbox chats get only reads, through `ToolAccess` (an offered read tool is classified known and read-only).
+- **Listed while enabled.** The list follows the effective registry rather than the program's running state: the extension is enabled, has no problem, its effective manifest carries `mcp_tools` with the contribution switched on, and it does not declare `memory_sources` (a package with memory sources withholds all its text outlets around the memory filter). Read and write items are both listed for the assistant; a write item's effective Agents flag is forced off (below).
+- **Calls and timeouts.** A call runs the program's `mcp_tools.call` with the tool id as `contribution` and the model's arguments forwarded as opaque bytes. For an assistant main-space call the conversation's `categories`, `conversation_id` and `origin_device_id` are copied from the attached call context, exactly as for connector calls. An `on_call` program is held and woken (`Proc.Hold` + `Proc.Wait`) before the call; a program that fails to start answers `<tool>: the extension's program did not start: <reason>`. The call has a 2-minute bound (`mcpToolCallTimeout`); a deadline answers `<tool>: the extension did not answer within 2 minutes`. A coded RPC error becomes `<tool>: <message>`, any other failure `<tool>: <error>`; the call is never retried. The result's `text`, `images` and `views` go through the same `connector.ToolResult` path as connector read answers, so image and view limits and sanitization apply unchanged.
+- **Shadowing.** Within one listing the first extension tool keeps a name; a later extension's duplicate, a name a connector already offers, or a name in the assistant's own current tool list drops the extension's tool and logs the case once under `mcp_tools/<name>`. Built-in names and families are already refused at install (above), and connector/assistant tools win at run time as well.
+- **Change notification.** The offered set has a sorted key of `ext@version/<name>:<access>[:agents]`. After an install, upgrade, rollback, extension or contribution switch, removal, or market change that reaches the registry-change path, the manager recomputes the key and calls `Options.MCPToolsChanged` only when it differs from the last one; the assistant wires that callback to `mcpChanges.notify`, so running `personad mcp` watches re-list through their discovery cursor. An unrelated config save that leaves the key unchanged does not notify.
+
+#### Serving the write tools
+
+A tool with `"access": "write"` is listed for main-space assistant conversations like a read tool, but its call never runs `mcp_tools.do` directly. Every invocation is a fresh owner-gated sequence:
+
+1. **Describe.** The manager calls `mcp_tools.describe` with the same `MCPToolCallParams` as the read call, bounded to 30 seconds. The program returns a non-blank `summary` (the wire allows 1–2000 characters; the card shows the first 500 runes). A describe error or a blank summary refuses the call with `<tool>: …` and puts no card up, so the owner is never asked to approve an action the extension cannot name.
+2. **Card every time.** The manager builds one `proto.Interaction` permission card (`Kind: IxPermission`, `DecisionClass: outward`, a 15-minute expiry) whose summary is the localized `extmgr-assistant_tools.write_card` template — `<extension>: <summary>` in the owner's language (English uses `:`, zh-Hans and ja use `：`) — with the extension's localized manifest name cleaned to one line and the summary cut to 500 runes. The card carries the very arguments the model sent, the conversation's machine and session, and its working directory, and goes through the same `waitPrepared` prepared-approval path as subscription and connector writes.
+3. **Do once.** Only after the owner approves does the manager call `mcp_tools.do` once with a fresh hub request id of the form `mt_` plus 16 random bytes (32 lowercase hex), the same arguments and the calling conversation's context, bounded by the same two-minute limit as reads. The request id is generated once per card; the hub never resends a `do` for it and never retries the call. The `do` result's `text` is returned to the model. Immediately before that single `do`, the Apply re-resolves the live offer and requires the card's exact extension revision: the same `sameExtensionRevision` identity as the runtime guards (extension id, the installed and effective manifest identity, version, and the `InstalledAt`/`UpdatedAt` timestamps) plus a live runtime handle whose record revision matches the fresh record. A same-version uninstall/reinstall (a new installation identity), a configuration save (bumps `UpdatedAt` and restarts the program), an upgrade/manifest or contribution change, a shadowed name, or a runtime from another revision makes the card stale (`approval.ErrStale`; a missing program is `approval.ErrNotApplied`) and `do` never runs, so a card cannot authorize a different installation, configuration or process than the one that described the action.
+
+There are no `connector_gate` rules, no guarded auto-confirm and no "Always allow" for these writes: the owner sees a card on every single call. The tool result's success/error flag is decided structurally from what the single Apply did — whether it reached `mcp_tools.do` and returned its text — never by matching the outcome prose, because the coordinator rewrites stale/not-applied and expiry text and a successful extension result is extension-controlled prose that could itself begin with the denial sentence. A denial, or a card that expires or goes unanswered, therefore returns an error result carrying the coordinator's wording and `mcp_tools.do` never runs (including when the expiry text is wrapped with the approval id). A stale proposal or an approval whose Apply never started is reported as nothing applied and asks for a fresh approval; any other failure or timeout of `do` is reported as an uncertain outcome ("check before retrying; do not assume it applied or that nothing changed") and is not retried, because the hub cannot know whether the program performed the write. An approved `do`'s text is returned verbatim as the non-error result even if it collides with the fixed denial wording.
+
+Write tools never reach coding Agents in v1: the listing forces the effective Agents flag of every `access: write` item to false even when the manifest sets `agents: true` (the raw flag still binds the install digest and the consent lines), and the contradiction is logged once per tool. The same boundaries as reads apply: writes are offered in the owner main space only, `ToolAccess` classifies a write as known and not read-only so side chats and Inbox chats refuse them through their existing read-only policy, and health/domain spaces, guests, meeting rooms and supervision rounds never see them.
+
+Status: read and write tools served. Reads reach main-space assistant conversations and allowed coding Agents through `mcp_tools.call` with the main-space boundary, run-time shadowing, the 2-minute no-retry call and the change notification above; writes reach main-space assistant conversations only through `mcp_tools.describe` → one owner `proto.IxPermission` card on every call → the one-shot `mcp_tools.do` with a hub request id, with no gate rules, auto-confirm or always, no write tools for Agents, and uncertain outcomes reported without retry. The manifest declaration, install consent/digest widening, name/family reservations, the three wire calls and `exttest.CheckMCPTools` are already on `main`.
+
+### Assistant prompt sections (`prompt_sections`, #13401)
+
+A package can add up to three short sections to the assistant's instructions with `contributes.prompt_sections` (extension point version 1, declarative: no program or RPC is needed). Each section is one static Markdown file in the package per language, so an extension author writes the guidance once and the hub picks the owner's language. The names match a built-in module's `modapi.Info` `prompt_sections` slot, so a module and an extension declare the same thing the same way (#13401).
+
+```json
+"contributes": {
+  "prompt_sections": [
+    {
+      "id": "notes",
+      "files": {"zh-Hans": "assistant/notes.md", "en": "assistant/notes.en.md", "ja": "assistant/notes.ja.md"},
+      "tools": ["examplenotes_find"]
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Identifies the section within its extension: `^[a-z0-9][a-z0-9_-]{0,31}$`. It is the contribution id the switch and the logs use. |
+| `files` | A map of language tag to a package-relative `.md` path. The language key matches `^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$` (`zh-Hans`, `en`, `ja`); the path must end in `.md`, stay inside the package (a path like `../a.md` or an absolute path is refused, and a symlink resolving outside the package is refused at preview), be a regular file, be valid UTF-8 and be at most 6 KB per file. At least one of `zh-Hans` or `en` is required; the owner's language is used first and the usual fallback chain reaches `en` then `zh-Hans`. |
+| `tools?` | An optional non-empty, unique list of `mcp_tools` names from the same manifest (each matches the tool name rule). A section that names tools is rendered only while all of those tools are switched on; a name the manifest does not declare fails the install. A section without `tools` is not tied to any contribution switch. |
+
+At most 3 sections per manifest; the schema (`schema/extension/manifest.schema.json` `PromptSectionItem`) and the hub's `server/internal/extension/prompt_sections.go` enforce the same limits, and the package files are checked in `checkPackageFiles` at preview and again when the install plan commits. The generated wire types carry a named `PromptSectionContributionID` for the id in Go, TypeScript, Swift and Kotlin.
+
+**Install line and consent.** The install preview lists one line keyed `prompt_sections`, titled "Add to your assistant's instructions" (localized in `server/internal/i18n/locales/*/extension-permissions.json` under `prompt_sections_title` / `prompt_sections_detail`), placed right after the `mcp_tools` lines. Like `assistant.instructions` and package instructions, sections are shown to the owner but are **not** part of the permission digest: adding, removing or changing a section leaves `Digest`, `AddedIn` and `MorePermissions` byte-for-byte unchanged, so an upgrade that only changes sections never asks again. The owner switches the contribution in the extension's details ("Turning contributions on and off (#1854)").
+
+Older hubs do not know the point: the package still installs there with an unknown-point warning and the sections have no effect (see the end of "Extension points" above); a package that needs the new hub can raise `engines.persona`.
+
+Status: the point is declared in the manifest schema with generated wire types, and the declaration and its package files are checked at parse and preview; the install page shows the localized line. Rendering the cleaned sections into the main assistant directory's `CLAUDE.md` / `AGENTS.md` (the `prompts/assistant/extension_section.md` wrapper with the language-aware provenance line and the `tools` switch gate) lands in the following #13401 PR.
 
 ### Programs in a skill (#16265)
 
@@ -3242,8 +3460,58 @@ Limits: at most 300 items per page, at most 2000 characters per string; a `tone`
 ## UI slots
 
 The places where an extension can draw are called **slots**: the hub has a table of allowed slots (`extension.UISlots`, `server/internal/extension/ui.go`), and the extension says where it plugs in with `contributes.ui[].placement` in its manifest;
-positions not in the table fail to install. Extensions still do not run code in the app: every slot draws the declarative View above, and each client draws it with its own design system; what an extension changes in these places is only the
-**entry** (one more item in navigation), **badge**, **card** and the button **actions**; it cannot change the app's own pages or behavior. (#1451)
+positions not in the table fail to install. Each client draws the declarative View with its own design system. Extension contributions supply navigation entries, badges, cards and button actions. (#1451)
+
+### Client support and fallback pages
+
+An item in `contributes.ui` inherits the manifest's `clients` when it omits its own list. An explicit item list
+must be non-empty, contain distinct platforms, and stay within the manifest's supported platforms. A full page
+(`nav_page`, `extension_page` or `plugin_page`) may use `fallback_ui` to name another full page in the same extension.
+The target is a declarative page without `web_bundle`. The chain must be acyclic, and the manager follows it to the first enabled page that supports the caller.
+The original navigation entry and link keep their ID. The extension receives the selected contribution's ID for renders
+and actions, with the link or page state as supplied.
+
+`GET /api/v1/extensions/-/ui` uses `?platform=` or the platform from `X-Persona-Client` on hubs that key their
+kept lists by platform. HTTP page requests accept `context.platform` between those hints. Stream opens use `context.platform`.
+The desktop Web shell (`desktop`) negotiates as `web`. The manager excludes unavailable entries during discovery and answers a
+direct HTTP request with `404` and code `unsupported_client` when no supported fallback exists. When no recognized platform
+is sent, the manager keeps the original declarative contribution and negotiates the fallback of a custom Web page.
+Component fitting still uses `ui_version` and `unsupported`.
+The widget list and render routes use the same platform rules.
+
+Hubs that predate these manifest fields read manifests strictly. Set an appropriate minimum in `engines.persona` when
+publishing either field and offer older releases through the marketplace's signed `releases` when needed.
+
+### Custom Web pages
+
+An extension can declare `web_bundle` on a full page. Persona Web discovers its tier, entry and available
+`fallback_ui` through the ordinary UI list. Other clients open the negotiated declarative fallback through the
+original contribution ID. An extension with only static custom pages can declare them without a backend process.
+
+The installer verifies and seals the package's declared Web files. An enrolled owner starts a restricted Agent
+review before granting access to the current page. Both an exact passing receipt and an active grant are required.
+The review uses bounded evidence and refuses to authorize a review whose evidence could not be read in full.
+
+The trusted Web host gets the entry HTML and local resources from
+`GET /api/v1/extensions/{id}/web-bundles/{page}/payload?digest=…`. It passes the HTML, linked classic scripts, and
+linked styles from the seal to QuickJS as data. Relative PNG, JPEG and WebP assets are available to the display
+sanitizer. The worker and its display frame have no network access. The sandbox shows the extension's identity,
+publisher, standard view when available, and revoke control in Persona's own chrome. The WebSocket revocation event
+closes the affected sandbox and pending confirmation immediately.
+
+Static pages run offline. Privileged pages may call `persona.invokeAction(name, payload)` synchronously in a
+trusted click handler, including a button activated with the keyboard. The payload is an object of string values.
+One click authorizes at most one request. The extension declares named actions in `allowed_actions` and can mark
+an allowed action with `action_metadata`, keyed by name. `confirm: true` opens a Persona confirmation.
+`destructive: true` opens the destructive variant. The host displays confirmation outside the frame.
+
+The host posts to `/api/v1/extensions/{id}/web-bundles/{page}/actions/{action}` with the grant, activation, page
+revision, page digest and backend artifact digest from the running instance, plus `user_gesture`, `confirmed`
+and `payload`. The manager checks the sealed tier and action contract and the Hub checks the live authorization.
+The manager admits up to eight requests per page in ten seconds. Requests and replies are bounded to 16 KiB.
+`ui.action` receives the page ID, action and payload as `values`. The guest promise resolves with the optional
+`toast` and `state` strings from the result, or `false` on refusal. A change to the verified backend retires
+the dependent privileged grants. The new artifact needs its own review and authorization.
 
 ### Slot table
 
@@ -3292,6 +3560,16 @@ In the manifest:
   To react to what Agents do, use "Events" (`agent.finished`, `agent.needs_you`) plus your own `nav_page` first.
 - An Agent detail section (`agent_section`): clients have no unified "Agent details" (on iOS it is the chat page's info panel, on the web the right-side panel), and it too would hand the session to the extension; it waits until there is a permission to read sessions.
 
+### Packaged Web pages
+
+Extension authors can declare a `web_bundle` on a `nav_page`, `extension_page` or its legacy name `plugin_page`. The declaration is accepted for package verification. These pages are withheld from active UI contributions until there is a host that can serve approved snapshots. [#22675](https://github.com/nwverse/persona/issues/22675)
+
+- Put every asset under `web/static/<page_id>/` for `tier: "static"`, or `web/privileged/<page_id>/` for `tier: "privileged"`. A manifest whose UI consists solely of static pages can omit the backend RPC runtime. Privileged pages can include `allowed_actions`, an array of distinct action names. Its order has no effect.
+- Set `entry` to a listed `.html` or `.htm` path relative to the page directory. List every regular file in `files` by ascending `path`, with its lowercase `sha256` and integer `bytes`. Use URL-unreserved characters and slash separators. Segments ending in a dot, case aliases, links and unlisted files are rejected. The scanner rejects recognizable cross-page references in HTML, CSS and JavaScript. `personad extension pack` includes the listed files.
+- Persona scans the extracted package on install and when switching an installed package on. Executable HTML, JavaScript, WebAssembly and scripted SVG outside a declared scope cause verification to fail. This includes scripted SVG supplied as artwork. The separately verified Deno backend artifact and the files within a declared Web Shell retain their existing host contracts. A Web Shell cannot overlap a custom page directory.
+- Findings on verified page bytes include scripts, dynamic code, external endpoints, credential fields, and a heuristic for dense, high-entropy script. A privileged bridge marker such as `persona.callAction` or `personaBridge` blocks a static page. Findings describe what the scanner recognized and feed later review.
+- The manager seals verified bytes in a snapshot with exact-path lookup. Its SHA-256 page digest binds the tier, entry, ordered file records and sorted action names. Extension metadata and files outside the page do not enter the digest. A privileged page can additionally bind a verified backend artifact digest. Upgrade previews use the verified snapshots to report added, modified and removed files and added and removed action names.
+
 ### Context
 
 When the app draws a slot, it states in `context` whom it is drawing for and where; the hub checks it and passes it to the extension (`extension.UIParams`, the parameters of `ui.render` / `ui.action`):
@@ -3303,7 +3581,7 @@ When the app draws a slot, it states in `context` whom it is drawing for and whe
 | `ui_version` | The UI version the app can draw: the hub knows `12`; iOS sends `11` on iPhone and iPad and `8` on Apple's other systems (Vision Pro, the Mac), the web sends `12`, Android sends `11` (the web's native stream `7`), HarmonyOS `6` over HTTP and `7` on its native stream; **older apps do not send it, which counts as 1** | `min(app's, hub's)`; the extension can draw a version an older app can handle (e.g. `progress` instead of `chart`) |
 | `tz` | The user's time zone (IANA name, `Asia/Shanghai`) | Passed on only if it loads; if not sent or invalid, the user time zone the hub knows (reported by the app, or from assistant settings), empty if neither. "Today" is computed in it |
 | `locale` | The app's language (`zh-Hans-CN`) | Passed on only if it looks like a language tag, otherwise empty |
-| `platform` | `ios` / `mac` / `android` / `web` | Other values are dropped |
+| `platform` | `ios` / `mac` / `android` / `web` | Pages with platform declarations and routed fallbacks receive the negotiated value. Other pages keep their original render context, with unknown values dropped |
 | `machine` | `machine_section`: machine id (machine name also accepted) | `{id, name, os, online}`; `machine_section` without it returns 404 |
 | `launcher` | `launcher_section`: launcher name (`machine` is the computer it is on) | `{name, base_url, query_id}`, see "Declarative UI" above |
 | `item` | `inbox_item`: the Inbox item's id | `{id, title, summary?, tier?, reason?, done, meta, extra?}`, see "Inbox items" below; `inbox_item` without it returns 404 |
@@ -4323,7 +4601,7 @@ When an extension sends a notification (hub `POST /api/v1/notify`, scope `notify
 
 - At most 3 `actions`: `id` (1–128), `title` (1–40 characters, button text never wraps), `role?` (`normal` / `destructive`), `foreground?` (open the app before running; background if omitted), `input?: {placeholder?}` (ask for one line of text first).
   `ui` is the page opened by tapping the notification itself (a `ui` contribution from the same extension, with `state`), and the destination for button actions.
-- In the push: `aps.category` is `ext.<extension id>.<hash of button ids>` (same category for the same button set), `extension_notification: {extension, ui?, state?, actions?}` (schema `ExtensionNotification`).
+- In the push: `aps.category` is `ext.<extension id>.<hash of button ids>` (same category for the same button set), `extension_notification: {extension, category?, ui?, state?, actions?}` (schema `ExtensionNotification`). When the alert carries a notification `category` ("Notification categories (#13402)" below), `extension_notification.category` is that category id in both the APNs payload and the `notify` WebSocket event; it is separate from `aps.category`, which names the button-action category, and clients use it to post on the category's own notification channel. The field is omitted for alerts without a category and for `personad notify`.
   Direct APNs with extension buttons also includes `aps.mutable-content: 1`, so the Notification Service Extension registers a category from `actions` before delivering the notification (`UNNotificationCategory`; `input` uses `UNTextInputNotificationAction`), covering the first background notification with new buttons. The relay keeps its existing encrypted envelope and `mutable-content`; ordinary notifications and extension notifications without buttons do not enable the service extension for this, and existing static interaction categories keep their behavior.
 - **Button tap**: the app calls `POST /api/v1/extensions/{id}/-/ui/{ui}` `{action: <button id>, state, values: {"text": <input text>}}`, going through `ui.action` exactly like a page button;
   for background actions, response `toast` is shown as a local notification and `open_url` / `push` ignored; `foreground` opens the app on the `ui` page first, then calls and handles the response as a page would. Tapping the notification itself opens `ui` with `state`.
@@ -4421,7 +4699,7 @@ Until #19435, `agent.needs_you`, `agent.finished` and `inbox.changed` reached ev
 - **Who is told**: an extension that is enabled, has that contribution on, has its program running, subscribed to the topic **and** was granted `todos.read` (or the legacy full access). Subscribing without the scope is told nothing; `todos.write` alone, or another scope, is not enough. (The user agrees to a manifest's permissions as a whole at install; the grant is what is checked, not the declaration.) Declaring `todos.read` lets the extension read the to-dos and their decisions (`GET /api/v1/todos`, `GET /api/v1/todos/{id}/decisions`) anyway, which is why these events carry the titles and decision text.
 - **`todo.changed {id, title, thread?, responsible?, done?, supervisor?, kind?, what}`**: sent when a to-do is created (`what: "created"`), deleted (`"deleted"`; `title`, `thread` and `responsible` are the last it had), or its title, whether it is done (including a task that failed to start), its supervisor (the conversation that supervises it: the main conversation or a leader; left out when none does; it changes when the task is moved to another leader, #3484), its responsible party (`{kind, name, machine_id?, session_id?}`, #12712; left out when unset), or its bound thread (bound, rebound, retitled, unbound) changed (`"updated"`). Changes to one to-do (or several) within about a second are told once, as each to-do is at the end of that second; a to-do that is back as it was is not told. Notes, agents, spaces, stage, delivery and decisions changing do not send it. `thread` is `{channel, chat_id, thread_id, title}`, as in `PUT /api/v1/todos/{id}/thread`, and left out when the to-do has none; `done` is `true` while the to-do is done (closed, or its task failed to start) and left out otherwise. `kind` is `concern` for one of the owner's concerns (#3561, `docs/assistant/todos.md` "Concerns"): it is done only once the main conversation reported its outcome to the owner, which also comes as a `todo.decision` with `source: "reported"`; left out for a to-do or a task, and it never changes. To know more, read the to-do again. Nothing is told of a to-do the extension is not shown ("Never shown to extensions"), nor when one stops being shown: the list read next leaves it out.
 - **`todo.decision {id, title, thread?, decision}`**: sent once for every decision written on a to-do the extension is shown ("Never shown to extensions"), at once (not merged). `decision` is `{id, question, choice, reason?, source, supersedes_id?}`; `source` is `manual`, `card`, `outcome`, `agent`, `thread` or `reported` (a concern's outcome as told to the owner, which closes it). A decision that comes from the to-do's own chat thread (`thread`) **is** sent: the extension may forward it elsewhere. One that posts decisions into the thread should skip `source: "thread"` itself, or it echoes the user's reply back (the built-in bot posts do the same). Marking an old decision superseded does not send anything.
-- **`external_run` in `todo.changed`** (#16160): the generic workflow-run binding, `{source, run_id, status, summary?, url?, updated_at}`, as it is after the change; left out when none is linked. `running` and `waiting` mean active work, and `waiting` says the outside Agent waits on the owner's confirmation: the to-do's view (open, local execution idle) files it under Needs you with reason `agent_asks` and the one-line `summary` as its line's `text` (the status when there is none). For `failed` and `cancelled` put why in `summary` (for example a usage limit, an expired sign-in or an offline computer); the view's `finished` line carries it as `reason`. A first terminal value wakes supervision (review for `done`, follow-up for `failed` or `cancelled`). The link routes and this field require `todos_v2`; the field is additive and older extension decoders ignore it.
+- **`external_run` in `todo.changed`** (#16160): the generic workflow-run binding, `{source, run_id, status, summary?, url?, updated_at}`, as it is after the change; left out when none is linked. `running` and `waiting` mean active work, and `waiting` says the outside Agent waits on the owner's confirmation: the to-do's view (open, local execution idle) files it under Needs you with reason `agent_asks` and the one-line `summary` as its line's `text` (the status when there is none). For `failed` and `cancelled` put why in `summary` (for example a usage limit, an expired sign-in or an offline computer); the view's `finished` line carries it as `reason`. A first terminal value wakes supervision (review for `done`, follow-up for `failed` or `cancelled`), and moving into `waiting` wakes it once per stretch to check the confirmation the run waits on. The link routes and this field require `todos_v2`; the field is additive and older extension decoders ignore it.
 - **No order between the two events**: `todo.decision` and `todo.changed` are separate events, and the extension's handlers may run at once, so a decision can be heard before the `todo.changed` that came earlier (and the reverse). Use each event's own fields, and read the to-do when the order matters.
 - They go through a queue of their own (512; the knowledge base's is another), in which a `todo.changed` for a to-do that has one waiting is merged into it (a backlog is at most one a to-do: a to-do created and deleted before the extension was told is none, one created and then changed stays `created`, with the latest state). Past the limit the oldest is dropped and the log says so. Like `kb.changed` they are not stored for redelivery, and a restarted extension reads the to-dos again first.
 
@@ -4461,14 +4739,18 @@ no Persona conversation. Either kind has one stable direction id. Schema: `schem
   the parts together in the owner's language (「达成：…」「在做：…」「要你做：…」, one per line); `todo` is `""`. A work-log
   card renders one line per direction from the day's latest `progress`. `GET /api/v1/assistant/leaders` lists each
   direction's `name` and latest `progress` (`{reached?, doing?, needs_you?, links?, at}`).
-- **Writing from outside (#8236)**: `leaders.write` allows `POST /api/v1/assistant/directions` with a required
+- **Writing from outside (#8236, #22440)**: `leaders.write` allows `POST /api/v1/assistant/directions` with a required
   `name`, required existing knowledge-base `project` and optional complete coding-Agent `machine_id` / `session_id`
-  pair, and the progress route above for any current direction. The create returns a leader with `external: true` and a
-  generated `dir_…` id, not a Persona conversation id. The Agent remains an optional navigation target only: it does
-  not become the supervisor, and its linked to-dos are not newly aggregated. A targetless direction is allowed. The
-  scope opens no read, event, rename, notes, end or to-do route; request `leaders.read` separately when the extension
-  also needs this section's read model. The local `personad` commands use the same-user node socket instead of an
-  extension token (`docs/integrations/script-cli.md`).
+  pair, the progress route above for any current direction, and `PUT /api/v1/assistant/sessions/{mid}/{sid}/direction`
+  to silently file, move, set on its own, or remove a session's direction filing without waking any conversation. The
+  create returns a leader with `external: true` and a generated `dir_…` id, not a Persona conversation id. The Agent
+  remains an optional navigation target only: it does not become the supervisor, and its linked to-dos are not newly
+  aggregated. A targetless direction is allowed. Filing respects protected-space isolation (sessions or directions in
+  spaces hidden from extensions return 404). The scope opens no read, event, rename, notes, end or to-do route; request
+  `leaders.read` separately when the extension also needs this section's read model (`GET /api/v1/assistant/leaders`,
+  `GET /api/v1/assistant/directions/{id}`, and the leader events). The local `personad` commands (`create-direction`,
+  `write-progress`, `file-session`) use the same-user node socket instead of an extension token
+  (`docs/integrations/script-cli.md`).
 - **Leaders made before the extension**: `GET /api/v1/assistant/leaders` (`leaders.read`) lists every direction as
   `leader.changed` would tell it now, with `by` (`assistant` or `user`), `at` and `ended_at?`; current leaders first.
 - They share the to-do events' queue and its limits.
@@ -4534,6 +4816,67 @@ When an extension decides "this needs a person", it sends a phone alert through 
 - **Responsibilities**: when to notify, how often per session and how to detect a stall are the extension's business; the hub only delivers and honors user settings: no notification when the device has **Needs you** (`input`) off, the session is blocked, or the phone is muted. The hub's own pushes (questions, permissions, completion) stay as before; extensions cannot intercept them and do not cause them to be sent twice.
 - **Opening**: alerts with `machine_id` + `session_id` are grouped by session and open that session on tap; without them it is just a message. Buttons are covered in "System-level placements", "Notification buttons".
 - Example: subscribe to `agent.needs_you` / `agent.finished`, then poll `GET /api/v1/sessions`; if a session is stuck waiting for confirmation (no screen reading, no interaction card created by the hub) or has been spinning for 30 minutes, send one `time-sensitive` alert, at most once per session in 30 minutes.
+- **Categorized alerts (#13402)**: when the manifest declares `notification_categories`, an alert can name one of those ids in the optional `category` field of `POST /api/v1/notify` — `ext.NotifyRequest.Category` in the Go SDK (marshalled as `"category"` only when set) or `"category"` in a TypeScript `fetch` body. Before sending, check the initialize state with `(*ext.Init).On("notification_categories", id)`: it returns true when the hub sent no `active` map (an older host) or the id is listed in `initialize.active.notification_categories`, and false after the owner switched that category off. Skip a switched-off category before calling, so the mute also works on a hub that does not enforce categories itself; in the TypeScript SDK the same check is `init.active?.notification_categories?.includes(id) ?? true`. The hub enforces the same rules server-side (feature `extension_notify_categories`): it resolves `category` against the caller's manager report, refuses a missing or unknown id with 400 `category_required` / `unknown_category`, answers a switched-off category `{"sent":false,"reason":"muted"}`, and uses the category priority as the default `push_level`; the six resolution cases and the payload field are described in "Notification categories (#13402)" below.
+
+```go
+if init.On("notification_categories", "reminders") {
+	client, err := init.HubHTTPClient() // or ext.NewHubHTTPClientFromEnv()
+	if err != nil {
+		return err
+	}
+	_, err = client.SendNotify(ctx, ext.NotifyRequest{Title: "Reminder", Body: "Time for a water break.", Category: "reminders"})
+	return err
+}
+```
+
+The hub advertises `extension_notify_categories` in its hello and `/health` feature lists and enforces the category resolution described in "Notification categories (#13402)" below. A hub without that feature (an older hub) ignores `category` and delivers the alert exactly as before; the push and WebSocket `extension_notification` payload carries the optional `category` (generated in every client wire type), which older apps ignore. The SDK-side `Init.On` check stays useful as a client-side short-circuit and keeps a switched-off category quiet on an older hub that does not enforce categories itself.
+
+### Notification categories (#13402)
+
+An extension that sends several kinds of alerts can name them in the manifest so the owner sees plain words for each and can switch a kind off later: for example a reminders package sends "Reminders" (background priority `P2`) and an urgent-failure category at `P0`. A category is a `notification_categories` contribution (point version 1, no method prefix — the point is declarative and needs no RPC runtime):
+
+```json
+{
+  "permissions": {"hub": ["notify"]},
+  "contributes": {
+    "notification_categories": [
+      {"id": "reminders", "title": "Reminders", "priority": "P2"},
+      {"id": "failures", "title": "Failures", "priority": "P0"}
+    ]
+  }
+}
+```
+
+Each item has:
+
+- `id`: `^[a-z0-9][a-z0-9_-]{0,31}$`, unique within the point in the manifest and across installed extensions like other contribution ids.
+- `title`: 1–40 characters of plain text, shown to the owner and translatable with `l10n/<lang>.json` under `notification_categories.<id>` (the translation is bounded to 40 runes).
+- `priority?`: one of `P0`, `P1`, `P2`, with the same meaning as the `push_level` above (`P0` must interrupt, `P1` is the default worth-knowing level, `P2` is background news); omitted reads as `P1`.
+
+A manifest declares at most 16 categories. The host validates every item strictly (unknown fields, a title outside 1–40 characters or a priority outside the closed enum fail the install or upgrade with an error naming the category), and the JSON schema in `schema/extension/manifest.schema.json` (`NotificationCategoryItem`, `NotificationPriority`) carries the same limits and generates the wire types for every client. The point requires the notify authority: `permissions.hub` must contain `notify`, or the manifest must use the legacy full-hub grant `hub_api: true` with no named `permissions.hub` scopes (when `hub` scopes are named, the issued token is scoped to those alone and `notify` must be named explicitly even if `hub_api` is also set); without either effective grant, preview and install refuse with `contributes.notification_categories needs the notify scope (permissions.hub: [notify])`.
+
+Disclosure and switches: categories are **shown, not agreed to**. The install preview carries a "Sends these kinds of alerts" line in the request language (`extension-permissions.notification_categories_title`, "Sends these kinds of alerts" in English and translated in every hub language, `server/internal/i18n/locales/`), listing the category titles joined by the list separator, with the package's `notification_categories.<id>` translations applied. Because a category only labels alerts the `notify` scope already allows, the category ids are deliberately absent from the permission digest, the upgrade "added permissions" lines and `MorePermissions`: adding a category to an upgrade asks for no new consent. Each category is still a contribution `<point>/<id>` and appears in the extension's contributions list with the existing per-contribution switch (`can_disable: true` for installed packages); like every contribution switch it is stored on the server and restarts the extension with that item taken out of the effective manifest.
+
+The manager makes the categories known where the Settings › Notifications rows are built. `GET /api/v1/extensions/-/notification-categories` answers `{"categories": [ExtensionAlertCategory]}` with one row per category of every **enabled** extension, in manifest order within an extension and sorted by the localized extension name and then the extension id. Each row is `{extension, extension_name, id, title, priority, enabled, can_disable}`: `extension` is the extension id; `extension_name` and `title` are localized for the request language (the request's `Accept-Language` or the hub's language header, applying the package's `l10n/<lang>.json` `name` and `notification_categories.<id>` translations with the manifest text as fallback); `priority` is the category's `P0`/`P1`/`P2` (an omitted manifest priority reads as `P1`); `enabled` is the state of the existing contribution switch (`notification_categories/<id>` absent from the extension's disabled contributions); and `can_disable` is false for hub.json/manager.json read-only extensions. The answer is always a list — an empty `categories` when no enabled extension declares categories or the manager has not loaded its extensions. The route requires full credentials (an extension token is refused with 403; its scope is `-`, as recorded in `server/internal/hub/testdata/route_scopes.txt`) and is in `extwire.KeptRoutes`, so while the manager is away the hub serves the last answer it kept; like the other `GET /api/v1/extensions/-/...` lists it is relayed to the manager under the `/api/v1/extensions/` relay prefix. The wire shape is generated from `schema/wire/extension-notifications.schema.json` (`ExtensionAlertCategory`, `ExtensionAlertCategories`).
+
+Muting is the existing contribution switch: `PUT /api/v1/extensions/{id}/-/contributions/notification_categories/{cid}` with `{"enabled": false}`. The switch is stored on the server in the extension's disabled contributions, so the mute holds for the owner's whole account and every device (there is no per-device category mute), and like every contribution switch it restarts the extension with that category taken out of the effective manifest; switching it back on restores the category. A read-only hub.json extension refuses the PUT with 409 `read_only` and its list rows carry `can_disable: false`.
+
+The same rows go to the hub in every `extensions.report`: `notify_categories_declared: true` together with `notify_categories: [ExtensionAlertCategory]`, titles in the manager's default language; the report is re-sent on every registry change, including a contribution switch. An older manager omits both fields, so a newer hub treats categories as unchecked.
+
+**Hub resolution of `category` on `POST /api/v1/notify`.** The field is accepted from extension credentials with the `notify` scope only; any other credential sending `category` gets 400 (`category is only accepted for extension callers`), and an id outside `^[a-z0-9][a-z0-9_-]{0,31}$` gets 400 (`category is not a category id`). For an extension caller the hub reads the report of that extension's own manager (the token pins the manager) and applies exactly these six cases:
+
+| # | Report state and request | Hub behavior |
+| --- | --- | --- |
+| 1 | The report has no `notify_categories_declared` (an older manager) | `category` is accepted unchecked and delivered as today; the payload still carries `extension_notification.category` when the request named one |
+| 2 | The report lists no category for this extension (its report has not caught up after an upgrade) | Accepted unchecked, as case 1 |
+| 3 | The extension has categories and the request omits `category` | 400 with code `category_required`; nothing is delivered |
+| 4 | The named id is not among the extension's reported categories | 400 with code `unknown_category`; nothing is delivered |
+| 5 | The named category's contribution switch is off (`enabled: false`) | The existing muted answer `{"sent":false,"reason":"muted"}`; no APNs, WebSocket or Web Push event and no held-push intercept is recorded |
+| 6 | The category is enabled | Delivered; when the request omitted `push_level`, the category's `priority` (`P0`/`P1`/`P2`, manifest default `P1`) becomes the effective `push_level`; an explicit `push_level` always wins |
+
+The resolution is enforced at delivery time in the hub (`server/internal/hub/notify_categories.go`), so the mute holds for the owner's whole account and every device even if an extension skips the SDK check. A muted category takes the same code path as a muted session: the hub reuses the `{"sent":false,"reason":"muted"}` reply and builds no payload. Every accepted alert whose request named a category carries `extension_notification.category` in the APNs payload and in the `notify` WebSocket event; alerts without a category and `personad notify` (the node CLI), which drops `category` with the other extension-only fields, carry none. The hub announces the enforcement with the `extension_notify_categories` feature flag; the web, Android and Apple Settings › Notifications "Extension alerts" sections that list and toggle these categories are the client slices of #13402.
+
+The SDK side of the contract is in place too: Go programs set `ext.NotifyRequest.Category` (marshalled as `"category"` only when set) and the TypeScript SDK sends `"category"` in the notify body, and both let a program check the active contributions before sending — `(*ext.Init).On("notification_categories", id)` in Go and the equivalent `init.active` check in TypeScript (see "Sending notifications" above). The hub now enforces the same rules; the SDK check remains the recommended client-side short-circuit and the only mute that works against an older hub without `extension_notify_categories`.
 
 ## Model providers
 
@@ -4825,7 +5168,9 @@ Views, components, actions, responses, placements and context all use schema-gen
   UI tests `ExtensionSettingsTests`, `ExtensionMarketTests` (marketplace installation, upgrade preview, marketplace management, saving extension pages, launcher section; `TEST_RUNNER_PERSONA_EXTENSIONS_HUB`),
   `ExtensionSlotsTests` (cards, entries/badges, usage-page segmented controls and chart, opening cards, machine sections),
   unit tests `ExtensionsModelTests`, `ExtensionMarketModelTests`, `ExtensionViewModelTests`, `ExtensionSlotsModelTests`.
-- Web (#1207): **Settings › Extensions**, same lists and details (`web/src/views/settings/Extensions.tsx`, `web/src/lib/extensions.ts`, `/settings?tab=extensions&extension=<id>`; old `?tab=plugins&plugin=<id>` links still open), see `docs/web/web.md` ("Settings").
+- Web (#1207, #22476): **Settings › Integrations & Extensions** (`web/src/views/settings/Integrations.tsx`,
+  `web/src/views/settings/IntegrationDetail.tsx`). Details open at `/settings?tab=integrations&integration=ext:<id>`.
+  Older Extensions and Plugins links still resolve to the same item.
   #1330 adds declarative UI (`settings/ExtensionView.tsx`, `lib/extension-ui.ts`: **Pages** in extension details, launcher-detail sections) and the extension marketplace (`settings/ExtensionMarket.tsx`, `lib/extension-market.ts`: catalog, details, marketplace management).
   #1699 adds auto-upgrade ("Auto-upgrade"): an **Upgrades** group in marketplace-extension details (switch, new-version row and **Review**, last result, `UpgradeGroup`), master switch at the top of marketplace management, same wording as the app (`upgradeDetail` etc. in `lib/extensions.ts`).
   #1895: with `auto_upgrade_paused: "market_removed"` the switch and **Check for updates** are greyed out and the group says that adding the marketplace again with the same address brings upgrades back; a marketplace's delete confirmation says how many installed extensions stop upgrading (`upgradingFrom` in `lib/extension-market.ts`, from `ExtensionView.market`; without it, only that they stop).
@@ -4945,13 +5290,16 @@ and the node follows (`node/plugins.go`). Reconciliation runs on computer connec
   Built-ins are outside reconciliation: no package transfer or `plugin.node.start` (node rejects it too), no directories in `node-plugins/`; UI remains the existing Cua / ego state on machine/settings pages,
   without `node_machines`, pre-enable confirmation or node permission rows.
   **imessage** (step 6) is built-in too: method names remain connector protocol `connector.list/chats/older/changes/search`, through `plugin.node.call {id: "imessage", method: "connector.chats", …}`;
-  old nodes still receive direct `connector.*`. Built-in **Messages (iMessage)** settings have one Mac selector `machines` (`x-os: darwin`, `maxItems: 1`):
+  old nodes still receive direct `connector.*`.
+  **imessage hand-off (#16271)**: a node may let an installed package with the same id `imessage` take over the built-in program. The node announces this in `node.info`'s additive `builtin_handoffs: ["imessage"]` on every build, including `persona_without_imessage` and `persona_core_only` (a node built without the reader can therefore read Messages through the package under the grant the node already has); a node that omits the field is older and the hub never starts the package there. `plugin.node.start` accepts id `imessage` with the unchanged identity, digest, lease and rollback rules, while `cua`, `ego` and `iphone` stay refused with "built into personad". One resolver answers the id, in order: a running package with an unexpired lease receives both `plugin.node.call {id: "imessage"}` and the legacy direct `connector.*` calls through the ordinary package call path, so package RPC error codes (for example `no_permission`, `no_chat`) reach the hub unchanged; with no live package the built-in reader answers as before (the iMessage module when this build includes it and the hub has it on), and a build without the reader gives the old empty `connector.list` / no-connector answer. `plugin.node.stop`, a `plugin.node.sync` that does not list the id and lease expiry hand back to the built-in immediately, so at any instant one reader answers on the Mac. The package is a child of the node process; macOS TCC's responsible-process attribution is inherited across fork/exec, so the node's existing Full Disk Access covers it with no new grant or prompt (real-Mac verification is tracked separately). On darwin the node sets two variables on every node program: `PERSONA_NODE_VIA` (`launchd` or `ssh`, omitted when the start way is unknown) and `PERSONA_NODE_PRIVACY_PROGRAM` (the program TCC holds the node's grant to, the same `fullDiskAccessProgram` the built-in's denial guide names), so the package's access guide names the same program; both names carry the reserved `PERSONA_` prefix and no manifest env can set them, and neither is set on Linux or Windows.
+  Built-in **Messages (iMessage)** settings have one Mac selector `machines` (`x-os: darwin`, `maxItems: 1`):
   enabling a second Mac while one is already enabled returns hub 400 `invalid_config`, `field: machines`, "Only one Mac can be read; turn off ‘<that one>’ first". The `imessage` connector stays the same,
   with its computer selected here: use it if the extension is enabled and one is selected, otherwise manager.json `imessage.machine`; with neither, no connector (`extmgr/imessage_extension.go`).
   The extension then reports `needs_setup`, not running. Selecting another Mac replaces the old selection in one save. Its **Connector Settings** link opens Messages' own access/status and Hand to Persona settings, not a second generic Inbox switch.
   Reading `chat.db` needs **Full Disk Access** on the chosen Mac for the process that runs the node. Grant it to the SSH-server process for an SSH-launched node, or to the program of the launchd agent it runs under: the node's own agent's (`persona-node` or `personad`), or, for the node of the hub's computer, the built-in manager's agent's (`persona-manager` on a new install, `personad` on an older one), or the hub's agent's (`persona-hub` or `personad`) when the hub starts the manager as its child. The error the node reports names that program. Reconnect/restart the node after granting. The connector page reports the resulting access error instead of treating a configured extension as proof of permission.
   manager.json values migrate once at hub startup: name becomes machine id, extension enabled, marker recorded (`imessage.migrated_to_extension`); later user disable/switch choices are not overwritten.
   Unknown machine names or failed writes produce one log line and retry next startup, reading manager.json meanwhile. The manager.json field remains unchanged for one version.
+  **One Messages connector at a time (#16271)**: the id `imessage` has exactly one connector in the manager's registry at every transition step, whichever side provides it (`extmgr/imessage_extension.go`, `extmgr/imessage_provider.go`, `connector/registry.go`). While the registry row is the compiled-in built-in — or no row exists on a build that includes the iMessage module — `applyIMessage` registers the module's `imessagewire.Remote` for the picked Mac: the built-in extension's `machines` first, then manager.json's `imessage.machine`, and that manager.json fallback is read only when the row is absent or the built-in (so it can never put a module Remote back beside an installed package). When an installed row of the same id exists, the generic extension path registers that row's `*proc.Conn` as the single `imessage` connector. The module Remote is retained until the package connector passes the hub-tool shadow check and registry validation, and `addExtensionConnector` swaps the two atomically through `connector.Registry.Replace` (the old entry's removal and the new entry's insertion happen under one registry lock): concurrent readers never observe the id missing or duplicated during the hand-off, and a package registration that fails validation or the shadow check leaves the module Remote serving. `applyIMessage`'s non-built-in branch does not remove the Remote itself, so the ordering where the row reconciliation runs before the package connector is built also keeps exactly one connector (the both-orders test asserts this after every step, and a concurrent reader test samples the swap). The approved official package (`approvedIMessageProvider`: id `imessage`, installed from the official market with the official signing key or a retired one) is deliberately not recorded in `extensionConnectors`, so its Inbox items are admitted and triaged exactly like the built-in's (`fromExtension("imessage")` is false); a non-official `imessage` row — a local upload, a private market, a directory origin or a remote plugin — stays an ordinary extension connector and goes through extension triage. In both states `GET /api/v1/connectors` reports the row `config_source: "extension"` and `auth_mode: "none"`, and `IntegrationConnectors` reports `OwnerExtension: "imessage"`. The reverse hand-off is atomic too: when the package connector is removed or the row is rolled back to the built-in (`Registry.Rollback`), `removeExtensionConnector` detects the restorable package -> built-in transition (the iMessage module is built in, the `imessage` row is the compiled-in built-in or absent, and a Mac is configured) and leaves the package `*proc.Conn` registered instead of removing it under the per-id connector lock; after releasing that lock it re-runs `applyIMessage`, which builds the module Remote and replaces the incumbent through the same `connector.Registry.Replace` (one registry lock covers the proc.Conn's removal and the Remote's insertion). Concurrent `All`/`Get` readers therefore never observe zero or two connectors during the rollback, and `TestIMessageProviderConnectorRollbackNeverZeroOrTwo` samples the rollback under `-race` asserting exactly one `imessage` connector at every snapshot; a rejected replacement leaves the package connector serving. Removals that cannot restore the built-in (an installed row still owns the id during a package restart, a build without the iMessage module, or no Mac configured) take the ordinary `Registry.Remove` path, and with no Mac the built-in state is correctly empty. The lock order is `imessageSettingsMu` before `connectorChange(imessage).mu`, never the reverse; the atomic reverse swap runs in `applyIMessage` after the per-id connector lock is released and takes the registry lock inside `Registry.Replace`. Together with the node hand-off above, at any instant there is one Messages connector on the manager and one reader answering on the Mac.
   **iphone** (#3450) is a built-in node program as well: only `plugin.node.call {id: "iphone", method: status | call | pair | forget | cancel}`,
   with no old names (`internal/modules/phone-extra/nodeiphone/iphone.go`, `docs/extensions/iphone-pairing.md`).
   All three built-in manifests specify `node: {command: "builtin", machines: "machines"}` (`NodeBuiltin`). Installed packages with `builtin` are rejected; only hub built-ins may use it.
@@ -4959,6 +5307,23 @@ and the node follows (`node/plugins.go`). Reconciliation runs on computer connec
   no node permission rows, and the consent digest is the same as without a node section. UI is therefore unchanged. Anything related to packages, status, confirmation or consent uses `NodeProgram()`, not `Node` directly.
   On-connection reconciliation (`reconcileNodePrograms`, `extmgr/builtin_programs.go`): first each built-in's own queries (cua status, no-auto-lock and cursor, ego status,
   `builtinConnected`; runs even with the extension disabled, each knows what to report then), then installed-package sync; each runs in its own goroutine without waiting for others, as before.
+
+- **iMessage provider admission and reader call scope (#16271)**: the hub keeps the same hand-off table on its side (`server/internal/extmgr/imessage_provider.go`, `builtinNodeHandoffs` = `["imessage"]`). When reconciling a package whose id is a hand-off id on a computer (`syncExtensionNode`), the hub admits its `plugin.node.start` only when both conditions hold: the installed row is the approved official provider (`approvedIMessageProvider`: id `imessage`, installed from the official market with the official signing key or a retired one — a local upload, a directory install, a private market's package or a remote plugin of the same id never qualifies), and that computer's node announced the id in `node.info`'s `builtin_handoffs` (`Machine.handsOff`). A non-official `imessage` package is never started; that machine's node row is `error` with the localized `hub-imessage.reader_not_official` text ("Only the official Messages extension can read Messages on a Mac" in English, with zh-Hans and ja translations). A node without the announcement is older: the package is not started, the row is `outdated` with the existing `hub-extension_nodes.node_outdated` "update personad" text, and the node keeps answering through its built-in reader. Every other extension id follows the ordinary start rules.
+
+  The official package's hub program reaches the Mac reader through `nodes.call {id: "imessage"}`; the hub scopes that call (`imessageNodeCallScope`) before forwarding it as `plugin.node.call`, after the usual switched-on-for-this-machine and online checks:
+
+| Caller for id `imessage` | Method | Params | Outcome |
+| --- | --- | --- | --- |
+| Approved official provider on the picked Mac | `connector.list` | none | forwarded: reader status |
+| Approved official provider on the picked Mac | `connector.chats`, `connector.older`, `connector.changes`, `connector.search` | `keep: "contacts"` | forwarded: only conversations with contacts |
+| Approved official provider on the picked Mac | the four content reads | `keep` empty, `"all"` or any other value | `permission_denied` |
+| Any caller for id `imessage` | any other method (for example `connector.nope`) | any | `permission_denied` |
+| A non-approved row of id `imessage` | any method | any | `permission_denied`: only the official Messages extension may read Messages |
+| Any other extension id | any method | any | unchanged: the generic `nodes.call` rules apply |
+
+  The method names stay the connector-protocol names the built-in reader has always used, so the wire to the Mac is identical for the built-in and the package. The host's own Messages view reads every conversation (the unfiltered `keep: "all"` path) through the module Remote's `imessageCall`, not through this package scope. The additional condition that content reads require Hand to Persona on and Inbox visibility not blocking `imessage` (the `not_handed` error code) is enforced by the Hand-to-Persona slice of this work.
+
+  **The Messages routes served from the package's reader (#16271, T16271-6)**: every `/api/v1/imessage…` route (`GET /api/v1/imessage`, `PUT /api/v1/imessage/settings`, `DELETE /api/v1/imessage/data`, `GET /api/v1/imessage/chats` and `/chats/{id}/messages`, and the shared connector delete/archive routes) goes through one `imessageSurface` (`server/internal/extmgr/imessage_surface.go`), so no client changes when the official package supplies iMessage. While the `imessage` registry row is the compiled-in built-in, the surface is the module's `imessagewire.Remote` exactly as before (its Chinese explanations stay byte-identical and ignore the request language). When the current row is the enabled, approved official package with one picked Mac, `applyIMessageProvider` (`server/internal/extmgr/imessage_provider.go`) fills a `providerReader` for that Mac (display name from the machine row, falling back to the id) and the routes answer from its direct scoped reads over the same `imessageCall` → `plugin.node.call {id: "imessage"}` path: `connector.list` for status (the background loop checks immediately on creation, every 5 minutes when ok and every 1 minute otherwise, and is poked at once when the picked Mac connects through `Manager.NodeConnected` or when a page read fails with no-permission / node-too-old / offline), and `connector.chats` / `connector.older` for the app's pages with `{id, limit, before}` and **no `keep`** (the app's own Messages view reads every conversation; the `keep: "contacts"` gate above applies only to the package hub program's `nodes.call`). Conversation ids pass the same `imessagewire.ValidChat` shape check before anything is sent. Answers decode into the shared `imessagewire` page/status types, so the JSON fields are the same whichever program answers; failures map to the same HTTP codes and error codes as the built-in (`404 no_chat`, `403 no_permission`, `409 node_outdated`, `503 offline`, `502` otherwise), including the node code `not_running` mapped to `imessagewire.ErrReaderNotRunning` and the localized `hub-imessage.reader_starting` sentence. The bridge's explanations come from the `hub-imessage.*` catalog keys in en, zh-Hans and ja (`checking`, `offline`, `node_too_old`, `no_permission`, `no_chat`, `not_a_mac`, `read_failed`, `reader_starting`); the zh-Hans texts are byte-equal to the built-in Remote's hard-coded Chinese for the same Mac name. The provider's Hand-to-Persona state is initialized from the stored `imessage.ai` choice (on read error it starts off and sets the pending flag, as the module Remote does) and the same archive fence is initialized; the settings/delete transitions and `enforceIMessageVisibility` drive the surface instead of the registered connector. With no picked Mac, a disabled or non-approved row, or no provider at all, the surface is nil and the routes answer `404 not_configured` exactly as before; the bridge is stopped and replaced atomically under `imessageSettingsMu` on every reconciliation, rollback or removal, so at any instant one surface serves the id.
 
 ## Schema and types for all four clients
 
@@ -4997,7 +5362,7 @@ and public extension programs use `ext` directly; the conformance kit and the hu
 | Package | Contents |
 | --- | --- |
 | `wire` | Generated types: manifest, protocol frames/error codes, `initialize`, `UIParams`, View/components, `ActionResult`… (do not edit manually) |
-| `ext` | Runtime: `ext.Main(ext.Program{…})` speaks the protocol over stdin/stdout (`initialize`, `ping`, `manifest`, `not_initialized` / `wrong_protocol` / `unknown_method` / `no_contribution`), dispatches calls by namespace to `Namespaces`; `UI` routes `ui.render` / `ui.action` by contribution id (empty action result redraws); `HTTP` serves on the hub-supplied socket (`/health` answered by SDK; when the hub closes stdin or sends SIGTERM, `Main` stops accepting connections and waits up to 5 seconds for the requests in flight before it returns); `Hub.Call` / `Notify` / `Badge` / `Invalidate`; `Env()` accepts three sets of env names; `Init.Info()` accepts `extension` and legacy `plugin`; errors use `*ext.Error{Code, Message}`; system placements ("System-level placements"): widgets are `Page`s with `placement: widget`, identified by `UIRequest.Widget()` / `Family()`; `Shortcuts` routes `shortcut.run` by contribution id (`ShortcutRequest` has `Values`, returns `wire.ShortcutResult{Text, View}`) |
+| `ext` | Runtime: `ext.Main(ext.Program{…})` speaks the protocol over stdin/stdout (`initialize`, `ping`, `manifest`, `not_initialized` / `wrong_protocol` / `unknown_method` / `no_contribution`), dispatches calls by namespace to `Namespaces`; `UI` routes `ui.render` / `ui.action` by contribution id (empty action result redraws); `HTTP` serves on the hub-supplied socket (`/health` answered by SDK; when the hub closes stdin or sends SIGTERM, `Main` stops accepting connections and waits up to 5 seconds for the requests in flight before it returns); `Hub.Call` / `Notify` / `Badge` / `Invalidate`; `Env()` accepts three sets of env names; `Init.Info()` accepts `extension` and legacy `plugin`; errors use `*ext.Error{Code, Message}`; system placements ("System-level placements"): widgets are `Page`s with `placement: widget`, identified by `UIRequest.Widget()` / `Family()`; `Shortcuts` routes `shortcut.run` by contribution id (`ShortcutRequest` has `Values`, returns `wire.ShortcutResult{Text, View}`); `Schedules` routes `schedule.run` by job contribution id (`ScheduleRunner func(context.Context, *Hub, wire.ScheduleRunParams) (wire.ScheduleRunResult, error)`, #13402, see "Scheduled jobs (#13402)"); `(*Init).On(point, id) bool` reports whether a contribution is active in `initialize.active` (true when an older host sent no active map), used to skip a switched-off `notification_categories` id before sending |
 | `exttest` | Conformance checks in the extension's own `go test`: `exttest.Check(t, manifest, exttest.Serve(t, program))` (or `exttest.Program(t, path)` for a built program): handshake, error codes, snake_case, every `ui` contribution rendered in its slot (widgets once per `families` entry) with View checks (`schema/extension`, plus https, item/character counts and card limits), every shortcut called once through `shortcut.run` (empty values; may reject with text, not `unknown_method` / `no_contribution`), exit after stdin closes. `personad extension test` uses the hub's stricter checks (same as install/render validation) |
 
 ```go
@@ -5011,7 +5376,7 @@ func main() {
 
 `@persona/extension` (not published to npm; copied into extension repos), for Bun: `main({id, version, manifest, init, namespaces, ui, fetch})` maps one-to-one to Go's `ext.Main`
 (`connect(prog, write)` is the same without stdin, for tests); `Hub`'s `call` / `notify` / `badge` / `invalidate`, `env()`, `decodeState` / `encodeState`, `ExtError`;
-`shortcuts` (`shortcut.run`), `isWidget()`; `wire.ts` contains generated types. Calls arriving immediately after `initialize`, without awaiting its response, wait for it to finish.
+`shortcuts` (`shortcut.run`), `schedules` (`schedule.run` by job contribution id; the handler receives `wire.ScheduleRunParams & { hub }` and returns `ScheduleRunResult` or `{}`; #13402, see "Scheduled jobs (#13402)"), `isWidget()`; `wire.ts` contains generated types. Calls arriving immediately after `initialize`, without awaiting its response, wait for it to finish.
 
 **Packaging**: `bun build --compile --minify --target=bun-<linux|darwin>-<x64|arm64> src/main.ts --outfile bin/<id>-<platform>`; all four platforms can cross-compile on one Linux machine,
 60–80 MB per file (includes Bun). The package contains only this executable; neither hub nor computer needs Node / Bun.
@@ -5566,3 +5931,45 @@ App-configured upstreams need no hub restart: changing settings/keys restarts th
 - **Same-origin API & Service Worker isolation**: when selected, the hub serves the extension's bundle on the hub origin with `X-Persona-Web-Shell`, `Vary: Cookie`, private cache headers, and `<base>` rewriting for reverse-proxy subpaths; `/pake/*` falls back to built-in OPAQUE assets when unbundled. Custom Web Shells cannot register a Hub-origin Service Worker (`Service-Worker: script` returns `404`), and the built-in Service Worker drops its caches and unregisters itself on `X-Persona-Web-Shell` responses.
 - **Guaranteed fallback**: navigating to `?shell=builtin` on any Web UI path (for example `/?shell=builtin`) bypasses the Service Worker, clears the shell cookie server-side, sends `Clear-Site-Data: "cache"` (preserving `localStorage` login tokens), and redirects to a strictly same-origin path back to the built-in Web UI. Disabling or uninstalling the active shell extension automatically falls back to the built-in Web UI.
 - **Permission consent**: `web_shells` IDs are part of `extension.Digest` and `MorePermissions`, and `ExplainWith` discloses that the extension renders an opt-in Web/Desktop UI on the hub origin. A reference 4-layer workspace template lives in `sdk/templates/web-shell/`.
+
+## Custom Web page review and authorization
+
+This flow serves people who choose to use a custom page in an extension. A page starts disabled. The owner's Agent
+reviews one immutable version, reports the risks it found, and leaves the decision to the owner. Existing declarative
+contributions keep their usual behavior, including other contributions in the same package.
+
+The Hub derives the state from the current snapshot, its review receipt, and its grant. `unreviewed` means no passing
+review for the current activation. `reviewed_pending_owner` means the current activation passed and needs the owner's
+approval. `enabled` requires that receipt and its active grant. A high-risk or incomplete review leaves the page
+unreviewed, including when the package was added with the development command.
+
+An enrolled owner device can query `GET /api/v1/extensions/{id}/-/web-bundles/{page}` on the manager that owns the
+installation. The response includes a plain-text report, the verified publisher or `unsigned`, the file manifest,
+the upgrade diff, and the static scan findings. `POST` to `/review`, `/authorize`, or `/revoke` below that page with
+the opaque string `page_revision` and `digest` from the status. Each operation returns the current status, including
+`review_job_id` while a review runs. The Hub gives the selected manager a one-use proof for that exact request and
+locks the device enrollment and page while applying the decision.
+Duplicate authorization returns the active grant. Revocation invalidates the grant and advances the revision so a
+delayed authorization click needs a fresh owner decision.
+
+The review uses the owner's configured Assistant launcher on its confirmed computer. The first supported launcher
+is local Claude Code with API credentials and structured output. The node launches one ephemeral session with only
+the structured-result tool. It supplies the files, scan, permissions, and diff as JSON evidence, in a message separate
+from the review instructions. Unsupported launchers, absent credentials, incomplete evidence, output truncation and
+timeouts leave the page gated. The runner requires complete evidence within a 256 KiB encoded limit. Only a structured
+completion correlated to the selected machine, session and run can issue a receipt.
+
+On an owner request, the manager supplies the current `PageSnapshot` directly from its package verifier. It keeps the
+package stable until the Hub binds the verified digest to the enrolled owner and applies the command. The publisher
+field identifies the verified market signing key, or reports `unsigned`. The report includes changes to files and
+allowed actions. The Hub stores the manifest and available review bytes together and keeps the old receipts and grants
+as history.
+
+The manager's package record gives a fresh install ID to a reinstall and advances each affected page's revision on
+upgrade or rollback. A backend-only change advances the revision of the dependent privileged page. An unchanged
+static page keeps its revision. Removal and package replacement retire stale Hub activations and close their uses.
+The development path supplies the same sealed evidence and uses the same gates.
+
+A renderer uses the sealed bytes for its activation and binds the instance and its confirmations to
+`OpenWebBundleUse`. A lost Hub connection closes active uses. Privileged dispatch checks the lease and the dependent
+backend artifact before using the action contract.

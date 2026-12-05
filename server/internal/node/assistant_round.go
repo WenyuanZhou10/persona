@@ -450,6 +450,7 @@ func (n *Node) stopAwaited(id string) bool {
 		return false
 	}
 	p.awaitStopped = true
+	p.forgetTaskInventoryLocked()
 	p.stop()
 	return true
 }

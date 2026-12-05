@@ -26,7 +26,7 @@ import { makeSessionLookup } from "../lib/todos";
 import type { Machine } from "../lib/types";
 import { cx, IconButton, useNow } from "../ui/atoms";
 import { Icon } from "../ui/icons";
-import { OverviewArrangeButton } from "./extensions/ExtensionSlots";
+import { OverviewArrangeButton } from "./extensions/ExtensionPlaces";
 import { OverviewBody, type OverviewSections } from "./OverviewBody";
 import { Rule } from "./overview/MorningParts";
 import { FollowUps, Today, Yesterday } from "./overview/MorningStory";
@@ -110,8 +110,8 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
         <span className="flex-1" />
         <a
           data-overview-notifications-link
-          href={href({ name: "notifications" })}
-          onClick={(e) => onLinkClick(e, { name: "notifications" })}
+          href={href({ name: "inbox", view: "history" })}
+          onClick={(e) => onLinkClick(e, { name: "inbox", view: "history" })}
           className="inline-flex h-8 items-center gap-1.5 rounded-control bg-field px-2.5 text-label font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
         >
           <Icon name="bell" size={14} stroke={2.1} className="shrink-0" />

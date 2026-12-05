@@ -668,14 +668,22 @@ func readCodexOrigin(path string) codexOrigin {
 }
 
 func readCodexOriginIn(path string, pass *codexListPass) codexOrigin {
+	return readCodexOriginHeader(path, pass, true)
+}
+
+func readCodexOriginHeader(path string, pass *codexListPass, useCache bool) codexOrigin {
 	if path == "" {
 		return codexOrigin{}
 	}
-	codexOrigins.Lock()
-	entry, ok := codexOrigins.m.get(path)
-	codexOrigins.Unlock()
-	if ok && entry.valid {
-		return entry.origin
+	var entry codexOriginEntry
+	var ok bool
+	if useCache {
+		codexOrigins.Lock()
+		entry, ok = codexOrigins.m.get(path)
+		codexOrigins.Unlock()
+		if ok && entry.valid {
+			return entry.origin
+		}
 	}
 	var st os.FileInfo
 	if ok {
@@ -705,7 +713,7 @@ func readCodexOriginIn(path string, pass *codexListPass) codexOrigin {
 		st = info
 	}
 	storeNegative := func() codexOrigin {
-		if st != nil {
+		if useCache && st != nil {
 			codexOrigins.Lock()
 			if cur, exists := codexOrigins.m.peek(path); !exists || !cur.valid {
 				codexOrigins.m.put(path, codexOriginEntry{size: st.Size(), mtime: st.ModTime()})
@@ -769,9 +777,11 @@ func readCodexOriginIn(path string, pass *codexListPass) codexOrigin {
 			o.started = &proto.SessionHierarchy{AgentIntroduced: true}
 		}
 	}
-	codexOrigins.Lock()
-	codexOrigins.m.put(path, codexOriginEntry{origin: o, valid: true})
-	codexOrigins.Unlock()
+	if useCache {
+		codexOrigins.Lock()
+		codexOrigins.m.put(path, codexOriginEntry{origin: o, valid: true})
+		codexOrigins.Unlock()
+	}
 	return o
 }
 
@@ -822,7 +832,7 @@ func codexAppOriginIn(src codexSource, pass *codexListPass) bool {
 
 // A shared app-server can stamp the node's initialize name on an App-created chat (#10438).
 func (o codexOrigin) sharedAppStamp() bool {
-	return o.originator == "persona" && o.source == "vscode" && !o.sub
+	return o.originator == codexAssistantClient && o.source == "vscode" && !o.sub
 }
 
 // Use the usual desktop safeguards for a desktop origin or an ambiguous stamp

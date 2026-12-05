@@ -28,7 +28,7 @@ export struct PhoneConversationSearch {
   @Monitor('query','agents','model.connected') update(): void { this.search.schedule(this.model, this.query, this.agents); }
   @Computed get rows(): PhoneChatMatch[] {
     const rows = this.agents ? this.model.directorySessions : this.model.conversations;
-    return mergeChatMatches(localChatMatches(rows,this.query,this.agents),this.agents ? [] : this.search.matches);
+    return mergeChatMatches(localChatMatches(rows,this.query,this.agents), this.search.matches);
   }
   private main(hit:PhoneChatMatch):boolean {
     return !this.agents && !!this.model.mainId && hit.row.id===this.model.mainId &&
@@ -99,11 +99,21 @@ export struct PhoneConversationSearch {
                 .fontSize(this.assistantDrawer ? String(this.sidebarSize(22,29))+'vp' : '19vp')
                 .width(this.assistantDrawer ? this.sidebarSize(24,31.5) : undefined).fontColor([Colors.secondary])
               Column({space:this.assistantDrawer ? 2 : 3}) {
-                Text(this.main(hit) ? tr('main_chat') : hit.row.title || tr('persona'))
-                  .fontSize(this.assistantDrawer ? Tokens.interfaceFontVp(17,nativeEnvironment.fontScale) : Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-                  .minFontScale(this.assistantDrawer ? 1 : Tokens.typeMinScale('bodyUi')).maxFontScale(this.assistantDrawer ? 1 : Tokens.typeMaxScale('bodyUi'))
-                  .lineHeight(this.assistantDrawer ? String(this.sidebarSize(20.3,27.7))+'vp' : undefined)
-                  .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(this.assistantDrawer ? 1 : 2).textOverflow({overflow:TextOverflow.Ellipsis})
+                Row({space:6}) {
+                  Text(this.main(hit) ? tr('main_chat') : hit.row.title || tr('persona'))
+                    .fontSize(this.assistantDrawer ? Tokens.interfaceFontVp(17,nativeEnvironment.fontScale) : Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                    .minFontScale(this.assistantDrawer ? 1 : Tokens.typeMinScale('bodyUi')).maxFontScale(this.assistantDrawer ? 1 : Tokens.typeMaxScale('bodyUi'))
+                    .lineHeight(this.assistantDrawer ? String(this.sidebarSize(20.3,27.7))+'vp' : undefined)
+                    .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(this.assistantDrawer ? 1 : 2).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
+                  if (hit.archived) {
+                    Text(tr('phone_chat_archived'))
+                      .fontSize(Tokens.typeSize('badge', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge'))
+                      .fontColor(Colors.secondary).padding({left:6,right:6,top:2,bottom:2})
+                      .backgroundColor(Colors.control).borderRadius(Tokens.radiusCapsule)
+                      .id('phone_search.archived_badge')
+                  }
+                }.width('100%')
                 if (hit.subtitle && this.assistantDrawer) {
                   Text() {
                     ForEach(phoneSearchExcerpt(hit.subtitle,hit.ranges,nativeEnvironment.fontScale),(part:SearchTextPart) => {

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -87,7 +89,7 @@ func TestSnapshotBoundsAmbientDetail(t *testing.T) {
 		"  - 完成未看：300 个，agents_list state=unread 查；其中停在等用户决定的：停在你决定上的重构 0（build-2，session_id=a0000000）：等你定：先拆表还是先迁数据；停在你决定上的重构 1",
 		"等你定：要不要回滚昨晚的发布",
 		"  - 做完的（24 小时内）：300 个，agents_list state=done 查",
-		"- 模型档位：Performance (performance)；Agent 预设（agent_start / task_plan 的 tier）：tier-00、tier-01、",
+		"- 模型档位：Performance (performance)；预设是快捷方式；每台电脑能跑什么用 a2a_sessions 或 machines_list 查：tier-00、tier-01、",
 		"tier-11（各预设的用途和配置没列在这里，挑预设前先用 model_profiles_list 查）",
 		"- 飞书未读会话 203 个",
 		"  - @我：发布群 0（3 条）：@你：第 0 版今天能发吗；发布群 1（3 条）：@你：第 1 版今天能发吗；发布群 2（3 条）",
@@ -271,7 +273,7 @@ func TestContextTiersByToolList(t *testing.T) {
 	s, st := boundedService(t)
 	ctx := context.Background()
 	main := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "main"}).Text
-	short := "- 模型档位：Performance (performance)；Agent 预设（agent_start / task_plan 的 tier）：dev、review（各预设的用途和配置没列在这里，挑预设前先用 model_profiles_list 查）\n"
+	short := "- 模型档位：Performance (performance)；预设是快捷方式；每台电脑能跑什么用 a2a_sessions 或 machines_list 查：dev、review（各预设的用途和配置没列在这里，挑预设前先用 model_profiles_list 查）\n"
 	if !strings.Contains(main, short) {
 		t.Errorf("the main conversation's profile line, want %q:\n%s", short, main)
 	}
@@ -281,7 +283,7 @@ func TestContextTiersByToolList(t *testing.T) {
 		}
 	}
 	round := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "back"}).Text
-	whole := "- 模型档位：Performance (performance)；Agent 预设（agent_start / task_plan 的 tier）：dev = claude · 默认模型（Development and debugging）；review = gw · gw/model-x · high（Code review and design）\n"
+	whole := "- 模型档位：Performance (performance)；预设是快捷方式；每台电脑能跑什么用 a2a_sessions 或 machines_list 查：dev = claude · 默认模型（Development and debugging）；review = gw · gw/model-x · high（Code review and design）\n"
 	if !strings.Contains(round, whole) {
 		t.Errorf("the background supervisor's profile line, want %q:\n%s", whole, round)
 	}

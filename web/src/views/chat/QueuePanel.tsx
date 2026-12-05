@@ -44,6 +44,8 @@ export interface QueuePanelProps {
   optimistic?: QueueEntry[];
   memory?: RefObject<QueueSnapshot | undefined>;
   onAccepted?: (ids: string[]) => void;
+  onQueueRemoving?: (id: string, active: boolean) => void;
+  onQueueRemoved?: (ids: string[]) => void;
   cancelQueued?: (id: string) => boolean;
   /** A phone on its side: one line, "N queued", in the line of the run's status (outside the composer), that opens the
    *  same rows under it. */
@@ -138,6 +140,8 @@ function QueuePanelBody({
   optimistic: local = [],
   memory,
   onAccepted,
+  onQueueRemoving,
+  onQueueRemoved,
   cancelQueued,
   compact,
   onEditQueue,
@@ -164,8 +168,10 @@ function QueuePanelBody({
   const runtimeSource = session.source_kind === "runtime";
   const runtime = persona === undefined && runtimeSource;
   const editable = canEdit && (session.capabilities?.queue_edit ?? (!runtime && session.agent !== "agy"));
-  // a Claude or agy takes queued messages at its next step, and can be given them now (#6088, #14871); so does a Persona chat's (#4342)
-  const takesNow = canEdit && (session.capabilities?.queue_send_now ?? (!runtime && (session.agent === "claude" || session.agent === "agy" || (persona !== undefined && own > 0))));
+  // a Claude or agy takes queued messages at its next step, and can be given them now (#6088, #14871); so can a
+  // pane-driven Codex with a live app-server route (#21867); so does a Persona chat's (#4342). An explicit
+  // queue_send_now:false (external Codex owner, Codex Desktop) overrides this fallback.
+  const takesNow = canEdit && (session.capabilities?.queue_send_now ?? (!runtime && (session.agent === "claude" || session.agent === "agy" || session.agent === "codex" || (persona !== undefined && own > 0))));
   const listId = useId();
   const explainId = useId();
   const inspectorId = useId();
@@ -358,22 +364,31 @@ function QueuePanelBody({
     const targetDraftKey = draftKey;
     const targetRestore = onRestoreQueued;
     const targetEdit = onEditQueue;
+    const targetQueueRemoving = onQueueRemoving;
+    const targetQueueRemoved = onQueueRemoved;
     const targetIndex = row.i;
     const targetRaw = row.raw;
     const targetImages = row.images;
     const keep = !local ? keepAllBut(own, targetIndex) : null;
     const mine = keep ? { order: keep, queue: queueKey } : null;
     if (del && mine) setHeld(mine);
+    let removed = false;
+    if (!local && keep) targetQueueRemoving?.(row.id, true);
     void run(row.id, async (ctx) => {
       let r: QueueEditResult | undefined;
       if (!local && keep) {
         const edited = await editQueue(keep, ctx.isMountedRun);
         if (!edited.sent) return false;
+        removed = true;
+        targetQueueRemoved?.([row.id]);
         r = edited.result;
         if (!del && mine && ctx.isMountedRun()) {
           setHeld(mine);
           holdFor(mine);
         }
+      } else if (local) {
+        removed = true;
+        targetQueueRemoved?.([row.id]);
       }
       const raw = local
         ? targetRaw
@@ -396,6 +411,8 @@ function QueuePanelBody({
         else setHeld((h) => (h === mine ? null : h));
       }
       if (ok) toBox(!del);
+    }).finally(() => {
+      if (!removed && !local && keep) targetQueueRemoving?.(row.id, false);
     });
   };
   useEffect(() => {
@@ -518,7 +535,13 @@ function QueuePanelBody({
       cwd={session.cwd}
       editable={editable}
       movable={editable && own > 1 && row.i >= 0}
-      takesNow={takesNow && row.i >= 0}
+      // A default /t Codex keeps the row optimistic until the session push
+      // projects session.queued; the POST has already answered {queued:true}
+      // and the app-server holds the entry (#21867 real-UI round 4). Let that
+      // Codex optimistic row offer Send now too; the node resolves the first
+      // queue entry itself when the click carries no projected text. Other
+      // agents keep the confirmed-row-only behaviour.
+      takesNow={takesNow && (row.i >= 0 || session.agent === "codex")}
       sendNowTip={sendNowTip}
       explain={explain}
       explainId={explainId}
@@ -547,6 +570,8 @@ function QueuePanelBody({
   // The messages other conversations sent in: one line while collapsed, their read-only rows when opened (#6394).
   // Its hairline only parts it from the owner's rows above: with none of those it is the card's first thing, and a line
   // over it (and the empty list's padding) would stand alone at the card's top.
+  const compacting = session.compaction?.state === "running";
+  const showRelayTiming = !compacting && !mixedRelays;
   const relayedLine = relayedRows.length > 0 && (
     <div data-queue-relayed-group className={cx((shown.length > 0 || hasWait) && "border-t border-line")}>
       <button
@@ -554,15 +579,16 @@ function QueuePanelBody({
         aria-expanded={relayedOpen}
         data-queue-relayed-summary
         onClick={() => setRelayedOpen((o) => !o)}
-        className="touch-hit flex h-8 w-full items-center gap-1.5 px-3 text-label leading-none whitespace-nowrap text-ink-3 transition-colors hover:bg-hover hover:text-ink"
+        className={cx("touch-hit flex h-8 w-full items-center gap-1.5 px-3 leading-none whitespace-nowrap text-ink-3 transition-colors hover:bg-hover hover:text-ink",
+          compacting ? "text-submeta" : "text-label")}
       >
         {/* in the rows' 20 px handle column, so the summary's words line up with every row's */}
         <span aria-hidden className="flex size-5 shrink-0 items-center justify-center">
           <Icon name="chat" size={13} stroke={2} />
         </span>
         <span className="min-w-0 flex-1 truncate text-left">
-          <span className="font-medium text-ink-2">{t("chat-queuepanel.relayed_summary", { count: relayedRows.length })}</span>
-          {!mixedRelays && <span data-queue-relayed-when> · {relayNote(noWakeCount > 0)}</span>}
+          <span className={compacting ? undefined : "font-medium text-ink-2"}>{t("chat-queuepanel.relayed_summary", { count: relayedRows.length })}</span>
+          {showRelayTiming && <span data-queue-relayed-when> · {relayNote(noWakeCount > 0)}</span>}
         </span>
         <Icon name="chevron" size={13} className={cx("shrink-0 transition-transform duration-200", relayedOpen && "rotate-180")} />
       </button>
@@ -574,7 +600,7 @@ function QueuePanelBody({
               raw={source?.text ?? row.raw}
               from={source?.from}
               note={relayNote(source?.noWake ?? false)}
-              showNote={mixedRelays}
+              showNote={!showRelayTiming}
               n={own + pos + 1}
               mid={session.machine_id}
               cwd={session.cwd}
@@ -606,7 +632,7 @@ function QueuePanelBody({
   ) : null;
   const rowsAndFold = (
     <>
-      {shown.length > 0 && (!compact || hasWait) && (
+      {shown.length > 0 && (hasWait || (!compact && !compacting)) && (
         <div
           data-queue-header
           className={cx(

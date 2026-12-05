@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // A refused final edit leaves the progress card's original Stop button visible.
@@ -357,6 +358,7 @@ func testFeishuStopBeforeTheRunWatcher(t *testing.T, delivered chan struct{}, ho
 // only after releasing and joining the real delivery; the old cleanup order never
 // runs, so a matching timeout without that marker fails this regression.
 func TestFeishuStopWatcherTimeoutReleasesDelivery(t *testing.T) {
+	testkit.Slow(t, "re-runs the test binary, whose child waits out a 5 s watcher timeout")
 	needsLarkLayer(t) // the chat is the lark module's
 	const childEnv = "PERSONA_TEST_STOP_WATCHER_TIMEOUT"
 	if os.Getenv(childEnv) == "1" {

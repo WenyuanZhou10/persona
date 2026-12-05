@@ -19,6 +19,8 @@ func (p *spanPort) OwnerWords(ctx context.Context, from, to time.Time, limit int
 	return p.fakePort.OwnerWords(ctx, from, to, limit)
 }
 
+// OwnerAgentWords is asked for the same spans as OwnerWords; wordSpans counts one source, so it records none.
+
 func TestPrepareDigestsAcrossDST(t *testing.T) {
 	ny, err := time.LoadLocation("America/New_York")
 	if err != nil {

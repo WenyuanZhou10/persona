@@ -41,6 +41,9 @@ registerHooks({
     if (specifier === './ClientModel' && context.parentURL?.endsWith('/TodoWorkspace.ets')) {
       return { url: 'craft-stub:client', shortCircuit: true };
     }
+    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ClientLocale' || specifier === '../core/SupervisionFleet')) {
+      return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
+    }
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
       return { url: new URL(specifier.endsWith('.ets') ? specifier : specifier + '.ets', context.parentURL).href, shortCircuit: true };
     }
@@ -275,9 +278,10 @@ test('ComposerTopStrip, Conversation, MarkdownText, WorkStepsCard, and localized
   assert.ok(conversation.includes('owner.reportError(error as Error)'));
   assert.ok(conversation.includes('toastCenter.error(tr('));
 
-  // MarkdownText: sync pasteboard + disposed guard + wrappedCodeKeys cleanup/pruning
+  // MarkdownText: async pasteboard + disposed guard + wrappedCodeKeys cleanup/pruning
   assert.ok(markdown.includes('wrappedCodeKeys'));
-  assert.ok(markdown.includes('setDataSync('));
+  assert.ok(markdown.includes('setData('));
+  assert.ok(!markdown.includes('setDataSync('));
   assert.ok(markdown.includes('this.disposed'));
   assert.ok(markdown.includes('this.wrappedCodeKeys = []'));
   assert.ok(markdown.includes("tr(this.isCodeWrapped(blockKey) ? 'code_unwrap_lines' : 'code_wrap_lines')"));

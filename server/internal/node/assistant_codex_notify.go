@@ -2,7 +2,6 @@ package node
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
 	"io"
 	"time"
@@ -49,10 +48,18 @@ func (c *codexConn) receive(m codexMessage) {
 		}
 		return
 	}
-	// Only server-initiated frames (notifications and approval/tool requests) count as turn activity;
-	// pure JSON-RPC replies (including watchdog thread/read and turn/interrupt responses) must not reset quiet().
-	if m.Method != "" && c.p != nil {
-		c.p.printed()
+	// Replies and protocol notices, including deprecationNotice from a watchdog thread/read, leave the turn quiet.
+	if m.Method != "" && (m.Method != "deprecationNotice" || len(m.ID) != 0) && c.p != nil {
+		c.mu.Lock()
+		c.p.reading.Add(1)
+		if len(m.ID) > 0 {
+			var request codexRequest
+			if json.Unmarshal(m.Params, &request) == nil {
+				c.noteTurnActivityLocked(request.ThreadID, request.TurnID)
+			}
+		}
+		c.mu.Unlock()
+		defer c.p.reading.Add(-1)
 	}
 	if c.onMessage != nil {
 		c.onMessage(m)
@@ -66,10 +73,10 @@ func (c *codexConn) receive(m codexMessage) {
 }
 
 func (c *codexConn) notification(method string, params json.RawMessage) {
-	n, p := c.p.ownerOr(c.n), c.p
-	if p != nil {
-		p.printed()
+	if method == "deprecationNotice" {
+		return
 	}
+	n, p := c.p.ownerOr(c.n), c.p
 	var ev struct {
 		ThreadID string `json:"threadId"`
 		Settings struct {
@@ -109,6 +116,11 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 	}
 	c.mu.Lock()
 	thread := c.threadID
+	turn := ev.TurnID
+	if method == "turn/completed" {
+		turn = ev.Turn.ID
+	}
+	c.noteTurnActivityLocked(ev.ThreadID, turn)
 	c.mu.Unlock()
 	if ev.ThreadID != "" && thread != "" && ev.ThreadID != thread {
 		return // a subagent's thread: its items are in the main rollout's events anyway
@@ -129,6 +141,7 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		if !ended {
 			c.turnID = ev.Turn.ID
 			c.loop = codexCompactionLoop{}
+			c.noteTurnActivityLocked(ev.ThreadID, ev.Turn.ID)
 		}
 		c.mu.Unlock()
 		if ended {
@@ -198,6 +211,9 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		c.mu.Lock()
 		delete(c.files, ev.Item.ID)
 		c.mu.Unlock()
+		if ev.Item.Type == "commandExecution" {
+			c.requestTaskSync()
+		}
 		if ev.Item.Type == "contextCompaction" {
 			c.compacted()
 		}
@@ -274,7 +290,7 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		if !recovering {
 			n.notifySessions()
 		}
-		go c.syncTasks(context.Background())
+		c.requestTaskSync()
 	case "error":
 		if !ev.WillRetry {
 			n.logger.Printf("assistant codex %s: %s", short(p.id), ev.Error.Message)
@@ -287,5 +303,11 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		if cancel != nil {
 			cancel()
 		}
+	}
+}
+
+func (c *codexConn) noteTurnActivityLocked(thread, turn string) {
+	if thread != "" && thread == c.threadID && turn != "" && turn == c.turnID {
+		c.p.printed()
 	}
 }

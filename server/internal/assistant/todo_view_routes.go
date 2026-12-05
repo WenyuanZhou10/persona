@@ -68,7 +68,7 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 // copyTodoReadRowsLocked snapshots the selected rows while the to-do book lock is held.
 func (b *todoBook) copyTodoReadRowsLocked(ids map[string]bool) []listedTodo {
 	copyRow := func(t *Todo) listedTodo {
-		return listedTodo{Todo: formatTodo(copyTodoLocked(t)), hasChildren: len(b.childrenByTodo[t.ID]) > 0}
+		return listedTodo{Todo: formatOwnedTodo(copyTodoLocked(t)), hasChildren: len(b.childrenByTodo[t.ID]) > 0}
 	}
 	if ids == nil {
 		list := make([]listedTodo, 0, len(b.todos))
@@ -91,6 +91,9 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 		return nil, err
 	}
 	asks := s.todoAsksInZone(ctx, loc, ids) // once the todos are let go: it reads them itself
+	observeTodoListInput(ctx, asks, func(ctx context.Context) map[string]todoAsk {
+		return s.todoAsksInZone(ctx, loc, ids)
+	})
 	var links briefLinks
 	if briefs {
 		links = s.briefLinksNow() // every lineage below is read from these, not from all the links each time
@@ -102,10 +105,17 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	if err != nil {
 		return nil, err
 	}
+	_, cacheBuild := ctx.Value(todoListInputsKey{}).(*todoListInputs)
+	var reportIDs []string
+	var reports []*taskResultReport
 	for i := range list {
 		piece := &list[i]
 		if resultReports {
 			piece.ResultReport = s.taskResultReport(ctx, piece.Todo)
+			if cacheBuild && piece.DoneAt == nil && piece.Supervision != nil && piece.Origin != "" {
+				reportIDs = append(reportIDs, piece.ID)
+				reports = append(reports, piece.ResultReport)
+			}
 		}
 		if piece.PartOf != "" {
 			if root, ok := s.todoNow(piece.PartOf); ok && root.RequireAcceptedAfter {
@@ -137,6 +147,16 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 		if o, ok := s.orphanOf(list[i].ID); ok && list[i].DoneAt == nil {
 			list[i].Orphaned = &o
 		}
+	}
+	if len(reportIDs) != 0 {
+		observeTodoListInput(ctx, reports, func(ctx context.Context) []*taskResultReport {
+			current := make([]*taskResultReport, 0, len(reportIDs))
+			for _, id := range reportIDs {
+				row, _ := s.todoNow(id)
+				current = append(current, s.taskResultReport(ctx, row))
+			}
+			return current
+		})
 	}
 	// Newest first; equal times by id, so unchanged state is the same bytes whatever order the map gave (the ETag).
 	slices.SortFunc(list, func(a, b listedTodo) int {
@@ -244,6 +264,10 @@ type todoListSnapshot struct {
 func (s *Service) readTodoList(ctx context.Context, briefs bool) (todoListSnapshot, error) {
 	gen := s.todoViewGen() // before the to-dos are read: a push from then on makes these views old
 	cfg, _ := s.settingsLastGood(ctx)
+	observeTodoListInput(ctx, cfg, func(ctx context.Context) Settings {
+		current, _ := s.settingsLastGood(ctx)
+		return current
+	})
 	list, err := s.collectTodoRows(ctx, briefs, nil, zoneOf(cfg.Timezone))
 	if err != nil {
 		return todoListSnapshot{}, err

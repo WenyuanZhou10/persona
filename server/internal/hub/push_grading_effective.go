@@ -124,20 +124,23 @@ func pushLevelRank(level string) int {
 
 // applyPushGradingNotifyUserLevel derives the effective level for a NotifyPush
 // (notify_user) alert under cfg when grading or attention mode is active.
-// Level-less main-conversation alerts use cfg.NotifyUser.Main (default P0);
-// level-less non-main alerts use cfg.NotifyUser.Others (default P1); and
-// non-main alerts are capped to no more urgent than cfg.NotifyUser.OthersMax
-// when configured.
-func applyPushGradingNotifyUserLevel(cfg pushGradingEffective, attnActive, isMain bool, explicitLevel, derivedLevel string) string {
+// Level-less main-conversation alerts use cfg.NotifyUser.Main (default P1) and
+// level-less non-main alerts use cfg.NotifyUser.Others (default P1), except
+// server-verified owner-subscribed or one-time owner-requested alerts
+// (PushGateSubscribed), which default to P0 unless cfg explicitly overrides
+// notify_user.main / notify_user.others. Non-main alerts are capped to no more
+// urgent than cfg.NotifyUser.OthersMax when configured.
+func applyPushGradingNotifyUserLevel(cfg pushGradingEffective, attnActive, isMain bool, explicitLevel, derivedLevel string, gateClass assistantwire.PushGateClass) string {
 	if !cfg.Enabled {
 		// When push grading is disabled (including explicit owner enabled:false),
 		// never apply base or extension notify_user overrides during attention modes:
-		// keep only the built-in attention-mode main-conversation rule.
+		// keep only the built-in attention-mode rule (P0 only for server-verified
+		// owner-subscribed/requested notices; unrequested alerts stay P1).
 		if !attnActive {
 			return derivedLevel
 		}
 		if explicitLevel == "" {
-			if isMain {
+			if gateClass == assistantwire.PushGateSubscribed {
 				return assistantwire.LevelP0
 			}
 			return assistantwire.LevelP1
@@ -146,10 +149,17 @@ func applyPushGradingNotifyUserLevel(cfg pushGradingEffective, attnActive, isMai
 	}
 	level := derivedLevel
 	if explicitLevel == "" {
+		field := "notify_user.others"
+		cfgLevel := cfg.NotifyUser.Others
 		if isMain {
-			level = normalizePushLevel(cfg.NotifyUser.Main)
+			field = "notify_user.main"
+			cfgLevel = cfg.NotifyUser.Main
+		}
+		by := cfg.By[field]
+		if gateClass == assistantwire.PushGateSubscribed && (by == "" || by == "default") {
+			level = assistantwire.LevelP0
 		} else {
-			level = normalizePushLevel(cfg.NotifyUser.Others)
+			level = normalizePushLevel(cfgLevel)
 		}
 	}
 	if !isMain && cfg.NotifyUser.OthersMax != "" {
@@ -261,8 +271,8 @@ func evaluatePushGradingDecision(
 		if policy.derivedLevel {
 			explicit = ""
 		}
-		baseLevel = applyPushGradingNotifyUserLevel(baseCfg, attn.Active(), policy.mainConv, explicit, inputLevel)
-		effectiveLevel = applyPushGradingNotifyUserLevel(cfg, attn.Active(), policy.mainConv, explicit, inputLevel)
+		baseLevel = applyPushGradingNotifyUserLevel(baseCfg, attn.Active(), policy.mainConv, explicit, inputLevel, policy.gateClass)
+		effectiveLevel = applyPushGradingNotifyUserLevel(cfg, attn.Active(), policy.mainConv, explicit, inputLevel, policy.gateClass)
 	}
 
 	// Active owner attention mode runs first and is never weakened by an
@@ -326,6 +336,20 @@ func evaluatePushGradingDecision(
 			EffectiveLevel: effectiveLevel,
 			Action:         pushGradingAllowAction(hush),
 			Source:         pushGradingSourceAttention,
+		}
+	}
+
+	if !cfg.Enabled {
+		if reason := policy.decisionGateHeldReason(); reason != "" {
+			return pushGradingEvaluation{
+				Allow:          false,
+				InputLevel:     inputLevel,
+				EffectiveLevel: effectiveLevel,
+				Reason:         reason,
+				LiveReason:     reason,
+				Action:         "hold",
+				Source:         pushGradingDecisionSource(cfg, pushGradingOutcome{Level: effectiveLevel}),
+			}
 		}
 	}
 

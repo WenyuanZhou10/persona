@@ -484,7 +484,7 @@ func ChatListFromMessages(messages []Message, limit int) ChatList {
 			continue
 		}
 		seen[message.ChatID] = true
-		out.Chats = append(out.Chats, Chat{ChatID: message.ChatID, Name: message.ChatName, ChatType: message.ChatType})
+		out.Chats = append(out.Chats, Chat{ChatID: message.ChatID, Name: message.ChatName, ChatType: message.ChatType, ChatMode: message.ChatMode, IsGroup: message.IsGroup})
 		if len(out.Chats) == limit {
 			break
 		}

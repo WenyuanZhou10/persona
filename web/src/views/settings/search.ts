@@ -1,13 +1,11 @@
 import { mailReading } from "../../lib/mail";
-import { getState } from "../../lib/store";
-import { INBOX_SOURCES_FEATURE } from "../../lib/subscriptions";
 import { t } from "../../i18n";
 import { LOCAL_SHORTCUTS, SHORTCUTS } from "../../lib/shortcut-catalog";
 import { enabledSettingsSearch, registeredModules } from "../../core/module-host";
 import { enabledSettingsTabs } from "../../core/module-settings";
 import { MODULE_FEATURES_ID } from "../../core/module-features";
-import { INTEGRATIONS_SETTINGS_REGISTRATION } from "./integrations-registration";
-import { isLegacyIntegrationTab } from "./integrations-route";
+import { integrationSearchGroups, integrationSearchKeywords } from "./integrations-registration";
+import { isLegacyIntegrationTab } from "../../lib/deep-links";
 import { tabInfo, TABS, type Tab } from "./nav";
 
 // ── search ──────────────────────────────────────────────
@@ -75,6 +73,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "appearance", group: t("ui-look.turn_loading_icon"), hint: words(t("ui-look.turn_loading_icon_auto"), t("ui-look.turn_loading_icon_persona"), t("ui-look.turn_loading_icon_arc"), t("ui-look.turn_loading_icon_ring"), t("ui-look.turn_loading_icon_grid"), t("ui-look.turn_loading_icon_pulse")), anchor: "turn-loading-icon" },
   { tab: "appearance", group: t("ui-look.turn_loading_surface"), hint: words(t("ui-look.turn_loading_surface_plain"), t("ui-look.turn_loading_surface_capsule"), t("ui-look.turn_loading_surface_glow")), anchor: "turn-loading-surface" },
   { tab: "appearance", group: t("ui-look.conversation_topics_bar"), hint: t("ui-look.conversation_topics_bar_hint"), anchor: "conversation-topics-bar" },
+  { tab: "appearance", group: t("ui-look.nav_rail_side"), hint: words(t("ui-look.nav_rail_side_right"), t("ui-look.nav_rail_side_left"), t("ui-look.nav_rail_side_hint")), anchor: "nav-rail-side" },
   // General › Translation (its language and what it translates show once it is on)
   { tab: "general", group: t("settings-nav.tab_translate"), anchor: "settings-translation" },
   { tab: "general", group: t("settings-translationsettings.auto"), anchor: "translate-auto" },
@@ -96,12 +95,18 @@ const SHARED_INDEX: SearchGroup[] = [
   // Advanced
   { tab: "advanced", group: t("approval-impact.setting"), hint: t("approval-impact.hint"), anchor: "outward-confirmation" },
   // the assistant's profile
+  { tab: "persona", group: t("settings-inbox-twin.title"), hint: t("settings-inbox-twin.search"), anchor: "inbox-twin" },
   { tab: "persona", group: t("settings-assistantsettings.routines"), hint: t("settings-assistantsettings.proactive_title"), anchor: "routines" },
+  { tab: "persona", group: t("assistant-watches.title"), hint: t("settings-assistantsettings.proactive_title"), anchor: "watches" },
   { tab: "persona", group: t("settings-assistantsettings.quiet_tasks"), anchor: "quiet-tasks" },
   { tab: "persona", group: t("settings-assistantsettings.background_folded"), anchor: "background-folded" },
   { tab: "persona", group: t("settings-assistantsettings.relay_replies"), anchor: "relay-replies" },
   { tab: "persona", group: t("settings-assistantsettings.recent_task_chats"), anchor: "recent-task-chats" },
   { tab: "persona", group: t("settings-assistantsettings.next_suggestions"), anchor: "next-suggestions" },
+  { tab: "persona", group: t("settings-autocompact.main_title"), hint: words(t("settings-autocompact.title"), t("settings-autocompact.main_window")), anchor: "main-compact-window" },
+  { tab: "persona", group: t("settings-autocompact.idle_title"), hint: words(t("settings-autocompact.idle_enabled"), t("settings-autocompact.idle_minutes"), t("settings-autocompact.context_tokens")), anchor: "idle-auto-compact" },
+  { tab: "persona", group: t("settings-autocompact.agy_title"), hint: words(t("settings-autocompact.agy_enabled"), t("settings-autocompact.idle_minutes"), t("settings-autocompact.context_tokens")), anchor: "agy-idle-auto-compact" },
+  { tab: "persona", group: t("settings-autocompact.release_title"), hint: t("settings-autocompact.release_minutes"), anchor: "idle-release" },
   { tab: "persona", group: t("settings-assistantsettings.dashboards"), anchor: "dashboards" },
   { tab: "persona", group: t("settings-assistantsettings.start_requested"), hint: t("settings-assistantsettings.start_title"), anchor: "start-requested" },
   { tab: "persona", group: t("settings-assistantsettings.workspace_preference"), anchor: "workspace-preference" },
@@ -111,7 +116,7 @@ const SHARED_INDEX: SearchGroup[] = [
     group: t("settings-assistantsettings.agents_title"),
     hint: words(
       t("settings-assistantsettings.auto_naming"), t("settings-assistantsettings.auto_naming_max"), t("settings-assistantsettings.auto_naming_periodic"),
-      t("settings-assistantsettings.auto_naming_interval"), t("settings-assistantsettings.agent_tasks"), t("settings-assistantsettings.close_ended_terminals"), t("settings-assistantsettings.agent_cards_to_owner"),
+      t("settings-assistantsettings.auto_naming_interval"), t("settings-assistantsettings.agent_tasks"), t("settings-assistantsettings.close_ended_terminals"), t("settings-assistantsettings.agent_card_supervision"),
       t("settings-assistantsettings.inbox_signals"), t("settings-assistantsettings.idle_close"), t("settings-assistantsettings.archive_closed"),
     ),
     anchor: "agents",
@@ -143,6 +148,9 @@ const SHARED_INDEX: SearchGroup[] = [
   },
   { tab: "persona", group: t("settings-standing.title"), anchor: "standing-authorizations" },
   { tab: "persona", group: t("settings-assistantsettings.meeting_attendance"), hint: t("settings-assistantsettings.meetings_title"), anchor: "meetings" },
+  { tab: "persona", group: t("settings-assistantsettings.meeting_quiet_reminder"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
+  { tab: "persona", group: t("settings-assistantsettings.meeting_limit_reminder"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
+  { tab: "persona", group: t("settings-assistantsettings.meeting_quiet_auto_end"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
   { tab: "persona", group: t("settings-assistantsettings.dictation_engine"), anchor: "voice-dictation" },
   { tab: "persona", group: t("settings-assistantsettings.dictation_service"), anchor: "voice-dictation" },
   { tab: "persona", group: t("settings-assistantsettings.recordings_title"), hint: words(t("settings-assistantsettings.recording_days"), t("settings-assistantsettings.recording_audio_days"), t("settings-assistantsettings.recording_text_days"), t("settings-assistantsettings.minutes_days")), anchor: "recordings" },
@@ -218,7 +226,6 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "labs", group: t("settings-nav.tab_labs"), hint: t("settings-labs.trial"), anchor: "labs" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.todos_v2_title")), anchor: "configuration-assistant-todos-v2-todos_v2" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.tasks_kernel_title")), hint: t("settings-labs.personal_todos_module_title"), anchor: "configuration-assistant-tasks-kernel-tasks_kernel" },
-  { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.integrations_v2_title")), anchor: "configuration-assistant-integrations-v2-integrations_v2" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.timeline_highlights_title")), anchor: "configuration-assistant-timeline-highlights-timeline_highlights" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.agents_highlights_title")), anchor: "configuration-assistant-agents-highlights-agents_highlights" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.terminal_renderer")), hint: words(t("settings-labs.terminal_renderer_standard"), t("settings-labs.terminal_renderer_webgl")), anchor: "configuration-terminal-renderer" },
@@ -267,17 +274,13 @@ function moduleSearchEntries(): SearchGroup[] {
 // What is typed and what is matched, compared without case or spaces: "timezone" finds "Time zone", "apikey" "API Key".
 const fold = (s: string) => s.toLocaleLowerCase().replace(/\s+/g, "");
 
-export const SEARCH_INDEX: SearchGroup[] = [...SHARED_INDEX, ...INTEGRATIONS_SETTINGS_REGISTRATION.searchGroups(false)];
-const UNIFIED_INDEX: SearchGroup[] = [...SHARED_INDEX, ...INTEGRATIONS_SETTINGS_REGISTRATION.searchGroups(true)];
+export const SEARCH_INDEX: SearchGroup[] = [...SHARED_INDEX, ...integrationSearchGroups()];
 
 /** The search box's matches: categories by label / hint, and page groups and settings by their heading or label.
- *  When `integrationsV2` is true, collapses `channels`/`connectors`/`extensions`/`sources` into `integrations` and remaps
- *  their indexed groups so quick search jumps directly to the unified Integrations & Extensions view.
  *  `hasWebShells` exposes the Appearance Web Shell row only when at least one web_shells extension is installed. */
 export function searchSettings(
   query: string,
-  integrationsV2 = false,
-  hasInboxSources?: boolean,
+  hasInboxSources = false,
   hasWebShells = false,
 ): { tabs: Tab[]; groups: SearchGroup[] } {
   const q = fold(query);
@@ -289,26 +292,18 @@ export function searchSettings(
     return { tabs: [], groups: [features] };
   }
   const has = (...texts: (string | undefined)[]) => texts.some((s) => s && fold(s).includes(q));
-  const unifiedVisible = INTEGRATIONS_SETTINGS_REGISTRATION.isVisible({ integrationsV2 });
-  const searchableTabs = [...TABS, ...enabledSettingsTabs().map((m) => m.key)].filter((k) =>
-    unifiedVisible ? !isLegacyIntegrationTab(k) : k !== INTEGRATIONS_SETTINGS_REGISTRATION.id,
-  );
+  const searchableTabs = [...TABS, ...enabledSettingsTabs().map((m) => m.key)].filter((k) => !isLegacyIntegrationTab(k));
   const tabMatches = (k: Tab) => {
     const info = tabInfo(k);
     if (has(info.label, info.hint)) return true;
     if (k === "appearance" && has(t("settings-nav.search_advanced_appearance"))) return true;
-    // When integrations_v2 is enabled, searching legacy tab names ("Channels", "Connectors", "Extensions", "Inbox Sources") still finds Integrations.
-    if (unifiedVisible && k === INTEGRATIONS_SETTINGS_REGISTRATION.id) {
-      return has(...INTEGRATIONS_SETTINGS_REGISTRATION.searchKeywords());
-    }
-    return false;
+    return k === "integrations" && has(...integrationSearchKeywords());
   };
-  const showSources = integrationsV2 && (hasInboxSources ?? getState().features.includes(INBOX_SOURCES_FEATURE));
-  const baseIndexed = integrationsV2 ? UNIFIED_INDEX.filter((g) => {
-    if (g.sub === "-sources" || g.sub?.startsWith("-sources:")) return showSources;
-    if (g.tab === "persona" && g.anchor === "inbox-todo-forward") return !showSources;
+  const baseIndexed = SEARCH_INDEX.filter((g) => {
+    if (g.sub === "-sources" || g.sub?.startsWith("-sources:")) return hasInboxSources;
+    if (g.tab === "persona" && g.anchor === "inbox-todo-forward") return !hasInboxSources;
     return true;
-  }) : SEARCH_INDEX;
+  });
   const indexed: SearchGroup[] = hasWebShells
     ? [...baseIndexed, { tab: "appearance", group: t("settings-webshell.label"), anchor: "web-shell" }]
     : baseIndexed;

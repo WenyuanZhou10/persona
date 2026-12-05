@@ -61,6 +61,7 @@ var (
 func codexDesktopAppBundle(exe string) bool {
 	lower := strings.ToLower(strings.ReplaceAll(exe, `\`, "/"))
 	return strings.Contains(lower, "/codex.app/") ||
+		strings.Contains(lower, "/codex (aperitif).app/") ||
 		strings.Contains(lower, "/chatgpt.app/contents/resources/codex") ||
 		strings.Contains(lower, "openai.codex") ||
 		strings.HasSuffix(lower, "/codex-desktop") ||
@@ -70,10 +71,18 @@ func codexDesktopAppBundle(exe string) bool {
 // codexDesktopAppGUI reports whether exe is the Codex desktop App GUI process itself (not a CLI or terminal binary).
 func codexDesktopAppGUI(exe string) bool {
 	lower := strings.ToLower(strings.ReplaceAll(exe, `\`, "/"))
-	return strings.Contains(lower, "/codex.app/contents/macos/") ||
+	if strings.Contains(lower, "/codex.app/contents/macos/") ||
+		strings.Contains(lower, "/codex (aperitif).app/contents/macos/") ||
 		strings.HasSuffix(lower, "/codex-desktop") ||
 		lower == "codex-desktop" ||
-		(strings.Contains(lower, "openai.codex") && (strings.HasSuffix(lower, "/codex.exe") || strings.HasSuffix(lower, "/chatgpt.exe")))
+		(strings.Contains(lower, "openai.codex") && (strings.HasSuffix(lower, "/codex.exe") || strings.HasSuffix(lower, "/chatgpt.exe"))) {
+		return true
+	}
+	if strings.Contains(lower, "/chatgpt.app/") && strings.Contains(lower, "/contents/macos/") {
+		base := crossBaseName(lower)
+		return base == "codex (aperitif)" || strings.HasPrefix(base, "codex (aperitif) ")
+	}
+	return false
 }
 
 // crossBaseName returns the last path segment for both Unix and Windows paths.
@@ -193,6 +202,35 @@ func codexAppServerIndex(rest []string) int {
 	return -1
 }
 
+// codexAppServerArgs parses flags and the first positional subcommand after `app-server` (stopping at "--").
+func codexAppServerArgs(after []string) (listen, subcmd string) {
+	for i := 0; i < len(after); i++ {
+		a := after[i]
+		if a == "--" {
+			break
+		}
+		if a == "--listen" && i+1 < len(after) {
+			listen = after[i+1]
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--listen=") {
+			listen = strings.TrimPrefix(a, "--listen=")
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			if !strings.Contains(a, "=") && (a == "--session-source" || codexGlobalFlagTakesValue(a)) {
+				i++
+			}
+			continue
+		}
+		if subcmd == "" {
+			subcmd = a
+		}
+	}
+	return listen, subcmd
+}
+
 func codexProcessArgs(pid int, args []string, env string) (codexProcess, bool) {
 	execPath, rest, gui, ok := codexCommand(args)
 	if !ok {
@@ -202,9 +240,6 @@ func codexProcessArgs(pid int, args []string, env string) (codexProcess, bool) {
 	// matches codexDesktopAppGUI and can also be launched with `app-server [--listen ...]`.
 	at := codexAppServerIndex(rest)
 	p := codexProcess{pid: pid}
-	if at >= 0 {
-		p.endpoint = "stdio://"
-	}
 	herdrEnv := map[string]string{}
 	if strings.ContainsRune(env, '\x00') {
 		for _, v := range strings.Split(env, "\x00") {
@@ -275,22 +310,25 @@ func codexProcessArgs(pid int, args []string, env string) (codexProcess, bool) {
 		p.herdrSession = herdr.EnvSession(func(name string) string { return herdrEnv[name] })
 	}
 	if at >= 0 {
-		for i := at + 1; i < len(rest); i++ {
-			if rest[i] == "--" {
-				break
-			}
-			if rest[i] == "--listen" && i+1 < len(rest) {
-				p.endpoint = rest[i+1]
-				break
-			}
-			if strings.HasPrefix(rest[i], "--listen=") {
-				p.endpoint = strings.TrimPrefix(rest[i], "--listen=")
-				break
-			}
+		listen, subcmd := codexAppServerArgs(rest[at+1:])
+		if subcmd == "proxy" || subcmd == "daemon" {
+			// `codex app-server proxy` and `codex app-server daemon` are background/forwarding helpers,
+			// not a local Desktop GUI or private stdio app-server.
+			p.endpoint = listen
+			p.desktop = false
+			return p, true
 		}
+		if listen != "" {
+			p.endpoint = listen
+		} else {
+			p.endpoint = "stdio://"
+		}
+	} else if len(rest) > 0 && (rest[0] == "proxy" || rest[0] == "daemon") {
+		p.desktop = false
+		return p, true
 	}
-	// The Codex desktop App itself or its bundled private stdio app-server (not a shared --listen daemon or an
-	// unrelated CLI/assistant app-server).
+	// The Codex desktop App itself or its bundled private stdio app-server (not a shared --listen daemon,
+	// app-server proxy/daemon subcommand, or an unrelated CLI/assistant app-server).
 	p.desktop = gui || (at >= 0 && p.endpoint == "stdio://" && codexDesktopAppBundle(execPath))
 	return p, true
 }
@@ -311,7 +349,8 @@ func scanCodexProcessesChecked() ([]codexProcess, bool) {
 	ok := true
 	// The shared walk of this user's processes (userProcesses: /proc, or macOS's process table), which the Claude scan
 	// took moments ago in steady state (runCodex).
-	if procs, _, listed := userProcessArgv(false); listed {
+	if procs, complete, listed := userProcessArgv(false); listed {
+		ok = complete
 		for _, pid := range slices.Sorted(maps.Keys(procs)) {
 			args := procs[pid]
 			// Read no environments of unrelated processes.

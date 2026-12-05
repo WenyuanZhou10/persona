@@ -1,3 +1,4 @@
+import { parseExtensionComposeLink, parseExtensionOpenTarget } from '../core/ExtensionLinks';
 import { IconActions } from '../design/IconActions';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
@@ -360,7 +361,14 @@ export struct ExtensionView {
   }
   private rootKey(): string { return this.model.getSnapshot()?.root_key || '@root'; }
   private sectionItems(section: ExtensionViewRecord): ExtensionViewRecord[] { return records(section['items']); }
-  private link(address: string): void { if (safeHTTPS(address)) this.onLink(address); }
+  private allowedLink(address: string): boolean {
+    return safeHTTPS(address) || !!parseExtensionComposeLink(address) || !!parseExtensionOpenTarget(address);
+  }
+  private link(address: string): void {
+    if (this.allowedLink(address)) {
+      this.onLink(address);
+    }
+  }
   private runAction(action: ExtensionViewRecord, key: string, event: string = 'press', values: ExtensionViewRecord = {}, role: string = '', title: string = ''): void {
     const id = Wire.text(action, 'id');
     if (!id || !this.model.canInteract()) return;
@@ -1031,7 +1039,7 @@ export struct ExtensionView {
   }
 
   @Builder private linkView(item: ExtensionViewRecord) {
-    if (safeHTTPS(Wire.text(item, 'url'))) Button(Wire.text(item, 'title')).buttonStyle(ButtonStyleMode.TEXTUAL).fontColor(Colors.link)
+    if (this.allowedLink(Wire.text(item, 'url'))) Button(Wire.text(item, 'title')).buttonStyle(ButtonStyleMode.TEXTUAL).fontColor(Colors.link)
       .fontSize(Tokens.typeSize('buttonPrimary', this.isCompact()))
       .minFontScale(Tokens.typeMinScale('buttonPrimary'))
       .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))

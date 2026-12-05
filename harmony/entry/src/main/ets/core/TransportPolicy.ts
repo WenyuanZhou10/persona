@@ -1,4 +1,5 @@
 export const AGENT_MESSAGE_HOLD = "agent_message_hold";
+export const CLOSEOUT_MARKDOWN_FEATURE = "closeout.markdown.v1";
 
 export function isAgentMessagePost(method: string, path: string): boolean {
   return method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/[^/]+\/messages$/.test(path);

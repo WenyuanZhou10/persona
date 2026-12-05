@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -225,21 +226,25 @@ func (s *Service) mainChatFitState(ctx context.Context, machine, name string, re
 	return mainChatFitResult{fit: mainChatGone, transient: true, launchers: fits}
 }
 
+// A missing launcher's rediscovery waits its machine's recovery WaitSeconds (defaultLauncherRecoverySeconds without
+// one, never more than maxLauncherRecoverySeconds), each launcherRecoverySecond long, and looks again every
+// launcherRecoveryPoll. TestMain shortens the second and the poll, so a test that only passes a missing launcher does
+// not wait out whole seconds.
 const (
-	defaultLauncherRecoveryWait = 30 * time.Second
-	maxLauncherRecoveryWait     = 2 * time.Minute
+	defaultLauncherRecoverySeconds = 30
+	maxLauncherRecoverySeconds     = 120
 )
 
-var launcherRecoveryPoll = time.Second
+var launcherRecoveryPoll, launcherRecoverySecond = time.Second, time.Second
 
 func (s *Service) launcherRecovery(ctx context.Context, machine, name string) (time.Duration, []string) {
 	cfg := s.hello(ctx).Models.LauncherRecovery[machine]
-	wait := defaultLauncherRecoveryWait
+	wait := defaultLauncherRecoverySeconds * launcherRecoverySecond
 	if cfg.WaitSeconds > 0 {
-		wait = time.Duration(cfg.WaitSeconds) * time.Second
+		wait = time.Duration(cfg.WaitSeconds) * launcherRecoverySecond
 	}
-	if wait > maxLauncherRecoveryWait {
-		wait = maxLauncherRecoveryWait
+	if most := maxLauncherRecoverySeconds * launcherRecoverySecond; wait > most {
+		wait = most
 	}
 	return wait, cfg.Fallbacks[name]
 }
@@ -247,7 +252,8 @@ func (s *Service) launcherRecovery(ctx context.Context, machine, name string) (t
 // waitMainChatLauncher retries fresh discovery inside one total budget, starting immediately. Request cancellation
 // wins. The last successful fresh result, including its catalog, is retained at exhaustion so fallback selection needs
 // no read after the deadline and a launcher found by the last successful read is used rather than replaced. If no
-// catalog arrived, the latest discovery error is returned.
+// catalog arrived, the latest discovery error is returned; an earlier discovery error is preserved if the final retry
+// was cut off only by the recovery budget expiring.
 func (s *Service) waitMainChatLauncher(ctx context.Context, machine, name string, wait time.Duration) mainChatFitResult {
 	wctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
@@ -268,8 +274,10 @@ func (s *Service) waitMainChatLauncher(ctx context.Context, machine, name string
 		}
 		if r.discoveryErr == nil {
 			last, haveCatalog = r, true
-		} else if !haveCatalog {
-			last = r // report the discovery failure only when no fresh catalog ever arrived
+		} else if !haveCatalog && (last.discoveryErr == nil || wctx.Err() == nil || !errors.Is(r.discoveryErr, wctx.Err())) {
+			// Report the discovery failure only when no fresh catalog ever arrived, and do not let the budget's own
+			// DeadlineExceeded overwrite a real discovery error from an earlier retry.
+			last = r
 		}
 		select {
 		case <-wctx.Done():

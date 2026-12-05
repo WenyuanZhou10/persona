@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -10,35 +12,6 @@ import (
 )
 
 // Transient model errors are continued by default, as a rule, also with the triage off (transient_retry, #3208).
-
-// transientService is a manager whose user never turned the triage on: only transient_retry's default is in force.
-func transientService(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	s, f := workService(t)
-	s.work.switches = &TriageSwitches{}
-	// Any model call would make the turn the user's: none may happen with the triage off.
-	f.triage = `{"phase":"blocked","on":"user","line":"选哪个","questions":[{"question":"A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`
-	return s, f
-}
-
-func modelRetryService(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub()
-	f.sessions["box"] = nil
-	st := &memStore{}
-	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
-	return s, f
-}
-
-// failAgain: s1 went on (the manager's "Continue", or the user) and its next turn, the i-th, ended on errText.
-func failAgain(t *testing.T, s *Service, f *fakeHub, i int, errText string) {
-	t.Helper()
-	s.workStarted(context.Background(), "box", "s1", time.Now())
-	c := apiErrorTurn("s1", errText)
-	c.UpdatedAt = turnEnd.Add(time.Duration(i) * time.Minute)
-	f.setSessions("box", c)
-	triage(t, s, "s1")
-}
 
 func TestRateLimitError(t *testing.T) {
 	for text, want := range map[string]bool{
@@ -70,7 +43,7 @@ func TestTransientRetrySwitch(t *testing.T) {
 		t.Fatalf("manager.json's initial value is not taken: %+v", sw)
 	}
 	transient := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient}
-	limit := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: &turnEnd}
+	limit := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: turnEnd}
 	wait := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI"}
 	for _, c := range []struct {
 		sw                     TriageSwitches
@@ -119,7 +92,7 @@ func TestTransientContinuedWithTriageOff(t *testing.T) {
 		t.Fatalf("first continue in %v, want about 15 s", d)
 	}
 	r := s.workReport(ctx)
-	if r == nil || r.On || len(r.Sessions) != 1 || r.Sessions[0].SessionID != "s1" || r.Sessions[0].Work.WakeAt == nil {
+	if r == nil || r.On || len(r.Sessions) != 1 || r.Sessions[0].SessionID != "s1" || r.Sessions[0].Work.WakeAt.IsZero() {
 		t.Fatalf("report %+v", r)
 	}
 	s.workTick(ctx, time.Now())
@@ -211,10 +184,10 @@ func TestTransientCapAndReset(t *testing.T) {
 		s.workTick(ctx, *e.WakeAt)
 		failAgain(t, s, f, i, errText)
 	}
-	if e := entryOf(t, s, "s1"); e.WakeAt != nil || e.Work.WakeAt != nil || e.Work.Attempts != 4 || e.Work.Max != 4 {
+	if e := entryOf(t, s, "s1"); e.WakeAt != nil || !e.Work.WakeAt.IsZero() || e.Work.Attempts != 4 || e.Work.Max != 4 {
 		t.Fatalf("exhausted retry still pending or missing its count: %+v", e)
 	}
-	if w, ok := reportOf(t, s, "s1"); !ok || w.Phase != proto.WorkBlocked || w.WakeAt != nil || !strings.Contains(w.Line, errText) {
+	if w, ok := reportOf(t, s, "s1"); !ok || w.Phase != proto.WorkBlocked || !w.WakeAt.IsZero() || !strings.Contains(w.Line, errText) {
 		t.Fatalf("exhausted retry not reported as stopped: %+v", w)
 	}
 	s.workTick(ctx, time.Now().Add(time.Hour))
@@ -266,7 +239,7 @@ func TestTransientWakeRechecksTheRetryBudget(t *testing.T) {
 		t.Fatalf("retry sent after budget was lowered: %v", got)
 	}
 	e := entryOf(t, s, "s1")
-	if e.WakeAt != nil || e.Work.WakeAt != nil || e.Work.Attempts != 1 || e.Work.Max != 1 || !strings.Contains(e.Work.Line, errText) {
+	if e.WakeAt != nil || !e.Work.WakeAt.IsZero() || e.Work.Attempts != 1 || e.Work.Max != 1 || !strings.Contains(e.Work.Line, errText) {
 		t.Fatalf("due wake did not report exhausted retries: %+v", e)
 	}
 }
@@ -312,10 +285,10 @@ func TestTransientRetryStopsWithUnusableLauncher(t *testing.T) {
 				s.workTick(ctx, *pending.WakeAt)
 			}
 			e := entryOf(t, s, "s1")
-			if e.WakeAt != nil || e.Work.WakeAt != nil || e.Work.Max != 4 || e.Work.Attempts != 0 || !strings.Contains(e.Work.Line, errText) {
+			if e.WakeAt != nil || !e.Work.WakeAt.IsZero() || e.Work.Max != 4 || e.Work.Attempts != 0 || !strings.Contains(e.Work.Line, errText) {
 				t.Fatalf("unusable launcher did not stop the retry: %+v", e)
 			}
-			if w, ok := reportOf(t, s, "s1"); !ok || w.WakeAt != nil || !strings.Contains(w.Line, errText) {
+			if w, ok := reportOf(t, s, "s1"); !ok || !w.WakeAt.IsZero() || !strings.Contains(w.Line, errText) {
 				t.Fatalf("unusable launcher was not reported as stopped: %+v", w)
 			}
 			s.workTick(ctx, time.Now().Add(time.Hour))
@@ -324,14 +297,6 @@ func TestTransientRetryStopsWithUnusableLauncher(t *testing.T) {
 			}
 		})
 	}
-}
-
-func setGatewayHealth(s *Service, machine, launcher string) {
-	s.health.mu.Lock()
-	defer s.health.mu.Unlock()
-	s.healthLoadLocked(context.Background())
-	s.health.recs[healthKey(machine, launcher)] = &LauncherHealth{Machine: machine, Launcher: launcher,
-		State: healthFailing, Kind: errKindTimeout, CheckedAt: time.Now()}
 }
 
 func TestAssistantTransientBudgetResetsAfterSuccess(t *testing.T) {
@@ -441,7 +406,7 @@ func TestRateLimitRetryStopsAndNotifiesSupervisor(t *testing.T) {
 
 	triage(t, s, "s1")
 	e := entryOf(t, s, "s1")
-	if e.WakeAt != nil || e.Work.WakeAt != nil || e.Work.Attempts != retries ||
+	if e.WakeAt != nil || !e.Work.WakeAt.IsZero() || e.Work.Attempts != retries ||
 		e.Work.Line != workT(s.lang(ctx), "rate_limit_switch_launcher") || e.Work.Wait != errText {
 		t.Fatalf("rate limit was not reported as stopped: %+v", e)
 	}
@@ -506,7 +471,7 @@ func TestRateLimitRetryBudgetRespectsCurrentOverride(t *testing.T) {
 	}
 	f.setHello(func(h *Hello) { h.Agents.Triage.MaxRetries = 1 })
 	s.workTick(ctx, *pending.WakeAt)
-	if current := entryOf(t, s, "s1"); current.WakeAt != nil || current.Work.WakeAt != nil ||
+	if current := entryOf(t, s, "s1"); current.WakeAt != nil || !current.Work.WakeAt.IsZero() ||
 		current.Work.Attempts != 1 || current.Work.Max != 1 || current.Work.Line != workT(s.lang(ctx), "rate_limit_switch_launcher") {
 		t.Fatalf("due retry did not recheck the smaller budget: %+v", current)
 	}
@@ -552,7 +517,7 @@ func TestRateLimitRetryLeavesQuotaAndAccountBudgetsAlone(t *testing.T) {
 		f.setSessions("box", c)
 		triage(t, s, "s1")
 		e := entryOf(t, s, "s1")
-		if e.Work.On != proto.WaitExternal || e.Work.ResetsAt == nil || !e.Work.ResetsAt.Equal(reset) ||
+		if e.Work.On != proto.WaitExternal || e.Work.ResetsAt.IsZero() || !e.Work.ResetsAt.Equal(reset) ||
 			e.WakeAt == nil || !e.WakeAt.After(reset) || e.Work.Max != maxLimitContinues || e.RateLimitRetries != 0 {
 			t.Fatalf("known reset took the rate-limit retry path: %+v", e)
 		}

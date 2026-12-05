@@ -2,7 +2,9 @@ package hub
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/hubedge"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
@@ -44,7 +47,8 @@ func TestUpgradeCheckUsesExpectedStartupGenerations(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	check := func(declaration string, hub, manager int64, want upgradeVerdict) {
+	ctx := t.Context()
+	check := func(declaration string, hub, manager int64, want upgradeVerdict) error {
 		t.Helper()
 		rules := func() (json.RawMessage, error) { return json.RawMessage(declaration), nil }
 		compatibility := func(track db.MigrationTrack) db.CompatibilityPolicy {
@@ -59,10 +63,11 @@ func TestUpgradeCheckUsesExpectedStartupGenerations(t *testing.T) {
 			}
 			return policy
 		}
-		got, err := inspectUpgrade(t.Context(), home, rules, compatibility)
+		got, err := inspectUpgrade(ctx, home, rules, compatibility)
 		if got != want || (err == nil) != (want == directStart) {
 			t.Fatalf("%s with Hub=%d Manager=%d: %s, %v, want %s", declaration, hub, manager, got.code, err, want.code)
 		}
+		return err
 	}
 	const managerCutover = `{"format":1,"manager_from_generation":1}`
 	check(`{}`, 1, 1, directStart)
@@ -103,7 +108,16 @@ func TestUpgradeCheckUsesExpectedStartupGenerations(t *testing.T) {
 	if err := managerconf.WriteOwnDatabase(home, managerconf.OwnDatabase{URL: "postgres://localhost:1/fixture?sslmode=disable", Container: "fixture", Moved: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	check(managerCutover, 1, 2, unknownStart)
+	// Nothing answers on port 1, and the connection is retried until the check's context ends: UpgradeCheck bounds it
+	// by upgradeCheckLimit, t.Context() not at all, which left the connection's own 30 s. Two seconds still reach the
+	// Manager's database, as the reason says.
+	var cancel context.CancelFunc
+	ctx, cancel = context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var reason *i18n.Message
+	if err := check(managerCutover, 1, 2, unknownStart); !errors.As(err, &reason) || reason.Key != "upgrade-recovery.check_manager_database" {
+		t.Fatalf("an unreachable Manager database: %v, want the reason upgrade-recovery.check_manager_database", err)
+	}
 }
 
 func TestUpgradeCheckAndDirectSwitchShareUnfinishedAdoptionFence(t *testing.T) {
@@ -205,5 +219,22 @@ printf '%s\n' '{"format":1,"checks":[]}'
 	}
 	if findings, reason, _ := h.upd.preflightCandidate(t.Context(), candidate, path); len(findings) != 0 || reason != "" {
 		t.Fatalf("candidate proof at generation one: %v, %q", findings, reason)
+	}
+}
+
+func TestUpgradeCheckBlocksContractMigrationDDL(t *testing.T) {
+	declaration := func() (json.RawMessage, error) { return json.RawMessage(`{}`), nil }
+	contractCheck := func(db.Sets) ([]db.MigrationContractViolation, error) {
+		return []db.MigrationContractViolation{{
+			Part:      "manager",
+			Migration: "20261204120000_drop_col.sql",
+			Rule:      "drop_column",
+			Detail:    "ALTER TABLE todos DROP COLUMN old breaks N-1 queries",
+		}}, nil
+	}
+	verdict, err := inspectUpgradeWithContract(t.Context(), t.TempDir(), declaration, db.CurrentCompatibility, contractCheck)
+	var msg *i18n.Message
+	if verdict != incompatibleStart || !errors.As(err, &msg) || msg.Key != "upgrade-recovery.check_contract_ddl" {
+		t.Fatalf("contract DDL verdict = %s (%v), want incompatible with upgrade-recovery.check_contract_ddl", verdict.code, err)
 	}
 }

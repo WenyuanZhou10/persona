@@ -138,10 +138,10 @@ export struct ComposerTopStrip {
               .maxFontScale(Tokens.typeMaxScale('label'))
               .fontFeature(Tokens.tabularNumerals)
               .fontWeight(FontWeight.Medium)
-              .fontColor(Colors.needs)
+              .fontColor(Colors.secondary)
               .maxLines(1)
               .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-              .backgroundColor(Colors.needsWash)
+              .backgroundColor(Colors.control)
               .borderRadius(Tokens.radiusCapsule)
             if (!this.expanded && this.queue.preview) {
               Text(this.queue.preview)
@@ -178,25 +178,25 @@ export struct ComposerTopStrip {
                 LoadingProgress()
                   .width(12)
                   .height(12)
-                  .color(Colors.link)
+                  .color(Colors.secondary)
               } else {
                 SymbolGlyph($r('sys.symbol.bolt'))
                   .fontSize('11.5vp')
-                  .fontColor([Colors.link])
+                  .fontColor([Colors.ink])
               }
               Text(tr('composer_queue_send_now'))
                 .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('label'))
                 .maxFontScale(Tokens.typeMaxScale('label'))
                 .fontWeight(FontWeight.Medium)
-                .fontColor(Colors.link)
+                .fontColor(this.busy ? Colors.secondary : Colors.ink)
                 .maxLines(1)
             }
           }
           .constraintSize({ minHeight: 26 })
           .padding({ left: 10, right: 10, top: 4, bottom: 4 })
           .responseRegion({ x: 0, y: -9, width: '100%', height: Tokens.controlBar })
-          .backgroundColor(Colors.needsWash)
+          .backgroundColor(Colors.control)
           .border({
             width: PhoneStyle.surfaceEdgeWidth(0.5),
             color: Colors.hairlineGlass,
@@ -226,12 +226,12 @@ export struct ComposerTopStrip {
                   .maxFontScale(Tokens.typeMaxScale('label'))
                   .fontFeature(Tokens.tabularNumerals)
                   .fontWeight(FontWeight.Bold)
-                  .fontColor(Colors.needs)
+                  .fontColor(Colors.secondary)
                   .textAlign(TextAlign.Center)
                   .constraintSize({ minWidth: 20, minHeight: 20 })
                   .padding({ left: 4, right: 4, top: 1, bottom: 1 })
                   .borderRadius(Tokens.radiusControl)
-                  .backgroundColor(Colors.needsWash)
+                  .backgroundColor(Colors.control)
 
                 Column({ space: Tokens.spaceXxs }) {
                   Text(item.text)

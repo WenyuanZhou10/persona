@@ -344,9 +344,9 @@ func (s *Service) recordQuietRun(run ScheduleRun, call quietRunCall, machine str
 	}
 	sc.runs[i].Quiet, sc.runs[i].Summary = true, call.summary
 	sc.runs[i].QuietRev, sc.runs[i].QuietAt = sess.Rev, sess.UpdatedAt.UTC()
-	if st := s.store(); st != nil {
+	if s.store() != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := st.PutSetting(ctx, runsKey, sc.runs); err != nil {
+		if err := s.saveRunsLocked(ctx, sc); err != nil {
 			s.logf("save schedule runs: %v", err)
 		}
 		cancel()

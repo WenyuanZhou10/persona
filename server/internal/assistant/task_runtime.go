@@ -108,7 +108,7 @@ func sameTaskRuntime(a, b Todo) bool {
 func taskRuntimeWork(t Todo, lang i18n.Lang) *proto.WorkState {
 	switch t.Phase {
 	case assistantwire.TaskPhaseDone:
-		return &proto.WorkState{Phase: proto.WorkDone, Line: workT(lang, "done")}
+		return &proto.WorkState{Phase: proto.WorkDone, Line: i18n.T(lang, "assistant-agents_triage.done")}
 	case assistantwire.TaskPhaseWaiting:
 		if w := t.WaitState; w != nil && w.WaitingOn.Valid() {
 			on := proto.WaitExternal
@@ -264,7 +264,7 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 	if err != nil || link.Kind != "pull_request" {
 		// Extension providers can define custom review paths; accept them when
 		// already saved on this to-do as a pull_request link.
-		if linkShape(repository.LinkInput{URL: raw}) == nil {
+		if repository.CheckLinkInput(repository.LinkInput{URL: raw}) == nil {
 			if rows, ok := s.replyRepositoryBindings(ctx, t.ID); ok {
 				for _, row := range rows {
 					for _, saved := range row.Links {

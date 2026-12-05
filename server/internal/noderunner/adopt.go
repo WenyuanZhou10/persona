@@ -31,7 +31,7 @@ func Locate(ctx context.Context, dataDir, conv string, pid int, start string) (r
 	if err != nil {
 		return m, err
 	}
-	if m.Conv != conv || m.Socket != socket || m.PID != pid || m.StartTime != start || !(osproc.ProcIdentity{Start: start}).StillIs(pid) {
+	if m.Conv != conv || m.Socket != socket || m.PID != pid || !(osproc.ProcIdentity{Start: m.StartTime}).Matches(osproc.ProcIdentity{Start: start}) || !(osproc.ProcIdentity{Start: start}).StillIs(pid) {
 		return m, ErrRunnerReplaced
 	}
 	if !answered(ctx, socket) {
@@ -95,4 +95,5 @@ func Settle(m runnerproto.Metadata) {
 	_ = os.Remove(socket)
 	_ = os.Remove(meta)
 	_ = os.RemoveAll(filepath.Join(filepath.Dir(socket), m.Conv+".events"))
+	_ = os.Remove(filepath.Join(filepath.Dir(socket), m.Conv+".ended"))
 }

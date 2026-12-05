@@ -14,9 +14,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 func TestA2ATwoNodesThroughManagerAndHub(t *testing.T) {
+	testkit.Slow(t, "a whole agent-to-agent task over two nodes, a manager and a hub, on the 1 s delivery tick")
 	h, srv, _ := newBusHub(t)
 	h.cfg.Machines = []MachineConfig{{ID: "parent", Name: "Parent", Kind: "local"}, {ID: "worker", Name: "Worker", Kind: "local"}}
 	parent := newMeshNode("a2a-parent-machine", "parent", "parent-session")

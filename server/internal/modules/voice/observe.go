@@ -430,7 +430,7 @@ func (t *tracker) untilTriaged(ctx context.Context, r *voiceRun, s *proto.Sessio
 	switch {
 	case w != nil && w.Phase == proto.WorkBlocked && w.On == proto.WaitTransient:
 		r.transient = r.transient || r.Seen
-		return w.WakeAt != nil && now.Sub(r.stopAt) < channel.QueuedMost // none: the manager does not go on
+		return !w.WakeAt.IsZero() && now.Sub(r.stopAt) < channel.QueuedMost // none: the manager does not go on
 	case outside(w) && r.Seen: // its own turn, not one before its message
 		t.waitOutside(r, w)
 		return true

@@ -33,5 +33,6 @@
   "reorganize_requires_v2": "Turn on New To-dos & Tasks in Labs to reorganize to-dos.",
   "topology_changed": "The to-do changed. Refresh your to-dos and try again.",
   "workspace_parent_required": "Choose a parent task.",
-  "split_children_changed": "Some to-dos from this split were moved or removed. Refresh your to-dos before splitting again."
+  "split_children_changed": "Some to-dos from this split were moved or removed. Refresh your to-dos before splitting again.",
+  "outside_decision_pending": "Answer this decision before closing or deleting it."
 }

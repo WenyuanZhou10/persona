@@ -66,7 +66,7 @@
   "res_now": "现在 {tokens}",
   "res_projected_end": "预计 {tokens}",
   "res_usual_end": "平时 {tokens}",
-  "res_chart_label": "今天到现在的 Token，以及预计和平时的曲线",
+  "res_chart_label": "今天到现在的用量，以及预计和平时的曲线",
   "res_per_minute": "每分钟（现在）",
   "res_hits": "缓存命中",
   "res_requests": "次请求",

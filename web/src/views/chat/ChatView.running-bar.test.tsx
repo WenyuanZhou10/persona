@@ -74,6 +74,50 @@ afterEach(() => {
 });
 
 describe("the Persona conversation says its foreground turn exactly once (#6230)", () => {
+  it.each([true, false])("shows one compaction status with queued input and relays (Assistant route: %s)", async (assistant) => {
+    captured.session = {
+      machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code",
+      state: "working", status: "working", assistant: true,
+      capabilities: { send: true, interrupt: false },
+      compaction: { state: "running", started_at: "2026-11-13T01:00:01Z" },
+      // i18n-ignore: match the hub's relay prefix.
+      queued: ["Owner's next request", "来自「Example chat」：Background update"],
+      queued_relayed: 1,
+      undelivered: [{
+        id: "waiting", text: "Waiting for delivery", at: "2026-11-13T01:00:02Z",
+        state: "waiting", reason: "queued", error: "Will send after the current reply",
+      }],
+    };
+    const render = () => act(() => root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />));
+    render();
+    await flush();
+
+    const compaction = [...host.querySelectorAll('[role="status"]')].filter(el => el.textContent === t("assistant-assistantchat.compacting"));
+    expect(compaction).toHaveLength(1);
+    expect(compaction[0].classList.contains("shadow-card")).toBe(false);
+    expect(inStreamIndicator()).toBeNull();
+    expect(host.textContent).not.toContain(t("chat-empty-response.no_response"));
+    expect(dockBar()).toBeNull();
+    expect(host.querySelector("[data-queue-header], [data-delivery-banner]")).toBeNull();
+    expect(host.querySelector("[data-queue-row]")?.textContent).toContain("Owner's next request");
+    const relay = host.querySelector<HTMLButtonElement>("[data-queue-relayed-summary]")!;
+    expect(relay.getAttribute("aria-expanded")).toBe("false");
+    expect(relay.querySelector("[data-queue-relayed-when]")).toBeNull();
+    act(() => relay.click());
+    expect(host.querySelector("[data-queue-relayed-list]")?.textContent).toContain("Background update");
+
+    const footnote = host.querySelector('[data-undelivered="waiting"] [role="status"] span');
+    expect(footnote?.classList.contains("text-ink-2")).toBe(true);
+    expect(footnote?.textContent).toBe(t("chat-undeliveredbubbles.queued_default"));
+    expect(host.querySelector("textarea")?.placeholder).toBe("补充消息，排队发送");
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')?.title).toBe("排队发送（Enter）");
+
+    transcript.streaming = "An actual streamed reply";
+    render();
+    await flush();
+    expect(host.querySelector('[data-answer="streaming"]')?.textContent).toContain(transcript.streaming);
+  });
+
   it("hides the dock bar across the whole working turn, keeping one in-stream indicator", async () => {
     captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "working", state: "working", state_since: "2026-11-13T01:00:01Z" } as Session;
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
@@ -254,10 +298,10 @@ describe("Agent chats never render duplicate competing Working… timers (#12380
     await flush();
     expect(dockBar()).not.toBeNull();
     expect(dockBar()?.querySelector("[data-running-verb]")).toBeNull();
-    expect(dockClocks()).toHaveLength(1);
+    expect(dockClocks()).toHaveLength(0);
     expect(liveWorkLine()?.textContent).toContain("正在工作…");
     expect(liveWorkLine()?.querySelector<HTMLButtonElement>(":scope > button")?.getAttribute("aria-expanded")).toBe("false");
-    expect(workClocks()).toHaveLength(0);
+    expect(workClocks()).toHaveLength(1);
   });
 
   it("keeps the live work line above batched streamed text in an Agent chat with only one elapsed timer", async () => {
@@ -267,9 +311,9 @@ describe("Agent chats never render duplicate competing Working… timers (#12380
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
     expect(dockBar()).not.toBeNull();
-    expect(dockClocks()).toHaveLength(1);
+    expect(dockClocks()).toHaveLength(0);
     expect(liveWorkLine()).not.toBeNull();
-    expect(workClocks()).toHaveLength(0);
+    expect(workClocks()).toHaveLength(1);
   });
 
   it("still shows the in-stream elapsed timer in Persona chats where the dock bar is hidden", async () => {
@@ -589,7 +633,7 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     act(() => resetMessageFeedback());
   });
 
-  it("Agent chats surface active action in stream while dock bar omits duplicate foreground verb and owns timer (Route 2)", async () => {
+  it("Agent chats show the active action, completed steps and one elapsed timer together", async () => {
     const { turnCapsule } = await import("./TurnStatusCapsule");
     await turnCapsule.load();
     captured.session = { machine_id: "hub", session_id: "c1", title: "Agent", cwd: "/code", status: "working", state: "working", state_since: "2026-11-13T01:00:01Z", assistant: false } as Session;
@@ -603,14 +647,15 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     await flush();
 
     expect(dockBar()?.querySelector("[data-running-verb]")).toBeNull();
-    expect(dockBar()?.querySelectorAll("[data-running-elapsed]")).toHaveLength(1);
+    expect(dockBar()?.querySelectorAll("[data-running-elapsed]")).toHaveLength(0);
     const live = liveWorkLine();
-    expect(live?.textContent).toContain("正在运行 npm test");
+    expect(live?.textContent).toContain("正在跑测试");
     expect(live?.querySelector(".chat-shimmer")).not.toBeNull();
     expect(live?.textContent).not.toContain("读取 1 个文件");
     expect(live?.textContent).not.toContain("运行 1 条命令");
     expect(live?.textContent).not.toContain("正在工作…");
-    expect(live?.querySelector("[data-work-elapsed]")).toBeNull();
+    expect(live?.querySelector("[data-work-elapsed]")).not.toBeNull();
+    expect(live?.querySelector("[data-work-steps]")?.textContent).toBe("已完成 1 步");
   });
 });
 

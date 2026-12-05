@@ -6,9 +6,23 @@ import { todoDetailPatchAccepted } from './PhoneTodoDetailEditor';
 import { ResourceRow, Wire } from './Wire';
 import { TODO_HUB_CHOICES, TODO_HUB_SECTIONS, TodoHubCounts, TodoHubRow, todoHubChoiceIncludes, todoHubLabel } from './TodoHubView';
 import { TODO_LIST_SECTIONS, type TodoListSection } from './TodoViewWire';
+import type { TodoBoardProjection } from './TodoBoardWire';
 import { type TodoWait, type TodoWaitContact, type TodoWaitPRBlocker, parseTodoWaitKind, parseTodoWaitPRBlocker } from './TodoWaitWire';
 import type { TodoPhonePlacement } from './TodoPhoneSections';
 import { TODO_PHONE_SECTIONS, TodoPhoneRowContext, TodoPhoneSections, phoneTodoSeenCanFile, phoneTodoTitle } from './TodoPhoneSections';
+import type {
+  KanbanBoardMode,
+  KanbanBoardQuery,
+  KanbanMoveRecord
+} from '../core/TodoKanban';
+
+export interface TodoDirectionNode {
+  readonly id: string;
+  readonly name: string;
+  readonly secretary: boolean;
+}
+
+const VALID_CALENDAR_MONTH_STYLES: string[] = ['stacked', 'compact', 'list'];
 
 const TODO_STATES: string[] = ['needs_you', 'checking', 'working', 'followup', 'not_started', 'done'];
 const TODO_STATUS_ORDER: string[] = ['needs_you', 'checking', 'working', 'followup', 'not_started', 'done'];
@@ -205,6 +219,9 @@ export class TodoWorkspaceItem {
   project: string = '';
   priority: string = '';
   partOf: string = '';
+  directionId: string = '';
+  effectiveDirectionId: string = '';
+  effectiveDirectionName: string = '';
   childSummaryWorking: number = 0;
   hubView: TodoHubRow | undefined;
   wait: TodoWait | undefined;
@@ -251,6 +268,9 @@ export class TodoWorkspaceItem {
     this.project = Wire.text(data, 'project');
     this.priority = Wire.text(data, 'priority');
     this.partOf = Wire.text(data, 'part_of');
+    this.directionId = Wire.text(data, 'direction_id');
+    this.effectiveDirectionId = Wire.text(data, 'effective_direction_id', this.directionId);
+    this.effectiveDirectionName = Wire.text(data, 'effective_direction_name');
     this.childSummaryWorking = Math.max(0, Wire.number(Wire.object(data, 'child_summary'), 'working'));
     this.hubView = TodoHubRow.read(data);
     const parsedWait = parseTodoWait(Wire.object(data, 'wait'));
@@ -411,11 +431,20 @@ export function todoWorkspaceStatus(todo: TodoWorkspaceItem, sessions: ResourceR
 }
 
 export function activeSubtaskWorkspaceStatus(parentId: string, todos: TodoWorkspaceItem[], sessions: ResourceRow[]): string {
+  let sawWaiting = false;
   for (const child of todos) {
     if (child.partOf !== parentId || child.id === parentId || child.isDone() || child.id.startsWith('todo_od_')) continue;
-    if (todoWorkspaceStatus(child, sessions) === 'working') return 'working';
+    const status = todoWorkspaceStatus(child, sessions);
+    if (status === 'working') return 'working';
+    if (child.wait !== undefined || (child.hubView && child.hubView.section === 'waiting')) sawWaiting = true;
   }
-  return '';
+  return sawWaiting ? 'waiting' : '';
+}
+
+export function normalizeTodoGroupKey(value: string): string {
+  const clean = (value || '').trim();
+  if (clean === 'directions') return 'direction';
+  return clean;
 }
 
 function normalizedTitle(value: string): string {
@@ -505,9 +534,21 @@ export class TodoWorkspace {
   @Trace hubUnfolded: string[] = [];
   @Trace dueFilter:string = 'all';
   @Trace order:string = 'recent';
+  @Trace viewMode:string = 'list';
   @Trace calendarOpen:boolean = false;
   @Trace calendarMode:string = 'day';
   @Trace calendarAnchor:number = Date.now();
+  @Trace calendarMonthStyle:string = 'stacked';
+  @Trace calendarShowSystemEvents:boolean = false;
+  @Trace boardProjection: TodoBoardProjection | undefined = undefined;
+  @Trace boardSubMode: KanbanBoardMode = 'status';
+  @Trace boardStaleOnly: boolean = false;
+  @Trace boardLoading: boolean = false;
+  @Trace boardReorganizingId: string = '';
+  @Trace boardOptimisticMoves: Record<string, string> = {};
+  @Trace boardUndoMove: KanbanMoveRecord | undefined = undefined;
+  private boardRequestRevision: number = 0;
+  @Trace directions: TodoDirectionNode[] = [];
   @Trace movingItem:TodoWorkspaceItem|undefined = undefined;
   @Trace undoTodo:string = '';
   @Trace calendarReadOnly:boolean = false;
@@ -581,13 +622,23 @@ export class TodoWorkspace {
     this.search = '';
     this.dueFilter = 'all';
     this.order = 'recent';
-    this.calendarOpen=false; this.calendarMode='day'; this.calendarAnchor=Date.now(); this.calendarReady=false;
+    this.viewMode = 'list';
+    this.calendarOpen=false; this.calendarMode='day'; this.calendarAnchor=Date.now(); this.calendarMonthStyle='stacked'; this.calendarShowSystemEvents=false; this.directions=[]; this.calendarReady=false;
+    this.boardProjection = undefined;
+    this.boardSubMode = 'status';
+    this.boardStaleOnly = false;
+    this.boardLoading = false;
+    this.boardReorganizingId = '';
+    this.boardOptimisticMoves = {};
+    this.boardUndoMove = undefined;
+    this.boardRequestRevision++;
     this.resetCalendarMove();
     this.clearSeenActions();
     this.sessions = [];
     this.machines = [];
     this.conversations = [];
     this.projects = [];
+    this.directions = [];
     this.selected = new TodoWorkspaceItem();
     this.titleDraft = '';
     this.notesDraft = '';
@@ -605,6 +656,9 @@ export class TodoWorkspace {
       if (!this.loadCurrent(client, revision)) return;
       this.boundRepo = owner.repo();
       this.syncSessions(owner);
+      if (this.effectiveGroup() === 'direction' || this.viewMode === 'board') {
+        this.loadDirections().catch(() => undefined);
+      }
       const refreshRevision = this.listRequestRevision + 1;
       await this.refresh();
       if (!this.loadCurrent(client, revision)) return;
@@ -647,10 +701,16 @@ export class TodoWorkspace {
     this.saving = false;
     this.items = [];
     this.hubCounts = undefined;
+    this.boardProjection = undefined;
+    this.boardOptimisticMoves = {};
+    this.boardUndoMove = undefined;
+    this.boardReorganizingId = '';
+    this.boardRequestRevision++;
     this.sessions = [];
     this.machines = [];
     this.conversations = [];
     this.projects = [];
+    this.directions = [];
     this.selected = new TodoWorkspaceItem();
     this.draftReady = false;
     this.targetGone = false;
@@ -676,14 +736,32 @@ export class TodoWorkspace {
       if (this.ownerClient !== client || !this.loadCurrent(this.rootClient, revision)) return;
       this.search = Wire.text(saved, 'search');
       this.statusFilter = ['all'].concat(TODO_STATES).includes(Wire.text(saved, 'status')) ? Wire.text(saved, 'status', 'all') : 'all';
-      this.groupBy = ['status', 'project', 'thread', 'hub'].includes(Wire.text(saved, 'group')) ? Wire.text(saved, 'group', 'status') : 'status';
+      const rawGroup = Wire.text(saved, 'group');
+      const savedGroup = normalizeTodoGroupKey(rawGroup);
+      if (['status', 'project', 'direction', 'thread', 'hub'].includes(savedGroup)) {
+        this.groupBy = savedGroup;
+      } else {
+        this.groupBy = client.todosV2 === true ? 'hub' : 'status';
+      }
       this.hubUnfolded = Wire.strings(saved, 'hubUnfolded').filter((key: string) => TODO_LIST_SECTIONS.includes(key as TodoListSection) && ['someday', TODO_LIST_SECTIONS[1], 'done'].includes(key));
       const due=Wire.text(saved,'due'),order=Wire.text(saved,'order');
       this.dueFilter=TODO_DUE_FILTERS.includes(due) ? due : 'all'; this.order=TODO_LIST_ORDERS.includes(order) ? order : 'recent';
-      this.calendarOpen=Wire.bool(saved,'calendar');
+      const savedView = Wire.text(saved, 'viewMode');
+      if (savedView === 'board' || savedView === 'calendar' || savedView === 'list') {
+        this.viewMode = savedView;
+        this.calendarOpen = savedView === 'calendar';
+      } else {
+        this.calendarOpen = Wire.bool(saved, 'calendar');
+        this.viewMode = this.calendarOpen ? 'calendar' : 'list';
+      }
+      const savedBoardSub = Wire.text(saved, 'boardSubMode');
+      this.boardSubMode = savedBoardSub === 'directions' ? 'directions' : 'status';
       const mode=Wire.text(saved,'calendarMode'),date=dayFromKey(Wire.text(saved,'calendarDate'));
       this.calendarMode=TODO_CALENDAR_MODES.includes(mode) ? mode : 'day';
       this.calendarAnchor=Number.isFinite(date) ? date : Date.now();
+      const monthStyle = Wire.text(saved, 'calendarMonthStyle');
+      this.calendarMonthStyle = VALID_CALENDAR_MONTH_STYLES.includes(monthStyle) ? monthStyle : 'stacked';
+      this.calendarShowSystemEvents = Wire.bool(saved, 'calendarShowSystemEvents');
     } catch (_) { if (this.ownerClient === client && this.loadCurrent(this.rootClient, revision)) this.error = 'draft_restore_failed'; }
     finally { if (this.ownerClient===client && this.loadCurrent(this.rootClient,revision)) this.calendarReady=true; }
   }
@@ -694,17 +772,52 @@ export class TodoWorkspace {
     const scope=this.ownerScope,rootScope=this.rootScope,group=this.groupId,manager=this.managerId;
     const current=():boolean => client.scope()===scope && root.scope()===rootScope && root.profile.id===group && client.profile.manager===manager;
     if (!current()) return;
-    const value = JSON.stringify(Wire.payload(['search','status','group','due','order','hubUnfolded','calendar','calendarMode','calendarDate'],
-      [this.search,this.statusFilter,this.groupBy,this.dueFilter,this.order,this.hubUnfolded,this.calendarOpen,this.calendarMode,todoDayKey(new Date(this.calendarAnchor))]));
+    const value = JSON.stringify(Wire.payload(['search','status','group','due','order','hubUnfolded','viewMode','boardSubMode','calendar','calendarMode','calendarDate','calendarMonthStyle','calendarShowSystemEvents'],
+      [this.search,this.statusFilter,this.groupBy,this.dueFilter,this.order,this.hubUnfolded,this.viewMode,this.boardSubMode,this.calendarOpen,this.calendarMode,todoDayKey(new Date(this.calendarAnchor)),this.calendarMonthStyle,this.calendarShowSystemEvents]));
     const epoch=client.viewRevision('todo-workspace');
     this.draftWrites = this.draftWrites.catch(() => {}).then(async () => {
       if (current()) await client.saveView('todo-workspace',value,epoch);
     }).catch(() => { if (current() && this.active && this.ownerClient===client) this.error='draft_save_failed'; });
   }
 
+  setViewMode(mode: string): void {
+    if (!['list', 'board', 'calendar'].includes(mode)) return;
+    this.viewMode = mode;
+    this.calendarOpen = mode === 'calendar';
+    this.saveViewLater();
+    if (mode === 'board') {
+      this.loadDirections().catch(() => undefined);
+      this.refreshBoard().catch(() => undefined);
+    }
+  }
+
+  setBoardSubMode(subMode: KanbanBoardMode): void {
+    if (subMode !== 'status' && subMode !== 'directions') return;
+    this.boardSubMode = subMode;
+    this.saveViewLater();
+    if (subMode === 'directions') {
+      this.loadDirections().catch(() => undefined);
+    }
+  }
+
+  setBoardStaleOnly(stale: boolean): void {
+    this.boardStaleOnly = stale;
+    this.refreshBoard().catch(() => undefined);
+  }
+
   setCalendar(open:boolean,mode:string=this.calendarMode,anchor:number=this.calendarAnchor):void {
     if (!TODO_CALENDAR_MODES.includes(mode) || !Number.isFinite(new Date(anchor).getTime())) return;
-    this.calendarOpen=open; this.calendarMode=mode; this.calendarAnchor=anchor; this.saveViewLater();
+    this.calendarOpen=open; this.viewMode = open ? 'calendar' : (this.viewMode === 'board' ? 'board' : 'list');
+    this.calendarMode=mode; this.calendarAnchor=anchor; this.saveViewLater();
+  }
+  setCalendarMonthStyle(style: string): void {
+    if (!VALID_CALENDAR_MONTH_STYLES.includes(style)) return;
+    this.calendarMonthStyle = style;
+    this.saveViewLater();
+  }
+  setCalendarShowSystemEvents(show: boolean): void {
+    this.calendarShowSystemEvents = show;
+    this.saveViewLater();
   }
 
   private resetCalendarMove():void {
@@ -782,11 +895,22 @@ export class TodoWorkspace {
     if (TODO_LIST_ORDERS.includes(value)) { this.order=value; this.saveViewLater(); }
   }
   setGroupBy(value: string): void {
-    if (!['status', 'project', 'thread'].includes(value) && !(value === 'hub' && this.hubCounts)) return;
-    this.groupBy = value; this.saveViewLater();
+    const normalized = normalizeTodoGroupKey(value);
+    const hubAllowed = normalized === 'hub' && !!this.hubCounts && this.ownerClient?.todosV2 !== false;
+    if (!['status', 'project', 'direction', 'thread'].includes(normalized) && !hubAllowed) return;
+    this.groupBy = normalized;
+    this.saveViewLater();
+    if (normalized === 'direction') {
+      this.loadDirections().catch(() => undefined);
+    }
   }
 
-  effectiveGroup(): string { return this.groupBy === 'hub' && !this.hubCounts ? 'status' : this.groupBy; }
+  effectiveGroup(): string {
+    const normalized = normalizeTodoGroupKey(this.groupBy);
+    if (normalized === 'hub' && (!this.hubCounts || this.ownerClient?.todosV2 === false)) return 'status';
+    if (!['status', 'project', 'direction', 'thread', 'hub'].includes(normalized)) return 'status';
+    return normalized;
+  }
 
   setHubChoice(choice: string): void {
     if (this.effectiveGroup() === 'hub' && TODO_HUB_CHOICES.includes(choice)) this.hubChoice = choice;
@@ -915,8 +1039,15 @@ export class TodoWorkspace {
       if (!this.ownsListRequest(owner, revision)) return;
       const items = Wire.rows(result, 'todos').map((item: Record<string, Object>) => new TodoWorkspaceItem(item, owner.managerId));
       this.hubCounts = owner.client.features.includes('todo_view') ? TodoHubCounts.read(result) : undefined;
+      const inlineBoard = Wire.object(result, 'board');
+      if (Array.isArray(inlineBoard['status_groups'])) {
+        this.boardProjection = inlineBoard as Object as TodoBoardProjection;
+      }
       this.items = items;
       this.syncSessions(owner.client);
+      if (this.viewMode === 'board') {
+        this.refreshBoard().catch(() => undefined);
+      }
       if (this.selected.id) {
         const selectedId = this.selected.id, selectedManager = this.selected.manager || owner.managerId;
         const selected = items.find((item: TodoWorkspaceItem) => item.id === selectedId && (item.manager || owner.managerId) === selectedManager);
@@ -1008,6 +1139,32 @@ export class TodoWorkspace {
 
   setTitleDraft(value: string): void { this.titleDraft = value; this.persistSelectedDraft(); }
   setNotesDraft(value: string): void { this.notesDraft = value; this.persistSelectedDraft(); }
+
+  applyNlpPrefill(dueDate: string, dueAt: string, location: string, locationPrefix: string = ''): void {
+    let changed = false;
+    if (!this.selected.id && (dueAt || dueDate)) {
+      const previous = this.selected;
+      const owner = this.capture(undefined);
+      this.selected = new TodoWorkspaceItem(
+        Wire.payload(['manager', 'due_date', 'due_at'], [this.managerId, dueDate, dueAt]),
+        this.managerId
+      );
+      if (owner) {
+        this.clearDraft(owner, previous, this.titleDraft, this.notesDraft).catch(() => undefined);
+      }
+      changed = true;
+    }
+    const loc = (location || '').trim();
+    if (loc && !this.notesDraft.includes(loc)) {
+      const prefix = this.notesDraft.trim() ? (this.notesDraft.trimEnd() + '\n') : '';
+      const label = locationPrefix.trim() ? (locationPrefix.trim() + ' ') : '';
+      this.notesDraft = prefix + label + loc;
+      changed = true;
+    }
+    if (changed) {
+      this.persistSelectedDraft();
+    }
+  }
 
   private cancelSelectedDraftTimer(): void {
     if (this.draftTimer !== -1) {
@@ -1131,6 +1288,42 @@ export class TodoWorkspace {
     if (!this.hubCounts) return;
     this.hubCounts = undefined;
     this.refresh().catch(() => undefined);
+  }
+
+  async createQuick(title: string, dueDate: string = '', dueAt: string = ''): Promise<TodoWorkspaceItem | undefined> {
+    const trimmed = title.trim();
+    if (!trimmed) { this.error = 'todo_title_required'; return undefined; }
+    const owner = this.capture(undefined);
+    if (!owner) { this.error = 'offline'; return undefined; }
+    const path = '/api/v1/todos' + managerQuery(owner.managerId);
+    const body = Wire.payload(['title', 'notes'], [trimmed, '']);
+    if (dueAt) body['due_at'] = dueAt;
+    else if (dueDate) body['due_date'] = dueDate;
+    const result = await this.write(path, 'POST', body, undefined);
+    if (!result || !this.owns(owner, false)) return undefined;
+    const data = Wire.object(result, 'todo');
+    if (!Wire.text(data, 'id')) { this.error = 'failed'; return undefined; }
+    return this.upsert(data, owner.managerId);
+  }
+
+  async loadDirections(): Promise<void> {
+    const owner = this.capture(undefined);
+    if (!owner) return;
+    try {
+      const result = await owner.repo.call('/api/v1/assistant/directions/tree' + managerQuery(owner.managerId));
+      if (!this.ownsScope(owner)) return;
+      const rows = Wire.rows(result, 'directions');
+      const parsed: TodoDirectionNode[] = [];
+      for (const row of rows) {
+        const id = Wire.text(row, 'id').trim();
+        const secretary = Wire.bool(row, 'secretary');
+        if (!id && !secretary) continue;
+        parsed.push({ id: id, name: Wire.text(row, 'name').trim(), secretary: secretary });
+      }
+      this.directions = parsed;
+    } catch (_) {
+      // Optional enrichment; rows still resolve direction metadata from todo fields.
+    }
   }
 
   async save(): Promise<boolean> {
@@ -1444,12 +1637,69 @@ export class TodoWorkspace {
 
   state(todo: TodoWorkspaceItem): string {
     const own = todoWorkspaceStatus(todo, this.sessions);
-    if (own === 'not_started' && !todo.isDone() && activeSubtaskWorkspaceStatus(todo.id, this.items, this.sessions)) return 'working';
+    if (own === 'not_started' && !todo.isDone()) {
+      const rolled = activeSubtaskWorkspaceStatus(todo.id, this.items, this.sessions);
+      if (rolled) return rolled;
+    }
     return own;
   }
 
   hasActiveSubtasks(todo: TodoWorkspaceItem): boolean {
     return !todo.isDone() && (todo.hasActiveStepView() || !!activeSubtaskWorkspaceStatus(todo.id, this.items, this.sessions));
+  }
+
+  subtasksFor(todo: TodoWorkspaceItem = this.selected): TodoWorkspaceItem[] {
+    if (!todo.id) return [];
+    const manager = todo.manager || this.managerId;
+    const out: TodoWorkspaceItem[] = [];
+    for (const item of this.items) {
+      if (!item.id || item.id === todo.id || item.id.startsWith('todo_od_')) continue;
+      if (item.partOf.trim() !== todo.id) continue;
+      if (manager && item.manager && item.manager !== manager) continue;
+      out.push(item);
+    }
+    const rankOf = (child: TodoWorkspaceItem): number => {
+      if (child.isDone()) return 4;
+      const st = todoWorkspaceStatus(child, this.sessions);
+      if (st === 'working') return 0;
+      if (this.subtaskWaiting(child)) return 1;
+      if (child.startError) return 2;
+      return 3;
+    };
+    out.sort((a: TodoWorkspaceItem, b: TodoWorkspaceItem) => {
+      const d = Number(a.isDone()) - Number(b.isDone());
+      if (d !== 0) return d;
+      const r = rankOf(a) - rankOf(b);
+      if (r !== 0) return r;
+      return compareTodoRecent(a, b);
+    });
+    return out;
+  }
+
+  subtaskWaiting(todo: TodoWorkspaceItem): boolean {
+    if (todo.isDone()) return false;
+    const st = todoWorkspaceStatus(todo, this.sessions);
+    if (st === 'working' || st === 'needs_you') return false;
+    return todo.wait !== undefined || (todo.hubView !== undefined && todo.hubView.section === 'waiting');
+  }
+
+  directionKey(todo: TodoWorkspaceItem): string {
+    const id = (todo.effectiveDirectionId || todo.directionId || '').trim();
+    if (!id) return 'uncategorized';
+    const match = this.directions.find((d: TodoDirectionNode) => d.id === id);
+    if (match && match.secretary) return 'secretary';
+    return 'dir:' + id;
+  }
+
+  directionTitle(todo: TodoWorkspaceItem): string {
+    const id = (todo.effectiveDirectionId || todo.directionId || '').trim();
+    if (!id) return 'todo_direction_uncategorized';
+    const treeNode = this.directions.find((d: TodoDirectionNode) => d.id === id);
+    if (treeNode && treeNode.name) return treeNode.name;
+    if (todo.effectiveDirectionName.trim()) return todo.effectiveDirectionName.trim();
+    const conv = this.conversations.find((row: ResourceRow) => row.id === id);
+    if (conv && conv.title) return conv.title;
+    return id;
   }
 
   stateLabelKey(todo: TodoWorkspaceItem): string { return 'todo_state_' + this.state(todo); }
@@ -1507,7 +1757,7 @@ export class TodoWorkspace {
   hubSection(item: TodoWorkspaceItem, now: number): string {
     if (item.hubView) return item.hubView.section;
     const local = this.state(item);
-    if (local === 'needs_you' || local === 'working') return local;
+    if (local === 'needs_you' || local === 'working' || local === 'waiting') return local;
     if (local === 'checking') return 'just_finished';
     if (local === 'done') {
       const closed = Date.parse(item.doneAt), seen = Date.parse(Wire.text(item.data(), 'seen_at'));
@@ -1592,9 +1842,12 @@ export class TodoWorkspace {
       if (phone) { key=phone.get(group.lead)!.section; title=phoneTodoTitle(key); }
       else if (searching && group.lead.isDone() && !group.lead.startError) {
         key = 'done'; title = phoneTodoTitle('done');
-      } else if (this.groupBy === 'project') {
+      } else if (this.effectiveGroup() === 'project') {
         key = group.lead.project || 'unsorted'; title = group.lead.project ? this.projectTitle(group.lead) : 'todo_unsorted';
-      } else if (this.groupBy === 'thread') {
+      } else if (this.effectiveGroup() === 'direction') {
+        key = this.directionKey(group.lead);
+        title = this.directionTitle(group.lead);
+      } else if (this.effectiveGroup() === 'thread') {
         const chatId = Wire.text(group.lead.thread, 'chat_id'), threadId = Wire.text(group.lead.thread, 'thread_id');
         key = chatId && threadId ? JSON.stringify([Wire.text(group.lead.thread, 'channel'), chatId, threadId]) : 'unthreaded';
         title = this.threadTitle(group.lead) || 'todo_no_thread';
@@ -1608,6 +1861,10 @@ export class TodoWorkspace {
     else order.sort((left: string, right: string) => {
       if (left === 'done' && right !== 'done') return 1;
       if (right === 'done' && left !== 'done') return -1;
+      if (left === 'uncategorized' && right !== 'uncategorized') return 1;
+      if (right === 'uncategorized' && left !== 'uncategorized') return -1;
+      if (left === 'secretary' && right !== 'secretary') return -1;
+      if (right === 'secretary' && left !== 'secretary') return 1;
       return (titles.get(left) || left).localeCompare(titles.get(right) || right);
     });
     return order.map((key: string) => {
@@ -1680,5 +1937,132 @@ export class TodoWorkspace {
       rows.push(row);
     }
     return rows;
+  }
+
+  /** Fetches the authoritative Task Workspace v2 board projection, returning true only when a fresh projection was stored. */
+  async refreshBoard(query?: KanbanBoardQuery): Promise<boolean> {
+    const owner = this.capture(undefined);
+    if (!owner) return false;
+    const rev = ++this.boardRequestRevision;
+    this.boardLoading = true;
+    try {
+      const effectiveQuery: KanbanBoardQuery = query || {
+        includeOpenChildren: true,
+        stale: this.boardStaleOnly ? true : undefined
+      };
+      const params: string[] = [];
+      if (effectiveQuery.direction && effectiveQuery.direction.trim()) {
+        params.push('direction=' + encodeURIComponent(effectiveQuery.direction.trim()));
+      }
+      if (effectiveQuery.repository && effectiveQuery.repository.trim()) {
+        params.push('repository=' + encodeURIComponent(effectiveQuery.repository.trim()));
+      }
+      if (effectiveQuery.includeOpenChildren === true) params.push('include_open_children=true');
+      else if (effectiveQuery.includeOpenChildren === false) params.push('include_open_children=false');
+      if (effectiveQuery.stale === true) params.push('stale=true');
+      else if (effectiveQuery.stale === false) params.push('stale=false');
+      if (effectiveQuery.staleHours !== undefined && Number.isFinite(effectiveQuery.staleHours) && effectiveQuery.staleHours > 0) {
+        params.push('stale_hours=' + encodeURIComponent(String(effectiveQuery.staleHours)));
+      }
+      const path = '/api/v1/modules/task-workspace/board' + (params.length > 0 ? '?' + params.join('&') : '');
+      const res = await owner.repo.call(path);
+      if (rev !== this.boardRequestRevision || !this.ownsScope(owner)) return false;
+      if (Array.isArray(res['status_groups'])) {
+        this.boardProjection = res as Object as TodoBoardProjection;
+        return true;
+      }
+      return false;
+    } catch (_) {
+      // Older hubs without task-workspace module still render from GET /api/v1/todos board or local items.
+      return false;
+    } finally {
+      if (rev === this.boardRequestRevision) {
+        this.boardLoading = false;
+      }
+    }
+  }
+
+  private setOptimisticBoardMove(todoId: string, directionId: string | undefined): void {
+    const next: Record<string, string> = {};
+    for (const k of Object.keys(this.boardOptimisticMoves)) {
+      if (k !== todoId) next[k] = this.boardOptimisticMoves[k];
+    }
+    if (directionId !== undefined) next[todoId] = directionId;
+    this.boardOptimisticMoves = next;
+  }
+
+  /** Moves a task across Direction columns via POST /api/v1/modules/task-workspace/reorganize with optimistic rollback + Undo. */
+  async reorganizeTodoDirection(
+    todoId: string,
+    targetDirectionId: string,
+    targetDirectionLabel: string,
+    recordUndo: boolean = true
+  ): Promise<boolean> {
+    const owner = this.capture(undefined);
+    const cleanId = (todoId || '').trim();
+    const cleanTarget = (targetDirectionId || '').trim();
+    if (!owner || !cleanId || this.boardReorganizingId) return false;
+    const item = this.items.find((t: TodoWorkspaceItem) => t.id === cleanId);
+    const previousDirection = this.boardOptimisticMoves[cleanId] !== undefined
+      ? this.boardOptimisticMoves[cleanId]
+      : (item ? (item.effectiveDirectionId || item.directionId || '') : '');
+    if (previousDirection === cleanTarget) return true;
+
+    const todoTitle = item ? item.title : cleanId;
+    this.boardReorganizingId = cleanId;
+    this.setOptimisticBoardMove(cleanId, cleanTarget);
+    const body = Wire.payload(['ids', 'direction_id'], [[cleanId] as Object, cleanTarget]);
+    try {
+      await owner.repo.call(
+        '/api/v1/modules/task-workspace/reorganize',
+        'POST',
+        body,
+        '',
+        (): boolean => this.ownsScope(owner)
+      );
+      if (!this.ownsScope(owner)) return false;
+      if (item) {
+        item.directionId = cleanTarget;
+        item.effectiveDirectionId = cleanTarget;
+        item.effectiveDirectionName = targetDirectionLabel;
+      }
+      if (recordUndo) {
+        this.boardUndoMove = {
+          todoId: cleanId,
+          todoTitle,
+          fromDirectionId: previousDirection,
+          toDirectionId: cleanTarget,
+          toDirectionLabel: targetDirectionLabel
+        };
+      } else {
+        this.boardUndoMove = undefined;
+      }
+      const refreshed = await this.refreshBoard();
+      if (refreshed && this.ownsScope(owner)) {
+        this.setOptimisticBoardMove(cleanId, undefined);
+      }
+      return true;
+    } catch (_) {
+      if (this.ownsScope(owner)) {
+        this.setOptimisticBoardMove(cleanId, undefined);
+      }
+      return false;
+    } finally {
+      if (this.boardReorganizingId === cleanId) {
+        this.boardReorganizingId = '';
+      }
+    }
+  }
+
+  async undoReorganizeDirection(unassignedLabel: string): Promise<boolean> {
+    const move = this.boardUndoMove;
+    if (!move) return false;
+    const dirNode = this.directions.find((d: TodoDirectionNode) => d.id === move.fromDirectionId);
+    const targetLabel = move.fromDirectionId ? (dirNode?.name || move.fromDirectionId) : unassignedLabel;
+    return this.reorganizeTodoDirection(move.todoId, move.fromDirectionId, targetLabel, false);
+  }
+
+  clearBoardUndo(): void {
+    this.boardUndoMove = undefined;
   }
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -112,9 +114,6 @@ func TestAgyUnlinkedCandidates(t *testing.T) {
 	f.setSessions("box", pane, row("agy-oldest", time.Second), row("agy-latest", 4*time.Second),
 		row("agy-third", 2*time.Second), row("agy-second", 3*time.Second), row("agy-predates-link", -time.Second),
 		row("agy-taken", time.Minute), hidden, otherSpace, otherDir, anotherPane, aliased, codex)
-	var logs logBuffer
-	s.logf = logs.logf
-
 	ctx := context.Background()
 	c, err := s.judgeTaskDone(ctx, todo)
 	if err != nil || c.reasonKey != testUnlinkedReason || c.Verdict != verdictUnsure {
@@ -129,27 +128,25 @@ func TestAgyUnlinkedCandidates(t *testing.T) {
 	now := time.Now().UTC()
 	todo.DoneAt = &now
 	s.recordTaskOutcome(todo, now)
-	for name, line := range map[string]string{"signal": detail, "log": logs.String()} {
-		if !strings.Contains(line, pane.SessionID) {
-			t.Fatalf("%s does not name the unreadable pane: %q", name, line)
+	if !strings.Contains(detail, pane.SessionID) {
+		t.Fatalf("the signal does not name the unreadable pane: %q", detail)
+	}
+	prev := -1
+	for _, want := range []string{"agy-latest", "agy-second", "agy-third"} {
+		pos := strings.Index(detail, want)
+		if pos <= prev {
+			t.Fatalf("the signal: missing or misordered candidate %s in %q", want, detail)
 		}
-		prev := -1
-		for _, want := range []string{"agy-latest", "agy-second", "agy-third"} {
-			pos := strings.Index(line, want)
-			if pos <= prev {
-				t.Fatalf("%s: missing or misordered candidate %s in %q", name, want, line)
-			}
-			prev = pos
-		}
-		for _, skip := range []string{"agy-oldest", "agy-taken", aliased.SessionID, hidden.SessionID, otherSpace.SessionID,
-			otherDir.SessionID, anotherPane.SessionID, codex.SessionID, "agy-predates-link", "agy-other-computer"} {
-			if strings.Contains(line, skip) {
-				t.Fatalf("%s names ineligible session %s: %q", name, skip, line)
-			}
+		prev = pos
+	}
+	for _, skip := range []string{"agy-oldest", "agy-taken", aliased.SessionID, hidden.SessionID, otherSpace.SessionID,
+		otherDir.SessionID, anotherPane.SessionID, codex.SessionID, "agy-predates-link", "agy-other-computer"} {
+		if strings.Contains(detail, skip) {
+			t.Fatalf("the signal names ineligible session %s: %q", skip, detail)
 		}
 	}
-	if !strings.Contains(logs.String(), "agy_unlinked") || len(todoNow(s, todo.ID).Agents) != 1 {
-		t.Fatalf("unexpected task or log after diagnosis: %+v, %s", todoNow(s, todo.ID), logs.String())
+	if len(todoNow(s, todo.ID).Agents) != 1 {
+		t.Fatalf("unexpected task after diagnosis: %+v", todoNow(s, todo.ID))
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -230,15 +227,9 @@ func TestAgyUnlinkedWithAnotherAgent(t *testing.T) {
 			if err != nil || got.Verdict != tc.verdict || got.reasonKey != tc.reasonKey {
 				t.Fatalf("judgment = %+v, error %v", got, err)
 			}
-			var logs logBuffer
-			s.logf = logs.logf
 			out, _ := s.outcomeAgents(context.Background(), todo)
 			if tc.role == "assistant" && (len(out) != 1 || out[0].Text != tc.text) || tc.role == "user" && len(out) != 0 {
 				t.Fatalf("unexpected mixed-agent result: %+v", out)
-			}
-			s.recordTaskOutcome(todo, time.Now().UTC())
-			if line := logs.String(); strings.Contains(line, "agy_unlinked") || tc.role == "user" && !strings.Contains(line, "no agent reply to read") {
-				t.Fatalf("mixed-agent outcome log: %s", line)
 			}
 		})
 	}

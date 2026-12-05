@@ -25,7 +25,8 @@ import (
 // last row's key, not an offset: a row inserted or removed between two reads cannot make a page skip or repeat one.
 // It never expires; a cursor whose row was deleted still names the place after it. A page holds at most
 // todoPageLimitMax rows and stops before todoPageBudgetBytes, so a normal page stays well under 4 MiB. One row larger
-// than the budget is answered alone and flagged oversized rather than truncated or skipped.
+// than the budget is answered alone and flagged oversized rather than cut or skipped. The budget counts the
+// selected representation (#22313).
 const (
 	todoPageLimitDefault = 50
 	todoPageLimitMax     = 200
@@ -142,9 +143,9 @@ func todoAfterCursor(row listedTodo, c todoPageCursor) bool {
 
 // todoPageOf cuts one page of list, which is already in the list's order. It answers the cursor of the last row while
 // more rows remain. A first row larger than the budget is the page's only row and is flagged oversized: the row is
-// never truncated and the next page still follows. The page holds the rows' encoded bytes from the budget pass; those
+// never cut to fit and the next page still follows. The page holds the rows' encoded bytes from the budget pass; those
 // bytes are the answer's "todos" as-is, with no second marshal.
-func todoPageOf(list []listedTodo, limit int, after *todoPageCursor) (page []json.RawMessage, next string, hasMore, oversized bool) {
+func todoPageOf(list []listedTodo, limit int, after *todoPageCursor, listFields bool) (page []json.RawMessage, next string, hasMore, oversized bool) {
 	start := 0
 	if after != nil {
 		start = sort.Search(len(list), func(i int) bool { return todoAfterCursor(list[i], *after) })
@@ -155,8 +156,14 @@ func todoPageOf(list []listedTodo, limit int, after *todoPageCursor) (page []jso
 		if len(page) == limit {
 			break
 		}
-		raw, err := json.Marshal(list[i])
-		if err != nil { // listedTodo holds only JSON types; keep the page readable if that ever changes
+		var row any
+		if listFields {
+			row = list[i].listRow()
+		} else {
+			row = list[i]
+		}
+		raw, err := json.Marshal(row)
+		if err != nil { // rows hold only JSON types; keep the page readable if that ever changes
 			break
 		}
 		size := len(raw) + 1 // the comma between rows
@@ -217,11 +224,12 @@ func boundedTodoList(list []listedTodo, closedLimit int) (rows []listedTodo, nex
 
 // writeTodoPage answers GET /api/v1/todos's paginated read; p is the projection of the whole visible list, which the
 // counts describe.
-func writeTodoPage(w http.ResponseWriter, list []listedTodo, p todoProjection, sharedBlockers []assistantwire.TodoSharedBlocker, limit int, after *todoPageCursor) {
-	page, next, hasMore, oversized := todoPageOf(list, limit, after)
+func writeTodoPage(w http.ResponseWriter, list []listedTodo, p todoProjection, sharedBlockers []assistantwire.TodoSharedBlocker, limit int, after *todoPageCursor, listFields bool) {
+	counts := p.counts()
+	page, next, hasMore, oversized := todoPageOf(list, limit, after, listFields)
 	apierr.WriteJSON(w, todoPage{
 		Todos:            page,
-		Counts:           p.counts(),
+		Counts:           counts,
 		SharedBlockers:   sharedBlockers,
 		TodoPageMetadata: assistantwire.TodoPageMetadata{NextCursor: next, HasMore: hasMore, Oversized: oversized},
 	})

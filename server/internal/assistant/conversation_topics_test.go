@@ -1,10 +1,11 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -81,14 +82,14 @@ func TestConversationTopicsPreviouslyVerifiedHandoffSurvivesLinkChanges(t *testi
 	old.TodoID = "todo-missing-now"
 	old.SourceItemID = "item-old"
 	current := &db.AssistantConversationTopicSnapshot{Topics: []db.AssistantConversationTopicRow{old}}
-	proof := (&Service{}).conversationTopicProofFromItems(t.Context(), conversationTopicResolved{}, current, old, nil)
+	proof := (withKnowledge(&Service{})).conversationTopicProofFromItems(t.Context(), conversationTopicResolved{}, current, old, nil)
 	if proof != "todo" {
 		t.Fatalf("an already verified to-do handoff was rejudged by its later deletion: %q", proof)
 	}
 	old.TodoID = ""
 	old.TargetConversationID = "conversation-b"
 	current.Topics[0] = old
-	proof = (&Service{}).conversationTopicProofFromItems(t.Context(), conversationTopicResolved{}, current, old, nil)
+	proof = (withKnowledge(&Service{})).conversationTopicProofFromItems(t.Context(), conversationTopicResolved{}, current, old, nil)
 	if proof != "delivered" {
 		t.Fatalf("an already verified conversation handoff left the incremental page: %q", proof)
 	}
@@ -289,6 +290,176 @@ func TestConversationTopicsReconcileAllUserOverridesAndActiveFallback(t *testing
 			t.Fatalf("pruned=%v len=%d", res.pruned, len(res.topics))
 		}
 	})
+
+	t.Run("full-board proposal over 30 echoes existing topics and evicts oldest automatic rows", func(t *testing.T) {
+		deletedAt := conversationTopicTestAt.Add(10 * time.Minute)
+		later := conversationTopicTestAt.Add(30 * time.Minute)
+		current := make([]db.AssistantConversationTopicRow, 0, db.AssistantConversationTopicsMost+2)
+
+		// 2 owner-overridden resolved topics (oldest timestamps — must NEVER be evicted).
+		for i := range 2 {
+			row := conversationTopicRow(fmt.Sprintf("owner-resolved-%d", i), "Owner resolved", "resolved")
+			row.Resolution = "Owner decided."
+			row.UserOverride = true
+			row.UpdatedAt = conversationTopicTestAt.Add(time.Duration(i) * time.Second)
+			current = append(current, row)
+		}
+		// 6 automatic resolved topics with ascending UpdatedAt.
+		for i := range 6 {
+			row := conversationTopicRow(fmt.Sprintf("auto-resolved-%02d", i), "Auto resolved", "resolved")
+			row.Resolution = "Done."
+			row.UpdatedAt = conversationTopicTestAt.Add(time.Duration(10+i) * time.Second)
+			current = append(current, row)
+		}
+		// 22 automatic active topics (total 30 live).
+		for i := range 22 {
+			row := conversationTopicRow(fmt.Sprintf("auto-active-%02d", i), "Active work", "needs_action")
+			row.UpdatedAt = conversationTopicTestAt.Add(time.Duration(30+i) * time.Second)
+			current = append(current, row)
+		}
+		// 2 deletion tombstones (must stay persisted and must not consume live capacity).
+		for i := range 2 {
+			row := conversationTopicRow(fmt.Sprintf("tombstone-%d", i), "Deleted", "needs_action")
+			row.DeletedAt = &deletedAt
+			row.UserOverride = true
+			current = append(current, row)
+		}
+
+		// Model echoes all 30 live topics (updating one active topic and newly resolving another) plus 5 brand-new topics (35 total).
+		proposed := make([]db.AssistantConversationTopicRow, 0, db.AssistantConversationTopicsMost+5)
+		evidence := map[string]string{}
+		for _, row := range current {
+			if row.DeletedAt != nil {
+				continue
+			}
+			echo := row
+			echo.UpdatedAt = later
+			if echo.ID == "auto-active-00" {
+				echo.Title = "Updated active work"
+			}
+			if echo.ID == "auto-active-01" {
+				echo.Status = "resolved"
+				echo.Resolution = "Resolved during this pass."
+			}
+			proposed = append(proposed, echo)
+			evidence[echo.ID] = "none"
+		}
+		for i := range 5 {
+			id := fmt.Sprintf("new-topic-%d", i+1)
+			row := conversationTopicRow(id, fmt.Sprintf("New topic %d", i+1), "needs_action")
+			row.UpdatedAt = later
+			proposed = append(proposed, row)
+			evidence[id] = "none"
+		}
+		if len(proposed) != 35 {
+			t.Fatalf("precondition failed: len(proposed) = %d, want 35", len(proposed))
+		}
+
+		res, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, evidence)
+		if err != nil {
+			t.Fatalf("full-board over-cap proposal failed: %v", err)
+		}
+		wantPruned := []string{"auto-resolved-00", "auto-resolved-01", "auto-resolved-02", "auto-resolved-03", "auto-resolved-04"}
+		if len(res.pruned) != len(wantPruned) {
+			t.Fatalf("pruned = %v, want %v", res.pruned, wantPruned)
+		}
+		for i, want := range wantPruned {
+			if res.pruned[i] != want {
+				t.Fatalf("pruned[%d] = %q, want %q (all=%v)", i, res.pruned[i], want, res.pruned)
+			}
+		}
+		liveCount, tombstones := 0, 0
+		byID := map[string]db.AssistantConversationTopicRow{}
+		for _, row := range res.topics {
+			byID[row.ID] = row
+			if row.DeletedAt != nil {
+				tombstones++
+			} else {
+				liveCount++
+			}
+		}
+		if liveCount != db.AssistantConversationTopicsMost || tombstones != 2 {
+			t.Fatalf("live=%d tombstones=%d, want 30 and 2", liveCount, tombstones)
+		}
+		if byID["auto-active-00"].Title != "Updated active work" {
+			t.Fatalf("updated topic lost edit: %+v", byID["auto-active-00"])
+		}
+		if byID["auto-active-01"].Status != "resolved" || byID["auto-active-01"].Resolution != "Resolved during this pass." {
+			t.Fatalf("newly resolved topic lost resolution: %+v", byID["auto-active-01"])
+		}
+		for _, want := range []string{"owner-resolved-0", "owner-resolved-1", "auto-resolved-05", "tombstone-0", "tombstone-1", "new-topic-1", "new-topic-5"} {
+			if _, ok := byID[want]; !ok {
+				t.Fatalf("expected topic %q to be preserved", want)
+			}
+		}
+	})
+
+	t.Run("full-board proposal over 30 with all active topics evicts by original UpdatedAt", func(t *testing.T) {
+		later := conversationTopicTestAt.Add(time.Hour)
+		current := make([]db.AssistantConversationTopicRow, db.AssistantConversationTopicsMost)
+		proposed := make([]db.AssistantConversationTopicRow, 0, db.AssistantConversationTopicsMost+3)
+		evidence := map[string]string{}
+		for i := range current {
+			row := conversationTopicRow(fmt.Sprintf("active-%02d", i), "Active", "needs_action")
+			row.UpdatedAt = conversationTopicTestAt.Add(time.Duration(i) * time.Second)
+			current[i] = row
+			echo := row
+			echo.UpdatedAt = later
+			proposed = append(proposed, echo)
+			evidence[echo.ID] = "none"
+		}
+		for i := range 3 {
+			id := fmt.Sprintf("fresh-%d", i)
+			row := conversationTopicRow(id, "Fresh active", "needs_action")
+			row.UpdatedAt = later
+			proposed = append(proposed, row)
+			evidence[id] = "none"
+		}
+		res, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, evidence)
+		if err != nil {
+			t.Fatalf("echoed active eviction failed: %v", err)
+		}
+		if len(res.pruned) != 3 || res.pruned[0] != "active-00" || res.pruned[1] != "active-01" || res.pruned[2] != "active-02" || len(res.topics) != db.AssistantConversationTopicsMost {
+			t.Fatalf("pruned=%v len=%d", res.pruned, len(res.topics))
+		}
+	})
+
+	t.Run("full-board proposal echoing 30 user_override rows plus 1 new topic still returns limit error", func(t *testing.T) {
+		current := make([]db.AssistantConversationTopicRow, db.AssistantConversationTopicsMost)
+		proposed := make([]db.AssistantConversationTopicRow, 0, db.AssistantConversationTopicsMost+1)
+		evidence := map[string]string{}
+		for i := range current {
+			row := conversationTopicRow(fmt.Sprintf("owner-%02d", i), "Owner pinned", "resolved")
+			row.Resolution = "Owner decision."
+			row.UserOverride = true
+			current[i] = row
+			proposed = append(proposed, row)
+			evidence[row.ID] = "none"
+		}
+		overflow := conversationTopicRow("auto-overflow", "New auto topic", "needs_action")
+		proposed = append(proposed, overflow)
+		evidence[overflow.ID] = "none"
+		_, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, evidence)
+		if !errors.Is(err, db.ErrAssistantConversationTopicLimit) {
+			t.Fatalf("echoed overflow against 30 user_override rows = %v, want ErrAssistantConversationTopicLimit", err)
+		}
+	})
+
+	t.Run("more than 30 brand-new topics in a single proposal still returns limit error", func(t *testing.T) {
+		current := []db.AssistantConversationTopicRow{conversationTopicRow("existing-00", "Existing", "resolved")}
+		current[0].Resolution = "Done."
+		proposed := make([]db.AssistantConversationTopicRow, db.AssistantConversationTopicsMost+1)
+		evidence := map[string]string{}
+		for i := range proposed {
+			id := fmt.Sprintf("brand-new-%02d", i)
+			proposed[i] = conversationTopicRow(id, "Brand new", "needs_action")
+			evidence[id] = "none"
+		}
+		_, err := reconcileConversationTopicsWithRemovals(current, proposed, nil, evidence)
+		if !errors.Is(err, db.ErrAssistantConversationTopicLimit) {
+			t.Fatalf("31 brand-new topics against existing board = %v, want ErrAssistantConversationTopicLimit", err)
+		}
+	})
 }
 
 func TestConversationTopicsInputBudgetDoesNotCoverTheUnreadTail(t *testing.T) {
@@ -406,16 +577,7 @@ func TestConversationTopicsFailureKeepsTheOldHistoryGeneration(t *testing.T) {
 }
 
 func TestConversationTopicsModelRequestOptionsAndFailureCauses(t *testing.T) {
-	var (
-		logMu sync.Mutex
-		logs  []string
-	)
-	capture := func(format string, args ...any) {
-		logMu.Lock()
-		logs = append(logs, fmt.Sprintf(format, args...))
-		logMu.Unlock()
-	}
-	s, f, d, runtime, model := conversationTopicIntegrationFixtureWithLog(t, capture)
+	s, f, d, runtime, model := conversationTopicIntegrationFixture(t)
 	ctx := t.Context()
 	resolved, err := s.resolveConversationTopics(ctx, "server", "side-chat")
 	if err != nil {
@@ -491,15 +653,6 @@ func TestConversationTopicsModelRequestOptionsAndFailureCauses(t *testing.T) {
 	snap, err = d.AssistantConversationTopics(ctx, resolved.key)
 	if err != nil || snap.Board.LastError != string(assistantwire.ConversationTopicReadHistoryFailed) {
 		t.Fatalf("read_history board = %+v, %v", snap, err)
-	}
-
-	logMu.Lock()
-	joined := strings.Join(logs, "\n")
-	logMu.Unlock()
-	for _, want := range []string{"model_truncated", "max_tokens 8000", "model_error", "upstream 502", "invalid_source", "reconcile", "read_history"} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("failure logs missing %q:\n%s", want, joined)
-		}
 	}
 }
 
@@ -737,5 +890,100 @@ func TestConversationTopicsHistoryNotReadyClassification(t *testing.T) {
 		if isConversationTopicHistoryNotReady(t.Context(), err) {
 			t.Fatalf("non-transient error %v misclassified as history-not-ready", err)
 		}
+	}
+}
+
+func TestConversationTopicsDeterministicLimitBackoff(t *testing.T) {
+	s := withKnowledge(&Service{})
+	now := conversationTopicTestAt
+	s.conversationTopicWorkers.now = func() time.Time { return now }
+	key := db.AssistantConversationTopicKey{MachineID: "server", Space: "", LogicalConversationID: "conv-pinned"}
+
+	// Build a 30-live all-user_override snapshot plus one tombstone.
+	deletedAt := now
+	pinnedTopics := make([]db.AssistantConversationTopicRow, 0, db.AssistantConversationTopicsMost+1)
+	for i := range db.AssistantConversationTopicsMost {
+		row := conversationTopicRow(fmt.Sprintf("owner-%02d", i), "Owner pinned", "resolved")
+		row.Resolution = "Owner decision."
+		row.UserOverride = true
+		pinnedTopics = append(pinnedTopics, row)
+	}
+	tombstone := conversationTopicRow("owner-deleted", "Deleted", "needs_action")
+	tombstone.DeletedAt = &deletedAt
+	tombstone.UserOverride = true
+	pinnedTopics = append(pinnedTopics, tombstone)
+
+	if !conversationTopicsAllUserOverridesAtLimit(pinnedTopics) {
+		t.Fatal("expected 30 live user_override rows to be classified as pinned at limit")
+	}
+
+	pinnedSnap := &db.AssistantConversationTopicSnapshot{
+		Board:  db.AssistantConversationTopicBoardRow{Freshness: "error", LastError: string(assistantwire.ConversationTopicReconcileFailed)},
+		Topics: pinnedTopics,
+	}
+
+	// Deterministic limit error jumps directly to max backoff (15m) on first failure.
+	delay := s.conversationTopicsRecordError(key, "sig-1", conversationTopicErrorBackoffMax, true)
+	if delay != conversationTopicErrorBackoffMax {
+		t.Fatalf("limit failure delay = %s, want %s", delay, conversationTopicErrorBackoffMax)
+	}
+
+	// Backoff holds well past the normal 30s base and even across changed history signatures while all 30 live rows stay user_override.
+	now = now.Add(5 * time.Minute)
+	if !s.conversationTopicsBackoffActive(key, "sig-1", pinnedSnap, false) {
+		t.Fatal("pinned-limit backoff did not hold at 5m")
+	}
+	if !s.conversationTopicsBackoffActive(key, "sig-2-new-turn", pinnedSnap, false) {
+		t.Fatal("pinned-limit backoff did not hold across new history signature")
+	}
+
+	// Deleting one user_override row drops live overrides to 29 -> releases pinned-limit hold immediately.
+	unpinnedTopics := append([]db.AssistantConversationTopicRow(nil), pinnedTopics...)
+	unpinnedTopics[0].DeletedAt = &deletedAt
+	if conversationTopicsAllUserOverridesAtLimit(unpinnedTopics) {
+		t.Fatal("29 live user_override rows should not be classified as pinned at limit")
+	}
+	unpinnedSnap := &db.AssistantConversationTopicSnapshot{
+		Board:  pinnedSnap.Board,
+		Topics: unpinnedTopics,
+	}
+	if s.conversationTopicsBackoffActive(key, "sig-2-new-turn", unpinnedSnap, false) {
+		t.Fatal("pinned-limit backoff did not release after an owner topic was deleted")
+	}
+
+	// Manual force refresh clears the backoff immediately even while still pinned.
+	if s.conversationTopicsBackoffActive(key, "sig-1", pinnedSnap, true) {
+		t.Fatal("force refresh did not bypass pinned-limit backoff")
+	}
+	if s.conversationTopicsBackoffActive(key, "sig-1", pinnedSnap, false) {
+		t.Fatal("force refresh did not clear stored backoff entry")
+	}
+
+	// Non-pinned limit failure (e.g., >30 brand-new topics) still jumps to max backoff for the same signature,
+	// but releases when a new signature arrives.
+	delay = s.conversationTopicsRecordError(key, "sig-1", conversationTopicErrorBackoffMax, false)
+	if delay != conversationTopicErrorBackoffMax {
+		t.Fatalf("non-pinned limit failure delay = %s, want %s", delay, conversationTopicErrorBackoffMax)
+	}
+	if !s.conversationTopicsBackoffActive(key, "sig-1", unpinnedSnap, false) {
+		t.Fatal("non-pinned limit backoff did not hold for identical signature")
+	}
+	if s.conversationTopicsBackoffActive(key, "sig-2-new-turn", unpinnedSnap, false) {
+		t.Fatal("non-pinned limit backoff should release on a new signature")
+	}
+
+	// Non-limit error keeps the standard 30s -> 1m exponential schedule.
+	s.conversationTopicsClearBackoff(key)
+	if d1 := s.conversationTopicsRecordError(key, "sig-err", 0, false); d1 != conversationTopicErrorBackoffBase {
+		t.Fatalf("first standard error delay = %s, want %s", d1, conversationTopicErrorBackoffBase)
+	}
+	if d2 := s.conversationTopicsRecordError(key, "sig-err", 0, false); d2 != 2*conversationTopicErrorBackoffBase {
+		t.Fatalf("second standard error delay = %s, want %s", d2, 2*conversationTopicErrorBackoffBase)
+	}
+}
+
+func TestConversationTopicsInvalidationIsConversationContent(t *testing.T) {
+	if !conversationContentEvent(string(assistantwire.ConversationTopicsChanged)) {
+		t.Fatal("a deleted conversation could replay its review invalidation")
 	}
 }

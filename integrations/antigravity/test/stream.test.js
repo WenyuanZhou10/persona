@@ -1845,3 +1845,74 @@ test('short conversation rewrite exceeding byte cap emits a lightweight history-
   assert.equal(resetBatch.from_seq, 6)
   assert.equal(resetBatch.to_seq, 6)
 })
+
+test('mid-turn steer delivers session/prompt immediately without queuing or ending the active turn', { timeout: 20_000 }, async (t) => {
+  const { node, calls, update, chunk, promptCount } = await fixture(t)
+  const row = () => node.last('runtime.sessions')?.sessions.find((s) => s.session_id === SESSION)
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Initial task.' })
+  await promptCount(1)
+  await chunk('Working on step 1.')
+
+  // Mid-turn steer (e.g. agent_send) delivers immediately without entering queuedTurns.
+  const steered = await node.peer.call('session.send', { session_id: SESSION, text: 'Mid-turn interjection.', steer: true })
+  assert.deepEqual(steered, { ok: true })
+  await promptCount(2)
+  assert.equal(row()?.queued, undefined)
+  await until('session stays working across steer handoff', () => row()?.status === 'working', 10_000)
+
+  await chunk('Steered reply.')
+  update({ end: true })
+  await until('steered turn finishes cleanly', () => row()?.status === 'done' && node.last('session.delta')?.text === '', 10_000)
+  const prompts = calls().filter((c) => c.method === 'session/prompt')
+  assert.equal(prompts.length, 2)
+  assert.equal(prompts[1].params.prompt[0].text, 'Mid-turn interjection.')
+})
+
+test('mid-turn steer falls back to queuedTurns when an earlier queued message is already waiting', { timeout: 20_000 }, async (t) => {
+  const { node, calls, update, chunk, promptCount } = await fixture(t)
+  const row = () => node.last('runtime.sessions')?.sessions.find((s) => s.session_id === SESSION)
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Initial task.' })
+  await promptCount(1)
+  await chunk('Working.')
+
+  // Normal composer follow-up queues first; a later steer must preserve FIFO order instead of jumping ahead.
+  assert.deepEqual(await node.peer.call('session.send', { session_id: SESSION, text: 'User follow-up.' }), { ok: true, queued: true })
+  assert.deepEqual(await node.peer.call('session.send', { session_id: SESSION, text: 'Agent interjection.', steer: true }), { ok: true, queued: true })
+  await until('both messages queued in order', () => row()?.queued?.length === 2, 10_000)
+  assert.deepEqual(row().queued, ['User follow-up.', 'Agent interjection.'])
+  assert.equal(calls().filter((c) => c.method === 'session/prompt').length, 1)
+
+  update({ end: true })
+  await promptCount(2)
+  await chunk('Reply 2.')
+  update({ end: true })
+  await promptCount(3)
+  await chunk('Reply 3.')
+  update({ end: true })
+  await until('all turns finished', () => row()?.status === 'done', 10_000)
+})
+
+test('mid-turn steer suppresses original prompt replay on empty end_turn and transient 401 before model output', { timeout: 20_000 }, async (t) => {
+  const { node, calls, update, promptCount } = await fixture(t, { promptRetryDelayMs: 10 })
+  const row = () => node.last('runtime.sessions')?.sessions.find((s) => s.session_id === SESSION)
+
+  // Case 1: steer lands before any model output, then ends with an empty end_turn.
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Initial task 1.' })
+  await promptCount(1)
+  assert.deepEqual(await node.peer.call('session.send', { session_id: SESSION, text: 'Steer 1.', steer: true }), { ok: true })
+  await promptCount(2)
+  update({ end: true })
+  await until('empty steered turn finishes without replaying original prompt', () => row()?.status === 'done', 10_000)
+  const firstTurnPrompts = calls().filter((c) => c.method === 'session/prompt').map((c) => c.params.prompt[0].text)
+  assert.deepEqual(firstTurnPrompts, ['Initial task 1.', 'Steer 1.'])
+
+  // Case 2: steer lands before any model output, then fails with a transient 401.
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Initial task 2.' })
+  await promptCount(3)
+  assert.deepEqual(await node.peer.call('session.send', { session_id: SESSION, text: 'Steer 2.', steer: true }), { ok: true })
+  await promptCount(4)
+  update({ error: { code: -32000, message: '401 UNAUTHENTICATED: missing required authentication credentials' } })
+  await until('401 steered turn surfaces error without replaying original prompt', () => row()?.status === 'done' && !!row()?.turn_error, 10_000)
+  const allPrompts = calls().filter((c) => c.method === 'session/prompt').map((c) => c.params.prompt[0].text)
+  assert.deepEqual(allPrompts, ['Initial task 1.', 'Steer 1.', 'Initial task 2.', 'Steer 2.'])
+})

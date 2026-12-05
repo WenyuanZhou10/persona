@@ -1,5 +1,28 @@
 /** A small, dependency-free Markdown tree for chat and resource text. */
-export type MarkdownInlineKind = 'text' | 'bold' | 'italic' | 'code' | 'link' | 'file' | 'image';
+const SLOT_OPEN_MARK: string = '\uE010';
+const MATH_URI_PREFIX: string = 'persona-math:';
+
+function decodePersonaMathUri(uri: string): string | undefined {
+  if (!uri || !uri.startsWith(MATH_URI_PREFIX)) return undefined;
+  try { return decodeURIComponent(uri.slice(MATH_URI_PREFIX.length)); } catch (_) { return undefined; }
+}
+const SLOT_CLOSE_MARK: string = '\uE011';
+
+function extractSlotMarker(value: string): { clean: string; slotId: string } {
+  if (!value) return { clean: value, slotId: '' };
+  const closeAt = value.lastIndexOf(SLOT_CLOSE_MARK);
+  if (closeAt < 0) return { clean: value, slotId: '' };
+  const openAt = value.lastIndexOf(SLOT_OPEN_MARK, closeAt);
+  if (openAt < 0) return { clean: value, slotId: '' };
+  const id = value.slice(openAt + 1, closeAt).trim();
+  if (!id || id.length > 64) return { clean: value, slotId: '' };
+  const before = value.slice(0, openAt);
+  const after = value.slice(closeAt + 1);
+  if (after.trim().length > 0) return { clean: value, slotId: '' };
+  const cleanBefore = before.endsWith(' ') ? before.slice(0, -1) : before;
+  return { clean: cleanBefore + after, slotId: id };
+}
+export type MarkdownInlineKind = 'text' | 'bold' | 'italic' | 'code' | 'link' | 'file' | 'image' | 'math';
 export type MarkdownBlockKind = 'paragraph' | 'heading' | 'code' | 'rule' | 'quote' | 'list' | 'list-item' | 'table' | 'raw';
 
 // System body, the rounded MarkdownUI 17-point ScaledMetric, and the CJK fallback's measured advance.
@@ -71,12 +94,14 @@ export class MarkdownInline {
 
 export class MarkdownTableRow {
   cells: MarkdownInline[][] = [];
+  cellSlotIds: string[] = [];
   header: boolean = false;
 }
 
 export class MarkdownBlock {
   kind: MarkdownBlockKind = 'paragraph';
   source: string = '';
+  slotId: string = '';
   text: string = '';
   language: string = '';
   marker: string = '';
@@ -309,6 +334,7 @@ export function markdownCodeSelection(nodes: readonly MarkdownInline[], start: n
     for (const node of parts) {
       if (node.kind === 'code') code(node, node.text);
       else if (node.kind === 'text') prose(node.text);
+      else if (node.kind === 'math') prose(node.text);
       else if (node.kind === 'image') prose(markdownInlineText(node.children));
       else if (node.kind === 'file') {
         const label = markdownInlineText(node.children);
@@ -564,7 +590,7 @@ function markCodeGaps(nodes: MarkdownInline[]): MarkdownInline[] {
 }
 
 /** A block's inline nodes, with the room inline code keeps beside CJK letters marked. */
-function parseInlines(value: string): MarkdownInline[] {
+export function parseInlines(value: string): MarkdownInline[] {
   return markCodeGaps(parseInlineMarkdown(value));
 }
 
@@ -597,7 +623,9 @@ export function parseInlineMarkdown(value: string): MarkdownInline[] {
       if (candidate) {
         const source = imagePrefix ? value.slice(index, candidate.end) : candidate.source;
         flush();
-        if (imagePrefix && localImageDestination(candidate.url)) nodes.push(new MarkdownInline('image', '', candidate.url, parseInlineMarkdown(candidate.label), source));
+        const mathTex = imagePrefix ? decodePersonaMathUri(candidate.url) : undefined;
+        if (mathTex !== undefined) nodes.push(new MarkdownInline('math', mathTex, candidate.url, parseInlineMarkdown(candidate.label), source));
+        else if (imagePrefix && localImageDestination(candidate.url)) nodes.push(new MarkdownInline('image', '', candidate.url, parseInlineMarkdown(candidate.label), source));
         else if (!imagePrefix && safeHttpUrl(candidate.url)) nodes.push(new MarkdownInline('link', '', candidate.url, parseInlineMarkdown(candidate.label), source));
         else if (!imagePrefix && (markdownFilePath(candidate.url) || localImageDestination(candidate.url))) nodes.push(new MarkdownInline('file', '', candidate.url, parseInlineMarkdown(candidate.label), source));
         else appendPlain(nodes, source);
@@ -664,8 +692,12 @@ export function parseInlineMarkdown(value: string): MarkdownInline[] {
 class MarkdownParser {
   private lines: string[] = [];
   private index: number = 0;
+  private readonly extractSlots: boolean;
 
-  constructor(source: string) { this.lines = source.split('\n'); }
+  constructor(source: string, extractSlots: boolean = false) {
+    this.lines = source.split('\n');
+    this.extractSlots = extractSlots;
+  }
 
   parse(depth: number = 0): MarkdownBlock[] {
     if (depth > 24) {
@@ -682,7 +714,10 @@ class MarkdownParser {
       if (heading) {
         const block = new MarkdownBlock('heading', line);
         block.level = heading[2].length;
-        block.inlines = parseInlines(headingBody(heading[3]));
+        const rawHeading = headingBody(heading[3]);
+        const slotted = this.extractSlots ? extractSlotMarker(rawHeading) : { clean: rawHeading, slotId: '' };
+        block.slotId = slotted.slotId;
+        block.inlines = parseInlines(slotted.clean);
         blocks.push(block); this.index++; continue;
       }
       if (isRule(line)) { blocks.push(new MarkdownBlock('rule', line)); this.index++; continue; }
@@ -723,7 +758,7 @@ class MarkdownParser {
       this.index++;
     }
     const block = new MarkdownBlock('quote', this.lines.slice(start, this.index).join('\n'));
-    block.children = new MarkdownParser(quoted.join('\n')).parse(depth + 1);
+    block.children = new MarkdownParser(quoted.join('\n'), this.extractSlots).parse(depth + 1);
     return block;
   }
 
@@ -759,7 +794,7 @@ class MarkdownParser {
         this.index++;
       }
       item.source = this.lines.slice(itemStart, this.index).join('\n');
-      item.children = new MarkdownParser(itemLines.join('\n')).parse(depth + 1);
+      item.children = new MarkdownParser(itemLines.join('\n'), this.extractSlots).parse(depth + 1);
       block.items.push(item);
     }
     block.source = this.lines.slice(start, this.index).join('\n');
@@ -776,13 +811,23 @@ class MarkdownParser {
     block.alignments = alignments;
     const header = new MarkdownTableRow();
     header.header = true;
-    header.cells = headerCells.map((cell: string) => parseInlines(cell));
+    for (let i = 0; i < headerCells.length; i++) {
+      const rawCell = headerCells[i];
+      const slotted = this.extractSlots ? extractSlotMarker(rawCell) : { clean: rawCell, slotId: '' };
+      header.cellSlotIds.push(slotted.slotId);
+      header.cells.push(parseInlines(slotted.clean));
+    }
     block.rows.push(header);
     this.index += 2;
     while (this.index < this.lines.length && this.lines[this.index].trim() && hasTableSeparator(this.lines[this.index])) {
       const cells = splitTableCells(this.lines[this.index]);
       const row = new MarkdownTableRow();
-      row.cells = headerCells.map((_label: string, index: number) => parseInlines(cells[index] || ''));
+      for (let i = 0; i < headerCells.length; i++) {
+        const rawCell = cells[i] || '';
+        const slotted = this.extractSlots ? extractSlotMarker(rawCell) : { clean: rawCell, slotId: '' };
+        row.cellSlotIds.push(slotted.slotId);
+        row.cells.push(parseInlines(slotted.clean));
+      }
       block.rows.push(row);
       this.index++;
     }
@@ -796,7 +841,9 @@ class MarkdownParser {
     while (this.index < this.lines.length && this.lines[this.index].trim() && !this.isBlockStart(this.index)) this.index++;
     const source = this.lines.slice(start, this.index).join('\n');
     const block = new MarkdownBlock('paragraph', source);
-    block.inlines = parseInlines(source);
+    const slotted = this.extractSlots ? extractSlotMarker(source) : { clean: source, slotId: '' };
+    block.slotId = slotted.slotId;
+    block.inlines = parseInlines(slotted.clean);
     return block;
   }
 
@@ -812,14 +859,14 @@ function leadingSpaces(value: string): number {
   return match ? match[0].length : 0;
 }
 
-export function parseMarkdown(source: string): MarkdownBlock[] {
-  return new MarkdownParser(source.replace(/\r\n?/g, '\n')).parse();
+export function parseMarkdown(source: string, extractSlots: boolean = false): MarkdownBlock[] {
+  return new MarkdownParser(source.replace(/\r\n?/g, '\n'), extractSlots).parse();
 }
 
 export function markdownInlineText(nodes: MarkdownInline[]): string {
   let result = '';
   for (const node of nodes) {
-    if (node.kind === 'text' || node.kind === 'code') result += node.text;
+    if (node.kind === 'text' || node.kind === 'code' || node.kind === 'math') result += node.text;
     else result += markdownInlineText(node.children);
   }
   return result;
@@ -861,19 +908,20 @@ export function markdownVisibleText(blocks: MarkdownBlock[]): string {
 export class ConversationMarkdownCache {
   private documents = new Map<string, MarkdownBlock[]>();
   private characters = 0;
-  parse(source: string): MarkdownBlock[] {
-    const hit = this.documents.get(source);
+  parse(source: string, extractSlots: boolean = false): MarkdownBlock[] {
+    const cacheKey = extractSlots ? '\x01' + source : source;
+    const hit = this.documents.get(cacheKey);
     if (hit) {
-      this.documents.delete(source); this.documents.set(source, hit);
+      this.documents.delete(cacheKey); this.documents.set(cacheKey, hit);
       return hit;
     }
-    const blocks = parseMarkdown(source);
+    const blocks = parseMarkdown(source, extractSlots);
     if (!source || source.length > 128 * 1024) return blocks;
-    while (this.documents.size >= 32 || this.characters + source.length > 128 * 1024) {
+    while (this.documents.size >= 32 || this.characters + cacheKey.length > 128 * 1024) {
       const first = this.documents.keys().next().value as string;
       this.documents.delete(first); this.characters -= first.length;
     }
-    this.documents.set(source, blocks); this.characters += source.length;
+    this.documents.set(cacheKey, blocks); this.characters += cacheKey.length;
     return blocks;
   }
 }

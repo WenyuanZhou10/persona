@@ -141,6 +141,18 @@ func (n *Node) codexHome() string {
 	return filepath.Join(n.home, ".codex")
 }
 
+func (n *Node) legacyCodexHome() string {
+	if n.codices != nil {
+		n.codices.mu.Lock()
+		home := n.codices.config.LegacyHome
+		n.codices.mu.Unlock()
+		if home != "" {
+			return home
+		}
+	}
+	return n.codexHome()
+}
+
 func (n *Node) codexPath(id string) string {
 	return n.codexPathIn(id, nil)
 }
@@ -148,7 +160,7 @@ func (n *Node) codexPathIn(id string, pass *codexListPass) string {
 	if s, ok := n.codexSource(id); ok {
 		return rolloutPathIn(s.home, s.thread, pass)
 	}
-	return rolloutPathIn(n.codexHome(), id, pass)
+	return rolloutPathIn(n.legacyCodexHome(), id, pass)
 }
 func (n *Node) codexTitle(id string) string {
 	title, _ := n.codexTitleIn(id, nil)
@@ -453,7 +465,7 @@ func metaOfIn(home, path string, pass *codexListPass) (rolloutMeta, bool) {
 		return m, true
 	}
 	st, statErr := pass.stat(path)
-	if statErr != nil {
+	if statErr != nil || !st.Mode().IsRegular() {
 		return rolloutMeta{}, true
 	}
 	if cached && m.negSize == st.Size() && m.negMtime.Equal(st.ModTime()) {

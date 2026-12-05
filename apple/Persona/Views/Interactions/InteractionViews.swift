@@ -65,6 +65,7 @@ extension Interaction {
     /// Whether the card offers Always: as the manager says where it does (`alwaysHonored`, #3590: its own cards keep
     /// nothing), else on a conversation's card, and on another agent's (Codex) only when it says what always allows.
     var offersAlways: Bool {
+        if hasSenderOptions { return false }
         if let alwaysHonored { return alwaysHonored }
         if agentName != nil { return !(alwaysLabel ?? "").isEmpty }
         return sessionID != ""
@@ -236,8 +237,10 @@ struct InteractionPreviewCard: View {
             }
         case .permission:
             if interaction.requiresInput {
-                Button { open() } label: { Text("Open to Fill In").lineLimit(1) }
-                    .themedButton(prominent: true)
+                Button { open() } label: {
+                    Text(interaction.requiresFieldInput ? String(localized: "Open to Fill In") : String(localized: "Open to Review")).lineLimit(1)
+                }
+                .themedButton(prominent: true)
             } else {
                 HStack {
                     Button(interaction.agentName == nil ? String(localized: "Allow [Notification Actions ce7ef2]") : String(localized: "Approve [Interaction Views 905819]")) { Task { await model.resolve(interaction, Resolution(allow: true)) } }
@@ -441,7 +444,7 @@ struct InteractionPanel: View {
     private var ownsScroll: Bool {
         switch interaction.kind {
         case .question, .plan: true
-        case .permission: !interaction.requiresInput
+        case .permission: !interaction.requiresFieldInput && !interaction.isSecretHandoff
         case .screen: !AppStyle.current.usesBeautifulUI && interaction.screenDialog != nil
         case .elicitation: false
         }
@@ -1324,7 +1327,7 @@ struct InteractionMarkdown: View {
     }
 }
 
-private func ownerApprovalReplyLabel(_ phrase: String) -> String {
+func ownerApprovalReplyLabel(_ phrase: String) -> String {
     String(localized: "Reply “\(phrase)” Once")
 }
 
@@ -1337,7 +1340,8 @@ struct PermissionForm: View {
         // typed in keeps its UIKit text when only the binding is cleared).
         if interaction.isSecretRun { SecretRunForm(interaction: interaction).id(interaction.id) }
         else if interaction.isSecretHandoff { SecretHandoffForm(interaction: interaction).id(interaction.id) }
-        else if interaction.requiresInput { PermissionInputForm(interaction: interaction) }
+        else if interaction.requiresFieldInput { PermissionInputForm(interaction: interaction) }
+        else if interaction.requiresInteractiveApproval { OutboundPermissionForm(interaction: interaction).id("\(interaction.uid)|\(interaction.createdAtWire ?? "")") }
         else if AppStyle.current.usesBeautifulUI { BUIPermissionForm(interaction: interaction) } else { plain }
     }
 
@@ -1416,7 +1420,8 @@ struct AgentPermissionForm: View {
     }
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI { BUIPermissionForm(interaction: interaction) } else { plain }
+        if interaction.requiresInteractiveApproval { OutboundPermissionForm(interaction: interaction).id("\(interaction.uid)|\(interaction.createdAtWire ?? "")") }
+        else if AppStyle.current.usesBeautifulUI { BUIPermissionForm(interaction: interaction) } else { plain }
     }
 
     /// The tool, the agent's reason and the command (folded when long, #6605) in the card's scroll area; Deny / Approve,
@@ -2541,6 +2546,14 @@ struct BUIPermissionForm: View {
     }
 
     var body: some View {
+        if interaction.requiresInteractiveApproval {
+            OutboundPermissionForm(interaction: interaction).id("\(interaction.uid)|\(interaction.createdAtWire ?? "")")
+        } else {
+            standardBody
+        }
+    }
+
+    @ViewBuilder private var standardBody: some View {
         let choices = choices
         let tool = interaction.toolDisplayName ?? String(localized: "this tool")
         let ask = interaction.agentName == nil ? String(localized: "Allow \(tool)?") : String(localized: "Approve \(tool)?")

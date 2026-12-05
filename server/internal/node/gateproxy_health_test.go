@@ -492,6 +492,7 @@ func fakeCodexHome(t *testing.T, thread string) (addrFile string) {
 	_ = os.WriteFile(filepath.Join(home, ".zshrc"), nil, 0o600)
 	t.Setenv("HOME", home)
 	t.Setenv("ZDOTDIR", home)
+	t.Setenv("CODEX_HOME", "")
 	t.Setenv("PATH", bin+":/usr/bin:/bin")
 	addrFile = filepath.Join(home, "address")
 	t.Setenv("PERSONA_FAKE_CODEX_THREAD", thread)
@@ -506,6 +507,8 @@ func TestFakeCodexAppServer(t *testing.T) {
 	if thread == "" {
 		return
 	}
+	home := firstNonEmpty(os.Getenv("CODEX_HOME"), filepath.Join(os.Getenv("HOME"), ".codex"))
+	trace := os.Getenv("PERSONA_FAKE_CODEX_TRACE")
 	_ = os.WriteFile(os.Getenv("PERSONA_FAKE_CODEX_ADDRESS"), []byte(os.Getenv("EXAMPLE_BASE")), 0o600)
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
@@ -513,31 +516,65 @@ func TestFakeCodexAppServer(t *testing.T) {
 		var m struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
+			Params struct {
+				ThreadID string
+				Cwd      string
+			} `json:"params"`
 		}
 		if json.Unmarshal(sc.Bytes(), &m) != nil || len(m.ID) == 0 || m.Method == "" {
 			continue // a notification, or the node answering a request of ours
 		}
 		var result any = map[string]any{}
-		if dir := os.Getenv("PERSONA_FAKE_CODEX_TRACE"); dir != "" {
+		if trace != "" {
 			method := strings.ReplaceAll(m.Method, "/", "-")
-			if err := os.WriteFile(filepath.Join(dir, method), sc.Bytes(), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(trace, method), sc.Bytes(), 0o600); err != nil {
 				b, _ := json.Marshal(map[string]any{"id": m.ID, "error": map[string]any{"code": -32603, "message": "write failed"}})
 				fmt.Println(string(b))
 				continue
 			}
 		}
+		if m.Method == "initialize" {
+			if trace != "" {
+				if err := os.WriteFile(filepath.Join(trace, "codex-home"), []byte(home), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result = map[string]any{"codexHome": home}
+		}
 		if m.Method == "thread/start" || m.Method == "thread/resume" {
 			if record := os.Getenv("PERSONA_FAKE_CODEX_START"); record != "" {
 				_ = os.WriteFile(record, append([]byte(nil), sc.Bytes()...), 0o600)
 			}
-			reply := map[string]any{"thread": map[string]any{"id": thread, "path": os.Getenv("PERSONA_FAKE_CODEX_PATH")}}
+			path := os.Getenv("PERSONA_FAKE_CODEX_PATH")
+			if m.Method == "thread/start" && os.Getenv("PERSONA_FAKE_CODEX_LOOKUP_HOME") == "1" {
+				now := time.Now()
+				day := filepath.Join(home, "sessions", filepath.FromSlash(now.Format("2006/01/02")))
+				if err := os.MkdirAll(day, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				path = filepath.Join(day, "rollout-"+now.Format("2006-01-02T15-04-05")+"-"+thread+".jsonl")
+				writeOfflineAssistantHeaderAt(t, path, thread, m.Params.Cwd, nil)
+			}
+			if m.Method == "thread/resume" && os.Getenv("PERSONA_FAKE_CODEX_LOOKUP_HOME") == "1" {
+				path = rolloutPath(home, m.Params.ThreadID)
+				if path == "" {
+					b, _ := json.Marshal(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "thread absent from this Codex home"}})
+					fmt.Println(string(b))
+					continue
+				}
+				thread = rolloutThreadID(home, path)
+			}
+			reply := map[string]any{"thread": map[string]any{"id": thread, "path": path}}
 			if sandbox := os.Getenv("PERSONA_FAKE_CODEX_SANDBOX"); sandbox != "" {
-				reply["approvalPolicy"], reply["sandbox"] = "untrusted", map[string]any{"type": sandbox}
+				reply["approvalPolicy"], reply["sandbox"] = firstNonEmpty(os.Getenv("PERSONA_FAKE_CODEX_APPROVAL"), "untrusted"), map[string]any{"type": sandbox}
 			}
 			result = reply
 		}
 		if m.Method == "turn/start" && os.Getenv("PERSONA_FAKE_CODEX_COMPLETE") == "1" {
 			result = map[string]any{"turn": map[string]any{"id": "turn-1"}}
+		}
+		if m.Method == "thread/backgroundTerminals/list" {
+			result = map[string]any{"data": []any{}}
 		}
 		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": result})
 		fmt.Println(string(b))

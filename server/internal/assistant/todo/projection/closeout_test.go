@@ -8,7 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func closeoutFacts(status string) Facts {
+func closeoutFacts(status proto.CloseoutStatus) Facts {
 	at := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
 	work := &proto.WorkState{TurnAt: at}
 	if status != "" {
@@ -22,8 +22,8 @@ func closeoutFacts(status string) Facts {
 }
 
 func TestCloseoutPartitionAndExactFollowupWindow(t *testing.T) {
-	for _, status := range []string{proto.CloseoutNotDone, proto.CloseoutBlocked, ""} {
-		t.Run(status, func(t *testing.T) {
+	for _, status := range []proto.CloseoutStatus{proto.CloseoutNotDone, proto.CloseoutBlocked, ""} {
+		t.Run(string(status), func(t *testing.T) {
 			f := closeoutFacts(status)
 			if status == "" {
 				f.Sessions[0].State = proto.StateIdle

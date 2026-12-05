@@ -1,5 +1,17 @@
 # Lessons: web UI and interactions
 
+## Queue acceptance must not drop pre-echo handoff continuity (#22388)
+
+Deleting local `pending`, outbox, and `message_send` tracking when `QueuePanel.onAccepted` sees a queued send leaves a
+5–10s blackout window once the server shifts that entry out of `Session.queued` and before the next turn echoes
+`client_msg_id`. Keep the entry tracked as `queueAccepted` in the queue slice, partition render ownership
+synchronously (assigning remaining `ownQueued` slots from the newest tail so FIFO dequeue releases the oldest head), and
+promote dequeued entries to `handoff` bubbles with `Processing` feedback until `items` echoes. Keep explicit user
+`Delete`, `Pull back`, and `Interrupt` separate (`removing`) so cancelled entries never resurrect on queue clear, only
+mark `removing` once an authoritative queue edit actually starts (never blocking deferred in-flight POST deletion), keep
+`flight.accepted()` so late HTTP failures after `Session.queued` admission never invent failed bubbles, and check
+`backgroundEndedRef` before putting background-round sends into silent queue mode.
+
 ## A terminal already opened owns its connection state (#19589)
 
 A pane inventory read can fail while keeping its cached layout, and a session refresh can briefly project a live
@@ -775,7 +787,7 @@ The supervision feed's `body.evidence` is a separate array, not part of `body.te
 ## Cards in a scrolling flex box: `shrink-0`, and `overflow-clip` for sticky (#2017)
 
 - A flex child with `overflow-hidden` has a `min-height:auto` of 0, so flex squeezes it below its content when the box above the input is full. The card's footer (the answer buttons) then sits below the fold, and a receipt can be squeezed to a fraction of its content. Give every card in that box `shrink-0`, not only the one that was reported (`Card`, `AnsweredCard`, `DelegatedCard`).
-- An `overflow-hidden` ancestor makes itself the scroll container that `position: sticky` refers to, so a sticky footer inside it never sticks to the outer scroller. Use `overflow-clip`: it clips to the rounded corners the same way but is not a scroll container. The sticky offset also has to cancel the scroller's padding (`-bottom-1` for the dock's `p-1`), or the body shows under the footer.
+- An `overflow-hidden` ancestor is the scroll container a sticky footer sticks to; clip with `overflow-clip` instead (`scripts/ci/web_token_ratchet.py` refuses both in one class list). The sticky offset also has to cancel the scroller's padding (`-bottom-1` for the dock's `p-1`), or the body shows under the footer.
 - jsdom has no layout; check it in a browser with `scripts/test/web_card_actions_e2e.py`, which asserts the button row's box is inside the viewport and the dock's visible area.
 - The assistant's Pending tray is itself the scroller, so cards inside it must not open a second scroll box (`PendingCards narrow`): the sticky answer row then sticks to the inner box and sits below the tray's fold. The action bar holding the tray also has to `shrink` with the dock (`min-h-0`), or on a short window it stands taller than the dock and the card's answer row ends up under the composer (#3083). Check with `web/e2e/ask-card-dock.mjs`.
 
@@ -1049,8 +1061,7 @@ A successful new sign-in is a new generation even when the token is identical. A
 ### Dependencies and development environment
 
 - `npm ci` rebuilds `node_modules`; stop only your own Vite port first, then restart and capture screenshots after installation, avoiding stale modules or screenshots covered by the Vite error overlay. Screenshot scripts must check not only page exceptions but also absence of `vite-error-overlay`: an existing visible title does not prove the screen is unobscured (2026-11-06, #3595).
-- This development machine defaults to an internal npm mirror: `npm i` writes its internal domain into `resolved` in `package-lock.json` (which privacy checks must reject). Always add dependencies with
-  `--registry=https://registry.npmjs.org/`; afterwards, `grep -o '"resolved": "https://[^/]*' web/package-lock.json | sort | uniq -c` must show only registry.npmjs.org.
+- Add dependencies with `--registry=https://registry.npmjs.org/`: a mirror's host in `package-lock.json` `resolved` fails `scripts/privacy_check.py` (`npm_lock_problems`).
 - Running production preview outside the repository with `npm --prefix <web> exec -- vite preview` does not change cwd to the web root (2026-11-05, #2196): the port starts, but `/settings` returns 404. Pass Vite's root explicitly (`node <web>/node_modules/vite/bin/vite.js preview <web> …`) and check the actual page over HTTP, not just a listening port.
 - xterm is dynamically imported only when Terminal opens. On first encounter, Vite dev prebundles dependencies and reloads the page, leaving that panel at "Connecting to terminal." Prebundle it with `optimizeDeps.include` in `vite.config.ts` (dev only; production bundles are fine).
 
@@ -1422,8 +1433,7 @@ Nothing may float under a page's header assuming its height: the connection-stat
 
 ## Service workers and pages must not share modules with runtime values (2026-11-06, #4464)
 
-- `sw.js` is a `vite.config.ts` entry registered as a classic script. If a page imports runtime values (constants, functions) from a module also used by `sw.ts`, Rollup extracts a shared chunk, and `sw.js` starts with `import … from "./assets/…"`. The classic worker fails with a syntax error, preventing the whole service worker from installing (offline shell and notification clicks stop working); `tsc` and unit tests do not catch this.
-  Duplicate page-needed constants locally (unit-test that both copies agree), with only `import type` shared. `npm run build` checks this (`classic-worker` in `vite.config.ts`, #5070): an import in `sw.js` fails the build with an explanation.
+- `sw.js` is a classic-script entry: a runtime value shared between a page and `sw.ts` becomes a Rollup chunk that `sw.js` imports, and the worker never installs. `npm run build` fails on it and says how to fix it (`classic-worker` in `vite.config.ts`, `web/src/sw-entry-check.ts`, #5070).
 
 ## Catalog keys must not end in plural suffixes (2026-11-05)
 
@@ -1808,6 +1818,14 @@ requires checking that assistant again before choosing legacy reads. Authenticat
 connector read for the same assistant. Its existing waiters follow the replacement read, so a pre-sign-in
 response cannot set the connection status after the refresh.
 
+Keep a successful projection for the same assistant during a transient 503. A 403 or 404 invalidates the snapshot and
+its edit controls. Legacy catalog rows describe installed resources. Use the device's verified access and the
+domain detail's permissions before offering edits (#22476).
+
+Validate the URL's assistant claims together with the one supplied by the Settings action before probing any assistant.
+Apply the remembered-page allowlist before writing a canonical route. The legacy Sources query key is also used by OAuth,
+so verify that the saved source state describes a source even when an earlier navigation already rewrote its URL (#22476).
+
 ## A cached first screen is not evidence of an outcome (#16286)
 
 The chat draws its cached page at once and reads the hub's newest page behind it (`useTranscript`, `firstRead`). The
@@ -1909,3 +1927,11 @@ as background activity. Reuse its supervision source and `backgroundSource` for 
 when presenting Send/Stop, including streamed background output. A new owner input must restore foreground controls. Test both empty and
 typed drafts, sending, and the transition back to an interruptible owner turn. Include generic session routes:
 the session's Assistant identity is authoritative even when the page does not pass the `assistant` prop.
+
+
+## A sent record's row number belongs to one assistant (#22476)
+
+Bind the ledger, pagination, recall and chat rules to the same assistant as the page title. A linked Settings page
+can name another assistant while the sidebar still shows the current one. Key the dialog and scoped requests by
+the visit as well as the assistant. After a switch away and back, an earlier write can finish and otherwise cancel
+the new visit's reads for the same resource.

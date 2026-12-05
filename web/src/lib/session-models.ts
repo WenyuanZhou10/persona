@@ -98,8 +98,11 @@ const listKey = (mid: string, launcher: string, purpose?: "assistant", scope = c
   JSON.stringify([...launcherKeyParts(mid, launcher, scope), purpose ?? "", host]);
 const machineKey = (mid: string, scope = catalogScope()) => JSON.stringify([scope.owner, scope.manager ?? "", mid]);
 
-/** Changes when the assistant's catalog must be loaded again, including when the default manager becomes known. */
-export const assistantCatalogScope = (): string => JSON.stringify(catalogScope("assistant"));
+/** The assistant's catalog scope, once a manager is picked or the roster has settled (including the old-hub fallback). */
+export function assistantCatalogScope(): string | undefined {
+  const scope = catalogScope("assistant");
+  return scope.manager ? JSON.stringify(scope) : undefined;
+}
 export const agentCatalogScope = (): string => JSON.stringify(catalogScope());
 onManagerChoice(changed);
 onDefaultManager(changed);
@@ -385,9 +388,9 @@ export async function forgetModel(mid: string, launcher: string, id: string, pur
 
 // ── the session's model, from what was read ──────────────────────────────────
 
-/** The catalog host for a session owned by the AGY companion. Its session has no terminal host. */
+/** The catalog host for a session owned by an AGY companion runtime. Its session has no terminal host. */
 export function sessionModelHost(s: Session): "agy" | undefined {
-  return s.source_kind === "runtime" && s.source_instance_id === "agy" ? "agy" : undefined;
+  return s.source_kind === "runtime" && !s.host && (s.source_instance_id === "agy" || s.agent === "agy") ? "agy" : undefined;
 }
 
 /** The engine a session runs (AgentMark ids: claude, codex, agy…; one of Paseo's providers is that provider, grok…). */

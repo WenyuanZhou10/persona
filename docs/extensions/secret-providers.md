@@ -105,7 +105,10 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
   with a ticket: the hub's and other managers' calls of either are refused (`handoff_refused`). A computer this manager does
   not connect, or a node without `secret_env`, is refused before the card. Only a resident node (Persona Link, `personad node
   --attach`) announces `secret_env`: one that serves a single connection (`--stdio`) would forget what it hides when that
-  connection ends while its Agents still run.
+  connection ends while its Agents still run. The refusal says which case applies and what fixes it (`secretNodeMissing`):
+  the computer is offline; it has no resident node (install Persona Link there, or on a Mac the hub reaches over ssh run
+  `scripts/deploy/node-launchd.sh install`, then reconnect it); or its resident node is older (update it). Browser and app
+  fills answer the same way, and `machines_list` gives each computer `secret_fill`: `true`, or `false` with that reason.
 - **A one-time ticket**: the node keeps the values in memory for at most 2 minutes under a random ticket; the start carries
   only the ticket (`session.start`'s `secret_ticket`, [protocol.md](../protocol/protocol.md) "hub ↔ node"). The first start
   that names it takes it (another is refused with `secret_env_gone`), only that start's fetch gets the values, and the first
@@ -349,7 +352,7 @@ holds every answer to it before it reaches the manager:
 
 ## In the apps
 
-- **Web** (`web/src/views/chat/Interactions.tsx` `SecretHandoffCard`, `web/src/views/settings/Extensions.tsx`): the hand-off card
+- **Web** (`web/src/views/chat/Interactions.tsx` `SecretHandoffCard`, `web/src/views/settings/integrations/ExtensionConfiguration.tsx`): the hand-off card
   names each variable with its provider and item, the Agent and its computer, the directory and the start of the prompt, with
   Deny, Always allow (when the card offers it, with what it covers) and Allow; only its own buttons approve it, their request
   carrying `X-Persona-Features: secret_handoff`, while Overview's rows and the browser's notifications open the chat

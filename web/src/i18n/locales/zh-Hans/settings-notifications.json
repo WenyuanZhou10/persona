@@ -67,7 +67,7 @@
   "island_failed": "未能保存更改：{error}",
   "low_distraction": "推送分级",
   "low_distraction_hint": "仅提醒需要你处理的事项，其余汇总至简报",
-  "low_distraction_footer": "对你的所有设备生效。开启后，需要你回复、批准或决策的事项、你设置的提醒以及主对话通知仍会照常推送；任务结论、「请验收」请求以及其他对话的通知将归入简报和「被拦推送」，Agent 完成时也不再单独提醒。",
+  "low_distraction_footer": "对所有设备生效（默认开启）。开启时，需你回复、批准或决策的事项、你订阅或要求的提醒和紧急告警会推送；常规进度、任务结论和「请验收」请求归入简报与「被拦推送」，Agent 完成不再单独提醒。",
   "low_distraction_load_failed": "无法加载推送分级设置",
   "low_distraction_unsupported": "当前 hub 暂不支持推送分级，升级 hub 后即可在此开启。",
   "urgent_title": "加急来电",

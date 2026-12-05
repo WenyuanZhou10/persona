@@ -1595,6 +1595,33 @@ func (b *runtimeRegistry) ownerOf(id string) *runtimeConn {
 	return b.owner[id]
 }
 
+// agyCompanionRows are the rows the Antigravity companion on this computer (not a daemon's) lists now, each true when
+// it marks the row agy_native (agyexited.go); nil when there are none.
+func (b *runtimeRegistry) agyCompanionRows() map[string]bool {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var rows map[string]bool
+	for _, h := range b.conns {
+		h.mu.Lock()
+		if h.hello.Runtime == agyRuntimeID && h.daemon == "" {
+			for _, s := range h.sessions {
+				if b.owner[s.SessionID] != h {
+					continue
+				}
+				if rows == nil {
+					rows = make(map[string]bool, len(h.sessions))
+				}
+				rows[s.SessionID] = h.agyNative[s.SessionID]
+			}
+		}
+		h.mu.Unlock()
+	}
+	return rows
+}
+
 // agyNativeRows are the rows the Antigravity companion lists as conversations Persona neither started nor continued
 // (agy_native, agyexited.go), from the connections each such row is listed by now; nil when there are none.
 func (b *runtimeRegistry) agyNativeRows() map[string]bool {

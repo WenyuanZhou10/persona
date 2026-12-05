@@ -1,0 +1,254 @@
+//go:build !assistant_shard || assistant_conversation
+
+package assistant
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// A slow runtime is an independently controlled input, so a cold-start timing
+// comparison uses the same workload on both sides of the HTTP response boundary.
+func TestInteractiveTurnLegacyStartWaitsForRuntime(t *testing.T) {
+	h, _, _ := handoffHub(t)
+	const runtimeDelay = 200 * time.Millisecond
+	h.f.beforeAssistantSend = func() { <-time.After(runtimeDelay) }
+	start := time.Now()
+	code, _ := inboxCall(t, h.Service, "POST", "/api/v1/assistant/conversations", `{"prompt":"Compare the release notes"}`)
+	elapsed := time.Since(start)
+	if code != 200 || elapsed < runtimeDelay {
+		t.Fatalf("legacy start status=%d, response=%v", code, elapsed)
+	}
+	t.Logf("legacy start: injected runtime=%v HTTP=%v", runtimeDelay, elapsed)
+}
+
+func TestInteractiveTurnLegacyHandoffWaitsForSend(t *testing.T) {
+	h, _, it := handoffHub(t)
+	const sendDelay = 200 * time.Millisecond
+	h.f.onSendOnce = func(_ *fakeHub, _ map[string]any) { <-time.After(sendDelay) }
+	started := time.Now()
+	code, _ := handoffCall(t, h, it.ID, `{"text":"Check the dates","client_id":"`+handoffClient+`"}`)
+	elapsed := time.Since(started)
+	if code != 200 || elapsed < sendDelay {
+		t.Fatalf("legacy handoff status=%d, response=%v", code, elapsed)
+	}
+	t.Logf("legacy handoff: injected send=%v HTTP=%v", sendDelay, elapsed)
+}
+
+// The real manager routes and worker use this store in the timing tests. SQL
+// claim and replay behavior is also exercised against Postgres in internal/db.
+type interactiveLatencyStore struct {
+	*inboxMemStore
+	mu     sync.Mutex
+	row    *db.AssistantTurn
+	reject bool
+}
+
+func (s *interactiveLatencyStore) EnqueueAssistantTurn(_ context.Context, row db.AssistantTurn) (*db.AssistantTurn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reject {
+		return nil, errors.New("store unavailable")
+	}
+	if s.row == nil {
+		row.State = "queued"
+		s.row = &row
+	}
+	r := *s.row
+	return &r, nil
+}
+
+func (s *interactiveLatencyStore) AssistantTurn(_ context.Context, id string) (*db.AssistantTurn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.row == nil || s.row.ID != id {
+		return nil, nil
+	}
+	r := *s.row
+	return &r, nil
+}
+
+func (s *interactiveLatencyStore) ClaimAssistantTurn(context.Context) (*db.AssistantTurn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.row == nil || s.row.State != "queued" && s.row.State != "recording" {
+		return nil, nil
+	}
+	s.row.State = "running"
+	r := *s.row
+	return &r, nil
+}
+
+func (s *interactiveLatencyStore) SettleAssistantTurn(_ context.Context, _ db.AssistantTurn, state string, result json.RawMessage, _ time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.row.State, s.row.Result = state, result
+	return nil
+}
+
+func (s *interactiveLatencyStore) RecoverAssistantTurns(context.Context, time.Time, time.Time) error {
+	return nil
+}
+
+func useInteractiveLatencyStore(h *inboxHub) *interactiveLatencyStore {
+	st := &interactiveLatencyStore{inboxMemStore: h.st}
+	h.setStore(func() Store { return st })
+	return st
+}
+
+func TestInteractiveTurnAdmissionAndReplayWhileStarting(t *testing.T) {
+	h, _, _ := handoffHub(t)
+	st := useInteractiveLatencyStore(h)
+	const runtimeDelay = 200 * time.Millisecond
+	entered := make(chan struct{})
+	h.f.beforeAssistantSend = func() {
+		close(entered)
+		<-time.After(runtimeDelay)
+	}
+	path := "/api/v1/assistant/conversations?defer_start=" + handoffClient
+	const body = `{"prompt":"Compare the release notes"}`
+	started := time.Now()
+	status, receipt := inboxCall(t, h.Service, "POST", path, body)
+	admitted := time.Since(started)
+	if status != 202 || receipt["operation_id"] != handoffClient || receipt["state"] != "queued" || receipt["session"] != nil {
+		t.Fatalf("admission status=%d %v", status, receipt)
+	}
+	row, err := st.ClaimAssistantTurn(t.Context())
+	if err != nil || row == nil {
+		t.Fatalf("claim %+v %v", row, err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.runInteractiveTurn(t.Context(), st, *row)
+	}()
+	t.Cleanup(func() { <-done })
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("accepted turn did not reach runtime")
+	}
+	status, receipt = inboxCall(t, h.Service, "POST", path, body)
+	if status != 202 || receipt["operation_id"] != handoffClient {
+		t.Fatalf("replay status=%d %v", status, receipt)
+	}
+	if another, _ := st.ClaimAssistantTurn(t.Context()); another != nil {
+		t.Fatal("concurrent retry claimed a running start")
+	}
+	if status, _ := inboxCall(t, h.Service, "POST", path, `{"prompt":"Other words"}`); status != 409 {
+		t.Fatalf("changed input reused a receipt: %d", status)
+	}
+	<-done
+	status, receipt = inboxCall(t, h.Service, "GET", "/api/v1/assistant/turns/"+handoffClient, "")
+	if status != 200 || receipt["state"] != "done" || receipt["session"] == nil || len(recordedSessionActivity(h.f)) != 1 {
+		t.Fatalf("settled status=%d %v calls=%v", status, receipt, recordedSessionActivity(h.f))
+	}
+	t.Logf("queued start: injected runtime=%v HTTP=%v completed=%v", runtimeDelay, admitted, time.Since(started))
+}
+
+func TestInteractiveTurnStoreFailureDoesNotStart(t *testing.T) {
+	h, _, _ := handoffHub(t)
+	st := useInteractiveLatencyStore(h)
+	st.reject = true
+	status, _ := inboxCall(t, h.Service, "POST", "/api/v1/assistant/conversations?defer_start="+handoffClient, `{"prompt":"Help"}`)
+	if status != 503 || len(recordedSessionActivity(h.f)) != 0 {
+		t.Fatalf("uncommitted admission started: HTTP=%d calls=%v", status, recordedSessionActivity(h.f))
+	}
+}
+
+func TestInteractiveInboxHandoffPersistsDeliveryBeforeRetryingRecord(t *testing.T) {
+	h, _, it := handoffHub(t)
+	st := useInteractiveLatencyStore(h)
+	h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "side-chat", Assistant: true, Status: proto.StatusIdle})
+	version := inboxVersion(it)
+	body := rawJSON(map[string]any{"text": "Summarize the entire body: alpha and omega", "client_id": handoffClient,
+		"version": version, "session": SessionRef{MachineID: "server", SessionID: "side-chat"}, "mark_done": true})
+	path := "/api/v1/inbox/" + it.ID + "/handoff/queue"
+	const sendDelay = 200 * time.Millisecond
+	h.f.onSendOnce = func(_ *fakeHub, _ map[string]any) { <-time.After(sendDelay) }
+	started := time.Now()
+	status, receipt := inboxCall(t, h.Service, "POST", path, string(body))
+	admitted := time.Since(started)
+	if status != 202 || receipt["target"] == nil || len(sendOnces(h.f)) > 0 {
+		t.Fatalf("early handoff status=%d %v, sends=%v", status, receipt, sendOnces(h.f))
+	}
+	run := func() string {
+		t.Helper()
+		row, err := st.ClaimAssistantTurn(t.Context())
+		if err != nil || row == nil {
+			t.Fatalf("claim %+v %v", row, err)
+		}
+		h.runInteractiveTurn(t.Context(), st, *row)
+		recorded, _ := st.AssistantTurn(t.Context(), row.ID)
+		return recorded.State
+	}
+	st.imu.Lock()
+	st.down = errors.New("inbox database unavailable")
+	st.imu.Unlock()
+	if state := run(); state != "recording" {
+		t.Fatalf("after sending: %s", state)
+	}
+	if state := run(); state != "recording" {
+		t.Fatalf("failed bookkeeping: %s", state)
+	}
+	if !it.open() || len(sendOnces(h.f)) != 1 {
+		t.Fatal("failed record filed the item or sent it twice")
+	}
+	// New email arrived before the Inbox record could commit. Record the turn
+	// that went in, but leave the newer item unread and open.
+	h.inbox.mu.Lock()
+	it.Last = "101"
+	h.inbox.mu.Unlock()
+	st.imu.Lock()
+	st.down = nil
+	st.imu.Unlock()
+	if state := run(); state != "done" {
+		t.Fatalf("bookkeeping retry: %s", state)
+	}
+	sends := sendOnces(h.f)
+	if len(sends) != 1 || sends[0]["client_msg_id"] != handoffClient || !strings.Contains(sends[0]["text"].(string), "alpha and omega") {
+		t.Fatalf("lost or duplicated the input: %v", sends)
+	}
+	t.Logf("queued handoff: injected send=%v HTTP=%v completed with record retry=%v", sendDelay, admitted, time.Since(started))
+	if n, _ := recordedHandoffCounts(h, it); n != 1 || !it.open() || it.Read || !st.saved(it.ID) {
+		t.Fatalf("handoff count=%d, open=%t, read=%t", n, it.open(), it.Read)
+	}
+}
+
+func TestInteractiveTurnReceiptIsScopedToSubmittingDevice(t *testing.T) {
+	h, _, it := handoffHub(t)
+	useInteractiveLatencyStore(h)
+	path := "/api/v1/inbox/" + it.ID + "/handoff/queue"
+	post := `{"text":"Check the dates","client_id":"` + handoffClient + `"}`
+	if code, _ := inboxCall(t, h.Service, "POST", path, post, roleExtension); code != 403 {
+		t.Fatalf("extension admission status %d", code)
+	}
+	r := httptest.NewRequest("POST", path, strings.NewReader(post))
+	r.Header.Set(assistantwire.DeviceIDHeader, "dev_example")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 202 {
+		t.Fatalf("owner admission status %d: %s", w.Code, w.Body)
+	}
+	receipt := "/api/v1/assistant/turns/" + handoffClient
+	if code, _ := inboxCall(t, h.Service, "GET", receipt, ""); code != 404 {
+		t.Fatalf("wrong-device read status %d", code)
+	}
+	r = httptest.NewRequest("GET", receipt, nil)
+	r.Header.Set(assistantwire.DeviceIDHeader, "dev_example")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"queued"`) {
+		t.Fatalf("owner receipt status %d: %s", w.Code, w.Body)
+	}
+}

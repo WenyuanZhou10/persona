@@ -122,6 +122,9 @@ type Update struct {
 	// removes it. Each writer (an extension, the user) keeps its own; nobody else's is touched (docs/assistant/knowledge.md
 	// "Person profiles").
 	Profile *PersonProfile `json:"profile,omitempty"`
+	// CommunicationStyle (chats / people): concise, bounded note on how the owner communicates with this
+	// contact or conversation; empty string clears.
+	CommunicationStyle *string `json:"communication_style,omitempty"`
 }
 
 // PersonProfile is one writer's profile of a person, its four parts kept apart: what is known as fact, what the user

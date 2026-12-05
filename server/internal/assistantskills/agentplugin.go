@@ -232,7 +232,7 @@ func writePluginVersion(root, version string, skills []agentPluginSkill) error {
 		if exec[rel] {
 			mode = 0o755
 		}
-		if err := os.WriteFile(out, b, mode); err != nil {
+		if err := writeFileMode(out, b, mode); err != nil {
 			return err
 		}
 	}

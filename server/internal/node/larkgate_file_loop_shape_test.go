@@ -34,8 +34,15 @@ func TestLarkFileReadLoopsShape(t *testing.T) {
 		{`for t in $(cat threads.txt); do timeout sh lark-cli im +threads-messages-list --thread "$t"; done`, false},
 		{`"for" $(cat threads.txt); for t in $(cat threads.txt); do lark-cli im +threads-messages-list --thread "$t"; done`, false},
 	} {
-		if got := larkFileReadLoops(tc.cmd, nil); got != tc.want {
-			t.Errorf("larkFileReadLoops(%q) = %v, want %v", tc.cmd, got, tc.want)
-		}
+		t.Run(tc.cmd, func(t *testing.T) {
+			if tc.want {
+				// The known Lark reads that accept a loop come from the lark module's gate rules; without the module
+				// (persona_without_lark, persona_core_only) no loop is accepted, which the refusals below still check.
+				needsLarkGate(t)
+			}
+			if got := larkFileReadLoops(tc.cmd, nil); got != tc.want {
+				t.Errorf("larkFileReadLoops(%q) = %v, want %v", tc.cmd, got, tc.want)
+			}
+		})
 	}
 }

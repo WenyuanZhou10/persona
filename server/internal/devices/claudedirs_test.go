@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -329,6 +330,21 @@ func TestConfigureNodeSendsPersonaSessionFilterToSupportingNode(t *testing.T) {
 	if len(f.configure) != 3 || f.configure[0][key] != nil || string(f.configure[1][key]) != "true" ||
 		string(f.configure[2][key]) != "false" {
 		t.Fatalf("%s in node.configure to old, opted-in and default nodes: %v", key, f.configure)
+	}
+}
+
+func TestConfigureNodeAttestsManagerOwnership(t *testing.T) {
+	_, _, m, _ := dirsHub(t)
+	m.d.opts.ManagerID = "m-abcdef"
+	f := connectDirsNode(t, m)
+	hub := &devicewire.ConnectedReply{Configure: map[string]json.RawMessage{"manager_id": json.RawMessage(`"m-other"`)}}
+	m.configureNode(t.Context(), m.peer, hub, true)
+	m.configureNode(t.Context(), m.peer, nil, false)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	const key = "manager_id"
+	if len(f.configure) != 2 || string(f.configure[0][key]) != `"m-abcdef"` || string(f.configure[1][key]) != "null" {
+		t.Fatalf("%s in owned and refused node.configure: %v", key, f.configure)
 	}
 }
 

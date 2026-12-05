@@ -141,6 +141,11 @@ var sendNowScrollWait = time.Second
 // it: that is the queue right now (the transcript says a message was taken about a second late, and a key pressed then
 // would hit a turn that already has it), and an older CLI without it offers nothing.
 func (n *Node) sendQueuedNow(ctx context.Context, id string) error {
+	// Codex has its own app-server reconcile (steer + persistent queue removal, #21867);
+	// the pane key path below is Claude/agy only.
+	if a, hasAgent := n.agent(id); hasAgent && a.Agent == "codex" {
+		return n.sendCodexQueuedNow(ctx, id)
+	}
 	return n.sendQueuedNowAt(ctx, id, "")
 }
 

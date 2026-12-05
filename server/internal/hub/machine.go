@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
@@ -105,6 +106,7 @@ type Machine struct {
 
 	lastSeq     map[string]int // session id -> latest cursor within its history
 	lastHistory map[string]string
+	readSched   readPriorityGate // per-machine foreground read/watch priority over bulk backfill
 	// derived: a computer only a member hub has in hub.json; the center reaches it through that hub.
 	derived bool
 
@@ -323,6 +325,10 @@ func (m *Machine) call(ctx context.Context, method string, params any, out any) 
 	}
 	if p == nil {
 		return fmt.Errorf("%s: %w", m.name(), errOffline)
+	}
+	if devicewire.IsSessionStart(method) && (info.Protocol == 0 || !slices.Contains(info.Capabilities, nodeproto.StartIdempotency)) &&
+		proto.KeyOfStart(params) != "" {
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(m.hub.contextLang(ctx), "assistant-tasks.start_replay_requires_update")}
 	}
 	select {
 	case <-p.Done(): // closed, a new connection on its way: nothing was sent
@@ -736,6 +742,7 @@ func (m *Machine) syncWatchOnce(ctx context.Context, id string) bool {
 	}
 	ctx, cancel := context.WithTimeout(ctx, watchCallTimeout)
 	defer cancel()
+	defer m.hub.enterForegroundRead(m)()
 	err := m.call(ctx, method, params, nil)
 	next := nodeUnwatched
 	switch {

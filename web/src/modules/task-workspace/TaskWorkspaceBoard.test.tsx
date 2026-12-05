@@ -5,11 +5,23 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTaskCache, taskID, taskManagerID, type TaskDetailsResponse, type TaskSummary } from "../../features/tasks";
 import { t } from "../../i18n";
+import { credentialOwner } from "../../lib/api";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { reset } from "../../lib/store";
-import { clearWorkspaceCache, fetchWorkspaceBoard } from "./api";
+import { RESIZE_STEP } from "../../ui/ResizeHandle";
+import {
+  TASKS_SPLIT_DEFAULT,
+  TASKS_SPLIT_MAX,
+  TASKS_SPLIT_MIN,
+  TASKS_SPLIT_WIDTH_KEY,
+} from "../../views/tasks/tasks-split-layout";
+import { TasksBasicPage } from "../../views/tasks/TasksBasicPage";
+import { clearWorkspaceCache, fetchWorkspaceBoard, getCachedWorkspaceSnapshot } from "./api";
 import { TaskWorkspaceBoard } from "./TaskWorkspaceBoard";
+import { TaskDetailHeaderContext, type TaskDetailBoundRepository } from "../../views/tasks/TaskDetailHeaderContext";
 import { TaskWorkspaceDetailContext } from "./TaskWorkspaceDetailContext";
+import { KANBAN_NESTING_MODE_STORAGE_KEY } from "./TaskWorkspaceDirectionKanban";
+import { WorkspaceScopeContext } from "./WorkspaceScopeContext";
 import { buildSectionTaskTree } from "./workspace-tree";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -30,12 +42,6 @@ const flush = async () => {
     });
   }
 };
-
-function setSelectValue(el: HTMLSelectElement, value: string) {
-  const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!;
-  desc.set!.call(el, value);
-  el.dispatchEvent(new Event("change", { bubbles: true }));
-}
 
 function setInputValue(el: HTMLInputElement, value: string) {
   const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!;
@@ -271,22 +277,28 @@ describe("TaskWorkspaceBoard", () => {
     expect(host.querySelector('[data-testid="tw-done-fold"]')?.getAttribute("aria-expanded")).toBe("true");
     expect(host.querySelector('[data-tw-task="todo_closed"]')).not.toBeNull();
 
-    // 4. Compact filter popover handles repository, stale, stale_hours, and reset
+    // 4. Compact filter popover handles multi-select repository checklist, stale, stale_hours, and reset
     expect(host.querySelector('[data-testid="tw-filter-popover"]')).toBeNull();
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-trigger"]')!.click());
     await flush();
     expect(host.querySelector('[data-testid="tw-filter-popover"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-filter-repository-list"]')).not.toBeNull();
 
-    act(() => setSelectValue(host.querySelector<HTMLSelectElement>('[data-testid="tw-filter-repository"]')!, "repo_api"));
+    const apiRepoCheckbox = host.querySelector<HTMLInputElement>(
+      '[data-testid="tw-filter-repo-option"][data-repo-id="repo_api"] input[type="checkbox"]',
+    )!;
+    act(() => apiRepoCheckbox.click());
     await flush();
     expect(boardRequests.at(-1)?.search).toBe("?repository=repo_api&include_open_children=true");
     expect(host.querySelector('[data-tw-task="todo_verify"]')).not.toBeNull();
     expect(host.querySelector('[data-tw-task="todo_release"]')).toBeNull();
-    expect(host.querySelector('[data-testid="tw-active-repo-chip"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-active-repo-chip"][data-repo-id="repo_api"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-filter-active-count"]')?.textContent).toBe("1");
 
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-stale"]')!.click());
     await flush();
     expect(boardRequests.at(-1)?.search).toBe("?repository=repo_api&include_open_children=true&stale=true&stale_hours=72");
+    expect(host.querySelector('[data-testid="tw-filter-active-count"]')?.textContent).toBe("2");
 
     act(() => setInputValue(host.querySelector<HTMLInputElement>('[data-testid="tw-stale-hours"]')!, "24"));
     await flush();
@@ -609,16 +621,24 @@ describe("TaskWorkspaceDetailContext", () => {
     };
 
     const onOpenTask = vi.fn();
+    const publishedRepos: TaskDetailBoundRepository[][] = [];
     act(() =>
       root.render(
-        <TaskWorkspaceDetailContext
-          taskId="todo_verify"
-          manager="team-mgr"
-          detail={detail}
-          canWrite
-          onOpenTask={onOpenTask}
-          onMutated={vi.fn()}
-        />,
+        <TaskDetailHeaderContext.Provider
+          value={{
+            setBreadcrumb: vi.fn(),
+            setRepositories: (repos) => publishedRepos.push([...repos]),
+          }}
+        >
+          <TaskWorkspaceDetailContext
+            taskId="todo_verify"
+            manager="team-mgr"
+            detail={detail}
+            canWrite
+            onOpenTask={onOpenTask}
+            onMutated={vi.fn()}
+          />
+        </TaskDetailHeaderContext.Provider>,
       ),
     );
     await flush();
@@ -626,8 +646,14 @@ describe("TaskWorkspaceDetailContext", () => {
     const card = host.querySelector('[data-testid="task-workspace-detail-context"]')!;
     expect(card).not.toBeNull();
     expect(card.getAttribute("data-workspace-detail-anchor")).toBe("p4-7");
+    // Unified bottom Relations & Orchestration module defaults to active Hierarchy tab with no isolated repos row.
+    expect(host.querySelector('[data-testid="tw-orch-btn-hierarchy"]')?.getAttribute("aria-selected")).toBe("true");
+    expect(host.querySelector('[data-testid="tw-hierarchy-panel"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="tw-detail-direction"]')?.textContent).toContain("Release");
-    expect(host.querySelector('[data-testid="tw-detail-repos"]')?.textContent).toContain("example/api");
+    expect(host.querySelector('[data-testid="tw-detail-repos"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-detail-workspace-meta"]')).toBeNull();
+    // Bound repositories are bridged to Tier 2 External Sources via TaskDetailHeaderContext.
+    expect(publishedRepos.at(-1)?.map((r) => r.label)).toEqual(["example/api"]);
     // Delivery links are owned exclusively by Core TaskDetailView's Links section (no duplicate row here).
     expect(host.querySelector('[data-testid="tw-detail-delivery"]')).toBeNull();
 
@@ -637,9 +663,23 @@ describe("TaskWorkspaceDetailContext", () => {
 
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-detail-children"] button')!.click());
     expect(onOpenTask).toHaveBeenCalledWith("todo_sub_1", "team-mgr");
+
+    // Switching to Split / Merge / Trace tabs works seamlessly on the same tab strip
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-orch-btn-split"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-split-panel"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-hierarchy-panel"]')).toBeNull();
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-orch-btn-merge"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-merge-panel"]')).not.toBeNull();
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-orch-btn-hierarchy"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-hierarchy-panel"]')).not.toBeNull();
   });
 
-  it("renders non-link chips instead of anchors for unsafe repository and delivery URLs", async () => {
+  it("bridges repositories to Tier 2 without rendering isolated repo anchors in slot (P4-19c)", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((input: string) => {
@@ -734,27 +774,32 @@ describe("TaskWorkspaceDetailContext", () => {
       ],
     };
 
+    const bridgedRepos: TaskDetailBoundRepository[][] = [];
     act(() =>
       root.render(
-        <TaskWorkspaceDetailContext
-          taskId="todo_verify"
-          manager="team-mgr"
-          detail={detail}
-          canWrite
-          onOpenTask={vi.fn()}
-          onMutated={vi.fn()}
-        />,
+        <TaskDetailHeaderContext.Provider
+          value={{
+            setBreadcrumb: vi.fn(),
+            setRepositories: (repos) => bridgedRepos.push([...repos]),
+          }}
+        >
+          <TaskWorkspaceDetailContext
+            taskId="todo_verify"
+            manager="team-mgr"
+            detail={detail}
+            canWrite
+            onOpenTask={vi.fn()}
+            onMutated={vi.fn()}
+          />
+        </TaskDetailHeaderContext.Provider>,
       ),
     );
     await flush();
 
-    const reposEl = host.querySelector('[data-testid="tw-detail-repos"]')!;
-    expect(reposEl.textContent).toContain("bad/js");
-    expect(reposEl.textContent).toContain("bad/userinfo");
-    expect([...reposEl.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([
-      "https://github.com/example/safe",
-    ]);
+    expect(host.querySelector('[data-testid="tw-detail-repos"]')).toBeNull();
     expect(host.querySelector('[data-testid="tw-detail-delivery"]')).toBeNull();
+    expect(host.querySelectorAll("a")).toHaveLength(0);
+    expect(bridgedRepos.at(-1)?.map((r) => r.label)).toEqual(["bad/js", "bad/userinfo", "example/safe"]);
   });
 
   it("renders dual-mode right workspace canvas, moves 5 governance tabs out of left rail, and filters all tabs by direction scope (P4-14b)", async () => {
@@ -1671,8 +1716,10 @@ describe("TaskWorkspaceDetailContext", () => {
     // 2. Overview metric reconciles can_wait + pending_decisions (shows 1 instead of contradicting with 0)
     expect(host.querySelector('[data-testid="tw-metric-needs-you"]')?.textContent).toContain("1");
 
-    // 3. Switch to Direction Kanban
+    // 3. Switch to Direction Kanban, then toggle to grouped-by-parent mode to inspect parent-card convergence
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-nesting-toggle"]')!.click());
     await flush();
 
     // Empty directions (Backlog A & Backlog B) are hidden by default; only Uncategorized + Polish are shown
@@ -1881,8 +1928,10 @@ describe("TaskWorkspaceDetailContext", () => {
     );
     await flush();
 
-    // Open Direction Kanban tab
+    // Open Direction Kanban tab and switch to grouped-by-parent mode to move parent card p_1 directly
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-nesting-toggle"]')!.click());
     await flush();
 
     // Initially Source (p_1 + c_same) and Other (c_cross + g_cross) are both visible.
@@ -1923,5 +1972,1620 @@ describe("TaskWorkspaceDetailContext", () => {
     cols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
     expect(cols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_target"]);
     expect(cols[0]!.querySelector('[data-testid="tw-kanban-col-active-count"]')?.textContent).toBe("4");
+  });
+
+  it("serializes repeated repository query parameters in fetchWorkspaceBoard and preserves the unfiltered snapshot cache (P4-16c)", async () => {
+    const requests: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        requests.push(url.search);
+        const repos = url.searchParams.getAll("repository");
+        if (repos.length > 0) {
+          return json({
+            ...FULL_BOARD,
+            status_groups: [FULL_BOARD.status_groups[1]],
+            counts: { ...FULL_BOARD.counts, needs_you: 0, done: 0, open_total: 1 },
+          });
+        }
+        return json(FULL_BOARD);
+      }),
+    );
+
+    const owner = credentialOwner();
+    await fetchWorkspaceBoard({ manager: "team-mgr", owner });
+    expect(requests[0]).toBe("?include_open_children=true");
+    expect(getCachedWorkspaceSnapshot(owner, "team-mgr")?.board?.counts.open_total).toBe(2);
+
+    // Multi-repo query trims blanks, deduplicates across repositories + legacy repository, and preserves order.
+    await fetchWorkspaceBoard({
+      manager: "team-mgr",
+      owner,
+      direction: "dir_release",
+      repositories: [" repo_web ", "", "repo_api", "repo_web"],
+      repository: "repo_api",
+      stale: true,
+      staleHours: 48,
+    });
+    expect(requests[1]).toBe(
+      "?direction=dir_release&repository=repo_web&repository=repo_api&include_open_children=true&stale=true&stale_hours=48",
+    );
+
+    // Single legacy repository option stays backward-compatible.
+    await fetchWorkspaceBoard({
+      manager: "team-mgr",
+      owner,
+      repository: "repo_api",
+      includeOpenChildren: false,
+    });
+    expect(requests[2]).toBe("?repository=repo_api");
+
+    // Filtered queries never overwrite the cached default unfiltered snapshot.
+    expect(getCachedWorkspaceSnapshot(owner, "team-mgr")?.board?.counts.open_total).toBe(2);
+  });
+
+  it("supports multi-select repository checklist, inline search (>5 repos), single-chip removal, clear-all, and direction/stale coordination (P4-16c)", async () => {
+    const REPOS = [
+      { id: "repo_alpha", name: "example-org/persona", count: 2 },
+      { id: "repo_beta", name: "example-org/hub-service", count: 1 },
+      { id: "repo_gamma", name: "example-org/mobile-app", count: 1 },
+      { id: "repo_delta", name: "example-org/docs-site", count: 0 },
+      { id: "repo_eps", name: "example-org/cli-tools", count: 0 },
+      { id: "repo_zeta", name: "example-org/design-tokens", count: 0 },
+    ];
+
+    const MULTI_TASKS: TaskSummary[] = [
+      { id: taskID("t_alpha"), manager: taskManagerID("team-mgr"), title: "Persona multi-repo filter" as never, phase: "needs_you", updated_at: "2026-12-01T10:00:00Z" },
+      { id: taskID("t_beta"), manager: taskManagerID("team-mgr"), title: "Hub query union" as never, phase: "working", updated_at: "2026-12-01T11:00:00Z" },
+      { id: taskID("t_gamma"), manager: taskManagerID("team-mgr"), title: "Mobile board parity" as never, phase: "working", updated_at: "2026-12-01T12:00:00Z" },
+    ];
+
+    const makeBoard = (repos: string[], stale: boolean) => {
+      const want = new Set(repos);
+      const keep = (repoId: string, taskId: string) => {
+        if (stale && taskId === "t_gamma") return false;
+        return want.size === 0 || want.has(repoId);
+      };
+      const entriesNeeds = keep("repo_alpha", "t_alpha") ? [{ todo_id: "t_alpha" }] : [];
+      const entriesWork = [
+        ...(keep("repo_beta", "t_beta") ? [{ todo_id: "t_beta" }] : []),
+        ...(keep("repo_gamma", "t_gamma") ? [{ todo_id: "t_gamma" }] : []),
+      ];
+      const d1Ids = [
+        ...(entriesNeeds.length ? ["t_alpha"] : []),
+        ...(entriesWork.some((e) => e.todo_id === "t_beta") ? ["t_beta"] : []),
+      ];
+      const d2Ids = entriesWork.some((e) => e.todo_id === "t_gamma") ? ["t_gamma"] : [];
+
+      return {
+        status_groups: [
+          { key: "needs_you", total_count: entriesNeeds.length, visible_count: entriesNeeds.length, entries: entriesNeeds },
+          { key: "in_progress", total_count: entriesWork.length, visible_count: entriesWork.length, entries: entriesWork },
+        ],
+        direction_groups: [
+          {
+            direction_id: "dir_core",
+            label: "Core Platform",
+            counts: { needs_you: entriesNeeds.length, in_progress: d1Ids.length - entriesNeeds.length, pending_review: 0, waiting: 0, done: 0, total: d1Ids.length },
+            todo_ids: d1Ids,
+          },
+          {
+            direction_id: "dir_mobile",
+            label: "Mobile",
+            counts: { needs_you: 0, in_progress: d2Ids.length, pending_review: 0, waiting: 0, done: 0, total: d2Ids.length },
+            todo_ids: d2Ids,
+          },
+        ],
+        project_groups: [
+          {
+            key: "dir_core::repo_alpha",
+            direction_id: "dir_core",
+            label: "Persona",
+            repositories: [{ repo_id: "repo_alpha", label: "example-org/persona" }],
+            todo_ids: entriesNeeds.length ? ["t_alpha"] : [],
+            counts: { total: entriesNeeds.length ? 2 : 0, open: entriesNeeds.length, needs_you: entriesNeeds.length },
+          },
+          {
+            key: "dir_core::repo_beta",
+            direction_id: "dir_core",
+            label: "Hub",
+            repositories: [{ repo_id: "repo_beta", label: "example-org/hub-service" }],
+            todo_ids: entriesWork.some((e) => e.todo_id === "t_beta") ? ["t_beta"] : [],
+            counts: { total: entriesWork.some((e) => e.todo_id === "t_beta") ? 1 : 0, open: 1, needs_you: 0 },
+          },
+          {
+            key: "dir_mobile::repo_gamma",
+            direction_id: "dir_mobile",
+            label: "Mobile",
+            repositories: [{ repo_id: "repo_gamma", label: "example-org/mobile-app" }],
+            todo_ids: entriesWork.some((e) => e.todo_id === "t_gamma") ? ["t_gamma"] : [],
+            counts: { total: entriesWork.some((e) => e.todo_id === "t_gamma") ? 1 : 0, open: 1, needs_you: 0 },
+          },
+        ],
+        pending_decisions: [],
+        sidebar_tree: [],
+        counts: {
+          needs_you: entriesNeeds.length,
+          can_wait: 0,
+          in_progress: entriesWork.length,
+          pending_review: 0,
+          waiting: 0,
+          todo: 0,
+          someday: 0,
+          done: 0,
+          cancelled: 0,
+          open_total: entriesNeeds.length + entriesWork.length,
+        },
+      };
+    };
+
+    const boardUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/board") {
+          boardUrls.push(url.search);
+          return json(makeBoard(url.searchParams.getAll("repository"), url.searchParams.get("stale") === "true"));
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({
+            directions: [
+              { id: "dir_core", name: "Core Platform" },
+              { id: "dir_mobile", name: "Mobile" },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") {
+          return json({
+            repositories: REPOS.map((r) => ({ id: r.id, name: r.name, provider_name: "GitHub" })),
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/write-conflicts") return json({ conflicts: [] });
+        return json({});
+      }),
+    );
+
+    act(() =>
+      root.render(
+        <TaskWorkspaceBoard
+          manager="team-mgr"
+          detailManager="team-mgr"
+          tasks={MULTI_TASKS}
+          canWrite
+          narrow={false}
+          refreshTick={0}
+          onSelectTask={vi.fn()}
+          onSwitchToBasic={vi.fn()}
+          onRefresh={vi.fn()}
+          detailPane={<div data-testid="detail-slot" />}
+        />,
+      ),
+    );
+    await flush();
+
+    // Switch right pane to Direction Kanban so we can verify multi-repo filtering syncs both panes.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+    expect(host.querySelectorAll('[data-testid="tw-kanban-column"]')).toHaveLength(2);
+
+    // Open filter popover: >5 repos automatically shows compact repository search input.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-trigger"]')!.click());
+    await flush();
+    const repoSearch = host.querySelector<HTMLInputElement>('[data-testid="tw-filter-repo-search"]')!;
+    expect(repoSearch).not.toBeNull();
+    expect(host.querySelectorAll('[data-testid="tw-filter-repo-option"]')).toHaveLength(6);
+
+    // Search narrows the checklist and handles no-match cleanly.
+    act(() => setInputValue(repoSearch, "hub-service"));
+    await flush();
+    expect(host.querySelectorAll('[data-testid="tw-filter-repo-option"]')).toHaveLength(1);
+    expect(host.querySelector('[data-testid="tw-filter-repo-option"]')?.getAttribute("data-repo-id")).toBe("repo_beta");
+
+    act(() => setInputValue(repoSearch, "nonexistent-repo"));
+    await flush();
+    expect(host.querySelector('[data-testid="tw-filter-repo-no-match"]')).not.toBeNull();
+
+    // Clear search and select two repositories via checkboxes.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-repo-search-clear"]')!.click());
+    await flush();
+    expect(host.querySelectorAll('[data-testid="tw-filter-repo-option"]')).toHaveLength(6);
+
+    const checkRepo = (id: string) =>
+      host.querySelector<HTMLInputElement>(`[data-testid="tw-filter-repo-option"][data-repo-id="${id}"] input[type="checkbox"]`)!;
+
+    act(() => checkRepo("repo_alpha").click());
+    await flush();
+    expect(boardUrls.at(-1)).toBe("?repository=repo_alpha&include_open_children=true");
+
+    act(() => checkRepo("repo_beta").click());
+    await flush();
+    expect(boardUrls.at(-1)).toBe("?repository=repo_alpha&repository=repo_beta&include_open_children=true");
+
+    // Funnel badge shows 2 active filters; popover header shows selected count + inline Clear.
+    expect(host.querySelector('[data-testid="tw-filter-active-count"]')?.textContent).toBe("2");
+    expect(host.querySelector('[data-testid="tw-filter-repo-count"]')?.textContent).toContain("2");
+    expect(host.querySelector('[data-testid="tw-filter-repo-clear"]')).not.toBeNull();
+
+    // Right-hand Direction Kanban synced to multi-repo union (only Core Platform has active tasks; Mobile hidden).
+    const kanbanCols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
+    expect(kanbanCols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_core"]);
+    expect(host.querySelector('[data-tw-task="t_alpha"]')).not.toBeNull();
+    expect(host.querySelector('[data-tw-task="t_beta"]')).not.toBeNull();
+    expect(host.querySelector('[data-tw-task="t_gamma"]')).toBeNull();
+
+    // Active chips display each repo cleanly with "Clear all" button when >= 2 active filters.
+    const repoChips = [...host.querySelectorAll<HTMLButtonElement>('[data-testid="tw-active-repo-chip"]')];
+    expect(repoChips.map((el) => el.getAttribute("data-repo-id"))).toEqual(["repo_alpha", "repo_beta"]);
+    expect(repoChips[0]!.textContent).toContain("example-org/persona");
+    expect(repoChips[1]!.textContent).toContain("example-org/hub-service");
+    expect(host.querySelector('[data-testid="tw-active-filters-clear-all"]')).not.toBeNull();
+
+    // Combine with stale filter, then inline-clear only repositories -> stale stays active.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-stale"]')!.click());
+    await flush();
+    expect(boardUrls.at(-1)).toBe(
+      "?repository=repo_alpha&repository=repo_beta&include_open_children=true&stale=true&stale_hours=72",
+    );
+    expect(host.querySelector('[data-testid="tw-filter-active-count"]')?.textContent).toBe("3");
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-repo-clear"]')!.click());
+    await flush();
+    expect(boardUrls.at(-1)).toBe("?include_open_children=true&stale=true&stale_hours=72");
+    expect(host.querySelectorAll('[data-testid="tw-active-repo-chip"]')).toHaveLength(0);
+    expect(host.querySelector('[data-testid="tw-active-stale-chip"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-filter-active-count"]')?.textContent).toBe("1");
+
+    // Re-select two repos, close popover with Escape, remove one chip directly via its X button.
+    act(() => checkRepo("repo_alpha").click());
+    await flush();
+    act(() => checkRepo("repo_gamma").click());
+    await flush();
+    expect(boardUrls.at(-1)).toBe(
+      "?repository=repo_alpha&repository=repo_gamma&include_open_children=true&stale=true&stale_hours=72",
+    );
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="tw-filter-popover"]')).toBeNull();
+
+    act(() =>
+      host.querySelector<HTMLButtonElement>('[data-testid="tw-active-repo-chip"][data-repo-id="repo_alpha"]')!.click(),
+    );
+    await flush();
+    expect(boardUrls.at(-1)).toBe("?repository=repo_gamma&include_open_children=true&stale=true&stale_hours=72");
+    expect(
+      [...host.querySelectorAll<HTMLElement>('[data-testid="tw-active-repo-chip"]')].map((el) =>
+        el.getAttribute("data-repo-id"),
+      ),
+    ).toEqual(["repo_gamma"]);
+
+    // Click "Clear all" in the active chips bar -> resets both repo and stale filters.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-active-filters-clear-all"]')!.click());
+    await flush();
+    expect(boardUrls.at(-1)).toBe("?include_open_children=true");
+    expect(host.querySelector('[data-testid="tw-active-filters"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-filter-active-count"]')).toBeNull();
+
+    // Selecting a direction scope while multi-repo filtering preserves the direction workspace view cleanly.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-scope-dir-dir_core"]')!.click());
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-trigger"]')!.click());
+    await flush();
+    act(() => checkRepo("repo_alpha").click());
+    await flush();
+    act(() => checkRepo("repo_beta").click());
+    await flush();
+    expect(boardUrls.at(-1)).toBe("?repository=repo_alpha&repository=repo_beta&include_open_children=true");
+    expect(host.querySelector('[data-testid="tw-scope-dir-dir_core"]')?.getAttribute("data-active")).toBe("true");
+  });
+
+  it("prioritizes clickable Direction at top of detail context, deduplicates matching or synthetic project labels, and shows distinct KB project only when explicitly bound (P4-18b)", async () => {
+    const openWorkspaceScope = vi.fn();
+
+    const makeDetail = (id: string): TaskDetailsResponse => ({
+      task: {
+        id: taskID(id),
+        manager: taskManagerID("team-mgr"),
+        title: "Structured detail context task" as never,
+        notes: "",
+        phase: "working",
+        created_at: "2026-12-01T08:00:00Z",
+        updated_at: "2026-12-01T11:00:00Z",
+        done_at: null,
+        quiet: false,
+        agents: [],
+      },
+      criteria: [],
+      rounds: [],
+      decisions: [],
+      links: [],
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/board") {
+          return json({
+            ...FULL_BOARD,
+            status_groups: [
+              {
+                key: "in_progress",
+                total_count: 3,
+                visible_count: 3,
+                entries: [
+                  { todo_id: "todo_same_name" },
+                  { todo_id: "todo_no_explicit_project" },
+                  { todo_id: "todo_distinct_kb" },
+                ],
+              },
+            ],
+            direction_groups: [
+              {
+                direction_id: "dir_tasks_arch",
+                label: "Tasks Architecture Evolution",
+                counts: { needs_you: 0, in_progress: 3, pending_review: 0, waiting: 0, done: 0, total: 3 },
+                todo_ids: ["todo_same_name", "todo_no_explicit_project", "todo_distinct_kb"],
+              },
+            ],
+            project_groups: [
+              {
+                key: "dir_tasks_arch::same",
+                direction_id: "dir_tasks_arch",
+                project: "tasks-arch",
+                label: "  tasks architecture evolution  ",
+                repositories: [{ repo_id: "repo_main", label: "nwverse/persona" }],
+                todo_ids: ["todo_same_name"],
+                counts: { total: 1, open: 1, needs_you: 0 },
+              },
+              {
+                key: "dir_tasks_arch::synthetic_repo_group",
+                direction_id: "dir_tasks_arch",
+                label: "Synthetic Repo Group",
+                repositories: [{ repo_id: "repo_main", label: "nwverse/persona" }],
+                todo_ids: ["todo_no_explicit_project"],
+                counts: { total: 1, open: 1, needs_you: 0 },
+              },
+              {
+                key: "dir_tasks_arch::kb_design",
+                direction_id: "dir_tasks_arch",
+                project: "design-system",
+                label: "Design System Knowledge",
+                repositories: [{ repo_id: "repo_main", label: "nwverse/persona" }],
+                todo_ids: ["todo_distinct_kb"],
+                counts: { total: 1, open: 1, needs_you: 0 },
+              },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({
+            manager: "team-mgr",
+            directions: [{ id: "dir_tasks_arch", name: "Tasks Architecture Evolution" }],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") {
+          return json({
+            manager: "team-mgr",
+            repositories: [{ id: "repo_main", name: "nwverse/persona", provider_name: "GitHub", url: "https://github.com/nwverse/persona" }],
+            catalog_revision: 1,
+          });
+        }
+        if (url.pathname.startsWith("/api/v1/modules/task-workspace/hierarchy/")) {
+          const id = url.pathname.split("/").pop()!;
+          return json({
+            task_id: id,
+            part_of: "",
+            children: ["todo_child_1"],
+            child_items: [
+              {
+                id: "todo_child_1",
+                manager: "team-mgr",
+                title: "Subtask item",
+                phase: "working",
+                updated_at: "2026-12-01T10:00:00Z",
+              },
+            ],
+          });
+        }
+        return json({});
+      }),
+    );
+
+    // Case 1: Same project label as direction (case/whitespace insensitive) -> deduplicates project row;
+    // Direction row is clickable and positioned BEFORE subtasks.
+    act(() =>
+      root.render(
+        <WorkspaceScopeContext.Provider value={{ activeDirectionId: "", openWorkspaceScope }}>
+          <TaskWorkspaceDetailContext
+            taskId="todo_same_name"
+            manager="team-mgr"
+            detail={makeDetail("todo_same_name")}
+            canWrite
+            onOpenTask={vi.fn()}
+            onMutated={vi.fn()}
+          />
+        </WorkspaceScopeContext.Provider>,
+      ),
+    );
+    await flush();
+
+    // Unified bottom Hierarchy tab shows clickable Direction above subtasks without redundant workspace-meta box.
+    expect(host.querySelector('[data-testid="tw-detail-workspace-meta"]')).toBeNull();
+    const hierarchyPanel = host.querySelector<HTMLElement>('[data-testid="tw-hierarchy-panel"]')!;
+    const childrenSection = host.querySelector<HTMLElement>('[data-testid="tw-detail-children"]')!;
+    expect(hierarchyPanel).not.toBeNull();
+    expect(childrenSection).not.toBeNull();
+
+    const dirRow = host.querySelector<HTMLElement>('[data-testid="tw-detail-direction"]')!;
+    expect(dirRow).not.toBeNull();
+    expect(Boolean(dirRow.compareDocumentPosition(childrenSection) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(dirRow.textContent).toContain("Tasks Architecture Evolution");
+    expect(host.querySelector('[data-testid="tw-detail-project"]')).toBeNull();
+
+    const dirBtn = host.querySelector<HTMLButtonElement>('[data-testid="tw-detail-direction-btn"]')!;
+    expect(dirBtn).not.toBeNull();
+    act(() => dirBtn.click());
+    expect(openWorkspaceScope).toHaveBeenCalledWith("dir_tasks_arch");
+
+    // Case 2: Synthetic project_group without explicit `pg.project` -> does NOT render project row.
+    act(() =>
+      root.render(
+        <WorkspaceScopeContext.Provider value={{ activeDirectionId: "", openWorkspaceScope }}>
+          <TaskWorkspaceDetailContext
+            taskId="todo_no_explicit_project"
+            manager="team-mgr"
+            detail={makeDetail("todo_no_explicit_project")}
+            canWrite
+            onOpenTask={vi.fn()}
+            onMutated={vi.fn()}
+          />
+        </WorkspaceScopeContext.Provider>,
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="tw-detail-direction"]')?.textContent).toContain("Tasks Architecture Evolution");
+    expect(host.querySelector('[data-testid="tw-detail-project"]')).toBeNull();
+
+    // Case 3: Distinct explicit KB project (`pg.project` set and label differs from direction) -> renders KB project row.
+    act(() =>
+      root.render(
+        <WorkspaceScopeContext.Provider value={{ activeDirectionId: "", openWorkspaceScope }}>
+          <TaskWorkspaceDetailContext
+            taskId="todo_distinct_kb"
+            manager="team-mgr"
+            detail={makeDetail("todo_distinct_kb")}
+            canWrite
+            onOpenTask={vi.fn()}
+            onMutated={vi.fn()}
+          />
+        </WorkspaceScopeContext.Provider>,
+      ),
+    );
+    await flush();
+    const projectRow = host.querySelector('[data-testid="tw-detail-project"]')!;
+    expect(projectRow).not.toBeNull();
+    expect(projectRow.textContent).toContain(t("task-workspace.detail_kb_project"));
+    expect(projectRow.textContent).toContain("Design System Knowledge");
+  });
+
+  it("supports shared 284px resizable split width, collapse hiding splitter, hostRendersDetail, and direction tree hierarchy (P4-18a)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(String(input), "http://localhost");
+        if (url.pathname === "/api/v1/modules/task-workspace/board") return json(FULL_BOARD);
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({ directions: [{ id: "dir_release", name: "Release" }] });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") return json({ repositories: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/conflicts") return json({ conflicts: [] });
+        if (url.pathname === "/api/v1/tasks") {
+          return json({
+            tasks: SAMPLE_TASKS.slice(0, 2),
+            counts: { open: 2, closed: 1, needs_you: 1 },
+          });
+        }
+        return json({});
+      }),
+    );
+
+    const renderBoard = (overrides: Partial<Parameters<typeof TaskWorkspaceBoard>[0]> = {}) => {
+      act(() =>
+        root.render(
+          <TaskWorkspaceBoard
+            manager="team-mgr"
+            detailManager="team-mgr"
+            tasks={SAMPLE_TASKS}
+            canWrite
+            narrow={false}
+            refreshTick={0}
+            onSelectTask={vi.fn()}
+            onSwitchToBasic={vi.fn()}
+            onRefresh={vi.fn()}
+            onNewTask={vi.fn()}
+            detailPane={<div data-testid="detail-slot" />}
+            {...overrides}
+          />,
+        ),
+      );
+    };
+
+    renderBoard();
+    await flush();
+
+    // 1. Default 284px width, concise header title & compact new button, and accessible splitter.
+    const boardPane = host.querySelector<HTMLElement>(".tw-board-pane")!;
+    const splitter = host.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(boardPane.getAttribute("data-split-pane")).toBe("true");
+    expect(boardPane.style.getPropertyValue("--tasks-split-w")).toBe(`${TASKS_SPLIT_DEFAULT}px`);
+    expect(host.querySelector("header.tw-header h1")?.textContent?.trim()).toBe(t("task-workspace.title"));
+    const newBtn = host.querySelector<HTMLButtonElement>('[data-testid="tw-new-btn"]')!;
+    expect(newBtn.textContent?.trim()).toBe(t("task-workspace.new_task_short"));
+    expect(newBtn.getAttribute("aria-label")).toBe(t("task-workspace.new_task"));
+    expect(splitter.getAttribute("aria-controls")).toBe(boardPane.id);
+    expect(splitter.getAttribute("aria-valuemin")).toBe(String(TASKS_SPLIT_MIN));
+    expect(splitter.getAttribute("aria-valuemax")).toBe(String(TASKS_SPLIT_MAX));
+    expect(splitter.getAttribute("aria-valuenow")).toBe(String(TASKS_SPLIT_DEFAULT));
+
+    // 2. Direction tree hierarchy: Direction title = 13px (text-meta) semibold primary ink;
+    //    Task title = 12.5px (text-tree-row) normal weight (medium only when selected);
+    //    Subtasks nested under .tw-tree-children inside .tw-tree-group.
+    const dirTitle = host.querySelector<HTMLElement>('[data-testid="tw-direction-title"]')!;
+    expect(dirTitle.className).toContain("text-meta");
+    expect(dirTitle.className).toContain("font-semibold");
+    expect(dirTitle.className).toContain("text-ink");
+
+    const parentRow = host.querySelector<HTMLElement>('[data-tw-task="todo_release"]')!;
+    const parentTitle = parentRow.querySelector<HTMLElement>('[data-testid="tw-task-title"]')!;
+    expect(parentRow.closest(".tw-tree-group")).not.toBeNull();
+    expect(parentTitle.className).toContain("text-tree-row");
+    expect(parentTitle.className).toContain("font-normal");
+    expect(parentTitle.className).not.toContain("font-medium");
+
+    const childRow = host.querySelector<HTMLElement>('[data-tw-task="todo_verify"]')!;
+    expect(childRow.closest(".tw-tree-children")).not.toBeNull();
+
+    // Selecting a task elevates its title weight to font-medium while preserving text-tree-row,
+    // and hostRendersDetail (display: contents) keeps the splitter mounted and active.
+    renderBoard({ selectedId: "todo_release", detailPane: null });
+    await flush();
+    expect(host.querySelector('[data-testid="task-workspace-board"]')?.getAttribute("data-host-detail")).toBe("true");
+    const selectedParentTitle = host.querySelector<HTMLElement>('[data-tw-task="todo_release"] [data-testid="tw-task-title"]')!;
+    expect(selectedParentTitle.className).toContain("text-tree-row");
+    expect(selectedParentTitle.className).toContain("font-medium");
+    expect(host.querySelector('[role="separator"]')).not.toBeNull();
+
+    // Return to workspace overview and drag splitter to 356px -> persists to shared localStorage key.
+    renderBoard({ selectedId: undefined, detailPane: <div data-testid="detail-slot" /> });
+    await flush();
+    const activeSplitter = host.querySelector<HTMLElement>('[role="separator"]')!;
+    act(() => {
+      activeSplitter.dispatchEvent(new PointerEvent("pointerdown", { clientX: 284, pointerId: 2, button: 0, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new PointerEvent("pointermove", { clientX: 356, pointerId: 2, button: 0, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new PointerEvent("pointerup", { clientX: 356, pointerId: 2, button: 0, bubbles: true, cancelable: true }));
+    });
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBe("356");
+    expect(host.querySelector<HTMLElement>(".tw-board-pane")!.style.getPropertyValue("--tasks-split-w")).toBe("356px");
+
+    // 3. Switch to Direction Kanban and collapse the left rail -> hides the splitter, animates smoothly,
+    //    and preserves inert + aria-hidden; expanding restores the splitter at 356px.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+    const railToggle = host.querySelector<HTMLButtonElement>('[data-testid="tw-toggle-rail"]')!;
+    expect(railToggle).not.toBeNull();
+    act(() => railToggle.click());
+    await flush();
+    const collapsedPane = host.querySelector<HTMLElement>(".tw-board-pane")!;
+    expect(collapsedPane.getAttribute("data-collapsed")).toBe("true");
+    expect(collapsedPane.getAttribute("data-rail-animating")).toBe("true");
+    expect(collapsedPane.getAttribute("aria-hidden")).toBe("true");
+    expect(collapsedPane.hasAttribute("inert")).toBe(true);
+    expect(host.querySelector('[role="separator"]')).toBeNull();
+
+    act(() => railToggle.click());
+    await flush();
+    expect(host.querySelector<HTMLElement>(".tw-board-pane")!.getAttribute("data-collapsed")).toBe("false");
+    const restoredSplitter = host.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(restoredSplitter).not.toBeNull();
+    expect(restoredSplitter.getAttribute("aria-valuenow")).toBe("356");
+
+    // Keyboard resize + double-click reset works on workspace splitter too.
+    act(() => {
+      restoredSplitter.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    });
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBe(String(356 + RESIZE_STEP));
+
+    // Narrow mode hides the splitter cleanly.
+    renderBoard({ narrow: true });
+    await flush();
+    expect(host.querySelector('[role="separator"]')).toBeNull();
+    expect(host.querySelector<HTMLElement>(".tw-board-pane")!.getAttribute("data-split-pane")).toBe("false");
+
+    // 4. Shared width sync: mounting TasksBasicPage immediately picks up the exact same width with zero jump.
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    const basicPane = host.querySelector<HTMLElement>(".tasks-core-list-pane")!;
+    expect(basicPane.style.getPropertyValue("--tasks-split-w")).toBe(`${356 + RESIZE_STEP}px`);
+
+    // Double-click reset in List view resets localStorage and restores 284px.
+    const basicSplitter = host.querySelector<HTMLElement>('[role="separator"]')!;
+    act(() => basicSplitter.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    expect(basicPane.style.getPropertyValue("--tasks-split-w")).toBe(`${TASKS_SPLIT_DEFAULT}px`);
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBeNull();
+  });
+
+  it("auto-flattens single-umbrella direction columns into a compact header bar + standalone child cards, preserves multi-parent columns and uncategorized, persists toolbar toggle, and supports dragging flattened children (P4-19b)", async () => {
+    const reorganizeCalls: Array<{ ids: string[]; direction_id?: string; include_children?: boolean }> = [];
+
+    const P4_19B_TASKS: TaskSummary[] = [
+      // Single umbrella direction ("dir_arch"): 1 umbrella + 3 direct children + 1 grandchild under child 2
+      {
+        id: taskID("umb_arch"),
+        manager: taskManagerID("team-mgr"),
+        title: "Tasks Architecture Long-Term Evolution" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:00:00Z",
+      },
+      {
+        id: taskID("arch_c1"),
+        manager: taskManagerID("team-mgr"),
+        title: "P4-19b Kanban single-umbrella flattening" as never,
+        phase: "needs_you",
+        wait: { kind: "user", reason: "Waiting on visual sign-off" as never },
+        updated_at: "2026-12-04T09:30:00Z",
+      },
+      {
+        id: taskID("arch_c2"),
+        manager: taskManagerID("team-mgr"),
+        title: "P4-18c Decisions polish & alignment" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:20:00Z",
+      },
+      {
+        id: taskID("arch_g1"),
+        manager: taskManagerID("team-mgr"),
+        title: "Verify dark-mode contrast on decisions" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:25:00Z",
+      },
+      {
+        id: taskID("arch_c3"),
+        manager: taskManagerID("team-mgr"),
+        title: "P4-19a Repo filter multi-select" as never,
+        phase: "waiting",
+        wait: { kind: "external", reason: "Waiting for CI green on PR #22510" as never },
+        updated_at: "2026-12-04T09:10:00Z",
+      },
+      // Multi-parent direction ("dir_multi"): 2 parallel top-level parents, each with a child
+      {
+        id: taskID("mp_1"),
+        manager: taskManagerID("team-mgr"),
+        title: "Initiative Alpha" as never,
+        phase: "working",
+        updated_at: "2026-12-04T08:00:00Z",
+      },
+      {
+        id: taskID("mp_1_c1"),
+        manager: taskManagerID("team-mgr"),
+        title: "Alpha child task" as never,
+        phase: "working",
+        updated_at: "2026-12-04T08:10:00Z",
+      },
+      {
+        id: taskID("mp_2"),
+        manager: taskManagerID("team-mgr"),
+        title: "Initiative Beta" as never,
+        phase: "working",
+        updated_at: "2026-12-04T08:20:00Z",
+      },
+      {
+        id: taskID("mp_2_c1"),
+        manager: taskManagerID("team-mgr"),
+        title: "Beta child task" as never,
+        phase: "working",
+        updated_at: "2026-12-04T08:30:00Z",
+      },
+      // Uncategorized: 1 parent + 1 child (must NEVER auto-flatten)
+      {
+        id: taskID("u_parent"),
+        manager: taskManagerID("team-mgr"),
+        title: "Uncategorized parent" as never,
+        phase: "working",
+        updated_at: "2026-12-04T07:00:00Z",
+      },
+      {
+        id: taskID("u_child"),
+        manager: taskManagerID("team-mgr"),
+        title: "Uncategorized child" as never,
+        phase: "idle",
+        updated_at: "2026-12-04T07:05:00Z",
+      },
+    ];
+
+    const P4_19B_BOARD = {
+      status_groups: [
+        {
+          key: "needs_you",
+          total_count: 1,
+          visible_count: 1,
+          entries: [
+            {
+              todo_id: "arch_c1",
+              part_of: "umb_arch",
+              parent_title: "Tasks Architecture Long-Term Evolution",
+            },
+          ],
+        },
+        {
+          key: "in_progress",
+          total_count: 8,
+          visible_count: 8,
+          entries: [
+            {
+              todo_id: "umb_arch",
+              child_summary: { total: 86, open: 4, needs_you: 1, working: 2, done: 78 },
+            },
+            {
+              todo_id: "arch_c2",
+              part_of: "umb_arch",
+              parent_title: "Tasks Architecture Long-Term Evolution",
+              child_summary: { total: 2, open: 1, needs_you: 0, working: 1, done: 1 },
+            },
+            {
+              todo_id: "arch_g1",
+              part_of: "arch_c2",
+              parent_title: "P4-18c Decisions polish & alignment",
+            },
+            {
+              todo_id: "mp_1",
+              child_summary: { total: 2, open: 1, needs_you: 0, working: 1, done: 1 },
+            },
+            { todo_id: "mp_1_c1", part_of: "mp_1", parent_title: "Initiative Alpha" },
+            {
+              todo_id: "mp_2",
+              child_summary: { total: 3, open: 1, needs_you: 0, working: 1, done: 2 },
+            },
+            { todo_id: "mp_2_c1", part_of: "mp_2", parent_title: "Initiative Beta" },
+            {
+              todo_id: "u_parent",
+              child_summary: { total: 1, open: 1, needs_you: 0, working: 0, done: 0 },
+            },
+          ],
+        },
+        {
+          key: "waiting",
+          total_count: 1,
+          visible_count: 1,
+          entries: [
+            {
+              todo_id: "arch_c3",
+              part_of: "umb_arch",
+              parent_title: "Tasks Architecture Long-Term Evolution",
+            },
+          ],
+        },
+        {
+          key: "todo",
+          total_count: 1,
+          visible_count: 1,
+          entries: [{ todo_id: "u_child", part_of: "u_parent", parent_title: "Uncategorized parent" }],
+        },
+      ],
+      direction_groups: [
+        {
+          direction_id: "dir_arch",
+          label: "Tasks Architecture",
+          counts: { needs_you: 1, in_progress: 3, pending_review: 0, waiting: 1, done: 78, total: 83 },
+          todo_ids: ["umb_arch", "arch_c1", "arch_c2", "arch_g1", "arch_c3"],
+        },
+        {
+          direction_id: "dir_multi",
+          label: "Parallel Initiatives",
+          counts: { needs_you: 0, in_progress: 4, pending_review: 0, waiting: 0, done: 3, total: 7 },
+          todo_ids: ["mp_1", "mp_1_c1", "mp_2", "mp_2_c1"],
+        },
+        {
+          direction_id: "",
+          label: "",
+          counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 0, total: 2 },
+          todo_ids: ["u_parent", "u_child"],
+        },
+      ],
+      project_groups: [
+        {
+          key: "dir_arch::repo_persona",
+          direction_id: "dir_arch",
+          label: "Persona",
+          repositories: [{ repo_id: "repo_persona", label: "nwverse/persona" }],
+          todo_ids: ["arch_c1", "arch_c2", "arch_c3"],
+          counts: { total: 3, open: 3, needs_you: 1 },
+        },
+      ],
+      pending_decisions: [
+        {
+          todo_id: "arch_c1",
+          ask_id: "ask_arch_1",
+          asked_at: "2026-12-04T09:30:00Z",
+          ask: { question: "Approve flattening default?", asked_at: "2026-12-04T09:30:00Z" },
+        },
+      ],
+      sidebar_tree: [],
+      counts: {
+        needs_you: 1,
+        can_wait: 0,
+        in_progress: 8,
+        pending_review: 0,
+        waiting: 1,
+        todo: 1,
+        someday: 0,
+        done: 81,
+        cancelled: 0,
+        open_total: 11,
+      },
+    };
+
+    const liveDirectionGroups = P4_19B_BOARD.direction_groups.map((dg) => ({
+      ...dg,
+      todo_ids: [...dg.todo_ids],
+    }));
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        const method = init?.method ?? "GET";
+        if (url.pathname === "/api/v1/modules/task-workspace/board") {
+          return json({
+            ...P4_19B_BOARD,
+            direction_groups: liveDirectionGroups.map((dg) => ({ ...dg, todo_ids: [...dg.todo_ids] })),
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({
+            directions: [
+              { id: "dir_arch", name: "Tasks Architecture" },
+              { id: "dir_multi", name: "Parallel Initiatives" },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") return json({ repositories: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/write-conflicts") return json({ conflicts: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/reorganize" && method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            ids: string[];
+            direction_id?: string;
+            include_children?: boolean;
+          };
+          reorganizeCalls.push(body);
+          const movedIds = body.include_children && body.ids[0] === "arch_c2" ? ["arch_c2", "arch_g1"] : body.ids;
+          const targetDir = body.direction_id ?? "";
+          for (const dg of liveDirectionGroups) {
+            dg.todo_ids = dg.todo_ids.filter((id) => !movedIds.includes(id));
+            if (dg.direction_id === targetDir) {
+              dg.todo_ids.push(...movedIds);
+            }
+          }
+          return json({
+            updated: movedIds.map((id) => ({
+              id,
+              title: id,
+              part_of: "",
+              direction_id: targetDir,
+            })),
+          });
+        }
+        if (url.pathname === "/api/v1/tasks/umb_arch") {
+          return json({
+            task: {
+              id: "umb_arch",
+              manager: "team-mgr",
+              title: "Tasks Architecture Long-Term Evolution",
+              notes: "",
+              phase: "working",
+              created_at: "2026-11-01T08:00:00Z",
+              updated_at: "2026-12-04T09:00:00Z",
+              done_at: null,
+              quiet: false,
+              agents: [],
+            },
+            criteria: [],
+            rounds: [],
+            decisions: [],
+            links: [],
+          });
+        }
+        if (url.pathname === "/api/v1/tasks/umb_arch/timeline") {
+          return json({ id: "umb_arch", manager: "team-mgr", events: [] });
+        }
+        if (url.pathname.startsWith("/api/v1/modules/task-workspace/hierarchy/")) {
+          return json({ task_id: "umb_arch", part_of: "", children: [], child_items: [] });
+        }
+        return json({});
+      }),
+    );
+
+    const mountBoard = () => {
+      act(() =>
+        root.render(
+          <TaskWorkspaceBoard
+            manager="team-mgr"
+            detailManager="team-mgr"
+            tasks={P4_19B_TASKS}
+            canWrite
+            narrow={false}
+            refreshTick={0}
+            onSelectTask={vi.fn()}
+            onSwitchToBasic={vi.fn()}
+            onRefresh={vi.fn()}
+            detailPane={<div data-testid="detail-slot" />}
+          />,
+        ),
+      );
+    };
+
+    mountBoard();
+    await flush();
+
+    // Switch to Direction Kanban (default nesting mode = "auto")
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+
+    const kanbanShell = host.querySelector<HTMLElement>('[data-testid="tw-direction-kanban"]')!;
+    expect(kanbanShell.getAttribute("data-nesting-mode")).toBe("auto");
+
+    const nestingToggle = host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-nesting-toggle"]')!;
+    expect(nestingToggle).not.toBeNull();
+    expect(nestingToggle.getAttribute("aria-pressed")).toBe("false");
+    expect(nestingToggle.getAttribute("data-nesting-mode")).toBe("auto");
+
+    // 1. Single-umbrella column ("dir_arch") automatically flattens into umbrella header bar + 3 standalone child cards
+    const archCol = host.querySelector<HTMLElement>('[data-testid="tw-kanban-column"][data-direction-id="dir_arch"]')!;
+    expect(archCol.getAttribute("data-flattened")).toBe("true");
+    expect(archCol.querySelector('[data-testid="tw-kanban-col-active-count"]')?.textContent).toBe("5");
+
+    const umbrellaBar = archCol.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-umbrella-bar"]')!;
+    expect(umbrellaBar).not.toBeNull();
+    expect(umbrellaBar.getAttribute("data-task-id")).toBe("umb_arch");
+    expect(umbrellaBar.textContent).toContain("Tasks Architecture Long-Term Evolution");
+    expect(umbrellaBar.querySelector('[data-testid="tw-kanban-umbrella-progress"]')?.textContent).toBe("78/86");
+
+    // Direct active children are standalone cards; arch_g1 stays converged inside arch_c2
+    const archCards = [...archCol.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-card"]')];
+    expect(archCards.map((c) => c.getAttribute("data-task-id"))).toEqual(["arch_c1", "arch_c2", "arch_c3"]);
+
+    // Flattened child cards render waitReason, decision badge, and repo label without duplicating the umbrella title
+    const cardC1 = archCards[0]!;
+    expect(cardC1.querySelector('[data-testid="tw-kanban-wait-reason"]')?.textContent).toBe("Waiting on visual sign-off");
+    expect(cardC1.textContent).toContain(t("task-workspace.pending_decision"));
+    expect(cardC1.textContent).toContain("nwverse/persona");
+
+    const cardC3 = archCards[2]!;
+    expect(cardC3.querySelector('[data-testid="tw-kanban-wait-reason"]')?.textContent).toBe("Waiting for CI green on PR #22510");
+    expect(cardC3.textContent).not.toContain("Tasks Architecture Long-Term Evolution");
+
+    // Grandchild arch_g1 remains lightly converged inside card arch_c2
+    const cardC2 = archCards[1]!;
+    expect(cardC2.querySelector('[data-testid="tw-kanban-child-progress"]')?.textContent).toBe("1/2");
+    expect(
+      [...cardC2.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-subtask-row"]')].map((el) =>
+        el.getAttribute("data-task-id"),
+      ),
+    ).toEqual(["arch_g1"]);
+
+    // 2. Clicking the umbrella header bar opens Quick-Peek Drawer for umb_arch and highlights the bar
+    act(() => umbrellaBar.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-kanban-drawer"]')?.getAttribute("data-task-id")).toBe("umb_arch");
+    expect(umbrellaBar.getAttribute("data-selected")).toBe("true");
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-drawer-close"]')!.click());
+    await flush();
+
+    // 3. Multi-parent column ("dir_multi") stays grouped by parent card (never flattened)
+    const multiCol = host.querySelector<HTMLElement>('[data-testid="tw-kanban-column"][data-direction-id="dir_multi"]')!;
+    expect(multiCol.getAttribute("data-flattened")).toBe("false");
+    expect(multiCol.querySelector('[data-testid="tw-kanban-umbrella-bar"]')).toBeNull();
+    expect(
+      [...multiCol.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-card"]')].map((c) =>
+        c.getAttribute("data-task-id"),
+      ),
+    ).toEqual(["mp_1", "mp_2"]);
+
+    // 4. Uncategorized column NEVER flattens even when it has 1 top-level parent + child
+    const uncatCol = host.querySelector<HTMLElement>('[data-testid="tw-kanban-column"][data-uncategorized="true"]')!;
+    expect(uncatCol.getAttribute("data-flattened")).toBe("false");
+    expect(uncatCol.querySelector('[data-testid="tw-kanban-umbrella-bar"]')).toBeNull();
+    expect(
+      [...uncatCol.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-card"]')].map((c) =>
+        c.getAttribute("data-task-id"),
+      ),
+    ).toEqual(["u_parent"]);
+
+    // 5. Toolbar toggle switches immediately to "grouped", persists to localStorage, and survives remount
+    act(() => nestingToggle.click());
+    await flush();
+    expect(localStorage.getItem(KANBAN_NESTING_MODE_STORAGE_KEY)).toBe("grouped");
+    expect(nestingToggle.getAttribute("aria-pressed")).toBe("true");
+    expect(archCol.getAttribute("data-flattened")).toBe("false");
+    expect(archCol.querySelector('[data-testid="tw-kanban-umbrella-bar"]')).toBeNull();
+    expect(
+      [...archCol.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-card"]')].map((c) =>
+        c.getAttribute("data-task-id"),
+      ),
+    ).toEqual(["umb_arch"]);
+
+    // Remount picks up persisted "grouped" preference automatically
+    act(() => root.unmount());
+    root = createRoot(host);
+    mountBoard();
+    await flush();
+    expect(host.querySelector('[data-testid="tw-direction-kanban"]')?.getAttribute("data-nesting-mode")).toBe("grouped");
+    expect(
+      host.querySelector('[data-testid="tw-kanban-column"][data-direction-id="dir_arch"] [data-testid="tw-kanban-umbrella-bar"]'),
+    ).toBeNull();
+
+    // Toggle back to "auto" restores smart flattening and updates localStorage
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-nesting-toggle"]')!.click());
+    await flush();
+    expect(localStorage.getItem(KANBAN_NESTING_MODE_STORAGE_KEY)).toBe("auto");
+    expect(
+      host.querySelector('[data-testid="tw-kanban-column"][data-direction-id="dir_arch"] [data-testid="tw-kanban-umbrella-bar"]'),
+    ).not.toBeNull();
+
+    // 6. Dragging a flattened leaf child card ("arch_c3") across directions calls reorganize without include_children
+    const dragData: Record<string, string> = {};
+    const dt = {
+      setData: (type: string, val: string) => {
+        dragData[type] = val;
+      },
+      getData: (type: string) => dragData[type] ?? "",
+      effectAllowed: "move",
+      dropEffect: "move",
+    };
+    const leafCard = host.querySelector<HTMLElement>('[data-testid="tw-kanban-card"][data-task-id="arch_c3"]')!;
+    const targetMultiCol = host.querySelector<HTMLElement>('[data-testid="tw-kanban-column"][data-direction-id="dir_multi"]')!;
+
+    act(() => {
+      const startEvt = new Event("dragstart", { bubbles: true, cancelable: true });
+      Object.defineProperty(startEvt, "dataTransfer", { value: dt });
+      leafCard.dispatchEvent(startEvt);
+      const overEvt = new Event("dragover", { bubbles: true, cancelable: true });
+      Object.defineProperty(overEvt, "dataTransfer", { value: dt });
+      targetMultiCol.dispatchEvent(overEvt);
+      const dropEvt = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(dropEvt, "dataTransfer", { value: dt });
+      targetMultiCol.dispatchEvent(dropEvt);
+    });
+    await flush();
+
+    expect(reorganizeCalls[0]).toEqual({ ids: ["arch_c3"], direction_id: "dir_multi" });
+    expect(
+      host.querySelector('[data-testid="tw-kanban-column"][data-direction-id="dir_multi"] [data-testid="tw-kanban-card"][data-task-id="arch_c3"]'),
+    ).not.toBeNull();
+    expect(
+      host.querySelector('[data-testid="tw-kanban-column"][data-direction-id="dir_arch"] [data-testid="tw-kanban-card"][data-task-id="arch_c3"]'),
+    ).toBeNull();
+
+    // 7. Dragging a flattened child with a converged grandchild ("arch_c2" -> "arch_g1") sends include_children: true
+    //    and moves both optimistically to the destination column.
+    const midCard = host.querySelector<HTMLElement>('[data-testid="tw-kanban-card"][data-task-id="arch_c2"]')!;
+    act(() => {
+      const startEvt = new Event("dragstart", { bubbles: true, cancelable: true });
+      Object.defineProperty(startEvt, "dataTransfer", { value: dt });
+      midCard.dispatchEvent(startEvt);
+      const dropEvt = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(dropEvt, "dataTransfer", { value: dt });
+      targetMultiCol.dispatchEvent(dropEvt);
+    });
+    await flush();
+
+    expect(reorganizeCalls[1]).toEqual({ ids: ["arch_c2"], direction_id: "dir_multi", include_children: true });
+    const movedMidCard = host.querySelector<HTMLElement>(
+      '[data-testid="tw-kanban-column"][data-direction-id="dir_multi"] [data-testid="tw-kanban-card"][data-task-id="arch_c2"]',
+    )!;
+    expect(movedMidCard).not.toBeNull();
+    expect(
+      movedMidCard.querySelector('[data-testid="tw-kanban-subtask-row"][data-task-id="arch_g1"]'),
+    ).not.toBeNull();
+  });
+
+  it("provides umbrella header bar quick menu for View details and full-subtree cross-direction move with rollback (P4-19b)", async () => {
+    localStorage.clear();
+    const reorganizeCalls: Array<{ ids: string[]; direction_id?: string; include_children?: boolean }> = [];
+    let failNextReorganize = false;
+    let failBoardRefresh = false;
+
+    const UMBRELLA_TASKS: TaskSummary[] = [
+      {
+        id: taskID("umb_arch"),
+        manager: taskManagerID("team-mgr"),
+        title: "Tasks Architecture Long-Term Evolution" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:00:00Z",
+      },
+      {
+        id: taskID("arch_c1"),
+        manager: taskManagerID("team-mgr"),
+        title: "P4-19b Flatten umbrella shell" as never,
+        phase: "needs_you",
+        updated_at: "2026-12-04T09:40:00Z",
+      },
+      {
+        id: taskID("arch_c2"),
+        manager: taskManagerID("team-mgr"),
+        title: "P4-18c Decisions polish" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:20:00Z",
+      },
+      {
+        id: taskID("arch_g1"),
+        manager: taskManagerID("team-mgr"),
+        title: "Verify receipt scroll" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:15:00Z",
+      },
+    ];
+
+    const UMBRELLA_BOARD = {
+      status_groups: [
+        {
+          key: "needs_you",
+          total_count: 1,
+          visible_count: 1,
+          entries: [
+            {
+              todo_id: "arch_c1",
+              part_of: "umb_arch",
+              parent_title: "Tasks Architecture Long-Term Evolution",
+            },
+          ],
+        },
+        {
+          key: "in_progress",
+          total_count: 3,
+          visible_count: 3,
+          entries: [
+            {
+              todo_id: "umb_arch",
+              child_summary: { total: 86, open: 3, needs_you: 1, working: 2, done: 78 },
+            },
+            {
+              todo_id: "arch_c2",
+              part_of: "umb_arch",
+              parent_title: "Tasks Architecture Long-Term Evolution",
+              child_summary: { total: 2, open: 1, needs_you: 0, working: 1, done: 1 },
+            },
+            {
+              todo_id: "arch_g1",
+              part_of: "arch_c2",
+              parent_title: "P4-18c Decisions polish",
+            },
+          ],
+        },
+      ],
+      direction_groups: [
+        {
+          direction_id: "dir_arch",
+          label: "Tasks Architecture",
+          counts: { needs_you: 1, in_progress: 3, pending_review: 0, waiting: 0, done: 78, total: 82 },
+          todo_ids: ["umb_arch", "arch_c1", "arch_c2", "arch_g1"],
+        },
+        {
+          direction_id: "dir_staging",
+          label: "Staging",
+          counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, done: 0, total: 0 },
+          todo_ids: [],
+        },
+      ],
+      project_groups: [],
+      pending_decisions: [],
+      sidebar_tree: [],
+      counts: {
+        needs_you: 1,
+        can_wait: 0,
+        in_progress: 3,
+        pending_review: 0,
+        waiting: 0,
+        todo: 0,
+        someday: 0,
+        done: 78,
+        cancelled: 0,
+        open_total: 4,
+      },
+    };
+
+    let boardRequests = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        const method = init?.method ?? "GET";
+        if (url.pathname === "/api/v1/modules/task-workspace/board") {
+          boardRequests += 1;
+          if (failBoardRefresh && boardRequests > 1) {
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: "temporary unavailable" }), {
+                status: 503,
+                headers: { "Content-Type": "application/json" },
+              }),
+            );
+          }
+          return json(UMBRELLA_BOARD);
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({
+            directions: [
+              { id: "dir_arch", name: "Tasks Architecture" },
+              { id: "dir_staging", name: "Staging" },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") return json({ repositories: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/write-conflicts") return json({ conflicts: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/reorganize" && method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            ids: string[];
+            direction_id?: string;
+            include_children?: boolean;
+          };
+          reorganizeCalls.push(body);
+          if (failNextReorganize) {
+            failNextReorganize = false;
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: "reorganize failed" }), {
+                status: 500,
+                headers: { "Content-Type": "application/json" },
+              }),
+            );
+          }
+          const targetDir = body.direction_id ?? "";
+          return json({
+            updated: ["umb_arch", "arch_c1", "arch_c2", "arch_g1"].map((id) => ({
+              id,
+              title: id,
+              part_of: "",
+              direction_id: targetDir,
+            })),
+          });
+        }
+        if (url.pathname === "/api/v1/tasks/umb_arch") {
+          return json({
+            task: {
+              id: "umb_arch",
+              manager: "team-mgr",
+              title: "Tasks Architecture Long-Term Evolution",
+              notes: "",
+              phase: "working",
+              created_at: "2026-11-01T08:00:00Z",
+              updated_at: "2026-12-04T09:00:00Z",
+              done_at: null,
+              quiet: false,
+              agents: [],
+            },
+            criteria: [],
+            rounds: [],
+            decisions: [],
+            links: [],
+          });
+        }
+        if (url.pathname === "/api/v1/tasks/umb_arch/timeline") {
+          return json({ id: "umb_arch", manager: "team-mgr", events: [] });
+        }
+        if (url.pathname.startsWith("/api/v1/modules/task-workspace/hierarchy/")) {
+          return json({ task_id: "umb_arch", part_of: "", children: [], child_items: [] });
+        }
+        return json({});
+      }),
+    );
+
+    const renderBoard = (canWrite: boolean) => {
+      act(() =>
+        root.render(
+          <TaskWorkspaceBoard
+            manager="team-mgr"
+            detailManager="team-mgr"
+            tasks={UMBRELLA_TASKS}
+            canWrite={canWrite}
+            narrow={false}
+            refreshTick={0}
+            onSelectTask={vi.fn()}
+            onSwitchToBasic={vi.fn()}
+            onRefresh={vi.fn()}
+            detailPane={<div data-testid="detail-slot" />}
+          />,
+        ),
+      );
+    };
+
+    renderBoard(true);
+    await flush();
+
+    // Open Direction Kanban (default "auto" mode lifts umb_arch into header bar)
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+
+    const menuBtn = host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-umbrella-menu-btn-umb_arch"]')!;
+    expect(menuBtn).not.toBeNull();
+    expect(menuBtn.getAttribute("draggable")).toBe("false");
+
+    // 1. Clicking the umbrella ⋯ button opens the quick menu without opening the drawer
+    act(() => menuBtn.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-kanban-drawer"]')).toBeNull();
+
+    const viewDetailsItem = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes(t("task-workspace.kanban_view_details")),
+    )!;
+    expect(viewDetailsItem).toBeDefined();
+
+    const radioItems = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+    expect(radioItems.map((el) => el.textContent?.trim())).toEqual([
+      t("task-workspace.uncategorized_direction"),
+      "Tasks Architecture",
+      "Staging",
+    ]);
+    const currentDirRadio = radioItems.find((el) => el.textContent?.includes("Tasks Architecture"))!;
+    expect(currentDirRadio.getAttribute("aria-checked")).toBe("true");
+    expect(currentDirRadio.disabled).toBe(true);
+
+    // 2. Selecting "View details" from the umbrella menu opens the Quick-Peek Drawer to umb_arch
+    act(() => viewDetailsItem.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-kanban-drawer"]')?.getAttribute("data-task-id")).toBe("umb_arch");
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-drawer-close"]')!.click());
+    await flush();
+
+    // 3. Selecting "Staging" moves the lifted umbrella AND its entire subtree (include_children: true)
+    //    optimistically even if the post-move board refresh fails (503).
+    failBoardRefresh = true;
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-umbrella-menu-btn-umb_arch"]')!.click());
+    await flush();
+    const stagingRadio = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((el) =>
+      el.textContent?.includes("Staging"),
+    )!;
+    act(() => stagingRadio.click());
+    await flush();
+
+    expect(reorganizeCalls[0]).toEqual({ ids: ["umb_arch"], direction_id: "dir_staging", include_children: true });
+    let visibleCols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
+    expect(visibleCols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_staging"]);
+    const stagingCol = visibleCols[0]!;
+    expect(stagingCol.getAttribute("data-flattened")).toBe("true");
+    expect(stagingCol.querySelector('[data-testid="tw-kanban-col-active-count"]')?.textContent).toBe("4");
+    expect(stagingCol.querySelector('[data-testid="tw-kanban-umbrella-bar"]')?.getAttribute("data-task-id")).toBe(
+      "umb_arch",
+    );
+    expect(
+      [...stagingCol.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-card"]')].map((c) =>
+        c.getAttribute("data-task-id"),
+      ),
+    ).toEqual(["arch_c1", "arch_c2"]);
+    expect(
+      stagingCol.querySelector('[data-testid="tw-kanban-subtask-row"][data-task-id="arch_g1"]'),
+    ).not.toBeNull();
+
+    // 4. A failing umbrella move back to "Tasks Architecture" rolls back all 4 subtree tasks cleanly to "Staging"
+    failNextReorganize = true;
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-umbrella-menu-btn-umb_arch"]')!.click());
+    await flush();
+    const archRadio = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((el) =>
+      el.textContent?.includes("Tasks Architecture"),
+    )!;
+    expect(archRadio.disabled).toBe(false);
+    act(() => archRadio.click());
+    await flush();
+
+    expect(reorganizeCalls[1]).toEqual({ ids: ["umb_arch"], direction_id: "dir_arch", include_children: true });
+    visibleCols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
+    expect(visibleCols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_staging"]);
+    expect(visibleCols[0]!.querySelector('[data-testid="tw-kanban-col-active-count"]')?.textContent).toBe("4");
+
+    // 5. In read-only mode (canWrite=false), the umbrella quick menu still offers View details and omits Move options
+    renderBoard(false);
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-umbrella-menu-btn-umb_arch"]')!.click());
+    await flush();
+    expect(
+      [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].some((el) =>
+        el.textContent?.includes(t("task-workspace.kanban_view_details")),
+      ),
+    ).toBe(true);
+    expect(document.querySelectorAll('[role="menuitemradio"]').length).toBe(0);
+  });
+
+  it("keeps parentTitle chip for cross-direction/closed parents without part_of while hiding duplicate lifted umbrella chip (P4-19b)", async () => {
+    localStorage.clear();
+
+    const CROSS_PARENT_TASKS: TaskSummary[] = [
+      // Flattened single-umbrella column: umb_arch + arch_c1 (part_of: "umb_arch")
+      {
+        id: taskID("umb_arch"),
+        manager: taskManagerID("team-mgr"),
+        title: "Tasks Architecture Long-Term Evolution" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:00:00Z",
+      },
+      {
+        id: taskID("arch_c1"),
+        manager: taskManagerID("team-mgr"),
+        title: "Direct child of lifted umbrella" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:10:00Z",
+      },
+      // Non-flattened column: single card whose parent lives in another direction (part_of omitted, parent_title set)
+      {
+        id: taskID("cross_only"),
+        manager: taskManagerID("team-mgr"),
+        title: "Cross-direction orphan child" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:20:00Z",
+      },
+      // Non-flattened multi-card column: card whose parent is closed/filtered (part_of omitted, parent_title set)
+      {
+        id: taskID("closed_parent_child"),
+        manager: taskManagerID("team-mgr"),
+        title: "Child of closed initiative" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:25:00Z",
+      },
+      {
+        id: taskID("peer_top"),
+        manager: taskManagerID("team-mgr"),
+        title: "Independent peer task" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:30:00Z",
+      },
+    ];
+
+    const CROSS_PARENT_BOARD = {
+      status_groups: [
+        {
+          key: "in_progress",
+          total_count: 5,
+          visible_count: 5,
+          entries: [
+            {
+              todo_id: "umb_arch",
+              child_summary: { total: 10, open: 1, needs_you: 0, working: 1, done: 9 },
+            },
+            {
+              todo_id: "arch_c1",
+              part_of: "umb_arch",
+              parent_title: "Tasks Architecture Long-Term Evolution",
+            },
+            {
+              todo_id: "cross_only",
+              // part_of intentionally absent (parent is in another direction)
+              parent_title: "Remote Umbrella Parent",
+            },
+            {
+              todo_id: "closed_parent_child",
+              // part_of intentionally absent (parent is closed/filtered)
+              parent_title: "Closed Q3 Initiative",
+            },
+            {
+              todo_id: "peer_top",
+            },
+          ],
+        },
+      ],
+      direction_groups: [
+        {
+          direction_id: "dir_arch",
+          label: "Tasks Architecture",
+          counts: { needs_you: 0, in_progress: 2, pending_review: 0, waiting: 0, done: 9, total: 11 },
+          todo_ids: ["umb_arch", "arch_c1"],
+        },
+        {
+          direction_id: "dir_cross",
+          label: "Integrations",
+          counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 0, total: 1 },
+          todo_ids: ["cross_only"],
+        },
+        {
+          direction_id: "dir_multi",
+          label: "Client Polish",
+          counts: { needs_you: 0, in_progress: 2, pending_review: 0, waiting: 0, done: 0, total: 2 },
+          todo_ids: ["closed_parent_child", "peer_top"],
+        },
+      ],
+      project_groups: [],
+      pending_decisions: [],
+      sidebar_tree: [],
+      counts: {
+        needs_you: 0,
+        can_wait: 0,
+        in_progress: 5,
+        pending_review: 0,
+        waiting: 0,
+        todo: 0,
+        someday: 0,
+        done: 9,
+        cancelled: 0,
+        open_total: 5,
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/board") return json(CROSS_PARENT_BOARD);
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({
+            directions: [
+              { id: "dir_arch", name: "Tasks Architecture" },
+              { id: "dir_cross", name: "Integrations" },
+              { id: "dir_multi", name: "Client Polish" },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") return json({ repositories: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/write-conflicts") return json({ conflicts: [] });
+        return json({});
+      }),
+    );
+
+    act(() =>
+      root.render(
+        <TaskWorkspaceBoard
+          manager="team-mgr"
+          detailManager="team-mgr"
+          tasks={CROSS_PARENT_TASKS}
+          canWrite
+          narrow={false}
+          refreshTick={0}
+          onSelectTask={vi.fn()}
+          onSwitchToBasic={vi.fn()}
+          onRefresh={vi.fn()}
+          detailPane={<div data-testid="detail-slot" />}
+        />,
+      ),
+    );
+    await flush();
+
+    // Open Direction Kanban (default "auto" mode)
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+
+    // 1. Flattened column: direct child of lifted umbrella hides duplicate umbrella parent chip
+    const archCol = host.querySelector<HTMLElement>('[data-testid="tw-kanban-column"][data-direction-id="dir_arch"]')!;
+    expect(archCol.getAttribute("data-flattened")).toBe("true");
+    const archChildCard = archCol.querySelector<HTMLElement>('[data-testid="tw-kanban-card"][data-task-id="arch_c1"]')!;
+    expect(archChildCard.querySelector('[data-testid="tw-kanban-parent-chip"]')).toBeNull();
+
+    // 2. Non-flattened single-card column: card with parentTitle & undefined partOf STILL shows parent chip
+    const crossCol = host.querySelector<HTMLElement>('[data-testid="tw-kanban-column"][data-direction-id="dir_cross"]')!;
+    expect(crossCol.getAttribute("data-flattened")).toBe("false");
+    const crossCard = crossCol.querySelector<HTMLElement>('[data-testid="tw-kanban-card"][data-task-id="cross_only"]')!;
+    expect(crossCard.querySelector('[data-testid="tw-kanban-parent-chip"]')?.textContent).toBe("Remote Umbrella Parent");
+
+    // 3. Non-flattened multi-card column: card with parentTitle & undefined partOf STILL shows parent chip
+    const multiCol = host.querySelector<HTMLElement>('[data-testid="tw-kanban-column"][data-direction-id="dir_multi"]')!;
+    expect(multiCol.getAttribute("data-flattened")).toBe("false");
+    const closedParentCard = multiCol.querySelector<HTMLElement>(
+      '[data-testid="tw-kanban-card"][data-task-id="closed_parent_child"]',
+    )!;
+    expect(closedParentCard.querySelector('[data-testid="tw-kanban-parent-chip"]')?.textContent).toBe(
+      "Closed Q3 Initiative",
+    );
+
+    // 4. Toggling to "grouped" mode keeps both cross-direction / closed-parent chips visible
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-nesting-toggle"]')!.click());
+    await flush();
+    expect(
+      host.querySelector<HTMLElement>(
+        '[data-testid="tw-kanban-card"][data-task-id="cross_only"] [data-testid="tw-kanban-parent-chip"]',
+      )?.textContent,
+    ).toBe("Remote Umbrella Parent");
+    expect(
+      host.querySelector<HTMLElement>(
+        '[data-testid="tw-kanban-card"][data-task-id="closed_parent_child"] [data-testid="tw-kanban-parent-chip"]',
+      )?.textContent,
+    ).toBe("Closed Q3 Initiative");
   });
 });

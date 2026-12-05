@@ -105,6 +105,8 @@ data class ItemsEvent(
     @SerialName("has_more") val hasMore: Boolean? = null,
     @SerialName("more_after") val moreAfter: Boolean = false,
     @SerialName("tail_branches") val tailBranches: List<TailBranch>? = null,
+    /** True when the hub pushed a degraded fallback snapshot rather than an authoritative page. */
+    val fallback: Boolean = false,
 ) : ServerEvent
 
 @KeepGeneratedSerializer

@@ -671,7 +671,8 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 		Status: s.Status, State: s.State, UpdatedAt: s.UpdatedAt, StateSince: s.StateSince, SeenAt: s.SeenAt,
 		LastText: rowText(s.LastText, 180), Activity: rowText(s.Activity, 120), ActivityAt: s.ActivityAt,
 		AwaitsReply: s.AwaitsReply, BackgroundWorking: s.BackgroundWorking, BackgroundWaiting: s.BackgroundWaiting, BackgroundStalledSince: s.BackgroundStalledSince,
-		Agent: s.Agent, AgentLabel: s.AgentLabel, AgentName: s.AgentName, AgentSurface: s.AgentSurface,
+		ForegroundStalledSince: s.ForegroundStalledSince,
+		Agent:                  s.Agent, AgentLabel: s.AgentLabel, AgentName: s.AgentName, AgentSurface: s.AgentSurface,
 		SourceKind: s.SourceKind, SourceThreadID: s.SourceThreadID, SourceInstanceID: s.SourceInstanceID,
 		ParentThreadID: s.ParentThreadID, ParentSessionID: s.ParentSessionID, RootSessionID: s.RootSessionID, IsSubagent: s.IsSubagent,
 		Capabilities: s.Capabilities, Attached: s.Attached, CanFork: s.CanFork, BypassPending: s.BypassPending, AutoDegraded: s.AutoDegraded,
@@ -684,7 +685,7 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 		ReadOnlyReason: rowText(s.ReadOnlyReason, 180), Origin: s.Origin, OriginRef: s.OriginRef, OpenedBy: s.OpenedBy,
 		TurnError: rowText(s.TurnError, 180), TurnErrorKind: s.TurnErrorKind, TurnErrorCode: s.TurnErrorCode,
 		TurnErrorResetsAt: s.TurnErrorResetsAt, TurnErrorResumes: s.TurnErrorResumes,
-		PendingInteractions: s.PendingInteractions, Rev: s.Rev, Quiet: s.Quiet,
+		PendingInteractions: s.PendingInteractions, UnseenResult: s.UnseenResult, Rev: s.Rev, Quiet: s.Quiet,
 		Model: s.Model, RequestedModel: s.RequestedModel, Effort: s.Effort, PendingEffort: s.PendingEffort, EffortChangeFailed: s.EffortChangeFailed,
 		ContextTokens: s.ContextTokens, ContextWindow: s.ContextWindow,
 		ContextRestartRecommended: s.ContextRestartRecommended,
@@ -771,7 +772,7 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 	}
 	row.Waiting = s.Loop != nil || row.BackgroundCount > 0 || row.RunningSubagents > 0 || row.RunningWorkflows > 0 ||
 		(s.Work != nil && s.Work.Phase == "blocked" && s.Work.On != "user" &&
-			(s.Work.WakeAt != nil || (s.Work.On == "external" && s.Work.Wait == "" && s.Work.Agent == nil)))
+			(!s.Work.WakeAt.IsZero() || (s.Work.On == "external" && s.Work.Wait == "" && s.Work.Agent == nil)))
 	return row
 }
 

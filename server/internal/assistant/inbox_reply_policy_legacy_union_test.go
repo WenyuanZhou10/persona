@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -86,6 +88,7 @@ func TestInboxReplyPolicyRoutes(t *testing.T) {
 
 func TestInboxReplyPolicyOverridesTwinFirst(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
 	it := actionItem("lark:queued:twin-first", time.Now())
 	it.Source = "lark"
@@ -107,6 +110,7 @@ func TestInboxReplyPolicyOverridesTwinFirst(t *testing.T) {
 func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 	t.Run("queue admission observes a newly enabled policy", func(t *testing.T) {
 		h := agentHub(t)
+		h.enableTwin()
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
 		h.inbox.cfgMu.Lock()
 		h.inbox.cfg = assistantwire.InboxConfig{}
@@ -464,15 +468,12 @@ func TestInboxReplyPolicyClassificationRejectsContextChangeDuringModelCall(t *te
 	h.in.model = modelAt(t, srv.URL)
 	cfg := replyPolicyTestConfig()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
-	h.classifyInboxReplyPolicies(context.Background(), cfg)
+	h.gateReplyPolicyQueue(context.Background(), compileReplyPolicy(cfg), time.Time{})
 	if !changed.Load() {
 		t.Fatal("test model did not change the context")
 	}
 	if replyPolicyTestContentVersion(it) != "" || replyPolicyTestPolicyRevision(it) != "" || replyPolicyTestCategory(it) != "" || replyPolicyTestRoute(it) != "" {
 		t.Fatalf("classification from the old context was committed after a merge: %+v", it)
-	}
-	if replyPolicyClassificationCurrent(it, cfg) {
-		t.Fatal("changed context was treated as currently classified")
 	}
 }
 
@@ -606,6 +607,7 @@ func TestInboxReplyPolicyClassificationFailClosed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := agentHub(t)
+			h.enableTwin()
 			cfg := replyPolicyTestConfig()
 			cfg.RequireIndependentReview = tc.requireReview
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
@@ -636,8 +638,9 @@ func TestInboxReplyPolicyClassificationFailClosed(t *testing.T) {
 				t.Cleanup(srv.Close)
 				h.in.model = modelAt(t, srv.URL)
 			}
-			h.classifyInboxReplyPolicies(context.Background(), cfg)
-			if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != ReplyRouteOwnerOnly || replyPolicyTestContentVersion(it) != replyPolicyContentVersion(it) || replyPolicyTestPolicyRevision(it) != "test-v1" || replyPolicyTestReviewed(it) {
+			h.gateReplyPolicyQueue(context.Background(), compileReplyPolicy(cfg), time.Time{})
+			// An empty row is never classified; it is released below like any row without an owner-draft snapshot.
+			if !tc.emptyContext && (replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != ReplyRouteOwnerOnly || replyPolicyTestContentVersion(it) != replyPolicyContentVersion(it) || replyPolicyTestPolicyRevision(it) != "test-v1" || replyPolicyTestReviewed(it)) {
 				t.Fatalf("classification failure did not fail closed: %+v", it)
 			}
 			if tc.requireReview && reviewCalls.Load() != 2 {
@@ -664,8 +667,8 @@ func TestInboxReplyPolicyReviewRequirementChangeReclassifies(t *testing.T) {
 	it.Source = "lark"
 	legacyUnionSetClassification(it, "ordinary_coordination", ReplyRouteOwnerDraft)
 	h.inbox.items[it.ID] = it
-	h.classifyInboxReplyPolicies(context.Background(), cfg)
-	if !replyPolicyTestReviewed(it) || !replyPolicyClassificationCurrent(it, cfg) {
+	h.gateReplyPolicyQueue(context.Background(), compileReplyPolicy(cfg), time.Time{})
+	if !replyPolicyTestReviewed(it) || it.ReplyPolicy.PolicyRevision != compileReplyPolicy(cfg).revision {
 		t.Fatalf("enabling independent review left an unreviewed owner draft current: %+v", it)
 	}
 	got := calls()
@@ -677,6 +680,7 @@ func TestInboxReplyPolicyReviewRequirementChangeReclassifies(t *testing.T) {
 
 func TestInboxReplyPolicyIndependentReviewDisagreementFailsClosed(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		category := "ordinary_coordination"
@@ -694,7 +698,7 @@ func TestInboxReplyPolicyIndependentReviewDisagreementFailsClosed(t *testing.T) 
 	it.Source = "lark"
 	it.Agent = &InboxAgent{State: AgentQueued}
 	h.inbox.items[it.ID] = it
-	h.classifyInboxReplyPolicies(context.Background(), cfg)
+	h.gateReplyPolicyQueue(context.Background(), compileReplyPolicy(cfg), time.Time{})
 	if calls.Load() != 2 {
 		t.Fatalf("independent review made %d model calls, want 2", calls.Load())
 	}

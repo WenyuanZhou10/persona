@@ -19,7 +19,7 @@ type scheduleEscalationWriteStore struct {
 	failures int
 }
 
-func (st *scheduleEscalationWriteStore) PutSetting(ctx context.Context, key string, value any) error {
+func (st *scheduleEscalationWriteStore) failEscalationWrite(key string, value any) error {
 	if tasks, ok := value.([]Task); ok && key == tasksKey &&
 		slices.ContainsFunc(tasks, func(t Task) bool { return t.TodoProgress != nil && t.TodoProgress.Escalated }) {
 		st.mu.Lock()
@@ -32,7 +32,30 @@ func (st *scheduleEscalationWriteStore) PutSetting(ctx context.Context, key stri
 			return errors.New("injected escalation marker write failure")
 		}
 	}
+	return nil
+}
+
+func (st *scheduleEscalationWriteStore) PutSetting(ctx context.Context, key string, value any) error {
+	if err := st.failEscalationWrite(key, value); err != nil {
+		return err
+	}
 	return st.DB.PutSetting(ctx, key, value)
+}
+
+func (st *scheduleEscalationWriteStore) CompareSettingRevision(ctx context.Context, key string, expectedRev int64, value any) (int64, bool, error) {
+	if err := st.failEscalationWrite(key, value); err != nil {
+		return 0, false, err
+	}
+	return st.DB.CompareSettingRevision(ctx, key, expectedRev, value)
+}
+
+func (st *scheduleEscalationWriteStore) CompareSettingsRevisions(ctx context.Context, expected map[string]int64, values map[string]any) (map[string]int64, bool, error) {
+	for k, v := range values {
+		if err := st.failEscalationWrite(k, v); err != nil {
+			return nil, false, err
+		}
+	}
+	return st.DB.CompareSettingsRevisions(ctx, expected, values)
 }
 
 func TestScheduledTodoTaskLeaderEscalation(t *testing.T) {

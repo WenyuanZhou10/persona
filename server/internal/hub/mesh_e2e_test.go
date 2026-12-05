@@ -317,10 +317,11 @@ func startTestHubWith(t *testing.T, id, name string, st *meshStore, dir string, 
 }
 
 // testHubOpts: plain serves the hub without TLS (no key, http:// addresses only); plainAllow is its
-// mesh.plaintext.allow.
+// mesh.plaintext.allow; publicURL overrides cfg.PublicURL before the hub's goroutines start.
 type testHubOpts struct {
 	plain      bool
 	plainAllow []string
+	publicURL  string
 }
 
 func startTestHubOpts(t *testing.T, id, name string, st *meshStore, dir string, machines []MachineConfig, nodes []*meshNode, o testHubOpts) *testHub {
@@ -330,6 +331,9 @@ func startTestHubOpts(t *testing.T, id, name string, st *meshStore, dir string, 
 	}
 	cfg := defaultConfig()
 	cfg.Machines, cfg.dir, cfg.Name = machines, dir, name
+	if o.publicURL != "" {
+		cfg.PublicURL = o.publicURL
+	}
 	off := false
 	cfg.Mesh.Discovery, cfg.Mesh.PathSwitchSeconds = &off, 1
 	cfg.Mesh.Plaintext.Allow = o.plainAllow

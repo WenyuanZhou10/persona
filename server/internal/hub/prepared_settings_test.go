@@ -335,6 +335,9 @@ func TestHubSelfSettingRechecksCurrentProposalAfterClarification(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := newTestHub(t)
 				h.push.store = newGradingStore()
+				if err := h.push.setPushGrading(context.Background(), false); err != nil {
+					t.Fatal(err)
+				}
 				h.askVia = nil
 				shown := make(chan proto.Interaction, 1)
 				_ = playManagerRaw(t, h, func(_ context.Context, method string, params json.RawMessage) (any, error) {

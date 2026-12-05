@@ -1,6 +1,7 @@
 package persona.core.hub
 
 import persona.core.contracts.JsonCodec
+import persona.core.contracts.MessagingOutboundRequest
 import persona.core.contracts.SessionKey
 
 import persona.core.contracts.api.InboxAssistantTransport
@@ -154,8 +155,17 @@ class HttpInboxAssistantTransport private constructor(
         setDone(items, action != InboxBulkAction.Reopen)
     }
     override suspend fun reply(itemId: String?, feedId: String?, text: String, clientId: String): JsonObject =
-        reply(itemId, feedId, text, clientId, emptyList())
-    override suspend fun reply(itemId: String?, feedId: String?, text: String, clientId: String, mentions: List<LarkMention>): JsonObject {
+        reply(itemId, feedId, text, clientId, emptyList(), null)
+    override suspend fun reply(itemId: String?, feedId: String?, text: String, clientId: String, mentions: List<LarkMention>): JsonObject =
+        reply(itemId, feedId, text, clientId, mentions, null)
+    override suspend fun reply(
+        itemId: String?,
+        feedId: String?,
+        text: String,
+        clientId: String,
+        mentions: List<LarkMention>,
+        selectedSender: String?,
+    ): JsonObject {
         require(clientId.isNotBlank() && text.isNotBlank())
         require((itemId == null) != (feedId == null))
         require(mentions.isEmpty() || feedId != null) { "Only direct Feishu sends carry mentions" }
@@ -164,6 +174,74 @@ class HttpInboxAssistantTransport private constructor(
         return json(target, buildJsonObject {
             put("text", text); put("client_id", clientId)
             putLarkMentions(mentions)
+            if (itemId != null && !selectedSender.isNullOrBlank()) {
+                put("selected_sender", selectedSender)
+            }
+        })
+    }
+    override suspend fun inboxSenders(itemId: String, version: Long?): JsonObject {
+        require(itemId.isNotBlank())
+        return json(url("api", "v1", "inbox", itemId, "senders").newBuilder().apply {
+            version?.let { addQueryParameter("version", it.toString()) }
+        }.build())
+    }
+    override suspend fun messagingSenders(
+        source: String,
+        conversationId: String,
+        account: String?,
+        replyTo: String?,
+        thread: Boolean,
+    ): JsonObject {
+        require(source.isNotBlank() && conversationId.isNotBlank())
+        val trimmedAccount = account?.trim()?.takeIf { it.isNotEmpty() }
+        val trimmedReplyTo = replyTo?.trim()?.takeIf { it.isNotEmpty() }
+        return json(url("api", "v1", "messaging", source, "conversations", conversationId, "senders").newBuilder().apply {
+            trimmedAccount?.let { addQueryParameter("account", it) }
+            trimmedReplyTo?.let {
+                addQueryParameter("reply_to", it)
+                if (thread) addQueryParameter("thread", "1")
+            }
+        }.build())
+    }
+    override suspend fun sendMessagingOutbound(
+        source: String,
+        conversationId: String,
+        request: MessagingOutboundRequest,
+    ): JsonObject {
+        require(source.isNotBlank() && conversationId.isNotBlank())
+        require(request.selectedSender.isNotBlank() && request.text.isNotBlank() && request.clientId.isNotBlank())
+        val trimmedAccount = request.account?.trim()?.takeIf { it.isNotEmpty() }
+        val trimmedReplyTo = request.replyTo?.trim()?.takeIf { it.isNotEmpty() }
+        val sanitizedMentions = buildList {
+            val seenRefs = mutableSetOf<String>()
+            val seenNames = mutableSetOf<String>()
+            for (mention in request.mentions.orEmpty()) {
+                val ref = mention.ref.trim()
+                val name = mention.name.trim()
+                if (ref.isEmpty() || ref.any(Char::isWhitespace) || name.isEmpty() || '@' in name) continue
+                val dedupeRef = if (ref.equals("all", ignoreCase = true)) "all" else ref
+                if (dedupeRef in seenRefs || name in seenNames) continue
+                seenRefs.add(dedupeRef)
+                seenNames.add(name)
+                add(ref to name)
+            }
+        }
+        return json(url("api", "v1", "messaging", source, "conversations", conversationId, "outbound"), buildJsonObject {
+            put("selected_sender", request.selectedSender)
+            put("text", request.text)
+            put("client_id", request.clientId)
+            trimmedAccount?.let { put("account", it) }
+            if (trimmedReplyTo != null) {
+                put("reply_to", trimmedReplyTo)
+                if (request.thread == true) put("thread", true)
+            }
+            if (sanitizedMentions.isNotEmpty()) {
+                putJsonArray("mentions") {
+                    sanitizedMentions.forEach { (ref, name) ->
+                        addJsonObject { put("ref", ref); put("name", name) }
+                    }
+                }
+            }
         })
     }
     override suspend fun handOff(itemId: String, text: String, clientId: String): JsonObject {
@@ -184,11 +262,23 @@ class HttpInboxAssistantTransport private constructor(
             put("client_id", clientId)
         })
     }
-    override suspend fun suggestion(itemId: String, version: Long, action: String, text: String?, clientId: String): JsonObject {
+    override suspend fun suggestion(itemId: String, version: Long, action: String, text: String?, clientId: String): JsonObject =
+        suggestion(itemId, version, action, text, clientId, null)
+    override suspend fun suggestion(
+        itemId: String,
+        version: Long,
+        action: String,
+        text: String?,
+        clientId: String,
+        selectedSender: String?,
+    ): JsonObject {
         require(itemId.isNotBlank() && clientId.isNotBlank() && action in setOf("confirm", "reject", "instruct"))
         return try {
             json(url("api", "v1", "inbox", itemId, "suggestion"), buildJsonObject {
                 put("version", version); put("action", action); text?.let { put("text", it) }; put("client_id", clientId)
+                if (action == "confirm" && !selectedSender.isNullOrBlank()) {
+                    put("selected_sender", selectedSender)
+                }
             })
         } catch (e: HubFailure) {
             if (e.status != 409 || e.code != "suggestion_stale") throw e

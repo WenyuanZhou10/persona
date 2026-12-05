@@ -200,13 +200,13 @@ struct CallSourceTests {
         #expect(call.lowerBound < placed.lowerBound && placed.lowerBound < ask.lowerBound)
         #expect(start.contains("ownCall: calls.isOwnerCallConversation(key)"))
 
-        let car = try Self.lines("Persona/CarPlay/CarPlayVoiceSession.swift")
+        let car = try Self.lines("Modules/Voice/CarPlay/CarPlayVoiceSession.swift")
         for name in ["static func start(", "static func resume("] {
             let body = try #require(Self.body(car, name), "\(name)")
             #expect(body.contains("onPhoneCall: @MainActor () -> String? = Self.onPhoneCall"), "\(name)")
             #expect(body.contains("if let onPhone = onPhoneCall() { return onPhone }"), "\(name)")
         }
-        let talk = try Self.lines("Persona/Intents/TalkToPersonaIntent.swift").joined(separator: "\n")
+        let talk = try Self.lines("Modules/Voice/CarPlay/CarVoiceState.swift").joined(separator: "\n")
         #expect(talk.contains("CarPlayVoiceSession.onPhoneCall()"))
 
         let voiceCalls = try Self.lines("Persona/Voice/VoiceCalls.swift")
@@ -253,7 +253,7 @@ struct CallSourceTests {
                 && start.contains("case .urgentCall:\n            return .said(PersonaCalls.urgentNote)"))
         let strip = try #require(Self.body(try Self.lines("Modules/Voice/VoiceComposer.swift"), "struct VoiceEndedStrip"))
         #expect(strip.contains("refusal = await VoiceCalls.shared.resume(") && strip.contains(".voiceUnavailableAlert($refusal"))
-        let carLines = try Self.lines("Persona/CarPlay/CarPlayVoiceSession.swift")
+        let carLines = try Self.lines("Modules/Voice/CarPlay/CarPlayVoiceSession.swift")
         let carStart = try #require(Self.body(carLines, "static func start("))
         #expect(carStart.contains("calls: VoiceCalls = .shared") && carStart.contains("if let refused = await calls.start("))
         let carResume = try #require(Self.body(carLines, "static func resume("))

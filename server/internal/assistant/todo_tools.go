@@ -126,7 +126,7 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 	var list []Todo
 	s.todos.mu.RLock()
 	for _, t := range s.todos.todos {
-		list = append(list, formatTodo(copyTodoLocked(t)))
+		list = append(list, formatOwnedTodo(copyTodoLocked(t)))
 	}
 	s.todos.mu.RUnlock()
 	list = slices.DeleteFunc(list, func(t Todo) bool {
@@ -150,7 +150,7 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 		if kind == db.KindConcern && !t.isConcern() || kind == "todo" && t.isConcern() {
 			return true
 		}
-		if convID != "" && t.ConversationID != convID {
+		if convID != "" && !s.todoMatchesConversation(ctx, t, convID) {
 			return true
 		}
 		if waitingKind != "" && t.WaitingKind != waitingKind {
@@ -542,7 +542,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		}
 		return "Already there, not created again: " + todoLine(t, now, loc), nil
 	}
-	leader, piece := false, false
+	leader, piece, replenishTurn := false, false, false
 	if kind == db.KindConcern {
 		if s.todoDB() == nil {
 			return "", fmt.Errorf("the concern could not be saved, nothing changed: %w", errConcernNoStore)
@@ -556,6 +556,11 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		piece = !leader && row.PartOf != "" && self != "" && s.workerRefusal(ctx, machine, self) == nil
 		if leader || piece {
 			row.Origin, row.Quiet = self, s.quietTask(ctx, self)
+		}
+		sameDir := strings.TrimSpace(row.DirectionID) == "" || strings.TrimSpace(row.DirectionID) == self
+		if leader && sameDir && s.autopullReplenishTurnActive(machine, self) {
+			replenishTurn = true
+			row.Notes = appendAutopullReplenishMarker(row.Notes)
 		}
 	}
 	t, duplicate, err := s.insertToolTodo(ctx, row, plan, bindings, blockers)
@@ -571,6 +576,9 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		t, err = s.assignNewDirectionTodo(ctx, t)
 		if err != nil {
 			return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
+		}
+		if replenishTurn {
+			s.recordAutopullReplenishTodoCreated(ctx, self, t.ID)
 		}
 		return "Created under your direction (you supervise it; to have an Agent do it, use task_plan with todo_id " + t.ID +
 			"): " + todoLine(t, now, loc) + reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
@@ -867,7 +875,7 @@ func (s *Service) toolTodoArg(args json.RawMessage) (Todo, error) {
 	if !ok {
 		return Todo{}, fmt.Errorf("no to-do %q: todo_list has their ids", a.ID)
 	}
-	return formatTodo(t), nil
+	return formatOwnedTodo(t), nil
 }
 
 // openTodoLike is an open todo with this title, the due date of plan and its project: a create retried (or a list of
@@ -883,7 +891,7 @@ func (s *Service) openTodoLike(title, kind string, plan db.TodoEdit) (Todo, bool
 	for _, t := range s.todos.todos {
 		if t.DoneAt == nil && t.Kind == kind && strings.TrimSpace(t.Title) == title && t.DueDate == probe.DueDate && t.Project == probe.Project &&
 			(t.DueAt == nil) == (probe.DueAt == nil) && (t.DueAt == nil || t.DueAt.Equal(*probe.DueAt)) {
-			return formatTodo(copyTodoLocked(t)), true
+			return formatOwnedTodo(copyTodoLocked(t)), true
 		}
 	}
 	return Todo{}, false
@@ -1101,6 +1109,32 @@ func resolveToolConversationID(raw, self string) (string, error) {
 		return "", errors.New(`conversation_id "self" requires a caller conversation`)
 	}
 	return v, nil
+}
+
+// todoMatchesConversation reports whether to-do t belongs to conversation convID (G12): either explicitly tied via
+// Todo.ConversationID, or (when not manually tied to another room) planned, supervised, or covered through custody by
+// convID.
+func (s *Service) todoMatchesConversation(ctx context.Context, t Todo, convID string) bool {
+	if t.ConversationID == convID {
+		return true
+	}
+	if t.ConversationID != "" {
+		return false
+	}
+	if t.Origin == convID || supervisorOf(t) == convID {
+		return true
+	}
+	// Match tasks whose agents are covered by convID's custody chain (e.g. a space lead listing its space's tasks),
+	// without matching unrelated tasks via main's global fallback.
+	if s.isMain(ctx, convID) {
+		return false
+	}
+	for _, a := range t.Agents {
+		if a.MachineID != "" && a.SessionID != "" && s.custodyIsDescendant(ctx, "", convID, a.MachineID, a.SessionID) {
+			return true
+		}
+	}
+	return false
 }
 
 // optionalText reads an optional string argument: set false when it is left out, "" for null.

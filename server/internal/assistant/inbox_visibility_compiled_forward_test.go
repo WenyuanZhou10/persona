@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -82,20 +84,6 @@ func TestInboxVisibilityBlocksCompiledReplyPolicyClassification(t *testing.T) {
 		name string
 		run  func(*testing.T, *inboxHub, *assistantwire.InboxReplyPolicyConfig, *InboxItem)
 	}{
-		{
-			name: "classifyInboxReplyPolicies",
-			run: func(t *testing.T, h *inboxHub, cfg *assistantwire.InboxReplyPolicyConfig, _ *InboxItem) {
-				h.classifyInboxReplyPolicies(t.Context(), cfg)
-			},
-		},
-		{
-			name: "classifyInboxReplyPolicyItem",
-			run: func(t *testing.T, h *inboxHub, cfg *assistantwire.InboxReplyPolicyConfig, it *InboxItem) {
-				if err := h.classifyInboxReplyPolicyItem(t.Context(), cfg, it); err != nil {
-					t.Fatalf("classifyInboxReplyPolicyItem returned unexpected error: %v", err)
-				}
-			},
-		},
 		{
 			name: "gateReplyPolicyQueue",
 			run: func(t *testing.T, h *inboxHub, cfg *assistantwire.InboxReplyPolicyConfig, _ *InboxItem) {

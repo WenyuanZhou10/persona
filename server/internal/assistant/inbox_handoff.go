@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -34,9 +35,12 @@ type handoffReq struct {
 	Title        string      `json:"title"`
 	ReusePending bool        `json:"reuse_pending,omitempty"`
 	reused       *bool
+	durable      bool
+	version      string
 }
 
 func (s *Service) inboxHandoffRoutes() {
+	s.handle(assistantwire.RouteQueueInboxHandoff, s.queueInboxHandoff)
 	s.handle("POST /api/v1/inbox/{id}/handoff", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
 			return
@@ -139,6 +143,10 @@ func (s *Service) handOff(ctx context.Context, id string, in handoffReq) (InboxI
 		b.mu.Unlock()
 		return InboxItem{}, SessionRef{}, errNoInboxItem
 	}
+	if in.version != "" && in.version != inboxVersion(it) {
+		b.mu.Unlock()
+		return InboxItem{}, SessionRef{}, errSuggestionStale
+	}
 	if in.ReusePending {
 		var to *SessionRef
 		if g := currentSuggestion(it); g != nil && g.SourceOf == suggestionReplyTarget(it) {
@@ -220,6 +228,9 @@ func (s *Service) recordHandoff(ctx context.Context, id string, in handoffReq) (
 	if h := handoffOp(it, op); h != nil {
 		out, original := it.listed(), SessionRef{MachineID: h.MachineID, SessionID: h.SessionID}
 		b.mu.Unlock()
+		if in.durable && s.saveInbox(ctx, []*InboxItem{it})[id] {
+			return InboxItem{}, SessionRef{}, errInboxNotPersisted
+		}
 		return out, original, nil
 	}
 
@@ -254,6 +265,9 @@ func (s *Service) recordHandoff(ctx context.Context, id string, in handoffReq) (
 	// The client already sent the hand-off. The record stays in memory and the item's next save writes it.
 	if failed := s.saveInbox(ctx, []*InboxItem{it}); failed[id] {
 		s.logf("inbox: %s was handed to %s but could not be saved; the live state stays until the next save", id, short(to.SessionID))
+		if in.durable {
+			return InboxItem{}, SessionRef{}, errInboxNotPersisted
+		}
 	}
 	return out, to, nil
 }
@@ -302,13 +316,24 @@ func (s *Service) handoffMainConversation(ctx context.Context, firstText string)
 
 // sendHandoffTo sends text to an existing assistant conversation once per op (session.send_once).
 func (s *Service) sendHandoffTo(ctx context.Context, to SessionRef, text, op string) error {
+	preparing := time.Now()
 	s.UserSpoke(ctx, to) // unarchived, and its title the user's to keep
 	params, err := s.SendParams(ctx, SendParams{MachineID: to.MachineID, SessionID: to.SessionID,
 		Params: map[string]any{"session_id": to.SessionID, "text": text, "client_msg_id": op}})
 	if err != nil {
 		return err
 	}
-	return s.sendOnce(ctx, to.MachineID, params)
+	launcher, _ := params["launcher"].(string)
+	timed := ctx.Value(appStartTimingKey{}) != nil
+	if timed {
+		s.interactiveTurnTiming("send_params", launcher, preparing, nil)
+	}
+	started := time.Now()
+	err = s.sendOnce(ctx, to.MachineID, params)
+	if timed {
+		s.interactiveTurnTiming("send_once", launcher, started, err)
+	}
+	return err
 }
 
 // noteHandoff records that the main conversation to got the item (op: the request's client id), keeping the latest

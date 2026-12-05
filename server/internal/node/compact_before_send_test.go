@@ -169,6 +169,7 @@ func TestCodexStartupScreen(t *testing.T) {
 		{"starting MCP", cxMCP, false, false},
 		{"loading", cxLoading, false, false},
 		{"empty box 0.163", read("codex-0.163.0-empty-120.txt"), false, false},
+		{"empty box 0.174", read("codex-0.174.0-empty-120.txt"), false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			skip, dialog := codexStartupScreen(c.text)

@@ -54,13 +54,13 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
     },
     "skip_project_memory": {
       "type": "boolean",
-      "description": "default false; true skips project/direction memory; prompt unchanged"
+      "description": "default false; true skips project/direction memory in prompt"
     },
     "attachments": {
       "type": "array",
       "maxItems": 8,
       "items": { "type": "string" },
-      "description": "absolute paths of pictures/files the user gave in this conversation (Claude Code path or app attachment); copied to the agent, appended to its message with mentions updated; others refused"
+      "description": "abs paths of chat files/images; copied and appended with mentions updated; others refused"
     },
     "launcher": {
       "type": "string",
@@ -75,6 +75,11 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
     "ultracode": {
       "type": "boolean",
       "description": "multi-agent workflows; default false"
+    },
+    "agy_mode": {
+      "type": "string",
+      "enum": ["boost", "goal", "teamwork"],
+      "description": "agy only; empty: none"
     },
     "worktree": {
       "type": "object",
@@ -91,7 +96,7 @@ Give `ultracode: true` for a large task: one that spans many files or needs chec
     },
     "tier": {
       "type": "string",
-      "description": "Agent preset from the 模型档位 line, by kind of work (old names work); picked before approval, shown on the card; explicit launcher/model/effort/speed overrides"
+      "description": "Preset shortcut (old names work); explicit launcher/model/effort/speed override it."
     },
     "host": {
       "type": "string",

@@ -377,8 +377,8 @@ func buildUsageLimitWait(rn run) *assistantwire.TodoWait {
 		WaitingOn: strings.TrimSpace(rn.title()),
 		Since:     utc(rn.since()),
 	}
-	if rn.s.Work != nil && rn.s.Work.WakeAt != nil && !rn.s.Work.WakeAt.IsZero() {
-		w.WakeAt = utc(*rn.s.Work.WakeAt)
+	if rn.s.Work != nil && !rn.s.Work.WakeAt.IsZero() {
+		w.WakeAt = utc(rn.s.Work.WakeAt)
 	} else if reset := usageLimitReset(*rn.s); reset != nil && !reset.IsZero() {
 		w.WakeAt = utc(*reset)
 	}
@@ -408,8 +408,8 @@ func buildRunWaitsWait(rn run) *assistantwire.TodoWait {
 			w.Reason = strings.TrimSpace(work.Line)
 		}
 		w.WakeCondition = strings.TrimSpace(work.Then)
-		if work.WakeAt != nil && !work.WakeAt.IsZero() {
-			w.WakeAt = utc(*work.WakeAt)
+		if !work.WakeAt.IsZero() {
+			w.WakeAt = utc(work.WakeAt)
 		}
 		if work.CI != nil {
 			if !work.CI.FallbackAt.IsZero() {

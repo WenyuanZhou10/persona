@@ -73,6 +73,10 @@ class WiredDeviceSettings @Inject constructor(
                             override suspend fun pairCode() = checked { http.pairCode() }
                             override suspend fun saveMutedManagers(ids: List<String>) = checked { http.saveMutedManagers(ids) }
                                 .also { saved -> mutablePreferences.update { it?.copy(mutedManagers = saved) } }
+                            override suspend fun saveQuietHours(quiet: QuietHours) = checked { http.saveQuietHours(quiet) }
+                                .also { saved -> mutablePreferences.update { it?.copy(quiet = saved) } }
+                            override suspend fun lowDistraction() = checked { http.lowDistraction() }
+                            override suspend fun saveLowDistraction(on: Boolean) = checked { http.saveLowDistraction(on) }
                         }
                     }
                     mutableBinding.value = SettingsBinding(data.scope.path, adapter, address)

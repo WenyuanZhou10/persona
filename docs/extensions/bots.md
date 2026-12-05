@@ -231,7 +231,7 @@ run hits its budget or rate limit are persisted per binding in `lark_sync_cursor
 `obj_token` and resolved wiki alias) and drained on subsequent runs (including 15-minute `ModeIM` runs) with recent live links prioritized ahead
 of historical backfill links. Unreadable documents and minutes (403, missing scope, export disabled, oversized file) record the
 reason in `Note` at revision 0 without blocking the run, and 403 / `scope_missing` links remain queued for automatic
-retry once permissions recover. The scope packs and all three manual setup guides include the API permissions below.
+retry once permissions recover. Synced documents also populate native `kbwire.Item.Signals` (`authored` for personal Drive, personal wiki spaces, `creator_ids` search hits, and owner-owned search or linked documents; `mentions` for `links_queue` message and external knowledge-base link backfills; `viewed` for non-owner `open_time` search hits, merged as a union across phases and runs) so `settings.kb.selection.docs` filtering and per-signal retention apply natively (meetings/minutes carry no document signals). The scope packs and all three manual setup guides include the API permissions below.
 
 #### Sync API scope audit
 

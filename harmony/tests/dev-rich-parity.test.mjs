@@ -43,6 +43,10 @@ const stubs = new Map([
     export const nativeLiveView = { async initialize(){}, async receiveFleetEvent(){}, async syncFromModel(){}, async stopNow(){}, setForeground(){} };
     export class SessionWorkspace {}
     export const common = {};
+    export const bundleManager = { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 }, getBundleInfoForSelfSync: () => ({ versionCode: 1000000 }) };
+    export const preferences = { async getPreferences(){ return { getSync:()=>'', putSync(){}, async flush(){} }; } };
+    export const replyTranslationStore = { pauseAll(){}, resumeAll(){}, resetAll(){}, async loadLocalPrefs(){}, toggle(){}, retry(){}, async setDefaultReplyMode(){}, async fetchRemotePrefs(){ return { enabled:false, target:'zh-Hans', mail:true }; }, async saveRemotePrefs(){ return true; } };
+    export class ReplyTranslationOwner { constructor(scopeKey='', callDirect=async()=>({}), deviceId=async()=>'') { this.scopeKey=scopeKey; this.callDirect=callDirect; this.deviceId=deviceId; } }
     export class CredentialVault {}
     export const tr = (k) => k;
     export const Strings = { refresh(){} };
@@ -56,6 +60,10 @@ const stubs = new Map([
     export function scheduleWidgetSnapshotSync(){}
     export const conversationTopicsStore = { forgetHub(){}, invalidate(){}, reconnect(){} };
     export function parseReplyTokenUsage(){ return undefined; }
+    export class IndexedArchiveStore { allowHub(){} hubEpoch(){return 0;} scopeFor(h,m,e=0){return JSON.stringify([h,m,e]);} isOpen(){return false;} isScopeCurrent(){return true;} async open(){} async close(){} async purgeHub(){} async clearOnDemo(){} async search(){return [];} async indexConversations(){} async indexMessages(){} async indexKnowledge(){} }
+    export class LocalAiBridge { allowHub(){} async initialize(){} async release(){} async purgeHub(){} async indexImage(){return false;} async searchImages(){return [];} async answerFromArchive(){return {query:'',answer:'',engine:'extractive_fallback',citations:[],promptBytes:0,redactionCount:0,rejectedCrossScopeCount:0,truncated:false};} getDiagnostics(){return {localChatModelSupported:false,ragSupported:false,retrievalSupported:false,visionSearchSupported:false,activeRagEngine:'extractive_fallback',indexedImageCount:0,lastError:''};} }
+    export class ConfidentialVault { probeCapability(){return {capability:'SystemCapability.Security.ConfidentialSpace',capabilitySupported:false,enclaveAppConfigured:false,assetStoreReady:false,mode:'asset_store_fallback',lastProbeError:''};} async remove(){} async redactForLocalInference(_h,t){return {redactedText:t,redactionCount:0,categories:[],mode:'asset_store_fallback',enclaveUsed:false,fallbackReason:''};} }
+    export const nativePushKit = { diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
   `]
 ]);
 
@@ -72,7 +80,7 @@ registerHooks({
     if (specifier === './MutationStore') return { url: 'dev-rich-stub:mutation-store', shortCircuit: true };
     if (specifier === '@kit.ArkTS') return { url: 'dev-rich-stub:arkts', shortCircuit: true };
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
-      if (['./SessionRelations', './SessionArchive', '../core/SessionSnapshot', '../core/BackgroundActivity', '../core/ChatForwardWire', '../core/ChatSendFeedback', '../core/ClientLocale', '../core/DictationLanguage', '../core/Domain', '../core/HubModules', '../core/Markdown', '../core/MessageContent', '../core/NextSuggestions', '../core/PhoneInterfaceStyle', '../core/RewindEdit', '../core/ScopePolicy', '../core/StorageOwnership', '../core/TranscriptCache', '../core/XiaoYiActions', './AgentAttention', './AssistantView', './ChatDraftStore', './DemoRepository', './HubRepository', './InteractionDecision', './NavigationContext', './Wire', '../core/WorkPresentation', '../core/AgentEvents', '../core/ConversationPlan', '../core/MessageImageGallery'].includes(specifier)) {
+      if (['./SessionRelations', './ClientBootstrap', './SessionArchive', '../core/SessionSnapshot', '../core/BackgroundActivity', '../core/ChatForwardWire', '../core/ChatSendFeedback', '../core/ClientLocale', '../core/DictationLanguage', '../core/Domain', '../core/HubCompat', '../core/HubModules', '../core/Markdown', '../core/MessageContent', '../core/NextSuggestions', '../core/PhoneInterfaceStyle', '../core/RewindEdit', '../core/ScopePolicy', '../core/StorageOwnership', '../core/TranscriptCache', '../core/XiaoYiActions', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', './AgentAttention', './AssistantView', './ChatDraftStore', './DemoRepository', './HubRepository', './InteractionDecision', './NavigationContext', './Wire', '../core/WorkPresentation', '../core/AgentEvents', '../core/ConversationPlan', '../core/MessageImageGallery'].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
       }

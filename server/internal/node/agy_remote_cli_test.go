@@ -11,11 +11,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // The built-in remote pane launcher types `agy --remote-agent` with the start's model, effort and mode after it, and
 // herdr is told it is agy, as for the local launcher. The local agy line stays exactly as before.
 func TestAgyRemoteCLIStartTypesRemoteAgent(t *testing.T) {
+	testkit.Slow(t, "waits out the 1 s abandoned-start wait in each case")
 	for _, tc := range []struct{ launcher, mode, want string }{
 		{agyRemoteCLILauncher, "", "HERDR_AGENT=agy agy --remote-agent --dangerously-skip-permissions"},
 		{agyRemoteCLILauncher, "acceptEdits", "HERDR_AGENT=agy agy --remote-agent --mode accept-edits"},

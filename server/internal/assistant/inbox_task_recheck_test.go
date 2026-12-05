@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -26,6 +28,9 @@ func taskRecheckHub(t *testing.T) (*inboxHub, Todo, *InboxItem) {
 	}
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
 	todo := startedTask(t, s, f)
+	// The start's detached tab naming asks agent.title; on a busy runner it came after a test swapped in its capturing
+	// model and was counted as one of that test's calls. Let it finish first.
+	s.agentNames.runs.Wait()
 	it := actionItem("example:old", time.Now().Add(-72*time.Hour))
 	it.Agent = &InboxAgent{State: AgentDrafted, MachineID: "box", SessionID: "processing", Of: it.Last,
 		Draft: "The fix is being checked.", Note: "Keep this draft."}

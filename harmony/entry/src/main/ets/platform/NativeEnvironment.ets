@@ -28,6 +28,7 @@ export class NativeEnvironment {
   @Trace safeBottomPx: number = 0;
   @Trace safeTopPx: number = 0;
   @Trace keyboardHeightPx: number = 0;
+  @Trace activeTextInputCount: number = 0;
   @Trace keyboardAnimDurationMs: number = 0;
   @Trace keyboardAnimCurve: number = -1;
   @Trace keyboardAnimParams: number[] = [];
@@ -97,6 +98,20 @@ export class NativeEnvironment {
         this.windowWidthVp = widthPx / density;
       }
     } catch (_) {}
+  }
+
+  get hasActiveTextInput(): boolean {
+    return this.activeTextInputCount > 0 || this.keyboardHeightPx > 0;
+  }
+
+  enterTextInput(): void {
+    this.activeTextInputCount++;
+  }
+
+  leaveTextInput(): void {
+    if (this.activeTextInputCount > 0) {
+      this.activeTextInputCount--;
+    }
   }
 
   @Computed get isCompactSlab(): boolean {

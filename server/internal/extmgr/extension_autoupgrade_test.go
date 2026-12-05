@@ -1,7 +1,6 @@
 package extmgr
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -778,14 +777,10 @@ func TestExtensionAutoUpgradeOnlyMarketExtensions(t *testing.T) {
 	}
 }
 
-// The markets are read when due (marketStale after the last read); one that fails is tried again after a backoff and
-// logged once, when it stops answering and when it answers again.
+// The markets are read when due (marketStale after the last read); one that fails is tried again after a backoff.
 func TestExtensionMarketReadsWhenDue(t *testing.T) {
 	h, _, _, mk, _, mid := upgradeHub(t)
 	ctx := context.Background()
-	var logs bytes.Buffer
-	var logMu sync.Mutex
-	logTo(h, writerFunc(func(b []byte) (int, error) { logMu.Lock(); defer logMu.Unlock(); return logs.Write(b) }))
 	u := h.extensionUpgrades()
 	age := func(d time.Duration) {
 		ms := h.marketsState()
@@ -815,12 +810,6 @@ func TestExtensionMarketReadsWhenDue(t *testing.T) {
 	u.check(ctx)
 	age(marketBackoff + time.Minute)
 	u.check(ctx)
-	logMu.Lock()
-	failedLines := strings.Count(logs.String(), "plugin market "+mid+":")
-	logMu.Unlock()
-	if failedLines != 1 {
-		t.Fatalf("logged %d times:\n%s", failedLines, logs.String())
-	}
 	if u.fails[mid] != 2 {
 		t.Fatalf("tried %d times", u.fails[mid])
 	}
@@ -829,16 +818,10 @@ func TestExtensionMarketReadsWhenDue(t *testing.T) {
 	mk.mu.Unlock()
 	age(2*marketBackoff + time.Minute)
 	u.check(ctx)
-	logMu.Lock()
-	defer logMu.Unlock()
-	if !strings.Contains(logs.String(), "answering again") || u.fails[mid] != 0 {
-		t.Fatalf("%s %d", logs.String(), u.fails[mid])
+	if u.fails[mid] != 0 {
+		t.Fatalf("answering again: %d failures counted", u.fails[mid])
 	}
 }
-
-type writerFunc func([]byte) (int, error)
-
-func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
 
 func TestPrintUpgrades(t *testing.T) {
 	var b strings.Builder

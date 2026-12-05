@@ -398,6 +398,7 @@ func (rh *RuntimeHost) agyBridgeLoop(ctx context.Context, done chan struct{}, wa
 }
 
 func (rh *RuntimeHost) runAgyBridge(ctx context.Context, agyBin string, wake <-chan struct{}) (bool, error) {
+	proxySig := agyProxySignature(ctx)
 	instance := fmt.Sprintf("builtin-agy-%d-%d-%s", os.Getpid(), agyInstanceSeq.Add(1), randHex(8))
 	rh.agy.mu.Lock()
 	rh.agy.instance = instance
@@ -464,6 +465,7 @@ func (rh *RuntimeHost) runAgyBridge(ctx context.Context, agyBin string, wake <-c
 	probe := time.NewTicker(agyBridgeProbeEvery)
 	defer probe.Stop()
 	var change agyChange
+	var proxyChange agyProxyChange
 	for {
 		if _, external := rh.agyPeers(instance); external {
 			rh.logger.Printf("agy runtime: yielding to external agy runtime")
@@ -476,7 +478,8 @@ func (rh *RuntimeHost) runAgyBridge(ctx context.Context, agyBin string, wake <-c
 		case <-wake:
 		case <-probe.C:
 			now := statAgy(findAgyExecutable())
-			if change.see(bin, now) {
+			switch {
+			case change.see(bin, now):
 				builtin, _ := rh.agyPeers(instance)
 				if builtin != nil && builtin.agyBusy() {
 					if now.path != "" && builtin.supportsBinaryUpdate() {
@@ -488,7 +491,7 @@ func (rh *RuntimeHost) runAgyBridge(ctx context.Context, agyBin string, wake <-c
 							rh.logger.Printf("agy runtime: %s; switched companion live to new binary while active sessions finish", change.describe(bin))
 							bin = now
 							change = agyChange{}
-							continue
+							break
 						}
 						rh.logger.Printf("agy runtime: live binary cutover failed (%v); falling back to drain", err)
 					}
@@ -503,7 +506,7 @@ func (rh *RuntimeHost) runAgyBridge(ctx context.Context, agyBin string, wake <-c
 					}
 					rh.setAgyDraining(instance, true)
 					change.logWait(rh.logger, bin)
-					continue
+					break
 				}
 				if builtin != nil {
 					// Suspend new admissions and re-verify agyBusy so no turn racing in is killed.
@@ -521,20 +524,62 @@ func (rh *RuntimeHost) runAgyBridge(ctx context.Context, agyBin string, wake <-c
 						}
 						rh.setAgyDraining(instance, true)
 						change.logWait(rh.logger, bin)
-						continue
+						break
 					}
 				}
 				rh.setAgyDraining(instance, false)
 				rh.logger.Printf("agy runtime: %s; restarting", change.describe(bin))
 				stopChild()
 				return true, nil
+			default:
+				rh.setAgyDraining(instance, false)
 			}
-			rh.setAgyDraining(instance, false)
+			if proxyChange.see(proxySig, agyProxySignature(ctx)) {
+				builtin, _ := rh.agyPeers(instance)
+				if builtin != nil {
+					if builtin.agyBusy() {
+						continue
+					}
+					builtin.peer.SuspendCalls()
+					if builtin.agyBusy() {
+						builtin.peer.ResumeCalls()
+						continue
+					}
+				}
+				rh.logger.Printf("agy runtime: system proxy changed; restarting")
+				stopChild()
+				return true, nil
+			}
 		case <-ctx.Done():
 			stopChild()
 			return false, ctx.Err()
 		}
 	}
+}
+
+// agyProxySignature reads only the OS proxy environment, never channel credentials or login-shell settings.
+var agyProxySignature = func(ctx context.Context) string {
+	env := withSystemProxyEnv(ctx, nil)
+	sort.Strings(env)
+	return strings.Join(env, "\n")
+}
+
+// agyProxyChange confirms a changed signature on two consecutive probes, including removal of a proxy.
+type agyProxyChange struct {
+	seen    string
+	pending bool
+}
+
+func (c *agyProxyChange) see(initial, now string) bool {
+	if now == initial {
+		*c = agyProxyChange{}
+		return false
+	}
+	if !c.pending || c.seen != now {
+		c.seen, c.pending = now, true
+		return false
+	}
+	return true
 }
 
 // agyBinary is an agy executable as a companion started on it: its path and the file there then (nil: none could be

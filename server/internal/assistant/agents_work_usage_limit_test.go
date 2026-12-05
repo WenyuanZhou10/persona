@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -16,28 +18,6 @@ import (
 // Subscription usage limits in the Agents business (docs/assistant/agent-work.md "Usage limits", #1710): the turn waits
 // for the reset; the CLI goes on by itself or the manager continues it; no push or receipt says it ended meanwhile.
 
-const limitText = "You've hit your session limit · resets 4:20pm (UTC)"
-
-// limitTurn is stopped on a subscription's usage limit, as the lists have it once decorated: its reset known, and
-// whether the CLI said it goes on by itself.
-func limitTurn(id string, reset time.Time, resumes bool) proto.Session {
-	c := apiErrorTurn(id, limitText)
-	c.TurnErrorKind, c.TurnErrorResetsAt, c.TurnErrorResumes = proto.TurnErrorUsageLimit, &reset, resumes
-	return c
-}
-
-func workEvents(s *Service, kind string) int {
-	s.work.mu.Lock()
-	defer s.work.mu.Unlock()
-	n := 0
-	for _, e := range s.work.testEvents {
-		if e.Kind == kind {
-			n++
-		}
-	}
-	return n
-}
-
 // With its reset known a usage limit is an external wait for it, its line saying when; without, the user's card. It
 // is never transient, whatever its words; a gateway's 429 with no subscription limit behind it is as before.
 func TestUsageLimitTriage(t *testing.T) {
@@ -48,7 +28,7 @@ func TestUsageLimitTriage(t *testing.T) {
 		want    string
 	}{{true, "自己接着做"}, {false, "重置"}} {
 		w, by, skip := triageRules(limitTurn("s1", reset, tc.resumes), time.UTC, "")
-		if skip || by != "rule" || w == nil || w.Phase != proto.WorkBlocked || w.On != proto.WaitExternal || w.ResetsAt == nil ||
+		if skip || by != "rule" || w == nil || w.Phase != proto.WorkBlocked || w.On != proto.WaitExternal || w.ResetsAt.IsZero() ||
 			!w.ResetsAt.Equal(reset) || w.Wait != "" || len(w.Questions) != 0 || !managerWaits(w) ||
 			!strings.Contains(w.Line, limitClock(reset, time.Now(), time.UTC)) || !strings.Contains(w.Line, tc.want) {
 			t.Errorf("resumes %v: %+v %s", tc.resumes, w, by)
@@ -61,14 +41,14 @@ func TestUsageLimitTriage(t *testing.T) {
 	unknown := limitTurn("s1", reset, false)
 	unknown.TurnErrorResetsAt = nil
 	w, by, _ := triageRules(unknown, time.UTC, "")
-	if w == nil || by != "rule" || w.On != proto.WaitUser || w.ResetsAt != nil || len(w.Questions) != 1 ||
+	if w == nil || by != "rule" || w.On != proto.WaitUser || !w.ResetsAt.IsZero() || len(w.Questions) != 1 ||
 		w.Questions[0].Header != workT("", "header_limit") || !strings.Contains(w.Questions[0].Question, "用量额度") ||
 		w.Questions[0].Options[0].Label != answerRetry || w.Questions[0].Options[1].Label != answerSkip {
 		t.Fatalf("no reset known: %+v", w)
 	}
 	// No reset known, but its CLI said it goes on by itself: no card (its Retry would type into it), no push.
 	unknown.TurnErrorResumes = true
-	if w, _, _ := triageRules(unknown, time.UTC, ""); w == nil || w.On != proto.WaitExternal || len(w.Questions) != 0 || w.ResetsAt != nil ||
+	if w, _, _ := triageRules(unknown, time.UTC, ""); w == nil || w.On != proto.WaitExternal || len(w.Questions) != 0 || !w.ResetsAt.IsZero() ||
 		w.Wait != "" || !managerWaits(w) || !limitTakenUp(unknown, time.Now()) {
 		t.Fatalf("no reset known, goes on by itself: %+v", w)
 	}
@@ -80,7 +60,7 @@ func TestUsageLimitTriage(t *testing.T) {
 	}
 	gateway := apiErrorTurn("s2", "API Error: Request rejected (429) · upstream quota reached")
 	decorateLimit(&gateway)
-	if w, _, _ := triageRules(gateway, time.UTC, ""); gateway.TurnErrorKind != "" || w == nil || w.On != proto.WaitTransient || w.ResetsAt != nil {
+	if w, _, _ := triageRules(gateway, time.UTC, ""); gateway.TurnErrorKind != "" || w == nil || w.On != proto.WaitTransient || !w.ResetsAt.IsZero() {
 		t.Fatalf("a gateway's 429: %q %+v", gateway.TurnErrorKind, w)
 	}
 
@@ -109,7 +89,7 @@ func TestUsageLimitIsContinuedAfterTheReset(t *testing.T) {
 	f.setSessions("box", limitTurn("s1", reset, false))
 	triage(t, s, "s1")
 	e := entryOf(t, s, "s1")
-	if e.WakeAt == nil || e.Work.On != proto.WaitExternal || e.Work.ResetsAt == nil || e.Work.Max != maxLimitContinues ||
+	if e.WakeAt == nil || e.Work.On != proto.WaitExternal || e.Work.ResetsAt.IsZero() || e.Work.Max != maxLimitContinues ||
 		e.Work.Attempts != 0 || e.InteractionID != "" || len(e.Work.Questions) != 0 {
 		t.Fatalf("entry %+v", e)
 	}
@@ -151,7 +131,7 @@ func TestUsageLimitLeftAlone(t *testing.T) {
 	s, f := workService(t)
 	f.setSessions("box", limitTurn("s1", reset, true))
 	triage(t, s, "s1")
-	if e := entryOf(t, s, "s1"); e.WakeAt != nil || e.InteractionID != "" || e.Work.ResetsAt == nil || !strings.Contains(e.Work.Line, "自己接着做") ||
+	if e := entryOf(t, s, "s1"); e.WakeAt != nil || e.InteractionID != "" || e.Work.ResetsAt.IsZero() || !strings.Contains(e.Work.Line, "自己接着做") ||
 		!managerWaits(workOf("", limitTurn("s1", reset, true), &e.Work, nil)) {
 		t.Fatalf("goes on by itself: %+v", e)
 	}
@@ -224,7 +204,7 @@ func TestUsageLimitCapIsACard(t *testing.T) {
 		t.Fatalf("continued %d times: %v", len(got), got)
 	}
 	e := turn(6, false)
-	if e.Work.On != proto.WaitUser || e.InteractionID == "" || e.Retries != maxLimitContinues || e.Work.ResetsAt == nil {
+	if e.Work.On != proto.WaitUser || e.InteractionID == "" || e.Retries != maxLimitContinues || e.Work.ResetsAt.IsZero() {
 		t.Fatalf("after the cap: %+v", e)
 	}
 	cards := s.workCards()
@@ -251,10 +231,10 @@ func TestUsageLimitCapIsACard(t *testing.T) {
 // A usage limit's count is its own: an ordinary wait's never carries into it, nor the other way round.
 func TestUsageLimitCountIsItsOwn(t *testing.T) {
 	reset := time.Now()
-	limit := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: &reset}
+	limit := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: reset}
 	wait := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI 跑完"}
 	next := reset.Add(5 * time.Hour)
-	later := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: &next}
+	later := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: next}
 	refused := proto.Session{}
 	for _, tc := range []struct {
 		name          string

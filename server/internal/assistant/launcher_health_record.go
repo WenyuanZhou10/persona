@@ -747,20 +747,21 @@ var startRequestErr = lazyre.New(`^directory .* does not exist$|^invalid launche
 // An engine with no provider of the launcher's kind (launcher_kind_missing, #8140) is the request's: the launcher is
 // not broken, and its check, which runs it on the command line, would pass and clear any record of it.
 var startRefusalCodes = []string{"bad_request", "codex_needs_prompt", "codex_resume", "codex_read_only", "orca_resume", "open_elsewhere", "runtime_session",
+	"native_archive_failed", "native_archive_busy", "native_archive_live",
 	proto.CodeResumeUnknown, "identity_conflict", "ultracode_unsupported", "readonly_unsupported", proto.CodeDirectoryUntypable, proto.CodeNodeOutdated,
 	proto.CodeLauncherKindMissing, proto.CodeLauncherIncompatible, proto.CodeAgyCompanionOffline,
 	proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout,
 	proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive}
 
 // startRefused: the start failed on the request, not the launcher: the node checked it and said no before running
-// anything (one of startRefusalCodes, or of startRequestErr).
+// anything (one of startRefusalCodes, a session-specific Codex takeover refusal, or startRequestErr).
 func startRefused(err error) bool {
 	var re *rpc.Error
 	if !errors.As(err, &re) {
 		return false
 	}
 	if re.Code != "" {
-		return slices.Contains(startRefusalCodes, re.Code)
+		return slices.Contains(startRefusalCodes, re.Code) || strings.HasPrefix(re.Code, "codex_takeover_")
 	}
 	return startRequestErr.MatchString(re.Message)
 }

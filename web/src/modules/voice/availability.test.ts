@@ -162,8 +162,18 @@ describe("the words around a call", () => {
   it("explains HTTP with the hub's HTTPS address when it has one", () => {
     expect(unavailableNote({ kind: "insecure", extensionID: "voice" }, "https://hub.example.com/s/m/s")).toMatchObject({ title: "使用麦克风需要 HTTPS 连接", https: "https://hub.example.com/s/m/s" });
     expect(unavailableNote({ kind: "insecure", extensionID: "voice" }, null)?.https).toBeUndefined();
-    expect(unavailableNote({ kind: "needsSetup", extensionID: "voice", reasons: ["No key"] }, null)).toEqual({ title: "尚未配置实时语音服务", message: "No key", settings: "/settings?tab=extensions&extension=voice" });
+    expect(unavailableNote({ kind: "needsSetup", extensionID: "voice", reasons: ["No key"] }, null)).toEqual({ title: "尚未配置实时语音服务", message: "No key", settings: "/settings?tab=integrations&integration=ext%3Avoice" });
+    expect(unavailableNote({ kind: "needsSetup", extensionID: "voice", manager: "m-work", reasons: ["No key"] }, null)).toEqual({ title: "尚未配置实时语音服务", message: "No key", settings: "/settings?tab=integrations&manager=m-work&integration=ext%3Avoice%40m-work" });
     expect(unavailableNote({ kind: "available", extensionID: "voice" }, null)).toBeNull();
+  });
+
+  it("preserves non-default manager in evaluate and settings links", () => {
+    const a = evaluate({ session: session(), extensions: [ext("voice", "running", { manager: "m-work" })], info: info(2), browser: ok });
+    expect(a).toEqual({ kind: "available", extensionID: "voice", manager: "m-work" });
+    const setup = evaluate({ session: session(), extensions: [ext("voice", "needs_setup", { manager: "m-work", needs_setup: ["No key"] })], info: undefined, browser: ok });
+    expect(setup).toEqual({ kind: "needsSetup", extensionID: "voice", manager: "m-work", reasons: ["No key"] });
+    expect(endNote({ kind: "failed", code: "upstream_forbidden", message: "401" }, "voice", "m-work")?.settings).toBe("/settings?tab=integrations&manager=m-work&integration=ext%3Avoice%40m-work");
+    expect(endNote({ kind: "failed", code: "upstream_forbidden", message: "401" }, "voice", "assistant")?.settings).toBe("/settings?tab=integrations&integration=ext%3Avoice");
   });
 
   it("leaves nothing after the user's own endings, and Continue or Retry after the others", () => {
@@ -174,7 +184,7 @@ describe("the words around a call", () => {
     expect(endNote({ kind: "permissionDenied" }, "voice")).toMatchObject({ again: "retry" });
     expect(endNote({ kind: "rejected", status: 401 }, "voice")).toMatchObject({ again: null });
     expect(endNote({ kind: "failed", code: "upstream_forbidden", message: "401 from upstream" }, "voice")).toEqual({
-      text: "无法连接实时语音服务（Key 无效，或所在地区暂不支持）", again: "retry", settings: "/settings?tab=extensions&extension=voice", details: "401 from upstream",
+      text: "无法连接实时语音服务（Key 无效，或所在地区暂不支持）", again: "retry", settings: "/settings?tab=integrations&integration=ext%3Avoice", details: "401 from upstream",
     });
     expect(endNote({ kind: "modelUnavailable", why: "读不到插件模型列表" }, "voice")).toMatchObject({ settings: "/settings?tab=model-config&purpose=plugin.voice" });
     expect(endNote({ kind: "failed", message: "" }, "voice")).toEqual({ text: "语音服务出现异常", again: "retry", details: undefined });

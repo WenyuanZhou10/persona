@@ -61,7 +61,7 @@ func (m *Machine) olderPersonaStarts(ctx context.Context) ([]string, error) {
 	return nil, nil
 }
 
-func (m *Machine) configureWithPersonaSessionFilter(ctx context.Context, peer *rpc.Peer, params map[string]any) {
+func (m *Machine) configureWithPersonaSessionFilter(ctx context.Context, peer *rpc.Peer, params map[string]any) error {
 	m.personaFilterMu.Lock()
 	defer m.personaFilterMu.Unlock()
 	m.mu.Lock()
@@ -73,7 +73,15 @@ func (m *Machine) configureWithPersonaSessionFilter(ctx context.Context, peer *r
 	} else if on {
 		m.d.logf("[%s] update the node to show only sessions started by Persona", m.cfg.ID)
 	}
-	_ = peer.Call(ctx, nodeproto.MethodConfigure, params, nil)
+	cctx, cancel := context.WithTimeout(ctx, initialConfigureWait)
+	defer cancel()
+	if err := peer.Call(cctx, nodeproto.MethodConfigure, params, nil); err != nil {
+		if ctx.Err() == nil {
+			m.d.logf("[%s] node.configure: %v", m.cfg.ID, err)
+		}
+		return err
+	}
+	return nil
 }
 
 func (m *Machine) applyPersonaSessionFilter(ctx context.Context) {

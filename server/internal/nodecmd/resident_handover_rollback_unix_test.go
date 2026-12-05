@@ -321,8 +321,9 @@ func TestResidentRefusedHandoverRollsBackWithoutSIGKILL(t *testing.T) {
 				_ = peer.Serve(ctx, c)
 			}()
 
-			// Handshake ensures AttachWithTransport has attached the Node and registered this peer on reload.
-			callCtx, callCancel := context.WithTimeout(ctx, 2*time.Second)
+			// Handshake ensures AttachWithTransport has attached the Node and registered this peer on reload. The node
+			// answers once it is built, which a busy CI runner took over 2 s for; the bound only stops a hang.
+			callCtx, callCancel := context.WithTimeout(ctx, 15*time.Second)
 			var info proto.NodeInfo
 			if err := peer.Call(callCtx, "node.info", nil, &info); err != nil {
 				callCancel()
@@ -389,7 +390,7 @@ func TestResidentRefusedHandoverRollsBackWithoutSIGKILL(t *testing.T) {
 				}
 				p2 := rpc.New("manager2", c2)
 				go func() { _ = p2.Serve(ctx, c2) }()
-				checkCtx, checkCancel := context.WithTimeout(ctx, 2*time.Second)
+				checkCtx, checkCancel := context.WithTimeout(ctx, 15*time.Second)
 				var info2 proto.NodeInfo
 				if err := p2.Call(checkCtx, "node.info", nil, &info2); err != nil {
 					checkCancel()

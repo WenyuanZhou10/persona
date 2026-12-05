@@ -595,6 +595,8 @@ def metric_latest(mid):
            "disk_used": v["disk"], "disk_total": {"nas": 4000, "studio": 2000}.get(mid, 1000) * GB}
     if mid == "server":
         out["cores"] = [round(min(100, max(1, v["cpu"] + 9 * ((i * 37) % 7 - 3))), 1) for i in range(sys_["cores"])]
+    if mid in machine_alerts.PROBLEMS:  # MOCK_MACHINE_PROBLEMS=1 (#20496)
+        out["problems"] = machine_alerts.PROBLEMS[mid]
     return out
 
 
@@ -2249,7 +2251,22 @@ ORIG_STATE = {s["session_id"]: (s["state"], s["status"]) for s in SESSIONS}
 # Just finished rows (#9751) as they started, so /mock/reset brings back a mark a seen took off
 ORIG_JUST_FINISHED = {s["session_id"] for s in SESSIONS if (s.get("work") or {}).get("just_finished")}
 SEEN = []  # session ids marked seen (GET /mock/seen)
-SESSION_CLOSE = {"fail": False, "attempts": [], "closed": [], "interactions": []}
+SESSION_CLOSE = {"fail": False, "occupied": "", "attempts": [], "closed": [], "interactions": []}
+# ?occupied=agent|command|shell: a stopped Agent's terminal holds something else now (#22965, node/close_occupant.go):
+# its close is refused (409 agent_busy, terminal_changed) with what it holds and a close_token; a close that sends that
+# token back as terminal_token closes it.
+SESSION_CLOSE_TOKEN = "mock-close-token-22965"
+SESSION_CLOSE_WORDS = {  # the hub's rpc-errors words (server/internal/i18n/locales)
+    "agent": {"en": "This Agent’s terminal now runs a different Claude Code conversation, “Crash analysis”, so it wasn’t closed.",
+              "zh-Hans": "这个 Agent 的终端里现在是另一个 Claude Code 对话「Crash analysis」，所以没有关闭。",
+              "ja": "この Agent のターミナルでは別の Claude Code の会話「Crash analysis」が動いているため、閉じていません。"},
+    "command": {"en": "This Agent’s terminal is running vim in “api” now, so it wasn’t closed.",
+                "zh-Hans": "这个 Agent 的终端现在正在「api」里运行 vim，所以没有关闭。",
+                "ja": "この Agent のターミナルでは今「api」で vim が動いているため、閉じていません。"},
+    "shell": {"en": "This Agent’s terminal is now an idle command line in “api” that no longer belongs to it, so it wasn’t closed.",
+              "zh-Hans": "这个 Agent 的终端现在是「api」里一个空闲的命令行，已经不属于它了，所以没有关闭。",
+              "ja": "この Agent のターミナルは「api」の空いたコマンドラインになっていて、もうこの Agent のものではないため、閉じていません。"},
+}
 # GET /mock/send-fail?on=1: sends to sessions fail (502) until ?on=0, as MOCK_SEND_FAIL=1 makes them for the whole run.
 SEND_FAIL = {"on": False}
 # Low-distraction mode (#7782): MOCK_LN=1 starts it on; GET /mock/ln?on=0|1 switches it until /mock/reset.
@@ -2927,6 +2944,8 @@ def assistant_state(space="", archived=False):
     if meeting_transcription_on():
         out.update({k: cfg[k] for k in ("meeting_transcription_default", "meeting_glossary", "meeting_transcription_extension")})
         out["meeting_transcription_ready"] = transcription_ready()
+        # the reminders while a meeting records (#22603; recording_stop_mock.py checks and keeps them)
+        out.update({k: cfg[k] for k in ("meeting_quiet_minutes", "meeting_limit_minutes", "meeting_quiet_auto_end") if k in cfg})
     if MOCK_LEADERS and not space:
         out["leaders"] = MOCK_LEADERS
     return out
@@ -5146,7 +5165,7 @@ def managers_route(h, method, p):
     """GET/POST /api/v1/managers, POST …/{id}/code, PATCH / DELETE …/{id} (hub/managers.go)."""
     if not (p == "/api/v1/managers" or p.startswith("/api/v1/managers/")): return False
     if os.environ.get("MOCK_MANAGERS") == "0":
-        return h.send_json({"error": "not found"}, 404) or True
+        return h.send_json({"error": "not found"}, 404, add_error_code=False) or True
     # As the hub: a manager never installed stays (its code expired: installing in the past) until 7 days after
     # its last code expired, then leaves the roster (db.ManagerInstallKept).
     MANAGERS["list"] = [m for m in MANAGERS["list"] if not m.get("installing") or
@@ -9095,6 +9114,10 @@ if MOCK_TASKS:
             # a model Persona picked: "Edit"'s model field says an empty one keeps it (#2975)
             dict(_ptask("处理 PR #42 的 review 意见", False, "PR #42 在 weather 仓库；review 类的活你常用 Codex。"), model="gpt-5.5")]),
     })
+    # MOCK_TASK_BATCH=1: one reply started three tasks, so their hand-offs are a group (HandoffGroup.tsx, three or more):
+    # plan_mock_1 also starts the release notes.
+    if os.environ.get("MOCK_TASK_BATCH") == "1":
+        TASK_PLANS["plan_mock_1"]["tasks"].append(_ptask("整理发布说明", True, "只读：只看这周合并的 PR。", "todo_task_release"))
 
     def _feed(fid, minutes, kind, ref, body=None):
         return {"id": fid, "conversation": ASK1, "at": ago(minutes=minutes), "kind": kind, "ref": ref, "body": body or {}}
@@ -10372,6 +10395,26 @@ INTERACTION_HISTORY = [  # GET /api/v1/interactions/history: requests already an
      "cwd": "/Users/me/code/blog", "kind": "permission", "created_at": ago(hours=6), "tool_name": "Bash",
      "tool_input": {"command": "npm run build", "description": "构建站点"}, "resolution": "allow", "resolved_at": ago(hours=6)},
 ]
+# MOCK_ANSWERED_VIA=1 (#22663): answered cards in the history's record shape, each saying where it was answered (a device,
+# a chat channel, an extension, no device), for the web's Notifications card history.
+ANSWERED_VIA_HISTORY = [
+    {"interaction": {"id": "ix_via_web", "machine_id": "studio", "session_id": BLOG, "kind": "permission", "created_at": ago(minutes=40),
+                     "tool_name": "Bash", "tool_input": {"command": "ol POST /calendar/events '{\"summary\":\"周会\"}'"}},
+     "status": "resolved", "resolved_at": ago(minutes=39), "resolution": {"allow": True}, "ended_by": "device",
+     "answered_via": {"kind": "device", "device_id": "dev_web", "device": "工作电脑上的浏览器", "platform": "web", "role": "full", "owner": True}},
+    {"interaction": {"id": "ix_via_watch", "machine_id": "studio", "session_id": BLOG, "kind": "permission", "created_at": ago(minutes=55),
+                     "tool_name": "Bash", "tool_input": {"command": "ol POST /conversations/oc_example/messages '{\"text\":\"今晚发版\"}'"}},
+     "status": "resolved", "resolved_at": ago(minutes=54), "resolution": {"allow": False}, "ended_by": "device",
+     "answered_via": {"kind": "device", "device_id": "dev_watch", "device": "Apple Watch", "platform": "watchos", "role": "answer", "owner": True}},
+    {"interaction": {"id": "ix_via_lark", "machine_id": "studio", "session_id": BLOG, "kind": "permission", "created_at": ago(hours=2),
+                     "tool_name": "Bash", "tool_input": {"command": "ol PATCH /todos/example '{\"done\":true}'"}},
+     "status": "resolved", "resolved_at": ago(hours=2), "resolution": {"allow": True},
+     "answered_via": {"kind": "channel", "channel": "lark"}},
+    {"interaction": {"id": "ix_via_ext", "machine_id": "studio", "session_id": BLOG, "kind": "permission", "created_at": ago(hours=3),
+                     "tool_name": "Bash", "tool_input": {"command": "npm run deploy"}},
+     "status": "resolved", "resolved_at": ago(hours=3), "resolution": {"allow": False}, "ended_by": "extension",
+     "answered_via": {"kind": "extension", "extension": "example-reviewer", "role": "extension"}},
+] if os.environ.get("MOCK_ANSWERED_VIA") == "1" else []
 INTERACTIONS = [
     {"id": "ix_tests", "machine_id": "macbook", "session_id": TESTS, "session_title": "补齐网络层的单元测试",
      "cwd": "/Users/me/code/weather", "kind": "question", "created_at": ago(minutes=2), "expires_at": later(minutes=28),
@@ -21295,6 +21338,29 @@ def search_card_text(text):
     return _SEARCH_CARD.sub(one, text)
 
 
+_SEARCH_LEADING_CONTEXT = re.compile(r"\s*<persona-context\b([^>]*)>(.*?)</persona-context>", re.S)
+
+
+def search_delivered(text):
+    """A message Persona delivered for someone else (#22046), as prompts.DeliveredSource reads it: a leading
+    message-source block that is not the owner's mark, or another conversation's relay envelope."""
+    at = 0
+    while True:
+        m = _SEARCH_LEADING_CONTEXT.match(text, at)
+        if not m:
+            return False
+        attrs, body = m.group(1), m.group(2).strip()
+        if 'kind="message-source"' in attrs:
+            try:
+                meta = json.loads(body)
+            except ValueError:
+                return False
+            return isinstance(meta, dict) and meta.get("author") != "user" and bool(meta.get("kind"))
+        if 'kind="context"' in attrs and 'title="来自对话「' in attrs and body.startswith("这条消息不是用户本人发的"):  # i18n-ignore: the relay envelope's exact words
+            return True
+        at = m.end()
+
+
 def search_index_text(item):
     """What the manager's index keeps of an item (spec/fixtures/chat-search "index"); None for nothing."""
     if item.get("kind") != "text":
@@ -21303,7 +21369,7 @@ def search_index_text(item):
     if item.get("role") == "assistant":
         text = search_plain(search_card_text(text))
     elif item.get("role") == "user":
-        if item.get("from") or item.get("injected"):
+        if item.get("from") or item.get("injected") or item.get("source") or search_delivered(text):
             return None
         for r in _SEARCH_DROP:
             text = r.sub("", text)
@@ -23499,7 +23565,7 @@ def churn(rounds, ms, steps=1, final=False, inbox=False, waiting=False, real=Fal
 
 # ---------- truth and single changes (ScreenTruthTests, RenderBudgetTests; docs/apple/ios-state.md) ----------
 # GET /mock/truth: what the hub holds now, shaped like the app's probe.agents-list (`states` and `last` by
-# "<machine>/<session>", `asks` the questions about agents): the tests compare the screen with it.
+# "<machine>/<session>", `asks` the questions about agents, `needs_you` the agents that need the user).
 # GET /mock/bump?what=rev|last|needs|ask|resolve: one change, pushed like the real hub (the machine's whole session list,
 # or one interaction): `rev` a working agent's transcript grew (rev, updated_at: most real pushes), `last` its last line, `needs` a working agent starts needing the user, `ask` a
 # question comes for an agent, `resolve` it is answered. Returns what changed. /mock/reset undoes them.
@@ -23509,10 +23575,15 @@ BUMPED = {"asks": [], "n": 0}
 def truth():
     agents = [s for s in out_by_machine(all_sessions()) if not s.get("assistant")]
     keys = {s["session_id"]: s["machine_id"] + "/" + s["session_id"] for s in agents}
+    interactions = mock_interactions()
+    asking = {(ix.get("machine_id"), ix["session_id"]) for ix in interactions}
     return {"states": {keys[s["session_id"]]: s["state"] for s in agents},
             "last": {keys[s["session_id"]]: s.get("last_text") or "" for s in agents},
             # What GET /api/v1/interactions serves (the expanded inbox too), not only INTERACTIONS: the app shows those.
-            "asks": sorted(ix["id"] for ix in mock_interactions() if ix["session_id"] in keys),
+            "asks": sorted(ix["id"] for ix in interactions if ix["session_id"] in keys),
+            # The badge counts each Agent once, including terminal waits without a card (#22027).
+            "needs_you": sorted(s["machine_id"] + "/" + s["session_id"] for s in agents
+                                if s["state"] == "needs_you" or (s["machine_id"], s["session_id"]) in asking),
             "titles": {keys[s["session_id"]]: s.get("title") or "" for s in agents}}
 
 
@@ -27436,7 +27507,7 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/v1/fleet":
             return self.send_json({"fleet": mock_fleet() if MOCK_FLEET else {"phase": "", "needsYou": 0, "working": 0, "unread": 0, "items": []}})
         if p == "/api/v1/interactions/history":
-            return self.send_json({"interactions": out_by_machine(INTERACTION_HISTORY) + delegate_history(q)})
+            return self.send_json({"interactions": out_by_machine(INTERACTION_HISTORY) + delegate_history(q) + ANSWERED_VIA_HISTORY})
         if p == "/mock/delegate": return self.send_json(*mock_delegate(q))
         if p == "/mock/reanswered": return self.send_json({"reanswered": REANSWERED})
         if p == "/mock/resolved": return self.send_json({"resolved": RESOLVED})
@@ -27526,7 +27597,7 @@ class H(BaseHTTPRequestHandler):
                            for x in SESSIONS]
             del RECONNECTS[:], STARTED[:], SEEN[:], PLAN_START_LOG[:]
             INTERACTIONS.extend(SESSION_CLOSE["interactions"])
-            SESSION_CLOSE.update(fail=False, attempts=[], closed=[], interactions=[])
+            SESSION_CLOSE.update(fail=False, occupied="", attempts=[], closed=[], interactions=[])
             SESSIONS.extend(SESSION_DELETED); del SESSION_DELETED[:]
             ARCHIVE_CLOSE["mode"] = os.environ.get("MOCK_ARCHIVE_CLOSE", "")
             reset_agent_archives()  # MOCK_AGENT_ARCHIVES: the two archived agents again, the rest back in the list as they were
@@ -27566,7 +27637,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         if p == "/mock/session_close":
             if "fail" in q: SESSION_CLOSE["fail"] = q["fail"][0] == "1"
-            return self.send_json({k: SESSION_CLOSE[k] for k in ("fail", "attempts", "closed")})
+            if "occupied" in q: SESSION_CLOSE["occupied"] = q["occupied"][0] if q["occupied"][0] in SESSION_CLOSE_WORDS else ""
+            return self.send_json({k: SESSION_CLOSE[k] for k in ("fail", "occupied", "attempts", "closed")})
         if p == "/mock/subagent-step" and os.environ.get("MOCK_SUBAGENT_CARDS") == "1":
             return self.send_json(subagent_step())
         if p == "/mock/monitor_event":
@@ -29664,6 +29736,17 @@ class H(BaseHTTPRequestHandler):
             if SESSION_CLOSE["fail"]: return self.send_json({"error": "节点离线，停止失败，标签已保留"}, 503)
             s = next((s for s in SESSIONS if s["machine_id"] == mid and s["session_id"] == sid), None)
             if s is None: return self.send_json({"error": "没有这个 Agent"}, 404)
+            occupied = SESSION_CLOSE["occupied"]
+            if occupied and json.loads(self.last_body or b"{}").get("terminal_token") != SESSION_CLOSE_TOKEN:
+                refusal = {"error": SESSION_CLOSE_WORDS[occupied][cron_lang(self.headers.get("Accept-Language"))],
+                           "code": "agent_busy", "delivered": "none", "reason": "terminal_changed", "occupant": occupied,
+                           "folder": "api", "close_token": SESSION_CLOSE_TOKEN}
+                if occupied == "agent":
+                    refusal.update(program="Claude Code", title="Crash analysis", working=False,
+                                   occupant_session_id="0d000000-0000-4000-8000-000000022965")
+                elif occupied == "command":
+                    refusal["program"] = "vim"
+                return self.send_json(refusal, 409)
             s.update(state="offline", status="offline")
             SESSION_CLOSE["closed"].append(key)
             ended = [x for x in INTERACTIONS if x["machine_id"] == mid and x["session_id"] == sid]
@@ -32132,6 +32215,91 @@ if os.environ.get("MOCK_EXTENSION_NOTIFICATIONS") == "1" and EXTENSIONS_API:
     def plugins_route(handler, p, body):
         if _extension_notifications.route(handler, p, body): return True
         return _plugins_route_without_notifications(handler, p, body)
+
+
+# ---------- MOCK_NOTIFICATIONS: the assistant's notification log (GET /api/v1/assistant/notifications, #22037) ----------
+# MOCK_NOTIFICATIONS=1: a log like a hub with a few daily scheduled tasks: runs synthesized from the run log, a pushed
+# result, a failed run and a main-chat reminder. Each starts as the hub's startingAck has it since #22089: a scheduled
+# task's record unhandled only when its run failed, a reminder (notify_user) always; the rest handled at its own time.
+# =raw-titles: the titles as a hub before #22037 wrote them (the task conversation's prompt, the main chat's directory
+# name "assistant").
+MOCK_HELP.append("MOCK_NOTIFICATIONS=1|raw-titles  The Inbox's History tab lists scheduled-task runs, a pushed result, a failed run and a main-chat reminder (#22037), unhandled only for the failed run and the reminder (#22089); raw-titles: conversation titles as hubs before #22037 sent them")
+if os.environ.get("MOCK_NOTIFICATIONS"):
+    _notification_acks = {}
+    _plugins_route_without_assistant_notifications = plugins_route
+
+    def _assistant_notifications():
+        raw = os.environ.get("MOCK_NOTIFICATIONS") == "raw-titles"
+        now = datetime.now(timezone.utc)
+        machine, main = ASSISTANT_CONFIG["machine_id"], ASSISTANT_CONFIG["main"]
+
+        def at(hours):
+            return (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def task_chat(name, prompt):
+            return f"⏰ {name}（定时任务）{prompt}" if raw else name  # i18n-ignore: a task conversation's title as the hub sends it
+
+        tasks = [("r101", "晚间回顾", "把今天的日程、待办和消息整理成一页，先说要我做的", 3),  # i18n-ignore: mock data
+                 ("r102", "早报", "给我今天的早报，一屏以内，先说天气和第一个会", 9),  # i18n-ignore: mock data
+                 ("r103", "周报整理", "每周一把上周的提交和会议整理成周报草稿", 19),  # i18n-ignore: mock data
+                 ("r104", "晚间回顾", "把今天的日程、待办和消息整理成一页，先说要我做的", 27)]  # i18n-ignore: mock data
+        out = []
+        for run, name, prompt, hours in tasks:
+            out.append({"id": "run:" + run, "kind": "routine_push", "source": "schedule_run", "title": name, "at": at(hours),
+                        "machine_id": machine, "session_id": "task-" + run, "conversation_title": task_chat(name, prompt),
+                        "task_id": "task-" + run, "task_title": name, "run_id": run, "run_status": "ok"})
+        out.append({"id": "ntf_mock_result", "kind": "routine_push", "source": "routine_done", "title": "今天 3 件事做完，明天 2 个会",  # i18n-ignore: mock data
+                    "body": "明早 9:30 的评审要你先看一眼草稿。", "at": at(26), "machine_id": machine, "session_id": "task-r104",  # i18n-ignore: mock data
+                    "conversation_title": task_chat("晚间回顾", tasks[0][2]), "task_id": "task-r104", "task_title": "晚间回顾",  # i18n-ignore: mock data
+                    "run_id": "r104", "run_status": "ok"})
+        out.append({"id": "ntf_mock_flight", "kind": "notify_user", "source": "notify_user", "title": "航班出发提醒",  # i18n-ignore: mock data
+                    "body": "16:40 起飞，现在出发正好。", "at": at(30), "machine_id": machine, "session_id": main,  # i18n-ignore: mock data
+                    "conversation_title": "assistant" if raw else "主对话"})  # i18n-ignore: as the hub names the main chat
+        out.append({"id": "run:r105", "kind": "routine_push", "source": "schedule_run", "title": "周报整理", "at": at(43),  # i18n-ignore: mock data
+                    "body": "读不到日历：授权过期了，重新登录后下次按时再跑。", "machine_id": machine, "session_id": "task-r105",  # i18n-ignore: mock data
+                    "conversation_title": task_chat("周报整理", tasks[2][2]), "task_id": "task-r105", "task_title": "周报整理",  # i18n-ignore: mock data
+                    "run_id": "r105", "run_status": "failed"})
+        for rec in out:
+            if rec["id"] in _notification_acks:  # the owner's own mark: a time when handled, None when reopened
+                handled = _notification_acks[rec["id"]]
+            else:  # the hub's startingAck (#22089); the mock's records never fail delivery or ask the owner
+                handled = None if rec["kind"] != "routine_push" or rec.get("run_status") == "failed" else rec["at"]
+            rec["ack"] = {"state": "handled", "at": handled} if handled else {"state": "unhandled"}
+        return out
+
+    def plugins_route(handler, p, body):
+        if p == "/api/v1/assistant/notifications" and body is None:
+            return handler.send_json({"notifications": _assistant_notifications()}) or True
+        if p.startswith("/api/v1/assistant/notifications/") and p.endswith("/ack") and body is not None:
+            nid = unquote(p[len("/api/v1/assistant/notifications/"):-len("/ack")])
+            state = (json.loads(body or b"{}") or {}).get("state") or "handled"
+            if state == "handled":
+                _notification_acks[nid] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            else:
+                _notification_acks[nid] = None
+            rec = next((r for r in _assistant_notifications() if r["id"] == nid), None)
+            if rec is None:
+                return handler.send_json({"error": "notification not found"}, 404) or True
+            return handler.send_json({"notification": rec}) or True
+        return _plugins_route_without_assistant_notifications(handler, p, body)
+
+
+# MOCK_CONVERSATION_TOPICS=1: the hub offers Conversation Topics and every assistant conversation has five topics that
+# need the owner (GET /api/v1/assistant/conversations/{id}/topics): a conversation where the review has something.
+MOCK_HELP.append("MOCK_CONVERSATION_TOPICS=1  Every assistant conversation's Conversation Topics board has 5 topics that need action (#22037)")
+if os.environ.get("MOCK_CONVERSATION_TOPICS") == "1":
+    _features_without_conversation_topics = features
+    _plugins_route_without_conversation_topics = plugins_route
+
+    def features():
+        return _features_without_conversation_topics() + ["conversation_topics"]
+
+    def plugins_route(handler, p, body):
+        if body is None and p.startswith("/api/v1/assistant/conversations/") and p.endswith("/topics"):
+            board = {"logical_conversation_id": unquote(p.split("/")[5]), "version": 1, "freshness": "fresh", "persistent": True,
+                     "counts": {"needs_action": 5, "handed_off": 0, "resolved": 0, "total": 5}, "topics": []}
+            return handler.send_json({"capability": "available", "board": board}) or True
+        return _plugins_route_without_conversation_topics(handler, p, body)
 
 
 # ---------- MOCK_EXTENSION_AUTH: CLI tools and sign-in (docs/extensions/extensions.md "Command-line programs (tools)" "Sign-in (auth)", #4507) ----------

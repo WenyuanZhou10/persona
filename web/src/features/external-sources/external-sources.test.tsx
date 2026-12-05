@@ -10,8 +10,7 @@ import { parse } from "../../lib/router";
 import { getState } from "../../lib/store";
 import { TodosView } from "../../views/Todos";
 import { InboxDetail } from "../../views/inbox/InboxDetail";
-import { ChannelPage } from "../../views/settings/Channels";
-import { IntegrationDetail } from "../../views/settings/IntegrationDetail";
+import { IntegrationDetail } from "../../test/legacy-integration-detail";
 import { SourcesUI } from "../../views/subscriptions/SourcesUI";
 import { normalizeExternalBindingSummary, readExternalPolicy, saveExternalPolicy, type BindingInput, type BindingMatch, type ExternalBinding, type ExternalPolicy, type ExternalRef } from "./api";
 import { ExternalSourceSettings } from "./ExternalSourceSettings";
@@ -372,8 +371,7 @@ describe("external sources in work and Inbox", () => {
 
 describe("external sources in Settings", () => {
   it.each([
-    ["legacy Channels", () => <ChannelPage id="feishu" onBack={() => {}} onSettings={() => {}} />],
-    ["unified Integration detail", () => <IntegrationDetail integrationsV2 target={{ kind: "builtin", id: "chat-fixture", channelId: "feishu", connectorId: null, manager: "assistant" }} />],
+    ["unified Integration detail", () => <IntegrationDetail target={{ kind: "builtin", id: "chat-fixture", channelId: "feishu", connectorId: null, manager: "assistant" }} />],
     ["legacy Sources", () => <SourcesUI title="Sources" />],
     ["unified Data Flow", () => <SourcesUI title="Data Flow" initialView="graph" />],
   ] as const)("edits only channel defaults and links to work in %s", async (_name, view) => {

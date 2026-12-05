@@ -285,6 +285,9 @@ UPDATE_URL="${PERSONA_UPDATE_URL:-$PERSONA_PUBLISH_URL/dl}"
 LDFLAGS="-s -w -X main.version=$VERSION -X main.channel=release -X main.build=$BUILD -X main.commit=$STAMP -X main.updateURL=$UPDATE_URL"
 # The runtime packages personad carries (the DSH plugin's code, docs/integrations/runtimes.md "Auto-update"), from integrations/.
 (cd server && go generate ./internal/runtimepkg)
+# Their size budget is a release check, not part of every test run (TestDistBudget, docs/operations/release.md
+# "Publishing personad"): -v prints the measured size, and a release over the budget stops here.
+(cd server && go test -tags releasecheck -count=1 -run '^TestDistBudget$' -v ./internal/runtimepkg)
 # The tags are server/build-tags.txt (server/internal/buildtags). No persona file builds differently with any of them
 # (TestOneBuild). The public marker marks the binary for check_bundle_privacy.py, which then knows the dependency
 # constants it may skip. The ts_omit_ tags leave out the tailscale.com features persona never uses.

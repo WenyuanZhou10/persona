@@ -1,19 +1,27 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // An open "Needs you" item the model sorted under older criteria is sorted again once, and only that one: not one
@@ -141,6 +149,7 @@ type settleLark struct {
 	groupLark
 	mu     sync.Mutex
 	answer string
+	err    error
 	asks   []connector.GroupToolCall
 }
 
@@ -148,6 +157,9 @@ func (c *settleLark) GroupTool(_ context.Context, call connector.GroupToolCall) 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.asks = append(c.asks, call)
+	if c.err != nil {
+		return nil, c.err
+	}
 	return json.RawMessage(c.answer), nil
 }
 
@@ -155,6 +167,12 @@ func (c *settleLark) set(answer string) {
 	c.mu.Lock()
 	c.answer = answer
 	c.mu.Unlock()
+}
+
+func (c *settleLark) askedCalls() []connector.GroupToolCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]connector.GroupToolCall(nil), c.asks...)
 }
 
 // settleModel answers the settle prompt with reply and counts those calls; any other prompt gets the judge's "no".
@@ -357,7 +375,8 @@ func TestInboxSettleGroup(t *testing.T) {
 	}
 }
 
-// What the pass leaves alone: FYI, an item its conversation handles, one with no anchor, one asked about recently.
+// What the pass leaves alone: FYI, an item its conversation handles, one with no anchor, ungrouped non-DM chats,
+// non-replaceable suggestions, Persona's own sends, visibility/external-routing guards, and one asked about recently.
 func TestInboxSettleSkips(t *testing.T) {
 	c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
 	c.set(`{"messages":[{"id":"m1052","pos":"1052","sender":"我","text":"示例：好","mine":true}]}`)
@@ -367,7 +386,13 @@ func TestInboxSettleSkips(t *testing.T) {
 		func(it *InboxItem) { it.Tier = TierFYI },
 		func(it *InboxItem) { it.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingLooking} },
 		func(it *InboxItem) { it.Lark.ReplyTo = "" },
-		func(it *InboxItem) { it.Group = nil },
+		func(it *InboxItem) { it.Group = nil; it.Lark.IsGroup = true; it.Kind = KindGroup },
+		func(it *InboxItem) { it.Group = nil; it.Kind = KindBot },
+		func(it *InboxItem) { it.Group = nil; it.Lark.FeedID = "" },
+		func(it *InboxItem) { it.Group = nil; it.Source = "example" },
+		func(it *InboxItem) {
+			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: "示例：跟进"}
+		},
 	} {
 		h.inbox.mu.Lock()
 		saved := *it
@@ -668,5 +693,804 @@ func TestGroupStateHasSelfReplyReadsSettledOf(t *testing.T) {
 		if groupStateHasSelfReply(&InboxItem{SettledOf: ev}, "1") {
 			t.Fatalf("%q counted", ev)
 		}
+	}
+}
+
+func attachReplyDraft(it *InboxItem, mode string) {
+	now := time.Now().UTC()
+	switch mode {
+	case "twin":
+		it.SuggestSeq = 2
+		it.Suggestion = &InboxSuggestion{Version: 2, Kind: SuggestReply, Text: "示例：待确认回复草稿", At: now}
+		it.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingDone, MachineID: "server", SessionID: "s1"}
+		it.Agent = &InboxAgent{State: AgentDrafted, Draft: "示例：待确认回复草稿", MachineID: "server", SessionID: "s1", Of: it.Last}
+		it.ReplyInstruction = &InboxChainEntry{ID: "c1", Kind: ChainInstructed, Detail: "示例：更简短"}
+	case "legacy":
+		it.Suggestion = nil
+		it.Handling = nil
+		it.Agent = &InboxAgent{State: AgentDrafted, Draft: "示例：旧版回复草稿"}
+	case "on_demand":
+		it.SuggestSeq = 1
+		it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "示例：按需生成草稿", OnDemand: true, At: now}
+		it.Handling = nil
+		it.Agent = nil
+	case "failed_attempt":
+		it.SuggestSeq = 1
+		it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "示例：发送失败草稿", At: now}
+		it.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingFailed, MachineID: "server", SessionID: "s1", Error: "send failed"}
+		it.Agent = &InboxAgent{State: AgentFailed, MachineID: "server", SessionID: "s1", Of: it.Last}
+		it.SuggestionAttempts = []*InboxSuggestionAttempt{{Version: 1, Status: suggestionFailed, Retryable: true, Text: "示例：发送失败草稿", At: now}}
+	}
+}
+
+// Open "Needs you" items with a waiting reply draft (grouped or ungrouped Lark direct chats, twin / legacy / on_demand /
+// failed attempt drafts, including items already read) are settled by settleInbox: replied clears the draft, closes
+// handling and delivers NoteClosed via tellSoon, records self_replied and files done_by=replied; over clears the draft
+// and files done_by=manager; reopening keeps no ghost draft and is not re-filed on the same evidence.
+func TestInboxSettleReplyDraftSettledRepliedAndOver(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		ungrouped bool
+		read      bool
+		draftMode string
+		verdict   string
+		wantBy    string
+		wantKind  string
+	}{
+		{"grouped twin replied", false, false, "twin", `{"state":"replied","reason":"已回复"}`, "replied", ChainSelfReplied},
+		{"ungrouped dm twin replied", true, false, "twin", `{"state":"replied","reason":"已回复"}`, "replied", ChainSelfReplied},
+		{"ungrouped dm read twin replied", true, true, "twin", `{"state":"replied","reason":"已回复"}`, "replied", ChainSelfReplied},
+		{"ungrouped dm legacy draft replied", true, false, "legacy", `{"state":"replied","reason":"已回复"}`, "replied", ChainSelfReplied},
+		{"ungrouped dm on_demand draft replied", true, false, "on_demand", `{"state":"replied","reason":"已回复"}`, "replied", ChainSelfReplied},
+		{"grouped failed attempt draft replied", false, false, "failed_attempt", `{"state":"replied","reason":"已回复"}`, "replied", ChainSelfReplied},
+		{"ungrouped dm twin over", true, false, "twin", `{"state":"over","reason":"对方取消"}`, doneByManager, ChainDone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
+			c.set(`{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
+				{"id":"m1052","pos":"1052","sender":"我","text":"示例：下午三点","mine":true}]}`)
+			n, mu, model := settleModel(t, tc.verdict)
+			h, it := settleHub(t, c, model, false)
+			if tc.draftMode == "twin" {
+				h.setConfig(func(cfg *assistantwire.InboxConfig) { cfg.Agent.Enabled = true })
+				h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusIdle})
+			}
+			h.inbox.mu.Lock()
+			if tc.ungrouped {
+				it.Group = nil
+			}
+			it.Read = tc.read
+			attachReplyDraft(it, tc.draftMode)
+			h.inbox.mu.Unlock()
+
+			h.settleAndWait()
+			if tc.draftMode == "twin" {
+				// Serialize with tellSoon and drain the queued NoteClosed delivery.
+				h.deliverNotes(context.Background(), it)
+			}
+
+			h.inbox.mu.Lock()
+			open, doneBy, settledOf := it.open(), it.DoneBy, it.SettledOf
+			sug := currentSuggestion(it)
+			replyInstr := it.ReplyInstruction
+			listed := it.listed()
+			last := it.Chain[len(it.Chain)-1]
+			var draft string
+			if it.Agent != nil {
+				draft = it.Agent.Draft
+			}
+			attempts := len(it.SuggestionAttempts)
+			rejectedDraft := it.RejectedReplyDraft
+			rejectedDrafts := slices.Clone(it.RejectedReplyDrafts)
+			h.inbox.mu.Unlock()
+
+			if open || doneBy != tc.wantBy || settledOf != "1052" {
+				t.Fatalf("open=%v doneBy=%q settledOf=%q, want false %q 1052", open, doneBy, settledOf, tc.wantBy)
+			}
+			if sug != nil || listed.Suggestion != nil || draft != "" || replyInstr != nil {
+				t.Fatalf("stale draft remained: sug=%+v listed=%+v draft=%q instr=%+v", sug, listed.Suggestion, draft, replyInstr)
+			}
+			if last.Kind != tc.wantKind {
+				t.Fatalf("last chain entry %+v, want %q", last, tc.wantKind)
+			}
+			if tc.wantBy == "replied" && listed.DoneBy != "source_replied" {
+				t.Fatalf("listed.DoneBy=%q, want source_replied", listed.DoneBy)
+			}
+			if tc.draftMode == "twin" {
+				wantClose := "self_replied"
+				if tc.wantBy == doneByManager {
+					wantClose = "read"
+				}
+				wantPrompt := "s1: " + inboxProcessingPrompt("", renderNote(inboxNote{Name: prompts.NoteClosed, Text: wantClose}, h.owner(context.Background())))
+				sent := h.f.sentToAgents()
+				if len(sent) != 1 || sent[0] != wantPrompt {
+					t.Fatalf("tellSoon NoteClosed deliveries=%q, want [%q]", sent, wantPrompt)
+				}
+			}
+			if tc.draftMode == "on_demand" {
+				if rejectedDraft != "示例：按需生成草稿" || !slices.Contains(rejectedDrafts, "示例：按需生成草稿") {
+					t.Fatalf("on-demand rejected history missing: last=%q all=%q", rejectedDraft, rejectedDrafts)
+				}
+			}
+			if tc.draftMode == "failed_attempt" && attempts != 1 {
+				t.Fatalf("failed attempt history lost: %d", attempts)
+			}
+			mu.Lock()
+			calls := *n
+			mu.Unlock()
+			if calls != 1 {
+				t.Fatalf("%d model calls, want 1", calls)
+			}
+
+			// Reopened by hand: no ghost draft returns, and the same reply does not re-file it even if a new draft is added.
+			h.inbox.mu.Lock()
+			it.DoneAt, it.DoneBy = nil, ""
+			it.SuggestSeq++
+			it.Suggestion = &InboxSuggestion{Version: it.SuggestSeq, Kind: SuggestReply, Text: "示例：重开后新草稿"}
+			h.inbox.settleAsked = map[string]time.Time{}
+			h.inbox.mu.Unlock()
+			h.settleAndWait()
+			h.inbox.mu.Lock()
+			reopened := it.open()
+			stillSug := currentSuggestion(it)
+			h.inbox.mu.Unlock()
+			if !reopened || stillSug == nil || stillSug.Text != "示例：重开后新草稿" {
+				t.Fatalf("reopened item was re-filed on SettledOf: open=%v sug=%+v", reopened, stillSug)
+			}
+		})
+	}
+}
+
+// A committed verdict replaces a waiting reply draft with a follow-up to-do suggestion (bumping SuggestSeq past the
+// superseded draft's version) and remains idempotent across subsequent passes and hand dismissal until a newer message arrives.
+func TestInboxSettleReplyDraftCommittedReplacesWithTodoIdempotently(t *testing.T) {
+	for _, ungrouped := range []bool{false, true} {
+		name := "grouped"
+		if ungrouped {
+			name = "ungrouped_dm"
+		}
+		t.Run(name, func(t *testing.T) {
+			c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
+			c.set(`{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：初稿什么时候发？"},
+				{"id":"m1052","pos":"1052","sender":"我","text":"示例：明天发你","mine":true}]}`)
+			n, mu, model := settleModel(t, `{"state":"committed","reason":"答应明天","todo":"示例：明天把初稿发给丙"}`)
+			h, it := settleHub(t, c, model, false)
+			h.inbox.mu.Lock()
+			if ungrouped {
+				it.Group = nil
+			}
+			attachReplyDraft(it, "twin")
+			h.inbox.mu.Unlock()
+
+			h.settleAndWait()
+
+			h.inbox.mu.Lock()
+			open := it.open()
+			g := currentSuggestion(it)
+			draft := it.Agent.Draft
+			replyInstr := it.ReplyInstruction
+			h.inbox.mu.Unlock()
+			if !open || g == nil || g.Kind != SuggestTodo || g.Text != "示例：明天把初稿发给丙" || g.Version != 3 {
+				t.Fatalf("open=%v sug=%+v, want open SuggestTodo v3", open, g)
+			}
+			if draft != "" || replyInstr != nil {
+				t.Fatalf("superseded draft fields leaked: draft=%q instr=%+v", draft, replyInstr)
+			}
+
+			// A later pass while SuggestTodo is waiting must not touch it or clear settleSeen.
+			h.inbox.mu.Lock()
+			h.inbox.settleAsked = map[string]time.Time{}
+			h.inbox.mu.Unlock()
+			h.settleAndWait()
+			h.inbox.mu.Lock()
+			g2 := currentSuggestion(it)
+			h.inbox.mu.Unlock()
+			if g2 == nil || g2.Kind != SuggestTodo || g2.Version != 3 {
+				t.Fatalf("SuggestTodo changed on repeat pass: %+v", g2)
+			}
+
+			// Dismissing the SuggestTodo must not re-ask the model for the same message position 1052.
+			h.inbox.mu.Lock()
+			it.Suggestion = nil
+			h.inbox.settleAsked = map[string]time.Time{}
+			h.inbox.mu.Unlock()
+			h.settleAndWait()
+
+			mu.Lock()
+			calls := *n
+			mu.Unlock()
+			if calls != 1 {
+				t.Fatalf("%d model calls after repeat + dismiss, want 1", calls)
+			}
+		})
+	}
+}
+
+// An "open" verdict keeps the waiting reply draft intact and does not re-ask the model on the same message position.
+func TestInboxSettleReplyDraftOpenKeepsDraft(t *testing.T) {
+	c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
+	c.set(`{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
+		{"id":"m1052","pos":"1052","sender":"我","text":"示例：收到，我先看下","mine":true}]}`)
+	n, mu, model := settleModel(t, `{"state":"open","reason":"尚未答复"}`)
+	h, it := settleHub(t, c, model, false)
+	h.inbox.mu.Lock()
+	it.Group = nil
+	attachReplyDraft(it, "twin")
+	h.inbox.mu.Unlock()
+
+	for range 2 {
+		h.inbox.mu.Lock()
+		h.inbox.settleAsked = map[string]time.Time{}
+		h.inbox.mu.Unlock()
+		h.settleAndWait()
+	}
+
+	h.inbox.mu.Lock()
+	open, g := it.open(), currentSuggestion(it)
+	h.inbox.mu.Unlock()
+	if !open || g == nil || g.Kind != SuggestReply || g.Version != 2 || g.Text != "示例：待确认回复草稿" {
+		t.Fatalf("open=%v sug=%+v, want untouched SuggestReply v2", open, g)
+	}
+	mu.Lock()
+	calls := *n
+	mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("%d model calls, want 1", calls)
+	}
+}
+
+// Ungrouped Lark direct chats respect secondary account thread keys, settlePerPass quota, settleEvery/settleSpacing
+// throttling, and fail-closed visibility boundaries before any connector or model call.
+func TestInboxSettleUngroupedDirectChatQuotaAccountAndVisibility(t *testing.T) {
+	t.Run("secondary account thread and bounded quota", func(t *testing.T) {
+		c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
+		c.set(`{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：在吗"}]}`)
+		_, _, model := settleModel(t, `{"state":"open"}`)
+		h, _ := admitHub(t, model, c)
+		if err := h.inboxReady(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		h.inbox.mu.Lock()
+		for i := range settlePerPass + 4 {
+			id := "lark:DM" + string(rune('A'+i)) + ":1050"
+			feed := "DM" + string(rune('A'+i))
+			acc := 1
+			if i == 0 {
+				acc = 2
+			}
+			it := &InboxItem{
+				ID: id, Source: "lark", Kind: KindDM, Title: "示例私聊", Summary: "示例",
+				Tier: TierAction, Last: "1051", TriagedAt: "1051", UpdatedAt: now.Add(time.Duration(i) * time.Second),
+				Lark: &InboxLark{AccountID: acc, FeedID: feed, IsGroup: false, StartPosition: "1050", ReplyTo: "m1051"},
+			}
+			attachReplyDraft(it, "twin")
+			h.inbox.items[id] = it
+		}
+		// Force the account-2 item to be oldest-updated? Make it newest so it's in the first pass.
+		h.inbox.items["lark:DMA:1050"].UpdatedAt = now.Add(time.Hour)
+		h.inbox.mu.Unlock()
+
+		h.settleAndWait()
+		if len(c.asks) != settlePerPass {
+			t.Fatalf("got %d connector calls, want bounded settlePerPass=%d", len(c.asks), settlePerPass)
+		}
+		sawAcc2 := false
+		for _, ask := range c.asks {
+			if ask.Thread == "chat:2:DMA" {
+				sawAcc2 = true
+			}
+		}
+		if !sawAcc2 {
+			t.Fatalf("expected chat:2:DMA in asks %+v", c.asks)
+		}
+
+		// Immediate second pass within settleSpacing does zero connector calls.
+		h.inbox.mu.Lock()
+		h.inbox.settlePass = time.Now()
+		h.inbox.mu.Unlock()
+		h.settleInbox(context.Background())
+		h.inbox.settling.Lock()
+		h.inbox.settling.Unlock() //nolint:staticcheck // waiting for pass
+		if len(c.asks) != settlePerPass {
+			t.Fatalf("spacing ignored: got %d asks, want %d", len(c.asks), settlePerPass)
+		}
+
+		// Next pass after spacing scans only the remaining 4 items; the first 8 stay throttled by settleEvery.
+		h.settleAndWait()
+		if len(c.asks) != settlePerPass+4 {
+			t.Fatalf("got %d asks after second pass, want %d", len(c.asks), settlePerPass+4)
+		}
+		h.settleAndWait()
+		if len(c.asks) != settlePerPass+4 {
+			t.Fatalf("settleEvery violated: got %d asks, want %d", len(c.asks), settlePerPass+4)
+		}
+	})
+
+	t.Run("visibility direct_chats fails closed on ungrouped reply draft", func(t *testing.T) {
+		c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
+		c.set(`{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：私聊"},{"id":"m1052","pos":"1052","sender":"我","text":"示例：好","mine":true}]}`)
+		n, mu, model := settleModel(t, `{"state":"replied","reason":"已回复"}`)
+		h, it := settleHub(t, c, model, false)
+		h.inbox.mu.Lock()
+		it.Group = nil
+		attachReplyDraft(it, "twin")
+		h.inbox.mu.Unlock()
+		h.setConfig(func(cfg *assistantwire.InboxConfig) {
+			cfg.Visibility = &assistantwire.InboxVisibilityConfig{Sources: []string{"lark"}, DirectChats: true}
+		})
+
+		h.settleAndWait()
+		if len(c.asks) != 0 {
+			t.Fatalf("excluded ungrouped DM called messages_around: %+v", c.asks)
+		}
+		mu.Lock()
+		calls := *n
+		mu.Unlock()
+		if calls != 0 {
+			t.Fatalf("excluded ungrouped DM called model %d times", calls)
+		}
+		h.inbox.mu.Lock()
+		open, excluded, g := it.open(), it.VisibilityExcluded, currentSuggestion(it)
+		h.inbox.mu.Unlock()
+		if !open || !excluded || g == nil || g.Kind != SuggestReply {
+			t.Fatalf("excluded DM mutated: open=%v excluded=%v sug=%+v", open, excluded, g)
+		}
+	})
+
+	t.Run("ungrouped direct chat tracks other open items in same chat", func(t *testing.T) {
+		raw := `{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
+			{"id":"m1055","pos":"1055","sender":"丙","text":"示例：另外，周报呢"},
+			{"id":"m1056","pos":"1056","sender":"我","text":"示例：周报晚点发","mine":true}]}`
+		c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
+		c.set(raw)
+		n, mu, model := settleModel(t, `{"state":"open"}`)
+		h, it := settleHub(t, c, model, false)
+		h.inbox.mu.Lock()
+		it.Group = nil
+		attachReplyDraft(it, "twin")
+		h.inbox.items["lark:F1:1055"] = &InboxItem{ID: "lark:F1:1055", Source: "lark", Kind: KindDM, Tier: TierFYI, Last: "1055",
+			Lark: &InboxLark{AccountID: 1, FeedID: "F1", IsGroup: false, ReplyTo: "m1055"}}
+		snap, ok := h.inbox.settleSnapshotLocked(it)
+		h.inbox.mu.Unlock()
+		if !ok || !slices.Contains(snap.others, "1055") {
+			t.Fatalf("ungrouped snapshot missed sibling open item: ok=%v others=%v", ok, snap.others)
+		}
+		msgs := settleMessages(raw)
+		if how, at, newest := settleVerdict(snap, msgs); how != "" || at != "" || newest != "1056" {
+			t.Fatalf("settleVerdict with sibling open item = (%q, %q, %q), want (\"\", \"\", \"1056\")", how, at, newest)
+		}
+		noOthers := snap
+		noOthers.others = nil
+		if how, at, newest := settleVerdict(noOthers, msgs); how != SettledReplied || at != "1056" || newest != "1056" {
+			t.Fatalf("settleVerdict without sibling open item = (%q, %q, %q), want (replied, 1056, 1056)", how, at, newest)
+		}
+
+		h.settleAndWait()
+		mu.Lock()
+		calls := *n
+		mu.Unlock()
+		h.inbox.mu.Lock()
+		open, g := it.open(), currentSuggestion(it)
+		h.inbox.mu.Unlock()
+		if !open || g == nil || g.Kind != SuggestReply || calls != 1 {
+			t.Fatalf("open=%v sug=%+v calls=%d", open, g, calls)
+		}
+	})
+}
+
+// Non-Grouper sources do not spam failing messages_around RPCs or consume settlePerPass quota: sources reporting
+// Group=false via InboxCollected are skipped until Group turns on, and unsupported/does-not-relate-batches errors
+// short-circuit the rest of the current pass and stay cached for subsequent passes.
+func TestInboxSettleNonGrouperSourceSkippedAndReenabled(t *testing.T) {
+	t.Run("InboxCollected Group=false skips RPC and preserves quota until re-enabled", func(t *testing.T) {
+		c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
+		c.set(`{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：问进度"},
+			{"id":"m1052","pos":"1052","sender":"我","text":"示例：已完成","mine":true}]}`)
+		n, mu, model := settleModel(t, `{"state":"replied","reason":"已回复"}`)
+		h, _ := admitHub(t, model, c)
+		if err := h.inboxReady(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		h.inbox.mu.Lock()
+		for i := range settlePerPass {
+			id := "lark:NG" + string(rune('A'+i)) + ":1050"
+			it := &InboxItem{
+				ID: id, Source: "lark", Kind: KindDM, Title: "示例私聊", Summary: "示例",
+				Tier: TierAction, Last: "1051", TriagedAt: "1051", UpdatedAt: now.Add(time.Duration(i+10) * time.Second),
+				Lark: &InboxLark{AccountID: 1, FeedID: "NG" + string(rune('A'+i)), IsGroup: false, StartPosition: "1050", ReplyTo: "m1051"},
+			}
+			attachReplyDraft(it, "twin")
+			h.inbox.items[id] = it
+		}
+		evItem := &InboxItem{
+			ID: "example:ev", Source: "example", Kind: KindDM, Title: "示例证据条目", Summary: "示例",
+			Tier: TierAction, Last: "1", TriagedAt: "1", UpdatedAt: now,
+			Connector: &InboxConnector{Thread: "chat:ev"},
+			OwnerResponse: &connectorwire.OwnerResponse{
+				Kind: connectorwire.OwnerResponseReply, Position: "2", Text: "示例：已处理", At: now,
+			},
+		}
+		h.inbox.items[evItem.ID] = evItem
+		h.inbox.mu.Unlock()
+
+		// Round reports lark without Group capability: ungrouped Lark DMs must not consume quota or call messages_around.
+		h.InboxCollected(context.Background(), assistantwire.InboxRound{
+			Sources: []assistantwire.InboxSource{{ID: "lark", Name: "飞书", Group: false}},
+		})
+		h.settleAndWait()
+		if got := len(c.askedCalls()); got != 0 {
+			t.Fatalf("non-Grouper source called messages_around %d times", got)
+		}
+		h.inbox.mu.Lock()
+		evOpen, larkOpen := evItem.open(), h.inbox.items["lark:NGA:1050"].open()
+		h.inbox.mu.Unlock()
+		if evOpen || !larkOpen {
+			t.Fatalf("quota stolen or non-Grouper settled: evOpen=%v larkOpen=%v", evOpen, larkOpen)
+		}
+
+		// When the source later gains Group capability, ungrouped Lark DMs become eligible immediately.
+		h.InboxCollected(context.Background(), assistantwire.InboxRound{
+			Sources: []assistantwire.InboxSource{{ID: "lark", Name: "飞书", Group: true}},
+		})
+		h.settleAndWait()
+		if got := len(c.askedCalls()); got != settlePerPass {
+			t.Fatalf("after Group=true got %d messages_around calls, want %d", got, settlePerPass)
+		}
+		mu.Lock()
+		calls := *n
+		mu.Unlock()
+		if calls != settlePerPass+1 {
+			t.Fatalf("model calls=%d, want %d", calls, settlePerPass+1)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"does not relate batches", errors.New("lark does not relate batches")},
+		{"rpc unsupported", &rpc.Error{Code: "unsupported", Message: "unsupported"}},
+	} {
+		t.Run("error short-circuits pass and caches "+tc.name, func(t *testing.T) {
+			c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}, err: tc.err}
+			_, _, model := settleModel(t, `{"state":"replied","reason":"已回复"}`)
+			h, _ := admitHub(t, model, c)
+			if err := h.inboxReady(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			h.inbox.mu.Lock()
+			for i := range 3 {
+				id := "lark:ERR" + string(rune('A'+i)) + ":1050"
+				it := &InboxItem{
+					ID: id, Source: "lark", Kind: KindDM, Title: "示例私聊", Summary: "示例",
+					Tier: TierAction, Last: "1051", TriagedAt: "1051", UpdatedAt: now.Add(time.Duration(i) * time.Second),
+					Lark: &InboxLark{AccountID: 1, FeedID: "ERR" + string(rune('A'+i)), IsGroup: false, StartPosition: "1050", ReplyTo: "m1051"},
+				}
+				attachReplyDraft(it, "twin")
+				h.inbox.items[id] = it
+			}
+			h.inbox.mu.Unlock()
+
+			h.settleAndWait()
+			if got := len(c.askedCalls()); got != 1 {
+				t.Fatalf("pass 1 made %d RPCs, want 1 (short-circuited remaining items)", got)
+			}
+			h.inbox.mu.Lock()
+			cached := h.inbox.settleNoGroup["lark"]
+			h.inbox.settleAsked = map[string]time.Time{}
+			h.inbox.mu.Unlock()
+			if !cached {
+				t.Fatal("settleNoGroup did not cache unsupported connector")
+			}
+
+			// Second pass makes zero RPCs even after settleEvery expires.
+			h.settleAndWait()
+			if got := len(c.askedCalls()); got != 1 {
+				t.Fatalf("pass 2 repeated unsupported RPC: total=%d, want 1", got)
+			}
+		})
+	}
+}
+
+// When InboxLark.ReplyTo is empty, settleAnchor falls back to the newest message id named in Context; items with
+// neither ReplyTo nor a context message id are skipped cleanly.
+func TestInboxSettleAnchorFallsBackToContextIDs(t *testing.T) {
+	c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
+	c.set(`{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
+		{"id":"m1052","pos":"1052","sender":"我","text":"示例：下午三点","mine":true}]}`)
+	_, _, model := settleModel(t, `{"state":"replied","reason":"已回复"}`)
+	h, it := settleHub(t, c, model, false)
+	h.inbox.mu.Lock()
+	it.Group = nil
+	it.Lark.ReplyTo = ""
+	it.Context = "[11-10 09:00] 丙：示例第一句 (id=m1050)\n[11-10 09:05] 丙：什么时候部署？ (id=m1051, 回复 m1050)"
+	attachReplyDraft(it, "twin")
+	noAnchor := &InboxItem{
+		ID: "lark:F2:1050", Source: "lark", Kind: KindDM, Title: "示例无锚点", Summary: "示例",
+		Tier: TierAction, Last: "1051", TriagedAt: "1051", UpdatedAt: time.Now(),
+		Context: "[11-10 09:05] 丙：无消息ID上下文",
+		Lark:    &InboxLark{AccountID: 1, FeedID: "F2", IsGroup: false, StartPosition: "1050"},
+	}
+	h.inbox.items[noAnchor.ID] = noAnchor
+	h.inbox.mu.Unlock()
+
+	h.settleAndWait()
+	asks := c.askedCalls()
+	if len(asks) != 1 || asks[0].Thread != "chat:F1" || !strings.Contains(string(asks[0].Args), `"message":"m1051"`) {
+		t.Fatalf("unexpected messages_around asks: %+v", asks)
+	}
+	h.inbox.mu.Lock()
+	itOpen, itSug, noAnchorOpen := it.open(), currentSuggestion(it), noAnchor.open()
+	h.inbox.mu.Unlock()
+	if itOpen || itSug != nil || !noAnchorOpen {
+		t.Fatalf("itOpen=%v itSug=%+v noAnchorOpen=%v", itOpen, itSug, noAnchorOpen)
+	}
+}
+
+// Concurrent /draft replacement while askSettled runs discards the stale verdict and re-evaluates next pass; failed
+// persistence rolls back and skips tellSoon until the retry succeeds.
+func TestInboxSettleConcurrentDraftRaceAndTellSoon(t *testing.T) {
+	t.Run("concurrent draft bump discards stale verdict and re-evaluates next pass", func(t *testing.T) {
+		c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
+		c.set(`{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
+			{"id":"m1052","pos":"1052","sender":"我","text":"示例：下午三点","mine":true}]}`)
+		m, model := newOwnerModel(t, `{"state":"replied","reason":"已回复"}`)
+		h, it := settleHub(t, c, model, false)
+		h.inbox.mu.Lock()
+		it.Group = nil
+		attachReplyDraft(it, "twin")
+		h.inbox.mu.Unlock()
+
+		m.mu.Lock()
+		m.during = func() {
+			h.inbox.mu.Lock()
+			it.SuggestSeq = 3
+			it.Suggestion = &InboxSuggestion{Version: 3, Kind: SuggestReply, Text: "示例：并发新草稿", At: time.Now().UTC()}
+			h.inbox.mu.Unlock()
+		}
+		m.mu.Unlock()
+
+		h.settleAndWait()
+		h.inbox.mu.Lock()
+		open1, sug1 := it.open(), currentSuggestion(it)
+		_, stillAsked := h.inbox.settleAsked[it.ID]
+		h.inbox.mu.Unlock()
+		if !open1 || sug1 == nil || sug1.Version != 3 || sug1.Text != "示例：并发新草稿" || stillAsked {
+			t.Fatalf("concurrent draft not protected: open=%v sug=%+v stillAsked=%v", open1, sug1, stillAsked)
+		}
+
+		// Because settleAgain cleared settleAsked, the very next pass re-evaluates and settles v3.
+		h.settleAndWait()
+		h.inbox.mu.Lock()
+		open2, sug2 := it.open(), currentSuggestion(it)
+		h.inbox.mu.Unlock()
+		if open2 || sug2 != nil || len(m.asked()) != 2 {
+			t.Fatalf("next pass did not settle after race: open=%v sug=%+v asks=%d", open2, sug2, len(m.asked()))
+		}
+	})
+
+	t.Run("failed save skips tellSoon and retry delivers NoteClosed", func(t *testing.T) {
+		c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
+		c.set(`{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
+			{"id":"m1052","pos":"1052","sender":"我","text":"示例：下午三点","mine":true}]}`)
+		_, _, model := settleModel(t, `{"state":"replied","reason":"已回复"}`)
+		h, it := settleHub(t, c, model, false)
+		h.setConfig(func(cfg *assistantwire.InboxConfig) { cfg.Agent.Enabled = true })
+		h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusIdle})
+		h.inbox.mu.Lock()
+		it.Group = nil
+		attachReplyDraft(it, "twin")
+		h.inbox.mu.Unlock()
+
+		h.st.writeFails(true)
+		h.settleAndWait()
+		h.deliverNotes(context.Background(), it)
+		h.inbox.mu.Lock()
+		open1, sug1 := it.open(), currentSuggestion(it)
+		h.inbox.mu.Unlock()
+		if !open1 || sug1 == nil || sug1.Version != 2 || len(h.f.sentToAgents()) != 0 {
+			t.Fatalf("failed save leaked closure or tellSoon: open=%v sug=%+v sent=%q", open1, sug1, h.f.sentToAgents())
+		}
+
+		h.st.writeFails(false)
+		h.settleAndWait()
+		h.deliverNotes(context.Background(), it)
+		wantPrompt := "s1: " + inboxProcessingPrompt("", renderNote(inboxNote{Name: prompts.NoteClosed, Text: "self_replied"}, h.owner(context.Background())))
+		h.inbox.mu.Lock()
+		open2, sug2 := it.open(), currentSuggestion(it)
+		h.inbox.mu.Unlock()
+		sent := h.f.sentToAgents()
+		if open2 || sug2 != nil || len(sent) != 1 || sent[0] != wantPrompt {
+			t.Fatalf("retry failed to file or deliver NoteClosed: open=%v sug=%+v sent=%q", open2, sug2, sent)
+		}
+	})
+}
+
+// An item carrying connector OwnerResponse evidence is owned by ownerResponseCandidate; settleCandidate skips it so
+// settleOne and judgeOwnerResponse never ping-pong settleSeen.
+func TestInboxSettleNoPingPongWithOwnerResponse(t *testing.T) {
+	c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
+	c.set(`{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
+		{"id":"m1052","pos":"1052","sender":"我","text":"示例：我先看下","mine":true}]}`)
+	n, mu, model := settleModel(t, `{"state":"open","reason":"待确认"}`)
+	h, it := settleHub(t, c, model, false)
+	h.inbox.mu.Lock()
+	it.Group = nil
+	attachReplyDraft(it, "twin")
+	it.OwnerResponse = &connectorwire.OwnerResponse{
+		Kind: connectorwire.OwnerResponseReaction, Position: "reaction:m1051:THUMBSUP", Reaction: "THUMBSUP", At: time.Now(),
+	}
+	cand := settleCandidate(it)
+	h.inbox.mu.Unlock()
+	if cand {
+		t.Fatal("settleCandidate returned true for item with OwnerResponse")
+	}
+
+	for range 3 {
+		h.inbox.mu.Lock()
+		h.inbox.settleAsked = map[string]time.Time{}
+		h.inbox.mu.Unlock()
+		h.settleAndWait()
+	}
+	if got := len(c.askedCalls()); got != 0 {
+		t.Fatalf("messages_around called %d times on OwnerResponse item, want 0", got)
+	}
+	mu.Lock()
+	calls := *n
+	mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("model called %d times across 3 passes, want 1 (no ping-pong)", calls)
+	}
+}
+
+// settledAtOrAfter compares decimal conversation positions numerically (unequal lengths included) and matches
+// non-numeric positions (message/reaction IDs) only on exact equality.
+func TestSettledAtOrAfterBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		settledOf, pos string
+		want           bool
+	}{
+		{"10", "9", true},
+		{"9", "10", false},
+		{"100", "99", true},
+		{"10", "10", true},
+		{"om_abc", "om_abc", true},
+		{"om_abc", "om_abd", false},
+		{"reaction:m1:OK", "reaction:m1:OK", true},
+		{"reaction:m1:OK", "reaction:m1:THUMBSUP", false},
+		{"", "10", false},
+		{"10", "", false},
+	} {
+		if got := settledAtOrAfter(tc.settledOf, tc.pos); got != tc.want {
+			t.Errorf("settledAtOrAfter(%q, %q) = %v, want %v", tc.settledOf, tc.pos, got, tc.want)
+		}
+	}
+}
+
+// Negative safety invariants for settleInbox when a reply draft or other suggestion is present: ownSend, active
+// conversationHandles states, non-reply/handback/active-attempt suggestions, VisibilityExcluded, and externallyRouted.
+func TestInboxSettleNegativeGuardsWithDrafts(t *testing.T) {
+	now := time.Now().UTC()
+	cases := []struct {
+		name  string
+		setup func(*InboxItem)
+	}{
+		{"ownSend with follow-up reply draft", func(it *InboxItem) {
+			attachReplyDraft(it, "twin")
+			it.Agent.SentOf = it.Last
+		}},
+		{"VisibilityExcluded with reply draft", func(it *InboxItem) {
+			attachReplyDraft(it, "twin")
+			it.VisibilityExcluded = true
+		}},
+		{"externallyRouted with reply draft", func(it *InboxItem) {
+			attachReplyDraft(it, "twin")
+			it.ExternalRouteOf = it.Last
+		}},
+		{"HandlingLooking with reply draft", func(it *InboxItem) {
+			attachReplyDraft(it, "twin")
+			it.Handling.State = HandlingLooking
+		}},
+		{"HandlingAgent with reply draft", func(it *InboxItem) {
+			attachReplyDraft(it, "twin")
+			it.Handling.State = HandlingAgent
+		}},
+		{"HandlingWaiting with reply draft", func(it *InboxItem) {
+			attachReplyDraft(it, "twin")
+			it.Handling.State = HandlingWaiting
+		}},
+		{"Agent wake pending with reply draft", func(it *InboxItem) {
+			attachReplyDraft(it, "twin")
+			it.Agent.Wake = true
+		}},
+		{"Agent deferred wake with reply draft", func(it *InboxItem) {
+			attachReplyDraft(it, "twin")
+			it.Agent.DeferredAt = &now
+		}},
+		{"Agent wake slot active with reply draft", func(it *InboxItem) {
+			attachReplyDraft(it, "twin")
+			it.Agent.WakeSlot = true
+		}},
+		{"Agent savingRetry with reply draft", func(it *InboxItem) {
+			attachReplyDraft(it, "twin")
+			it.Agent.savingRetry = true
+		}},
+		{"AgentQueued without Handling", func(it *InboxItem) {
+			it.Handling = nil
+			it.Agent = &InboxAgent{State: AgentQueued}
+		}},
+		{"AgentRunning without Handling", func(it *InboxItem) {
+			it.Handling = nil
+			it.Agent = &InboxAgent{State: AgentRunning}
+		}},
+		{"SuggestReply publication pending tombstone", func(it *InboxItem) {
+			it.SuggestSeq = 1
+			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, OnDemand: true, ReplyPublicationPending: true, Text: "示例：待发布草稿"}
+		}},
+		{"SuggestReply publication failed tombstone", func(it *InboxItem) {
+			it.SuggestSeq = 1
+			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, OnDemand: true, ReplyPublicationFailed: true, Text: "示例：发布失败草稿"}
+		}},
+		{"SuggestTodo", func(it *InboxItem) {
+			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: "示例：待办"}
+		}},
+		{"SuggestAgent", func(it *InboxItem) {
+			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "示例：查日志"}
+		}},
+		{"SuggestHandoff", func(it *InboxItem) {
+			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestHandoff, Text: "示例：转交", MachineID: "m1", SessionID: "s2"}
+		}},
+		{"SuggestConclusion", func(it *InboxItem) {
+			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestConclusion, Text: "示例：结论"}
+		}},
+		{"SuggestReply handback", func(it *InboxItem) {
+			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, Handback: true, Text: "示例：请确认方向"}
+		}},
+		{"SuggestReply attempt sending", func(it *InboxItem) {
+			attachReplyDraft(it, "twin")
+			it.SuggestionAttempts = []*InboxSuggestionAttempt{{Version: 2, Status: suggestionSending, active: true, Text: "示例：发送中"}}
+		}},
+		{"SuggestReply attempt unknown", func(it *InboxItem) {
+			attachReplyDraft(it, "twin")
+			it.SuggestionAttempts = []*InboxSuggestionAttempt{{Version: 2, Status: suggestionUnknown, Text: "示例：状态未知"}}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
+			c.set(`{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：问进度"},{"id":"m1052","pos":"1052","sender":"我","text":"示例：已处理","mine":true}]}`)
+			n, mu, model := settleModel(t, `{"state":"replied","reason":"已回复"}`)
+			h, it := settleHub(t, c, model, false)
+			h.inbox.mu.Lock()
+			it.Group = nil
+			tc.setup(it)
+			beforeSug := copySuggestion(currentSuggestion(it))
+			h.inbox.mu.Unlock()
+
+			h.settleAndWait()
+
+			if len(c.asks) != 0 {
+				t.Fatalf("guard bypassed: messages_around called %d times", len(c.asks))
+			}
+			mu.Lock()
+			calls := *n
+			mu.Unlock()
+			if calls != 0 {
+				t.Fatalf("guard bypassed: model called %d times", calls)
+			}
+			h.inbox.mu.Lock()
+			open := it.open()
+			afterSug := currentSuggestion(it)
+			h.inbox.mu.Unlock()
+			if !open {
+				t.Fatalf("item was filed despite guard")
+			}
+			if (beforeSug == nil) != (afterSug == nil) || beforeSug != nil && (afterSug.Kind != beforeSug.Kind || afterSug.Version != beforeSug.Version || afterSug.Text != beforeSug.Text) {
+				t.Fatalf("suggestion mutated: before=%+v after=%+v", beforeSug, afterSug)
+			}
+		})
 	}
 }

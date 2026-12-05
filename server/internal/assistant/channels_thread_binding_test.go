@@ -134,7 +134,7 @@ func TestChannelReceiveAliasWriteFailureCanRetry(t *testing.T) {
 		t.Fatal("a failed alias write consumed the message ID")
 	}
 	for _, key := range []string{testLegacyThreadKey, testTopicThreadKey} {
-		if ref := s.storedThreadBindingForTest("examplechat", key, true); ref.isThread() {
+		if ref := s.storedThreadBindingForTest("examplechat", key); ref.isThread() {
 			t.Fatalf("failed write left a topic for %q", key)
 		}
 	}
@@ -153,16 +153,16 @@ func TestThreadBindingLookupPriorityAndExpiry(t *testing.T) {
 	const missing = -1
 	for _, tc := range []struct {
 		name                     string
-		v2                       bool
+		idleHours                int
 		legacyAge, structuredAge int // hours
 		want                     string
 	}{
-		{"live primary wins over newer alias", true, 1, 2, "structured"},
-		{"expired primary falls back", true, 1, 3, "legacy"},
-		{"missing primary falls back", true, 1, missing, "legacy"},
-		{"both expired", true, 3, 3, ""},
-		{"legacy primary uses thirty days", false, 30 * 24, 1, "legacy"},
-		{"expired legacy primary falls back", false, 30*24 + 1, 3, "structured"},
+		{"live primary wins over newer alias", 2, 1, 2, "structured"},
+		{"expired primary falls back", 2, 1, 3, "legacy"},
+		{"missing primary falls back", 2, 1, missing, "legacy"},
+		{"both expired", 2, 3, 3, ""},
+		{"default TTL includes day thirty", 0, 1, 30 * 24, "structured"},
+		{"default TTL expires after day thirty", 0, 3, 30*24 + 1, "legacy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -175,11 +175,10 @@ func TestThreadBindingLookupPriorityAndExpiry(t *testing.T) {
 			if tc.structuredAge != missing {
 				stored[testTopicThreadKey] = &channelThread{MachineID: "server", SessionID: "structured", At: now.Add(-time.Duration(tc.structuredAge) * time.Hour)}
 			}
-			if err := store.PutSetting(ctx, channelsKey, map[string]channelPrefs{"examplechat": {ThreadIdleHours: 2, Threads: stored}}); err != nil {
+			if err := store.PutSetting(ctx, channelsKey, map[string]channelPrefs{"examplechat": {ThreadIdleHours: tc.idleHours, Threads: stored}}); err != nil {
 				t.Fatal(err)
 			}
 			s := newServiceOn(t, f, store)
-			setIntegrationsV2(t, s, tc.v2)
 			s.setChannelTestClock(func() time.Time { return now })
 			ref, _, err := s.threadBindingForTest(ctx, "examplechat", testDualThreadMessage())
 			if err != nil {
@@ -209,7 +208,7 @@ func TestThreadBindingRefreshAndResetPersistence(t *testing.T) {
 	if !s.refreshThreadBinding(structured, "server", "first") {
 		t.Fatal("current binding did not accept the first delivery")
 	}
-	legacy := s.storedThreadBindingForTest("examplechat", testLegacyThreadKey, false)
+	legacy := s.storedThreadBindingForTest("examplechat", testLegacyThreadKey)
 	if legacy.topic != structured.topic || legacy.generation != structured.generation {
 		t.Fatalf("legacy and structured aliases identify different topics: %+v, %+v", legacy, structured)
 	}
@@ -261,7 +260,7 @@ func TestThreadBindingRefreshAndResetPersistence(t *testing.T) {
 	}
 	reloaded := newServiceOn(t, f, store)
 	for _, key := range []string{testLegacyThreadKey, testTopicThreadKey} {
-		ref := reloaded.storedThreadBindingForTest("examplechat", key, false)
+		ref := reloaded.storedThreadBindingForTest("examplechat", key)
 		if ref.topic != legacy.topic || ref.generation != structured.generation+1 || reloaded.lookupThreadBinding(ref) != nil {
 			t.Fatalf("after reload %q resolved to %+v, want the reset topic %+v", key, ref, legacy)
 		}
@@ -292,7 +291,7 @@ func TestThreadBindingQueuedNewKeepsAdmittedRoute(t *testing.T) {
 		t.Fatal("first topic message never reached the node")
 	}
 	receive("reset", "/new Start this topic over")
-	setIntegrationsV2ViaHTTP(t, s, false, true)
+	channelUpdateDetail(t, channelAPIRequest(t, s, "PUT", "/api/v1/channels/examplechat", "full", `{"thread_mode":"channel_default","thread_idle_hours":1}`))
 	release.Do(func() { close(hub.release) })
 	waitAdmissionDrained(t, s)
 

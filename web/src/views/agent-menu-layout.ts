@@ -14,7 +14,7 @@ export function groupAgentMenu(items: MenuItem[], paneItems: MenuItem[] = []): M
   const top = take("back-to-chat", "stop", "seen", "rename", "pin");
   const last = take(remaining.has("close") ? "close" : "delete");
   const navigation = take("files", "git", "review", "preview", "sides", "space-agents", "attach", "open-spatial", "takeover", "takeover-continue");
-  const session = take("mute", "todo-detail", "link-todo", "relink-todo", "unlink-todo", "persona");
+  const session = take("clear", "mute", "todo-detail", "link-todo", "relink-todo", "unlink-todo", "move-to-direction", "persona");
   const utilities = take("sid", "cwd", "terminal", "resume", "resume-terminal");
   const deletion = take("delete");
 
@@ -51,7 +51,7 @@ export function groupAssistantMenu(items: MenuItem[]): MenuItem[] {
   const back = take("main");
   const places = [
     ...take("kb", "profile", "background-activity", "search", "important-turns", "conversation-tasks", "sides",
-      "files", "git", "review", "preview", "todo-detail", "relink-todo", "unlink-todo", "link-todo", "share", "attach", "feishu"),
+      "files", "git", "review", "preview", "todo-detail", "relink-todo", "unlink-todo", "link-todo", "move-to-direction", "share", "attach", "feishu"),
     ...remaining.values(),
     ...back,
   ];

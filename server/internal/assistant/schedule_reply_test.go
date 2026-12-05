@@ -32,7 +32,7 @@ func scheduledReplyFleet(t *testing.T, st Store) (*Service, *fakeHub, *fleetDevs
 	return s, f, d
 }
 
-func TestConversationReplyQuietFreshRunDoesNotBecomeBusy(t *testing.T) {
+func TestProseReplyQuietFreshRunDoesNotBecomeBusy(t *testing.T) {
 	s, f, d := scheduledReplyFleet(t, nil)
 	x := newQuietFixture(t, s, f, func(task *Task) { task.FreshEachRun = true })
 	machine, _ := s.fleetMachine("server")
@@ -61,7 +61,6 @@ func TestConversationReplyQuietFreshRunDoesNotBecomeBusy(t *testing.T) {
 	if got := runByID(t, s, run.ID); !got.Quiet || got.Status != runOK {
 		t.Fatalf("run not completed quietly: %+v", got)
 	}
-	s.conversationReplySettled(t.Context(), "server", x.done.SessionID)
 	s.publish(t.Context())
 	row := listed(t, s, "server", x.done.SessionID)
 	if row.State == proto.StateNeedsYou || row.PendingInteractions != 0 {
@@ -77,7 +76,15 @@ func TestConversationReplyQuietFreshRunDoesNotBecomeBusy(t *testing.T) {
 	t.Logf("quiet=%v state=%s pending=%d busy=false next_fresh_session=%s", true, row.State, row.PendingInteractions, next.SessionID)
 }
 
-func TestConversationReplyLegacyUpgradeUnblocksFreshRun(t *testing.T) {
+// An older manager's cards read off a reply's prose (an assistant chat's, or the triage model's copy of an Agent's
+// question) are retired when work loads: never restored, their history cancelled, the session no longer busy.
+func TestInferredCardLegacyUpgradeUnblocksFreshRun(t *testing.T) {
+	for _, by := range []string{workByConversationReply, workByModel} {
+		t.Run(by, func(t *testing.T) { inferredCardLegacyUpgrade(t, by) })
+	}
+}
+
+func inferredCardLegacyUpgrade(t *testing.T, by string) {
 	st := &scheduledReplyStore{fleetMem: newFleetMem(), workStore: &workMemStore{}}
 	s, f, d := scheduledReplyFleet(t, st)
 	machine, _ := s.fleetMachine("server")
@@ -88,8 +95,8 @@ func TestConversationReplyLegacyUpgradeUnblocksFreshRun(t *testing.T) {
 	d.setSessions("server", []proto.Session{done})
 	task := Task{ID: "routine", Title: "Patrol", Prompt: "Check for changes.", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true, FreshEachRun: true, RunMachineID: "server", RunSessionID: sid, RunLauncher: "claude"}
 	setTasks(s, task)
-	w := proto.WorkState{By: conversationReplyBy, Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: now, InteractionID: "work_legacy_plan", Questions: []proto.Question{{Question: "再决定要不要开仓。"}}}
-	e := db.SessionWork{MachineID: "server", SessionID: sid, TurnAt: now, UpdatedAt: now, InteractionID: w.InteractionID, Work: w}
+	w := proto.WorkState{By: by, Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: now, InteractionID: "work_legacy_plan", Questions: []proto.Question{{Question: "再决定要不要开仓。"}}}
+	e := db.SessionWork{MachineID: "server", SessionID: sid, TurnAt: now, UpdatedAt: now, InteractionID: string(w.InteractionID), Work: w}
 	if err := st.PutSessionWork(t.Context(), e); err != nil {
 		t.Fatal(err)
 	}
@@ -100,8 +107,10 @@ func TestConversationReplyLegacyUpgradeUnblocksFreshRun(t *testing.T) {
 	}
 	// A startup interaction inventory can restore the old card before work loads.
 	s.restoreInteractionSnapshots(t.Context(), st, []proto.Interaction{ix}, false)
-	if !s.sessionBusy(t.Context(), "server", sid) {
-		t.Fatal("legacy-card reproduction did not block the old session")
+	// It leaves the old session needs_you. A manager's card on a stopped conversation no longer makes it busy
+	// (#22136); the load below still retires the card.
+	if row := listed(t, s, "server", sid); row.State != proto.StateNeedsYou || row.PendingInteractions != 1 {
+		t.Fatalf("legacy-card reproduction did not restore the old card: %+v", row)
 	}
 	if !s.loadWork(t.Context()) {
 		t.Fatal("upgrade work load failed")
@@ -122,7 +131,7 @@ func TestConversationReplyLegacyUpgradeUnblocksFreshRun(t *testing.T) {
 	t.Logf("legacy_history=%s state=%s pending=%d busy=false next_fresh_session=%s", rec.Status, row.State, row.PendingInteractions, next.SessionID)
 }
 
-func TestConversationReplyFreshRunStillWaitsForRealApproval(t *testing.T) {
+func TestProseReplyFreshRunStillWaitsForRealApproval(t *testing.T) {
 	s, f, d := scheduledReplyFleet(t, nil)
 	machine, _ := s.fleetMachine("server")
 	done := proto.Session{SessionID: "approval-run", Cwd: machine.assistantCwd(), Status: proto.StatusDone, UpdatedAt: time.Now()}

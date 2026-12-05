@@ -16,7 +16,10 @@ import persona.core.domain.models.OrchestratorModelLogic
 import persona.feature.chat.ChatLinkContext
 import persona.feature.chat.ComposerUploadLimiter
 import persona.feature.chat.ForwardMessage
+import persona.core.domain.compareruns.COMPARE_MAX_RUNS
+import persona.core.domain.compareruns.CompareRunSpec
 import persona.core.domain.sort.AgentProjectFolder
+import persona.feature.agents.compareruns.CompareStartInput
 import persona.feature.chat.ForwardPlacements
 import persona.feature.chat.ForwardPlacement
 import persona.feature.chat.PhotoCandidate
@@ -159,6 +162,12 @@ internal data class NewAgentState(
     /** Start it in a worktree of its own, on [worktreeBranch] (empty: the node's pick). */
     val inWorktree: Boolean = false,
     val worktreeBranch: String = "",
+    /** How many parallel worktree runs to start (1–4, #8916). Reset to 1 when worktree is off or form resets. */
+    val runTimes: Int = 1,
+    /** Whether a Compare Runs runner is wired for this pairing (false in demo/unsupported hosts). */
+    val compareAvailable: Boolean = false,
+    /** Set after starting 2–4 comparison runs so the host navigates to CompareRunsRoute(id). */
+    val startedCompareGroupId: String? = null,
     /**
      * Photos and files for the first message (#2321, iOS NewAgentAttachments), each uploaded to [attachedOn] when picked
      * and sent the way the chat composer sends them ([NewAgentAttachments.firstMessage]).
@@ -207,6 +216,10 @@ internal data class NewAgentState(
      * ([worktreeEngine]): Paseo as a workspace of its own (#8856), Orca as a child of the one picked (#17050).
      */
     val worktreeOffered: Boolean get() = space == null && (workspace == null || worktreeEngine != null) && repo?.path?.isNotEmpty() == true
+    /** Runs 1–4 is offered only when starting in a new worktree with Compare Runs wired and no pending retry. */
+    val runsOffered: Boolean get() = compareAvailable && worktreeOffered && inWorktree && pending == null
+    /** Effective number of runs that will launch on submit (1 unless [runsOffered]). */
+    val runCount: Int get() = if (runsOffered) runTimes.coerceIn(1, COMPARE_MAX_RUNS) else 1
     /**
      * The engine of the workspace picked when it makes that workspace's worktrees itself (Paseo, Orca): the `kind` for
      * `worktree/status` and `add`; null for none picked, or another engine's.
@@ -405,8 +418,10 @@ internal class NewAgentViewModel(
     private val launched: () -> Unit = {},
     /** How attachments reach the computer picked (#2321); null: the form offers none (no hub services, tests). */
     private val uploads: NewAgentUploads? = null,
+    /** Launches 2–4 worktree runs for Compare Runs (#8916); null hides the Runs 1–4 control. */
+    private val onStartCompare: ((CompareStartInput) -> String?)? = null,
 ) : ViewModel() {
-    private val mutable = MutableStateFlow(NewAgentState())
+    private val mutable = MutableStateFlow(NewAgentState(compareAvailable = onStartCompare != null))
     val state = mutable.asStateFlow()
     private var machineJob: Job? = null
     private var browseJob: Job? = null
@@ -495,7 +510,7 @@ internal class NewAgentViewModel(
         val current = state.value
         if (current.pending != null || current.created != null || current.starting) return
         // A provider's mode and effort are picked each time the form opens (#8261), never kept from the last one.
-        mutable.update { it.copy(providerMode = "", providerEffort = "") }
+        mutable.update { it.copy(providerMode = "", providerEffort = "", runTimes = 1) }
         if (project == null && current.space == space && current.project == null) return
         machineJob?.cancel()
         browseJob?.cancel()
@@ -890,8 +905,10 @@ internal class NewAgentViewModel(
                 error = null, pickedSetup = null).settled()
         }
     }
-    fun inWorktree(on: Boolean) { if (!state.value.locked) mutable.update { it.copy(inWorktree = on, error = null) } }
+    fun inWorktree(on: Boolean) { if (!state.value.locked) mutable.update { it.copy(inWorktree = on, runTimes = if (on) it.runTimes else 1, error = null) } }
     fun worktreeBranch(value: String) { if (!state.value.locked) mutable.update { it.copy(worktreeBranch = value) } }
+    fun runTimes(count: Int) { if (!state.value.locked) mutable.update { it.copy(runTimes = count.coerceIn(1, COMPARE_MAX_RUNS), error = null) } }
+    fun compareOpened() { mutable.update { it.copy(startedCompareGroupId = null) } }
     fun browse(path: String = state.value.selection.cwd) {
         if (state.value.locked || state.value.space != null) return
         browseJob?.cancel()
@@ -955,6 +972,10 @@ internal class NewAgentViewModel(
         val previous = current.pending
         val agentType = current.agentType
         if (previous == null && firstStartBlocker(current, machines.value) != null) return
+        if (previous == null && current.runCount > 1 && onStartCompare != null) {
+            submitCompare(current, agentType)
+            return
+        }
         mutable.update { it.copy(starting = true, error = null) }
         viewModelScope.launch {
             try {
@@ -986,6 +1007,97 @@ internal class NewAgentViewModel(
      * message goes the same way once the hub answers ([NewAgentState.firstMessageAfterStart], iOS and the web). Codex
      * takes its first message with the start, and so does any start without a sender.
      */
+    private fun submitCompare(current: NewAgentState, agentType: String) {
+        val startCompare = onStartCompare ?: return
+        val typed = current.prompt.trim().takeIf { it.isNotEmpty() }
+        val forwarded = usableForward(current.context)
+        val async = sender != null && current.firstMessageAfterStart
+        val first = if (async && current.attachments.isNotEmpty())
+            NewAgentAttachments.firstMessage(
+                listOfNotNull(forwarded, current.prompt.takeIf { it.isNotBlank() }).joinToString("\n\n"),
+                current.attachments,
+                uploads?.photosOnly?.invoke().orEmpty(),
+                uploads?.filesOnly?.invoke().orEmpty(),
+            ).takeIf { it.isNotEmpty() }
+        else listOfNotNull(forwarded, typed).joinToString("\n\n").takeIf { it.isNotEmpty() }
+        val workspace = current.workspace?.takeIf { current.space == null }
+        val claude = current.claudeModes
+        val mode = if (claude) current.selection.mode.takeIf { it.isNotEmpty() }
+            else current.providerMode.takeIf { it != "default" && current.providerModes?.contains(it) == true }
+        val effort = current.sentEffort
+        val nameHint = AgentWorktree.nameHint(current.prompt, current.selection.cwd)
+        val baseBranch = current.worktreeBranch.trim().ifEmpty { AgentWorktree.branch(nameHint) }
+        val spec = CompareRunSpec(
+            launcher = current.selection.launcher,
+            agentType = agentType.takeIf { it != "claude" },
+            inlinePrompt = !async,
+            model = current.sentModel,
+            effort = effort,
+            permissionMode = mode,
+            host = workspace?.source,
+            ultracode = current.ultracode && agentType == "claude",
+        )
+        val input = CompareStartInput(
+            machineId = current.machineId,
+            cwd = current.selection.cwd,
+            baseBranch = baseBranch,
+            worktreeNameHint = nameHint,
+            worktreeKind = current.worktreeEngine,
+            hasWorkspace = workspace != null,
+            count = current.runCount,
+            spec = spec,
+            firstMessage = first,
+            sessionNameHint = typed,
+            hasAttachments = current.attachments.isNotEmpty(),
+            orchestrator = current.sentOrchestrator,
+        )
+        val groupId = startCompare(input) ?: return
+        val baseRequest = AgentStartRequest(
+            machineId = current.machineId,
+            cwd = current.selection.cwd,
+            launcher = current.selection.launcher,
+            permissionMode = mode,
+            effort = effort,
+            agentType = agentType.takeIf { it != "claude" },
+            model = current.sentModel,
+            host = workspace?.source,
+        )
+        viewModelScope.launch {
+            recordRecent(baseRequest)
+            if (workspace == null) {
+                val isClaude = baseRequest.agentType == null
+                val kept = if (!isClaude) store.defaults(service.scope, baseRequest.machineId) else null
+                try {
+                    store.saveDefaults(
+                        service.scope,
+                        baseRequest.machineId,
+                        AgentDefaults(
+                            baseRequest.cwd,
+                            baseRequest.launcher,
+                            if (isClaude) baseRequest.permissionMode.orEmpty() else kept?.mode.orEmpty(),
+                            if (isClaude) baseRequest.effort.orEmpty() else kept?.effort.orEmpty(),
+                        ),
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+        }
+        clearAttachments()
+        mutable.update {
+            it.copy(
+                prompt = "",
+                context = null,
+                providerMode = "",
+                providerEffort = "",
+                runTimes = 1,
+                error = null,
+                startedCompareGroupId = groupId,
+            )
+        }
+    }
+
     private fun newOperation(current: NewAgentState, agentType: String, worktree: WorktreeAdded? = null): AgentStartOperation {
         val typed = current.prompt.trim().takeIf { it.isNotEmpty() }
         // A forward goes first, what is typed after it (iOS NewChat's contextBody); the name comes from what is typed.
@@ -1303,7 +1415,7 @@ internal class NewAgentViewModel(
     suspend fun acknowledge() {
         try {
             store.pending(service.scope, null)
-            mutable.update { it.copy(pending = null, created = null, prompt = "", context = null, providerMode = "", providerEffort = "") }
+            mutable.update { it.copy(pending = null, created = null, startedCompareGroupId = null, prompt = "", context = null, providerMode = "", providerEffort = "", runTimes = 1) }
             clearAttachments()
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { mutable.update { it.copy(error = AgentText(R.string.agents_new_error_cleanup)) } }

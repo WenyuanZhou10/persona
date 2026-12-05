@@ -296,7 +296,7 @@ func TestSourceGenerationIsStableAndRejectsMissingProcesses(t *testing.T) {
 	if mark == "" {
 		t.Skip("no process generation on this platform")
 	}
-	if mark != sourceGeneration(os.Getpid()) || sourceGeneration(999999) != "" {
+	if mark != sourceGeneration(os.Getpid()) || sourceGeneration(deadPID) != "" {
 		t.Fatalf("process generation %q", mark)
 	}
 }

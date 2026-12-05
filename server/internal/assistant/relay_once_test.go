@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -13,45 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// relayTries records the once_id of every assistant.send try into conversation to.
-func relayTries(f *fakeHub, to string) *[]string {
-	var ids []string
-	f.mu.Lock()
-	prev := f.onAssistantSend
-	f.onAssistantSend = func(f *fakeHub, p map[string]any) {
-		if prev != nil {
-			prev(f, p)
-		}
-		if p["session_id"] == to {
-			id, _ := p["once_id"].(string)
-			ids = append(ids, id)
-			if _, tied := p["client_msg_id"]; tied {
-				ids = append(ids, "client_msg_id set") // a tied line reads as the owner's own message
-			}
-		}
-	}
-	f.mu.Unlock()
-	return &ids
-}
-
-func triesOf(f *fakeHub, ids *[]string) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]string(nil), (*ids)...)
-}
-
-func drainingNow(s *Service, id string) bool {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	return s.relays.draining[id]
-}
-
-func drainFinished(s *Service, id string) bool {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	return !s.relays.draining[id] && s.relays.drainActive[id] == 0
-}
 
 // Every try of a queued message goes under one once_id (the node sends an id once), and no client_msg_id; another message
 // has its own id.
@@ -240,7 +203,7 @@ func TestSupervisionRelayInDoubtKeepsItsHoldOnlyWhenItWentIn(t *testing.T) {
 // A logical relay can reach the model before it appears in the manager's first transcript read.
 func TestLogicalSupervisionFinishAfterUnconfirmedSend(t *testing.T) {
 	for _, queued := range []bool{false, true} {
-		for _, state := range []string{"landed", "legacy_echo", "absent", "other_id", "no_id", "owner_paste", "newer_input", "owner_spoke", "turn_ended", "promoted"} {
+		for _, state := range []string{"landed", "legacy_echo", "absent", "other_id", "no_id", "owner_paste", "newer_input", "owner_spoke", "owner_spoke_ended", "owner_spoke_promoted", "turn_ended", "promoted"} {
 			t.Run(fmt.Sprintf("queued=%v/%s", queued, state), func(t *testing.T) {
 				store := &memStore{}
 				s, f := newQuietServiceOn(t, store)
@@ -306,30 +269,110 @@ func TestLogicalSupervisionFinishAfterUnconfirmedSend(t *testing.T) {
 						t.Fatalf("a different delivery with the same words confirmed the relay: arrived=%v err=%v", arrived, err)
 					}
 				}
-				switch state {
-				case "owner_spoke":
+				spoke := strings.HasPrefix(state, "owner_spoke")
+				if spoke {
 					s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
-				case "turn_ended":
+				}
+				switch state {
+				case "turn_ended", "owner_spoke_ended":
 					s.endSupervisionTurn(ctx, "conv1", time.Now(), false)
-				case "promoted":
+				case "promoted", "owner_spoke_promoted":
 					if err := s.promoteSupervision("conv1"); err != nil {
 						t.Fatal(err)
 					}
 				}
 				receipt, err := s.toolSupervisionFinish(ctx, "conv1", json.RawMessage(`{"visibility":"silent","summary":"Checked the example task."}`))
-				if state == "landed" || state == "legacy_echo" {
-					if err != nil || !strings.Contains(receipt, `"visibility":"silent"`) || !s.supervising("conv1") {
+				if state == "landed" || state == "legacy_echo" || state == "owner_spoke" {
+					if err != nil || !strings.Contains(receipt, `"visibility":"silent"`) || s.supervising("conv1") == spoke {
 						t.Fatalf("late delivery did not keep its supervision hold: result %q, error %v", receipt, err)
 					}
 					restarted, _ := newQuietServiceOn(t, store)
-					if !restarted.supervising("conv1") {
-						t.Fatal("verified supervision hold was lost on restart")
+					if restarted.supervising("conv1") == spoke {
+						t.Fatal("verified supervision push state changed after restart")
 					}
 				} else if err == nil {
 					t.Fatalf("%s allowed a silent finish: %s", state, receipt)
 				}
 			})
 		}
+	}
+}
+
+func TestQueuedOwnerInputSupervisionRelayRetry(t *testing.T) {
+	const machine, session = "server", "conv1"
+	for _, tc := range []struct {
+		name                    string
+		confirm, promote, fresh bool
+	}{
+		{name: "pending"},
+		{name: "confirmed before retry", confirm: true},
+		{name: "promoted before retry", promote: true},
+		{name: "different relay", promote: true, fresh: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s, f := newQuietServiceOn(t, &memStore{})
+			msg := relayMsg{Tool: superviseTool, Text: "Check the example task.", At: time.Now()}
+			f.mu.Lock()
+			f.failAssistant = context.DeadlineExceeded
+			f.mu.Unlock()
+			if err := s.tryDirectRelay(ctx, machine, session, &msg); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("first delivery should be unconfirmed: %v", err)
+			}
+			s.UserSpoke(ctx, SessionRef{MachineID: machine, SessionID: session})
+			if tc.confirm {
+				f.mu.Lock()
+				f.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText,
+					Text: prompts.RelayMessageText(msg.Text, msg.source(), msg.OnceID)}}
+				f.mu.Unlock()
+				if _, err := s.toolSupervisionFinish(ctx, session, silentSupervisionFinish); err != nil {
+					t.Fatalf("late transcript echo should restore the hold: %v", err)
+				}
+			}
+			if tc.promote {
+				if err := s.promoteSupervision(session); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.fresh {
+				msg = relayMsg{Tool: superviseTool, Text: "Check a separate example task.", At: time.Now()}
+			}
+			if n := s.queueRelay(session, msg); n != 1 {
+				t.Fatalf("queued deliveries = %d, want 1", n)
+			}
+			s.relays.mu.Lock()
+			head := s.relays.st.Queue[session][0]
+			s.relays.mu.Unlock()
+			f.mu.Lock()
+			f.failAssistant = nil
+			f.mu.Unlock()
+			if _, wait, err := s.tryQueuedRelay(ctx, machine, session, &head); err != nil || wait != 0 {
+				t.Fatalf("queued delivery should be confirmed: wait %v, error %v", wait, err)
+			}
+			if got := s.supervising(session); got != tc.fresh {
+				t.Errorf("conversation-wide push hold after delivery = %t, want %t", got, tc.fresh)
+			}
+			if _, err := s.toolSupervisionFinish(ctx, session, silentSupervisionFinish); (err != nil) != (tc.promote && !tc.fresh) {
+				t.Errorf("silent finish of the supervision delivery = %v", err)
+			}
+			if tc.fresh {
+				return
+			}
+
+			// The next input can appear without a stopped row between the two turns.
+			f.mu.Lock()
+			sent := f.sentItems[session]
+			f.items = []proto.Item{sent[len(sent)-1], {Seq: 2, Role: "user", Kind: proto.KindText, Text: "Show my result."}}
+			delete(f.sentItems, session)
+			f.mu.Unlock()
+			if _, err := s.toolSupervisionFinish(ctx, session, silentSupervisionFinish); err == nil {
+				t.Error("the retried delivery let the owner turn finish silently")
+			}
+			end := s.endSupervisionTurn(ctx, session, time.Now(), false)
+			if s.endedSupervisionMatches(ctx, session, end) {
+				t.Error("the retried delivery could suppress the owner's completion push")
+			}
+		})
 	}
 }
 
@@ -392,41 +435,6 @@ func TestRelayInDoubtLooksAgainBeforeSendingAgain(t *testing.T) {
 	if got := triesOf(f, tries); len(got) != 1 {
 		t.Fatalf("sent %d times, want once: the late line was not looked for first", len(got))
 	}
-}
-
-func drainRelayTest(t *testing.T, s *Service, c proto.Session) {
-	t.Helper()
-	s.drainRelays(c.MachineID, []proto.Session{c})
-	waitFor(t, "the relay drain", func() bool { return drainFinished(s, c.SessionID) })
-}
-
-func stopRelayTimer(s *Service, to string) {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	if timer := s.relays.holds[to]; timer != nil {
-		timer.Stop()
-		delete(s.relays.holds, to)
-	}
-}
-
-func advanceRelayLook(t *testing.T, s *Service, to string, looks int) {
-	t.Helper()
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	q := s.relays.st.Queue[to]
-	if len(q) == 0 || q[0].Looks != looks || q[0].TriedAt.IsZero() || q[0].LookAfter.IsZero() {
-		t.Fatalf("want a queued relay waiting after %d checks, got %+v", looks, q)
-	}
-	q[0].LookAfter = time.Now().Add(-time.Second)
-}
-
-func savedRelay(t *testing.T, store *memStore, to string) relayMsg {
-	t.Helper()
-	var state relayState
-	if ok, err := store.Setting(t.Context(), relayKey, &state); !ok || err != nil || len(state.Queue[to]) != 1 {
-		t.Fatalf("read saved relay to %s: found %v, err %v, state %+v", to, ok, err, state)
-	}
-	return state.Queue[to][0]
 }
 
 func TestRelayInDoubtSurvivesManagerAndNodeRestart(t *testing.T) {

@@ -444,8 +444,8 @@ func (s *Service) finishScheduledTodo(ctx context.Context, task Task, run Schedu
 		sc.runs[j].TodoProgress = &result
 	}
 	result := *sc.runs[j].TodoProgress
-	if st := s.store(); st != nil {
-		err = st.PutSetting(ctx, runsKey, sc.runs)
+	if s.store() != nil {
+		err = s.saveRunsLocked(ctx, sc)
 	}
 	cur = sc.tasks[i]
 	sc.mu.Unlock()
@@ -472,8 +472,8 @@ func (s *Service) scheduledTodoSaveFailed(ctx context.Context, task Task, run Sc
 				result = *committed
 			}
 			sc.runs[j].TodoProgress = &result
-			if st := s.store(); st != nil {
-				if err := st.PutSetting(ctx, runsKey, sc.runs); err != nil {
+			if s.store() != nil {
+				if err := s.saveRunsLocked(ctx, sc); err != nil {
 					s.logf("task %s run %s: save progress error: %v", task.ID, run.ID, err)
 				}
 			}

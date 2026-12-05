@@ -69,7 +69,9 @@ func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOp
 		(s.Capabilities != nil && s.Capabilities.Rewind != nil && !*s.Capabilities.Rewind) {
 		return nil, rewindError(rewindUnsupported, "This assistant launcher does not support rewinding.")
 	}
-	if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked || s.Status == proto.StatusOffline {
+	// A connected runtime can load and rewind an at-rest (offline-listed) Assistant conversation on demand;
+	// disconnected runtimes already returned errRuntimeAway above (#22457).
+	if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
 		return nil, rewindError(rewindBusy, "Wait for the session to become idle before rewinding.")
 	}
 	if active := n.runtimes.activeCompaction(id); active != nil && !active.silent {
@@ -216,16 +218,23 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 	n.mu.Unlock()
 
 	if n.state != nil {
-		st, _ := n.state.get(id)
-		st.PendingRewindCutUUID = plan.TargetUUID()
-		if plan.FirstMessage() {
-			st.PendingRewindAnchor = ""
-			st.PendingRewindReset = true
-		} else {
-			st.PendingRewindAnchor = plan.AnchorUUID()
-			st.PendingRewindReset = false
+		cwd := ""
+		if p != nil {
+			cwd = p.cwd
 		}
-		n.state.put(id, st)
+		if cwd == "" {
+			cwd = n.assistantDirOfProject(filepath.Base(filepath.Dir(f.Where())))
+		}
+		n.state.updateOrCreate(id, sessionState{Cwd: cwd}, func(st *sessionState) bool {
+			st.Cwd = cmp.Or(st.Cwd, cwd)
+			st.PendingRewindCutUUID = plan.TargetUUID()
+			st.PendingRewindReset = plan.FirstMessage()
+			st.PendingRewindAnchor = ""
+			if !st.PendingRewindReset {
+				st.PendingRewindAnchor = plan.AnchorUUID()
+			}
+			return true
+		})
 	}
 
 	mu := n.pushLock(id)
@@ -306,14 +315,13 @@ func (n *Node) clearPendingRewind(id, backupPath string) {
 	if n.state == nil {
 		return
 	}
-	st, ok := n.state.get(id)
-	if !ok || (!st.PendingRewindReset && st.PendingRewindAnchor == "" && st.PendingRewindCutUUID == "") {
-		return
-	}
-	st.PendingRewindAnchor = ""
-	st.PendingRewindCutUUID = ""
-	st.PendingRewindReset = false
-	n.state.put(id, st)
+	n.state.update(id, func(st *sessionState) bool {
+		if !st.PendingRewindReset && st.PendingRewindAnchor == "" && st.PendingRewindCutUUID == "" {
+			return false
+		}
+		st.PendingRewindAnchor, st.PendingRewindCutUUID, st.PendingRewindReset = "", "", false
+		return true
+	})
 }
 
 // restorePendingRewindReset restores the backed-up transcript file if starting the fresh replacement failed.

@@ -49,6 +49,24 @@ func IsSuperviseRound(text string) bool {
 	return in != nil && in.State == "supervise"
 }
 
+// SupervisionEventHeader keeps the Manager-written heading, instructions and
+// round marker when a supervision digest's detail is stored separately.
+func SupervisionEventHeader(text string) string {
+	in := ParseInjected(text)
+	if in == nil || in.State != "supervise" {
+		return ""
+	}
+	_, rest, ok := strings.Cut(text, "\n<persona-supervision level=\""+in.Level+"\" />")
+	if !ok {
+		return ""
+	}
+	header := text[:len(text)-len(rest)]
+	if strings.HasPrefix(rest, "\n"+SuperviseRoundMarker+"\n") {
+		header += "\n" + SuperviseRoundMarker
+	}
+	return header
+}
+
 // inboxMarker is in every inbox note for a conversation an item was handed to (inbox/handoff_note, #1194).
 const inboxMarker = "这是 Persona 的收件箱通知"
 

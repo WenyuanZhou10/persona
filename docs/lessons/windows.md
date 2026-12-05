@@ -1,5 +1,14 @@
 # Windows pitfalls
 
+## Herdr App native launches
+
+Prepare `terminal.run` arguments before creating a Claude/Codex pane. A PowerShell pane sourcing a POSIX start file
+still invokes Git Bash. Native launches skip shell settling and typed-start retry, retain the private Codex message
+helper, and carry hook environment explicitly. Set `keep` off so losing an Agent cannot restore a configured Git Bash
+shell. Resume creates a fresh terminal; shell-pane reuse is refused. Custom launchers use PowerShell profiles with
+literal arguments and PowerShell 7 / system PowerShell fallback. Bash rc functions require migration.
+See `docs/integrations/herdr-core.md`.
+
 Read this before changing the Windows node (#1090), or developing or testing `personad` on a Windows computer. See [windows.md](../operations/windows.md) for the design and current status.
 
 ## Release packages and native verification
@@ -12,7 +21,7 @@ Read this before changing the Windows node (#1090), or developing or testing `pe
 
 - **Check out the repository with LF endings**: Git for Windows defaults to `core.autocrlf=true`, so every checked-out `.go` file has CRLF endings. `gofmt -l` reports many files, and scripts and golden files can also fail to match.
   After cloning, run `git config core.autocrlf false && git config core.eol lf` in this repository, then `git rm -q --cached -r . && git reset -q --hard` to check it out again (commit or stash your changes first).
-- **Retained third-party bytes must bypass text conversion**: `-whitespace` only controls whitespace checks; it does not keep `core.autocrlf=true` from changing checkout or archive bytes. Use `-text` for checksum-pinned notices and inventories. Preserve their original LF, CRLF or mixed endings instead of normalizing them or updating their pins to match a converted copy. Test staging, checkout and archive behavior with autocrlf enabled, including ordinary neighboring files that should still convert (#9342).
+- **Retained third-party bytes use `-text`, not `-whitespace`** in `.gitattributes`, and keep their original line endings (#9342); `scripts/test/test_retained_file_bytes.py` checks staging, checkout and archive under `core.autocrlf=true`.
 - **Unix socket paths must not exceed 108 bytes**: Go supports AF_UNIX on Windows, but a long path makes `bind` return `invalid argument` (not “unsupported”).
   Paths such as `~/.persona/node-attach.sock` are fine; do not put test sockets deep inside temporary directories (Claude Code's scratchpad exceeded the limit).
 - **`/tmp` is not the temporary directory**: On Windows, `os.MkdirTemp("/tmp", …)` means `\tmp` on the current drive, which usually does not exist. Tests that need short paths should use platform-specific files (`listen_*.go` in `orcarttest`).

@@ -215,7 +215,7 @@ func TestExtensionConfigHTTPChecksRevisionAtCommit(t *testing.T) {
 	}
 	pending := make(chan response, 1)
 	go func() {
-		code, body := call(t, mux, http.MethodPut, path+"config", first, change(`{"second":"paused"}`))
+		code, body := call(t, mux, http.MethodPut, path+"config", first, `{"config":{"second":"paused"}}`)
 		pending <- response{code, body}
 	}()
 	select {

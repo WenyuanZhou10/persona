@@ -8,20 +8,31 @@ import SwiftUI
 /// through `Modules.registry`: the `ConversationVoice` capability the chat, the meeting page, the cards and Settings ask
 /// for. The composer's dictation is the core's and stays.
 ///
-/// What a call runs on stays in the core for now, because system calls, CarPlay and recording share it: the voice
-/// engine (`VoiceCalls`, `VoiceConversation`, the audio, the socket; apple/Persona/Voice), the starts and refusals
-/// (`VoiceEntry`) and the call screens (apple/Persona/Calls, apple/Persona/CarPlay). They follow as #13431 goes on.
+/// CarPlay's voice screen and Siri's Talk to Persona in the car are the module's too (apple/Modules/Voice/CarPlay, the
+/// `CarVoice` capability); the core keeps the scene delegate Info.plist names and the intent its shortcuts list.
+///
+/// What a call runs on stays in the core for now, because system calls and recording share it: the voice engine
+/// (`VoiceCalls`, `VoiceConversation`, the audio, the socket; apple/Persona/Voice), the starts and refusals
+/// (`VoiceEntry`) and the call screens (apple/Persona/Calls). They follow as #13431 goes on.
 struct VoiceModule: PersonaModule {
     typealias Host = PersonaHostApp
 
-    let descriptor = ModuleDescriptor(id: "voice", hubGated: true, slots: [.capabilities])
+    let descriptor = ModuleDescriptor(id: "voice", hubGated: true, slots: [.capabilities, .audioLeases])
 
     /// Built into every build that compiles the module (apple/modules.yml).
     var isAvailable: Bool { true }
 
     func register(into registrar: inout ModuleRegistrar<PersonaHostApp>) {
         registrar.provide((any ConversationVoice).self, ConversationVoiceState.shared)
+        // The car's voice screen and Siri's Talk to Persona in the car (apple/Modules/Voice/CarPlay).
+        registrar.provide((any CarVoice).self, CarVoiceState.shared)
+        // A voice conversation's hold on the shared audio session (`AudioSessionBroker`, #13849): the engine's audio
+        // takes it under this id while a call runs.
+        registrar.audioLease(id: Self.conversationLease, kind: .voiceConversation)
     }
+
+    /// The lease id the voice engine's audio acquires (`PhoneVoiceAudio`).
+    static let conversationLease = "voice.conversation"
 }
 
 /// What the module answers the pages with. Its one piece of state is why a start from a page could not go ahead (the
@@ -92,18 +103,18 @@ final class ConversationVoiceState: ConversationVoice {
         #endif
     }
 
-    func showsExtensionSettings(_ plugin: HubExtension, manager: String?) -> Bool {
-        VoiceTimbreSection.shows(plugin, manager: manager)
+    func showsExtensionSettings(_ plugin: HubExtension) -> Bool {
+        VoiceTimbreSection.shows(plugin)
     }
 
-    func extensionSettings(extensionID: String, group: String) -> AnyView {
-        AnyView(VoiceTimbreSection(extensionID: extensionID, group: group))
+    func extensionSettings(extensionID: String, group: String, manager: String?) -> AnyView {
+        AnyView(VoiceTimbreSection(extensionID: extensionID, group: group, manager: manager))
     }
 
     /// The note a call bound to `key` left when it ended by itself.
     private func endNote(on key: SessionKey) -> VoiceEndNote? {
         guard let call = calls.call(on: key), call.isOver, case .ended(let end) = call.phase else { return nil }
-        return VoiceEndNote.make(end, extensionID: call.extensionID)
+        return VoiceEndNote.make(end, extensionID: call.extensionID, manager: call.manager)
     }
 }
 

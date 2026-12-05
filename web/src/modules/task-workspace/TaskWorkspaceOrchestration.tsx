@@ -3,12 +3,13 @@
 // - Hierarchy tree & parent set/detach (GET/PUT/DELETE /hierarchy/{task_id})
 // - Split & Merge forms with validation, confirmation, and receipts (POST /tasks/{id}/split, /merge)
 // - On-demand causal trace view with cycle/branch/truncation safety (GET /tasks/{id}/trace)
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { isTerminalTaskPhase, type TaskDetailsResponse } from "../../features/tasks";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { type TaskDetailsResponse } from "../../features/tasks";
 import { formatDate, t } from "../../i18n";
 import { credentialOwner, errorText } from "../../lib/api";
 import { Button, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { SegmentedTrack } from "../../ui/Segmented";
 import {
   buildCausalTraceView,
   detachWorkspaceTaskParent,
@@ -88,6 +89,12 @@ function traceEventLabel(kind: string): string {
   }
 }
 
+export interface OrchestrationDirectionInfo {
+  id: string;
+  label: string;
+  onOpen?: () => void;
+}
+
 export function TaskWorkspaceOrchestration({
   taskId,
   manager,
@@ -96,6 +103,11 @@ export function TaskWorkspaceOrchestration({
   canWrite,
   hierarchy,
   candidateTasks,
+  direction,
+  explicitProjectLabel,
+  parentFallbackTitle,
+  subtaskSummary,
+  subtasksBranch,
   resolveTitle,
   onOpenTask,
   onHierarchyChanged,
@@ -108,14 +120,20 @@ export function TaskWorkspaceOrchestration({
   canWrite: boolean;
   hierarchy: WorkspaceHierarchy | null;
   candidateTasks: readonly CandidateTaskOption[];
+  direction?: OrchestrationDirectionInfo;
+  explicitProjectLabel?: string;
+  parentFallbackTitle?: string;
+  subtaskSummary?: { done: number; total: number };
+  subtasksBranch?: ReactNode;
   resolveTitle: (id: string) => string;
   onOpenTask: (id: string, manager?: string) => void;
   onHierarchyChanged: (next: WorkspaceHierarchy) => void;
   onMutated: () => void;
 }) {
-  const [activeTool, setActiveTool] = useState<OrchestrationTool | null>(null);
+  const [activeTool, setActiveTool] = useState<OrchestrationTool>("hierarchy");
 
   // Hierarchy editor state
+  const [parentEditorOpen, setParentEditorOpen] = useState(false);
   const [parentPick, setParentPick] = useState("");
   const [parentCustom, setParentCustom] = useState("");
   const [hierarchyBusy, setHierarchyBusy] = useState(false);
@@ -146,9 +164,10 @@ export function TaskWorkspaceOrchestration({
   const [traceError, setTraceError] = useState<unknown>(null);
   const [traceReload, setTraceReload] = useState(0);
 
-  // Reset transient panel state when switching tasks or scopes.
+  // Reset transient panel state when switching tasks or scopes (Hierarchy tab stays default active).
   useEffect(() => {
-    setActiveTool(null);
+    setActiveTool("hierarchy");
+    setParentEditorOpen(false);
     setParentPick("");
     setParentCustom("");
     setHierarchyError(null);
@@ -227,8 +246,8 @@ export function TaskWorkspaceOrchestration({
     [detail.gates],
   );
 
-  const toggleTool = (tool: OrchestrationTool) => {
-    setActiveTool((cur) => (cur === tool ? null : tool));
+  const selectTool = (tool: OrchestrationTool) => {
+    setActiveTool(tool);
     setHierarchyError(null);
     setSplitError(null);
     setMergeError(null);
@@ -261,11 +280,13 @@ export function TaskWorkspaceOrchestration({
         ...(hierarchy?.child_items ? { child_items: hierarchy.child_items } : {}),
       });
       setParentCustom("");
+      setParentEditorOpen(false);
       toast(t("task-workspace.hierarchy_parent_saved"), "ok");
       onMutated();
     } catch (err) {
       if (credentialOwner() !== owner) return;
       setHierarchyError(errorText(err));
+      setParentEditorOpen(true);
     } finally {
       setHierarchyBusy(false);
     }
@@ -286,11 +307,13 @@ export function TaskWorkspaceOrchestration({
       });
       setParentPick("");
       setParentCustom("");
+      setParentEditorOpen(false);
       toast(t("task-workspace.hierarchy_parent_detached"), "ok");
       onMutated();
     } catch (err) {
       if (credentialOwner() !== owner) return;
       setHierarchyError(errorText(err));
+      setParentEditorOpen(true);
     } finally {
       setHierarchyBusy(false);
     }
@@ -516,203 +539,242 @@ export function TaskWorkspaceOrchestration({
     );
   };
 
+  const availableTabs: { id: OrchestrationTool; label: string; testId: string }[] = [
+    { id: "hierarchy", label: t("task-workspace.orch_hierarchy"), testId: "tw-orch-btn-hierarchy" },
+    ...(canWrite
+      ? [
+          { id: "split" as const, label: t("task-workspace.orch_split"), testId: "tw-orch-btn-split" },
+          { id: "merge" as const, label: t("task-workspace.orch_merge"), testId: "tw-orch-btn-merge" },
+        ]
+      : []),
+    { id: "trace", label: t("task-workspace.orch_trace"), testId: "tw-orch-btn-trace" },
+  ];
+  const effectiveTool: OrchestrationTool = availableTabs.some((tab) => tab.id === activeTool)
+    ? activeTool
+    : "hierarchy";
+
   return (
     <div className="tw-orch-root" data-testid="tw-detail-orchestration">
-      <div className="flex flex-wrap items-center gap-1.5" role="toolbar" aria-label={t("task-workspace.orch_toolbar_label")}>
-        {canWrite && (
-          <>
-            <Button
-              tone={activeTool === "hierarchy" ? "secondary" : "quiet"}
-              size="sm"
-              icon="layers"
-              aria-pressed={activeTool === "hierarchy"}
-              testId="tw-orch-btn-hierarchy"
-              onClick={() => toggleTool("hierarchy")}
-            >
-              {t("task-workspace.orch_hierarchy")}
-            </Button>
-            <Button
-              tone={activeTool === "split" ? "secondary" : "quiet"}
-              size="sm"
-              icon="fork"
-              aria-pressed={activeTool === "split"}
-              testId="tw-orch-btn-split"
-              onClick={() => toggleTool("split")}
-            >
-              {t("task-workspace.orch_split")}
-            </Button>
-            <Button
-              tone={activeTool === "merge" ? "secondary" : "quiet"}
-              size="sm"
-              icon="merge"
-              aria-pressed={activeTool === "merge"}
-              testId="tw-orch-btn-merge"
-              onClick={() => toggleTool("merge")}
-            >
-              {t("task-workspace.orch_merge")}
-            </Button>
-          </>
-        )}
-        <Button
-          tone={activeTool === "trace" ? "secondary" : "quiet"}
-          size="sm"
-          icon="workflow"
-          aria-pressed={activeTool === "trace"}
-          testId="tw-orch-btn-trace"
-          onClick={() => toggleTool("trace")}
+      <div className="tw-relations-header">
+        <span className="inline-flex items-center gap-2 text-submeta font-semibold tracking-wide text-ink-3">
+          <span>{t("task-workspace.detail_relations_heading")}</span>
+          {subtaskSummary && subtaskSummary.total > 0 && (
+            <span className="font-normal tabular-nums text-ink-3">
+              {t("task-workspace.detail_subtasks_heading", {
+                done: subtaskSummary.done,
+                total: subtaskSummary.total,
+              })}
+            </span>
+          )}
+        </span>
+
+        <SegmentedTrack
+          role="tablist"
+          label={t("task-workspace.orch_toolbar_label")}
+          className="tw-relations-tablist"
+          thumbClassName="tw-relations-tab-thumb"
         >
-          {t("task-workspace.orch_trace")}
-        </Button>
+          {availableTabs.map((tab) => {
+            const selected = effectiveTool === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                data-selected={selected ? "true" : "false"}
+                data-testid={tab.testId}
+                onClick={() => selectTool(tab.id)}
+                className="tw-relations-tab-btn"
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </SegmentedTrack>
       </div>
 
-      {/* 1. Hierarchy Tree & Parent Orchestration */}
-      {activeTool === "hierarchy" && canWrite && (
-        <section className="tw-orch-panel" data-testid="tw-hierarchy-panel">
+      {/* 1. Unified Hierarchy Tree (Default active: Direction -> Parent -> Current -> Subtasks + quick-add) */}
+      {effectiveTool === "hierarchy" && (
+        <section className="tw-orch-panel" role="tabpanel" data-testid="tw-hierarchy-panel">
+          {explicitProjectLabel && (
+            <div className="flex flex-wrap items-center gap-1.5 text-submeta text-ink-3" data-testid="tw-detail-project">
+              <span>{t("task-workspace.detail_kb_project")}</span>
+              <span className="tw-chip max-w-full">
+                <Icon name="folder" size={11} className="shrink-0 text-ink-3" />
+                <span className="truncate">{explicitProjectLabel}</span>
+              </span>
+            </div>
+          )}
+
           <div className="tw-hierarchy-tree" aria-label={t("task-workspace.hierarchy_tree_label")}>
-            {currentParentId ? (
-              <div className="tw-hierarchy-row" data-depth="0">
-                <span className="text-submeta text-ink-3">{t("task-workspace.detail_parent")}</span>
-                <button
-                  type="button"
-                  className="tw-inline-link truncate"
-                  onClick={() => onOpenTask(currentParentId, manager)}
-                >
-                  {displayTaskTitle(currentParentId)}
-                </button>
-              </div>
-            ) : (
-              <div className="tw-hierarchy-row text-submeta text-ink-3" data-depth="0">
-                {t("task-workspace.hierarchy_no_parent")}
+            {/* Level 0: Direction (clickable to open direction workspace when in workspace scope) */}
+            {direction && (
+              <div className="tw-hierarchy-row" data-depth="0" data-testid="tw-detail-direction">
+                {direction.onOpen ? (
+                  <button
+                    type="button"
+                    data-testid="tw-detail-direction-btn"
+                    title={t("task-workspace.open_direction_workspace", { direction: direction.label })}
+                    onClick={direction.onOpen}
+                    className="tw-context-link max-w-full"
+                  >
+                    <Icon name="target" size={12} className="shrink-0 text-accent-ink" />
+                    <span className="truncate">{direction.label}</span>
+                    <Icon name="chevronRight" size={10} className="shrink-0 text-ink-3" />
+                  </button>
+                ) : (
+                  <span className="tw-chip max-w-full">
+                    <Icon name="target" size={12} className="shrink-0 text-ink-3" />
+                    <span className="truncate">{direction.label}</span>
+                  </span>
+                )}
               </div>
             )}
 
-            <div className="tw-hierarchy-row font-medium text-ink" data-depth="1" data-current="true">
+            {/* Level 1: Parent task (with lightweight collapsible parent editor when canWrite) */}
+            <div
+              className="tw-hierarchy-parent-wrap"
+              data-depth={direction ? "1" : "0"}
+            >
+              <div className="tw-hierarchy-row">
+                {direction && <Icon name="cornerDownRight" size={11} className="shrink-0 text-ink-3" />}
+                {currentParentId ? (
+                  <span className="inline-flex min-w-0 flex-1 items-center gap-1.5" data-testid="tw-detail-parent">
+                    <span className="shrink-0 text-submeta text-ink-3">{t("task-workspace.detail_parent")}</span>
+                    <button
+                      type="button"
+                      className="tw-inline-link font-medium"
+                      onClick={() => onOpenTask(currentParentId, hierarchy?.parent?.manager || manager)}
+                    >
+                      <Icon name="layers" size={12} className="shrink-0" />
+                      <span className="truncate">{displayTaskTitle(currentParentId)}</span>
+                    </button>
+                  </span>
+                ) : parentFallbackTitle ? (
+                  <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-ink-2" data-testid="tw-detail-parent">
+                    <span className="shrink-0 text-submeta text-ink-3">{t("task-workspace.detail_parent")}</span>
+                    <Icon name="layers" size={12} className="shrink-0 text-ink-3" />
+                    <span className="truncate">{parentFallbackTitle}</span>
+                  </span>
+                ) : (
+                  <span className="min-w-0 flex-1 text-submeta text-ink-3">
+                    {t("task-workspace.hierarchy_no_parent")}
+                  </span>
+                )}
+              </div>
+
+              {canWrite && (
+                <details
+                  className="tw-hierarchy-parent-details"
+                  open={parentEditorOpen || Boolean(hierarchyError)}
+                  onToggle={(e) => setParentEditorOpen(e.currentTarget.open)}
+                >
+                  <summary
+                    className="tw-hierarchy-parent-trigger"
+                    data-testid="tw-hierarchy-edit-parent-trigger"
+                  >
+                    {currentParentId
+                      ? t("task-workspace.hierarchy_edit_parent")
+                      : t("task-workspace.hierarchy_set_parent")}
+                  </summary>
+                  <div className="mt-2 flex flex-col gap-2 rounded-control border border-line bg-inset p-2.5">
+                    <label className="text-submeta font-medium text-ink-2">
+                      {t("task-workspace.hierarchy_change_parent")}
+                    </label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        aria-label={t("task-workspace.hierarchy_pick_parent")}
+                        data-testid="tw-hierarchy-parent-select"
+                        value={parentPick}
+                        onChange={(e) => {
+                          setParentPick(e.target.value);
+                          setParentCustom("");
+                          setHierarchyError(null);
+                        }}
+                        className="tw-select min-w-0 flex-1"
+                      >
+                        <option value="">{t("task-workspace.choose_parent_placeholder")}</option>
+                        {otherTasks.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.title}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        value={parentCustom}
+                        onChange={(e) => {
+                          setParentCustom(e.target.value);
+                          setHierarchyError(null);
+                        }}
+                        placeholder={t("task-workspace.task_id_placeholder")}
+                        aria-label={t("task-workspace.task_id_placeholder")}
+                        data-testid="tw-hierarchy-parent-input"
+                        className="tw-input w-36"
+                      />
+                    </div>
+
+                    {hierarchyError && (
+                      <p role="alert" className="tw-alert-banner" data-tone="danger" data-testid="tw-hierarchy-error">
+                        {hierarchyError}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      {currentParentId ? (
+                        <Button
+                          tone="quiet"
+                          size="sm"
+                          busy={hierarchyBusy}
+                          testId="tw-hierarchy-detach"
+                          onClick={handleDetachParent}
+                        >
+                          {t("task-workspace.hierarchy_detach_parent")}
+                        </Button>
+                      ) : (
+                        <span />
+                      )}
+                      <Button
+                        tone="primary"
+                        size="sm"
+                        busy={hierarchyBusy}
+                        testId="tw-hierarchy-save"
+                        onClick={handleSaveParent}
+                      >
+                        {t("task-workspace.hierarchy_save_parent")}
+                      </Button>
+                    </div>
+                  </div>
+                </details>
+              )}
+            </div>
+
+            {/* Level 2: Current Task (highlighted) */}
+            <div
+              className="tw-hierarchy-row tw-hierarchy-current"
+              data-depth={direction ? "2" : "1"}
+              data-current="true"
+            >
               <Icon name="cornerDownRight" size={12} className="shrink-0 text-accent-ink" />
-              <span className="truncate">{detail.task.title}</span>
+              <span className="min-w-0 truncate font-medium text-ink">{detail.task.title}</span>
               <span className="tw-chip" data-tone="ai">
                 {t("task-workspace.trace_current_badge")}
               </span>
             </div>
 
-            {(() => {
-              const richItems = hierarchy?.child_items;
-              if (richItems && richItems.length > 0) {
-                const openItems = richItems.filter((item) => !isTerminalTaskPhase(item.phase));
-                const doneCount = richItems.length - openItems.length;
-                return (
-                  <div className="flex flex-col gap-1 pl-5">
-                    {openItems.map((item) => (
-                      <div key={item.id} className="tw-hierarchy-row" data-depth="2">
-                        <Icon name="cornerDownRight" size={11} className="shrink-0 text-ink-3" />
-                        <button
-                          type="button"
-                          className="tw-inline-link truncate"
-                          onClick={() => onOpenTask(item.id, item.manager || manager)}
-                        >
-                          {item.title}
-                        </button>
-                      </div>
-                    ))}
-                    {doneCount > 0 && (
-                      <div className="tw-hierarchy-row text-ink-3" data-depth="2">
-                        <span>{t("task-workspace.detail_subtasks_done_toggle", { count: doneCount })}</span>
-                      </div>
-                    )}
-                  </div>
-                );
-              }
-              return (hierarchy?.children ?? []).length > 0 ? (
-                <div className="flex flex-col gap-1 pl-5">
-                  {(hierarchy?.children ?? []).map((cid) => (
-                    <div key={cid} className="tw-hierarchy-row" data-depth="2">
-                      <Icon name="cornerDownRight" size={11} className="shrink-0 text-ink-3" />
-                      <button
-                        type="button"
-                        className="tw-inline-link truncate"
-                        onClick={() => onOpenTask(cid, manager)}
-                      >
-                        {displayTaskTitle(cid)}
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              ) : null;
-            })()}
-          </div>
-
-          <div className="flex flex-col gap-2 border-t border-line pt-2.5">
-            <label className="text-submeta font-medium text-ink-2">
-              {t("task-workspace.hierarchy_change_parent")}
-            </label>
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                aria-label={t("task-workspace.hierarchy_pick_parent")}
-                data-testid="tw-hierarchy-parent-select"
-                value={parentPick}
-                onChange={(e) => {
-                  setParentPick(e.target.value);
-                  setParentCustom("");
-                  setHierarchyError(null);
-                }}
-                className="tw-select min-w-0 flex-1"
-              >
-                <option value="">{t("task-workspace.choose_parent_placeholder")}</option>
-                {otherTasks.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.title}
-                  </option>
-                ))}
-              </select>
-              <input
-                type="text"
-                value={parentCustom}
-                onChange={(e) => {
-                  setParentCustom(e.target.value);
-                  setHierarchyError(null);
-                }}
-                placeholder={t("task-workspace.task_id_placeholder")}
-                aria-label={t("task-workspace.task_id_placeholder")}
-                data-testid="tw-hierarchy-parent-input"
-                className="tw-input w-36"
-              />
-            </div>
-
-            {hierarchyError && (
-              <p role="alert" className="tw-alert-banner" data-tone="danger" data-testid="tw-hierarchy-error">
-                {hierarchyError}
-              </p>
+            {/* Level 3: Subtasks branch (active rows + folded completed + inline quick-add) */}
+            {subtasksBranch && (
+              <div className="tw-hierarchy-children-indent" data-depth={direction ? "3" : "2"}>
+                {subtasksBranch}
+              </div>
             )}
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              {currentParentId ? (
-                <Button
-                  tone="quiet"
-                  size="sm"
-                  busy={hierarchyBusy}
-                  testId="tw-hierarchy-detach"
-                  onClick={handleDetachParent}
-                >
-                  {t("task-workspace.hierarchy_detach_parent")}
-                </Button>
-              ) : (
-                <span />
-              )}
-              <Button
-                tone="primary"
-                size="sm"
-                busy={hierarchyBusy}
-                testId="tw-hierarchy-save"
-                onClick={handleSaveParent}
-              >
-                {t("task-workspace.hierarchy_save_parent")}
-              </Button>
-            </div>
           </div>
         </section>
       )}
 
       {/* 2. Split Task Form */}
-      {activeTool === "split" && canWrite && (
+      {effectiveTool === "split" && canWrite && (
         <section className="tw-orch-panel" data-testid="tw-split-panel">
           <p className="text-submeta text-ink-2">{t("task-workspace.split_description")}</p>
 
@@ -863,7 +925,7 @@ export function TaskWorkspaceOrchestration({
       )}
 
       {/* 3. Merge Task Form */}
-      {activeTool === "merge" && canWrite && (
+      {effectiveTool === "merge" && canWrite && (
         <section className="tw-orch-panel" data-testid="tw-merge-panel">
           <p className="text-submeta text-ink-2">{t("task-workspace.merge_description")}</p>
 
@@ -994,7 +1056,7 @@ export function TaskWorkspaceOrchestration({
       )}
 
       {/* 4. Causal Trace View */}
-      {activeTool === "trace" && (
+      {effectiveTool === "trace" && (
         <section className="tw-orch-panel" data-testid="tw-trace-panel" aria-label={t("task-workspace.trace_title")}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">

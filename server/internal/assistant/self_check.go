@@ -70,8 +70,13 @@ func selfCheckScenarioLabel(lang i18n.Lang, scenario string) string {
 	}
 }
 
-// selfCheckAt builds the read-only self-check summary over the trailing half-open window [since, until).
+// selfCheckAt builds the read-only self-check summary over the trailing half-open window [since, until),
+// including observational 24h/7d throughput metrics.
 func (s *Service) selfCheckAt(ctx context.Context, now time.Time, loc *time.Location, lang i18n.Lang, windowHours int) assistantwire.SelfCheckReport {
+	return s.selfCheckAtOpts(ctx, now, loc, lang, windowHours, true)
+}
+
+func (s *Service) selfCheckAtOpts(ctx context.Context, now time.Time, loc *time.Location, lang i18n.Lang, windowHours int, includeThroughput bool) assistantwire.SelfCheckReport {
 	if loc == nil {
 		loc = time.UTC
 	}
@@ -82,7 +87,9 @@ func (s *Service) selfCheckAt(ctx context.Context, now time.Time, loc *time.Loca
 	if windowHours > selfCheckMaxHours {
 		windowHours = selfCheckMaxHours
 	}
-	until := now.UTC()
+	// Align to Postgres timestamptz microsecond precision so half-open bounds and usage span
+	// boundaries never collapse to duplicate timestamps on sub-microsecond instants.
+	until := now.UTC().Truncate(time.Microsecond)
 	since := until.Add(-time.Duration(windowHours) * time.Hour)
 
 	rep := assistantwire.SelfCheckReport{
@@ -104,17 +111,22 @@ func (s *Service) selfCheckAt(ctx context.Context, now time.Time, loc *time.Loca
 		Lines:           []string{},
 	}
 
-	s.collectSelfCheckInterventions(ctx, &rep, since, until, loc)
+	nsCards, nsLoaded := s.collectSelfCheckInterventions(ctx, &rep, since, until, loc)
 	rep.Hotspots.FailingPurposes = s.collectSelfCheckPurposes(ctx, until, windowHours)
 	rep.Hotspots.StalledTasks = s.collectSelfCheckStalled(ctx, until)
 	botCandidates := s.collectSelfCheckBotCandidates(ctx, since, until)
 	autoReviewBlocked, autoReviewMode := s.collectSelfCheckAutoReviewBlocked(ctx, since, until)
 	rep.Recommendations = buildSelfCheckRecommendations(lang, &rep, botCandidates, autoReviewBlocked, autoReviewMode)
 	rep.Lines = renderSelfCheckLines(lang, rep)
+	if includeThroughput {
+		reuse7d := nsLoaded && windowHours == selfCheckThroughputDays*24
+		rep.Throughput = s.collectSelfCheckThroughput(ctx, until, loc, nsCards, reuse7d)
+		rep.AutopullStatus = s.collectSelfCheckAutopullStatus(ctx, until)
+	}
 	return rep
 }
 
-func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assistantwire.SelfCheckReport, since, until time.Time, loc *time.Location) {
+func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assistantwire.SelfCheckReport, since, until time.Time, loc *time.Location) ([]db.NorthStarCard, bool) {
 	// Postgres confirmation/north-star queries use inclusive <= $2 on microsecond timestamptz; subtract 1µs for [since, until).
 	inclusiveUntil := until.Add(-time.Microsecond)
 	if inclusiveUntil.Before(since) {
@@ -123,6 +135,7 @@ func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assist
 
 	st := s.store()
 	loaded := false
+	var nsCards []db.NorthStarCard
 
 	// Prefer NorthStarCards as the single source of truth so Manual/AutoAuthorized totals and ByCategory are computed
 	// from the exact same probeDir-filtered half-open [since, until) card set.
@@ -132,6 +145,7 @@ func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assist
 			s.logf("self_check: north star cards: %v", err)
 		} else {
 			loaded = true
+			nsCards = cards
 			inWindow := func(t *time.Time) bool { return t != nil && !t.Before(since) && t.Before(until) }
 			grouped := map[string]*assistantwire.SelfCheckCategoryCount{}
 			for _, c := range cards {
@@ -220,7 +234,7 @@ func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assist
 			rep.Interventions.CardBugs = 0
 			rep.Interventions.TopCardBug = ""
 			rep.Interventions.TopCardBugN = 0
-			return
+			return nsCards, loaded
 		}
 		tally := tallyCards(rows)
 		rep.Interventions.CardsPushed += tally.Total
@@ -236,6 +250,7 @@ func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assist
 			rep.Interventions.TopCardBugN = n
 		}
 	}
+	return nsCards, loaded
 }
 
 func (s *Service) finalizeSelfCheckCategories(rep *assistantwire.SelfCheckReport, byCat []assistantwire.SelfCheckCategoryCount) {
@@ -814,7 +829,7 @@ func renderSelfCheckLines(lang i18n.Lang, rep assistantwire.SelfCheckReport) []s
 // selfCheckReportText returns the daily self-check block appended quietly to the once-a-day card ledger digest
 // (reportCardLedger); empty when there are no actionable findings to report.
 func (s *Service) selfCheckReportText(ctx context.Context, now time.Time) string {
-	rep := s.selfCheckAt(ctx, now, s.location(ctx), s.lang(ctx), selfCheckDefaultHours)
+	rep := s.selfCheckAtOpts(ctx, now, s.location(ctx), s.lang(ctx), selfCheckDefaultHours, false)
 	if !rep.Actionable() {
 		return ""
 	}
@@ -827,7 +842,7 @@ func (s *Service) selfCheckBriefLines(ctx context.Context, lang i18n.Lang, now t
 	if loc == nil {
 		loc = s.location(ctx)
 	}
-	rep := s.selfCheckAt(ctx, now, loc, lang, selfCheckDefaultHours)
+	rep := s.selfCheckAtOpts(ctx, now, loc, lang, selfCheckDefaultHours, false)
 	var out []string
 	for _, fp := range rep.Hotspots.FailingPurposes {
 		tripped := fp.CircuitState == assistantwire.PurposeCircuitOpen || fp.CircuitState == assistantwire.PurposeCircuitHalfOpen

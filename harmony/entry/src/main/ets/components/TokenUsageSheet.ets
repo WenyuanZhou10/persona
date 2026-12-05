@@ -9,11 +9,14 @@ import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import {
   ActivityBarItem,
+  adaptiveHeatmapWeeksForWidth,
+  adaptiveUsageDaysForWidth,
   buildProjectActivityBars,
   buildRecentHourlyActivity,
   buildTokenHeatmap,
   cacheHitRatePercent,
   emptyUsageTokens,
+  evaluateUsagePace,
   formatAgentDisplayName,
   formatLauncherDisplayName,
   formatSharePercent,
@@ -34,8 +37,11 @@ import {
   rankUsagePlaces,
   selectProjectBreakdown,
   sumLastDaysTokens,
+  summarizeProjectGroupSplit,
   TokenFormat,
   TokenHeatmapGrid,
+  USAGE_DAYS_WIDE,
+  usageDaysPathForWidth,
   UsageDaysResponse,
   UsageHoursResponse,
   UsageProject,
@@ -45,6 +51,7 @@ import {
   UsageProjectsResponse,
   UsageTokens
 } from '../core/TokenUsage';
+import type { ProjectGroupSplitSummary, UsagePaceSummary } from '../core/TokenUsage';
 import { ClientModel } from '../models/ClientModel';
 import { Wire } from '../models/Wire';
 import { HttpFailure } from '../platform/HubTransport';
@@ -73,13 +80,32 @@ export struct TokenUsageSheet {
   @Local private pickedProjectBarId: string = '';
   @Local private launcherNames: Record<string, string> = {};
   @Local private paneWidth: number = 0;
+  @Local private fetchedRangeDays: number = 140;
   private loadSerial: number = 0;
   private detailSerial: number = 0;
+  private pendingWidthReload: boolean = false;
 
   @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
 
   aboutToAppear(): void {
     this.loadAll().catch(() => undefined);
+  }
+
+  @Monitor('paneWidth')
+  onPaneWidthChanged(): void {
+    if (this.paneWidth <= 0) return;
+    const desiredDays = adaptiveUsageDaysForWidth(this.paneWidth);
+    if (this.daysData) {
+      this.heatmap = buildTokenHeatmap(this.daysData.days, adaptiveHeatmapWeeksForWidth(this.paneWidth));
+    }
+    if (desiredDays !== this.fetchedRangeDays) {
+      if (this.loading) {
+        this.pendingWidthReload = true;
+      } else {
+        this.pendingWidthReload = false;
+        this.loadAll().catch(() => undefined);
+      }
+    }
   }
 
   private is404(err: Object): boolean {
@@ -105,7 +131,10 @@ export struct TokenUsageSheet {
     this.unsupported = false;
     try {
       const repo = owner.repo();
-      const daysPromise = repo.call('/api/v1/usage/days?days=84');
+      const targetWidth = this.paneWidth > 0 ? this.paneWidth : (this.env.isCompactSlab ? 360 : 720);
+      const requestedDays = adaptiveUsageDaysForWidth(targetWidth);
+      this.fetchedRangeDays = requestedDays;
+      const daysPromise = repo.call(usageDaysPathForWidth(targetWidth));
       const hoursPromise = repo.call('/api/v1/usage/hours?days=7').catch((err: Object): Record<string, Object> => {
         if (this.is404(err)) return {};
         return {};
@@ -116,12 +145,14 @@ export struct TokenUsageSheet {
       if (serial !== this.loadSerial || !owner.owns(generation, scope)) return;
       const parsedDays = parseUsageDaysResponse(rawDays);
       this.daysData = parsedDays;
-      this.heatmap = buildTokenHeatmap(parsedDays.days, 12);
+      this.heatmap = buildTokenHeatmap(parsedDays.days, adaptiveHeatmapWeeksForWidth(targetWidth));
 
       const rawHours = await hoursPromise;
       if (serial !== this.loadSerial || !owner.owns(generation, scope)) return;
       if (Object.keys(rawHours).length > 0) {
         this.hoursData = parseUsageHoursResponse(rawHours);
+      } else {
+        this.hoursData = undefined;
       }
 
       const rawProjects = await projectsPromise;
@@ -133,9 +164,16 @@ export struct TokenUsageSheet {
         this.projectsData = undefined;
       }
       this.loading = false;
+      if (this.pendingWidthReload && this.paneWidth > 0 && adaptiveUsageDaysForWidth(this.paneWidth) !== this.fetchedRangeDays) {
+        this.pendingWidthReload = false;
+        this.loadAll().catch(() => undefined);
+      } else {
+        this.pendingWidthReload = false;
+      }
     } catch (err) {
       if (serial !== this.loadSerial || !owner.owns(generation, scope)) return;
       this.loading = false;
+      this.pendingWidthReload = false;
       if (this.is404(err as Object)) {
         this.unsupported = true;
         this.loadError = '';
@@ -210,9 +248,38 @@ export struct TokenUsageSheet {
       if (hit) return hit.tokens;
     }
     if (this.daysData && this.daysData.days.length > 0) {
-      return sumLastDaysTokens(this.daysData.days, 84);
+      return sumLastDaysTokens(this.daysData.days, this.fetchedRangeDays);
     }
     return this.hoursData?.total ?? emptyUsageTokens();
+  }
+
+  private rangeTitleLabel(): string {
+    return this.fetchedRangeDays >= USAGE_DAYS_WIDE ? tr('token_pace_range_1y') : tr('token_pace_range_20w');
+  }
+
+  private paceSummary(): UsagePaceSummary | null {
+    if (!this.hoursData || this.hoursData.stored === false) return null;
+    return evaluateUsagePace(this.hoursData.pace);
+  }
+
+  private paceDirectionLabel(pace: UsagePaceSummary): string {
+    if (pace.direction === 'ahead' && pace.deltaPercent !== null) {
+      return tr('token_pace_ahead').replace('{percent}', String(Math.abs(pace.deltaPercent)));
+    }
+    if (pace.direction === 'lighter' && pace.deltaPercent !== null) {
+      return tr('token_pace_lighter').replace('{percent}', String(Math.abs(pace.deltaPercent)));
+    }
+    return tr('token_pace_on_pace');
+  }
+
+  private paceDirectionTone(pace: UsagePaceSummary): 'working' | 'unread' | 'neutral' {
+    if (pace.direction === 'ahead') return 'working';
+    if (pace.direction === 'lighter') return 'unread';
+    return 'neutral';
+  }
+
+  private projectSplit(): ProjectGroupSplitSummary | null {
+    return summarizeProjectGroupSplit(this.projectsData, this.projectRange);
   }
 
   private heatCellColor(level: number): ResourceColor {
@@ -260,7 +327,7 @@ export struct TokenUsageSheet {
     Column({ space: Tokens.spaceM }) {
       Row({ space: Tokens.spaceS }) {
         Column({ space: Tokens.spaceXxs }) {
-          Text(this.pickedDate ? this.pickedDate : tr('token_usage_total_12w'))
+          Text(this.pickedDate ? this.pickedDate : this.rangeTitleLabel())
             .fontSize(Tokens.typeSize('caption', this.isCompact))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -401,10 +468,14 @@ export struct TokenUsageSheet {
                   })
                   .id('token.usage.cell.' + cell.date)
                 }
-              }, (cell: HeatmapCell, rowIdx: number) => String(colIdx) + ':' + String(rowIdx) + ':' + (cell.date || 'future'))
+              }, (cell: HeatmapCell, rowIdx: number) =>
+                String(colIdx) + ':' + String(rowIdx) + ':' + (cell.date || 'future') + ':' + String(cell.level)
+              )
             }
             .layoutWeight(1)
-          }, (col: HeatmapCell[], colIdx: number) => String(colIdx))
+          }, (col: HeatmapCell[], colIdx: number) =>
+            String(colIdx) + ':' + (col[0]?.date || '') + ':' + col.map((c: HeatmapCell) => String(c.level)).join('')
+          )
         }
         .width('100%')
         .id('token.usage.heatmap.grid')
@@ -480,18 +551,116 @@ export struct TokenUsageSheet {
     .borderRadius(Tokens.radiusControl)
   }
 
-  @Builder progressMeter(fraction: number) {
+  @Builder progressMeter(fraction: number, fillColor: ResourceColor = Colors.link) {
     Stack({ alignContent: Alignment.Start }) {
       Row().width('100%').height(6).borderRadius(3).backgroundColor(Colors.control)
       Row()
         .width(String(Math.round(Math.max(0, Math.min(1, fraction)) * 100)) + '%')
         .height(6)
         .borderRadius(3)
-        .backgroundColor(Colors.link)
+        .backgroundColor(fillColor)
     }
     .width('100%')
     .height(6)
     .clip(true)
+  }
+
+  @Builder paceComparisonCard() {
+    if (this.paceSummary()) {
+      Column({ space: Tokens.spaceS }) {
+        PersonaSectionLabel({ text: tr('token_pace_section_title') })
+        Column({ space: Tokens.spaceM }) {
+          Row({ space: Tokens.spaceS }) {
+            Column({ space: 2 }) {
+              Text(tr('token_usage_range_today'))
+                .fontSize(Tokens.typeSize('label', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontColor(Colors.secondary)
+              Text(TokenFormat.count(this.paceSummary()!.today))
+                .fontSize(Tokens.typeSize('metricCompact', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('metricCompact'))
+                .maxFontScale(Tokens.typeMaxScale('metricCompact'))
+                .fontWeight(FontWeight.Bold)
+                .fontColor(Colors.ink)
+                .fontFeature(Tokens.tabularNumerals)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+
+            PersonaStatusPill({
+              tone: this.paceDirectionTone(this.paceSummary()!),
+              label: this.paceDirectionLabel(this.paceSummary()!),
+              identity: 'token.usage.pace.badge'
+            })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Row({ space: Tokens.spaceS }) {
+            this.summaryStat(tr('token_pace_usual_by_now'), TokenFormat.count(this.paceSummary()!.usualByNow))
+            this.summaryStat(tr('token_pace_projected'), TokenFormat.count(this.paceSummary()!.projected), true)
+            this.summaryStat(
+              tr('token_pace_usual_day').replace('{days}', String(Math.max(1, this.paceSummary()!.days))),
+              TokenFormat.count(this.paceSummary()!.usualDay)
+            )
+          }
+          .width('100%')
+
+          this.progressMeter(this.paceSummary()!.todayProgressFraction, Colors.link)
+        }
+        .width('100%')
+        .padding(Tokens.spaceL)
+        .backgroundColor(Colors.sheetCard)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.env.dark))
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .id('token.usage.pace')
+    }
+  }
+
+  @Builder projectRowItem(item: RankedUsageProject, barColor: ResourceColor) {
+    Button({ type: ButtonType.Normal }) {
+      Column({ space: Tokens.spaceXs }) {
+        Row({ space: Tokens.spaceS }) {
+          Text(this.projectDisplayName(item.project))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.ink)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          Text(TokenFormat.count(item.project.tokens.total) + ' · ' + formatSharePercent(item.sharePercent))
+            .fontSize(Tokens.typeSize('caption', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+            .fontFeature(Tokens.tabularNumerals)
+            .maxLines(1)
+          SymbolGlyph(Symbols.expand)
+            .fontSize('12vp')
+            .fontColor([Colors.tertiary])
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        this.progressMeter(item.progressFraction, barColor)
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .constraintSize({ minHeight: Tokens.controlBar })
+    .padding({ top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+    .backgroundColor(Color.Transparent)
+    .onClick(() => {
+      this.openProject(item.project).catch(() => undefined);
+    })
+    .id('token.usage.project.' + item.project.key)
   }
 
   @Builder projectsSection() {
@@ -502,7 +671,10 @@ export struct TokenUsageSheet {
         Column({ space: Tokens.spaceM }) {
           this.rangeSegmentPicker()
 
-          if (rankProjectsForRange(this.projectsData, this.projectRange).length === 0) {
+          if (!this.projectSplit() || (this.projectSplit()!.developmentProjects.length === 0 &&
+            this.projectSplit()!.otherProjects.length === 0 &&
+            this.projectSplit()!.unknownProjects.length === 0 &&
+            !this.projectSplit()!.hasNotSplit)) {
             Text(tr('token_usage_no_projects'))
               .fontSize(Tokens.typeSize('secondary', this.isCompact))
               .minFontScale(Tokens.typeMinScale('secondary'))
@@ -513,46 +685,144 @@ export struct TokenUsageSheet {
               .textAlign(TextAlign.Center)
           } else {
             Column({ space: Tokens.spaceM }) {
-              ForEach(rankProjectsForRange(this.projectsData, this.projectRange), (item: RankedUsageProject) => {
-                Button({ type: ButtonType.Normal }) {
-                  Column({ space: Tokens.spaceXs }) {
-                    Row({ space: Tokens.spaceS }) {
-                      Text(this.projectDisplayName(item.project))
-                        .fontSize(Tokens.typeSize('secondary', this.isCompact))
-                        .minFontScale(Tokens.typeMinScale('secondary'))
-                        .maxFontScale(Tokens.typeMaxScale('secondary'))
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(Colors.ink)
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .layoutWeight(1)
-                      Text(TokenFormat.count(item.project.tokens.total) + ' · ' + formatSharePercent(item.sharePercent))
-                        .fontSize(Tokens.typeSize('caption', this.isCompact))
-                        .minFontScale(Tokens.typeMinScale('caption'))
-                        .maxFontScale(Tokens.typeMaxScale('caption'))
-                        .fontColor(Colors.secondary)
-                        .fontFeature(Tokens.tabularNumerals)
-                        .maxLines(1)
-                      SymbolGlyph(Symbols.expand)
-                        .fontSize('12vp')
-                        .fontColor([Colors.tertiary])
-                    }
-                    .width('100%')
-                    .alignItems(VerticalAlign.Center)
-
-                    this.progressMeter(item.progressFraction)
+              // Dev vs Non-Dev proportional bar
+              Column({ space: Tokens.spaceXs }) {
+                Row({ space: 2 }) {
+                  if (this.projectSplit()!.developmentShare > 0) {
+                    Blank()
+                      .height(7)
+                      .layoutWeight(Math.max(1, Math.round(this.projectSplit()!.developmentShare * 100)))
+                      .backgroundColor(Colors.link)
+                      .borderRadius(3)
                   }
-                  .width('100%')
+                  if (this.projectSplit()!.otherShare > 0) {
+                    Blank()
+                      .height(7)
+                      .layoutWeight(Math.max(1, Math.round(this.projectSplit()!.otherShare * 100)))
+                      .backgroundColor(Colors.teal)
+                      .borderRadius(3)
+                  }
+                  if (this.projectSplit()!.unknownAndNotSplitShare > 0) {
+                    Blank()
+                      .height(7)
+                      .layoutWeight(Math.max(1, Math.round(this.projectSplit()!.unknownAndNotSplitShare * 100)))
+                      .backgroundColor(Colors.tertiary)
+                      .borderRadius(3)
+                  }
                 }
                 .width('100%')
-                .constraintSize({ minHeight: Tokens.controlBar })
-                .padding({ top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-                .backgroundColor(Color.Transparent)
-                .onClick(() => {
-                  this.openProject(item.project).catch(() => undefined);
-                })
-                .id('token.usage.project.' + item.project.key)
-              }, (item: RankedUsageProject) => item.project.key + ':' + String(item.project.tokens.total))
+                .height(7)
+                .backgroundColor(Colors.control)
+                .borderRadius(4)
+                .clip(true)
+                .id('token.usage.projects.split_bar')
+
+                Row({ space: Tokens.spaceM }) {
+                  Row({ space: 4 }) {
+                    Circle().width(7).height(7).fill(Colors.link)
+                    Text(tr('token_pace_group_development') + ' ' + formatSharePercent(this.projectSplit()!.developmentShare * 100))
+                      .fontSize(Tokens.typeSize('label', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('label'))
+                      .maxFontScale(Tokens.typeMaxScale('label'))
+                      .fontColor(Colors.secondary)
+                      .fontFeature(Tokens.tabularNumerals)
+                  }
+                  Row({ space: 4 }) {
+                    Circle().width(7).height(7).fill(Colors.teal)
+                    Text(tr('token_pace_group_other') + ' ' + formatSharePercent(this.projectSplit()!.otherShare * 100))
+                      .fontSize(Tokens.typeSize('label', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('label'))
+                      .maxFontScale(Tokens.typeMaxScale('label'))
+                      .fontColor(Colors.secondary)
+                      .fontFeature(Tokens.tabularNumerals)
+                  }
+                  Blank().layoutWeight(1)
+                }
+                .width('100%')
+              }
+              .width('100%')
+
+              if (this.projectSplit()!.developmentProjects.length > 0) {
+                Row({ space: Tokens.spaceS }) {
+                  Circle().width(7).height(7).fill(Colors.link)
+                  Text(tr('token_pace_group_development'))
+                    .fontSize(Tokens.typeSize('sectionHeader', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('sectionHeader'))
+                    .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(Colors.secondary)
+                    .layoutWeight(1)
+                  Text(TokenFormat.count(this.projectSplit()!.developmentTokens) + ' · ' + formatSharePercent(this.projectSplit()!.developmentShare * 100))
+                    .fontSize(Tokens.typeSize('label', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontColor(Colors.secondary)
+                    .fontFeature(Tokens.tabularNumerals)
+                }
+                .width('100%')
+                ForEach(this.projectSplit()!.developmentProjects, (item: RankedUsageProject) => {
+                  this.projectRowItem(item, Colors.link)
+                }, (item: RankedUsageProject) => 'dev:' + item.project.key + ':' + String(item.project.tokens.total))
+              }
+
+              if (this.projectSplit()!.otherProjects.length > 0) {
+                Row({ space: Tokens.spaceS }) {
+                  Circle().width(7).height(7).fill(Colors.teal)
+                  Text(tr('token_pace_group_other'))
+                    .fontSize(Tokens.typeSize('sectionHeader', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('sectionHeader'))
+                    .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(Colors.secondary)
+                    .layoutWeight(1)
+                  Text(TokenFormat.count(this.projectSplit()!.otherTokens) + ' · ' + formatSharePercent(this.projectSplit()!.otherShare * 100))
+                    .fontSize(Tokens.typeSize('label', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontColor(Colors.secondary)
+                    .fontFeature(Tokens.tabularNumerals)
+                }
+                .width('100%')
+                ForEach(this.projectSplit()!.otherProjects, (item: RankedUsageProject) => {
+                  this.projectRowItem(item, Colors.teal)
+                }, (item: RankedUsageProject) => 'other:' + item.project.key + ':' + String(item.project.tokens.total))
+              }
+
+              if (this.projectSplit()!.unknownProjects.length > 0) {
+                ForEach(this.projectSplit()!.unknownProjects, (item: RankedUsageProject) => {
+                  this.projectRowItem(item, Colors.tertiary)
+                }, (item: RankedUsageProject) => 'unk:' + item.project.key + ':' + String(item.project.tokens.total))
+              }
+
+              if (this.projectSplit()!.hasNotSplit) {
+                Column({ space: Tokens.spaceXs }) {
+                  Row({ space: Tokens.spaceS }) {
+                    Text(tr('token_pace_not_split_label'))
+                      .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('secondary'))
+                      .maxFontScale(Tokens.typeMaxScale('secondary'))
+                      .fontColor(Colors.secondary)
+                      .layoutWeight(1)
+                      .maxLines(1)
+                    Text(
+                      TokenFormat.count(this.projectSplit()!.notSplitTokens) + ' · ' +
+                        formatSharePercent((this.projectSplit()!.notSplitTokens / Math.max(1, this.projectSplit()!.totalTokens)) * 100)
+                    )
+                      .fontSize(Tokens.typeSize('caption', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.secondary)
+                      .fontFeature(Tokens.tabularNumerals)
+                  }
+                  .width('100%')
+                  this.progressMeter(
+                    this.projectSplit()!.notSplitTokens / Math.max(1, this.projectSplit()!.totalTokens),
+                    Colors.tertiary
+                  )
+                }
+                .width('100%')
+                .id('token.usage.projects.not_split')
+              }
             }
             .width('100%')
           }
@@ -987,6 +1257,7 @@ export struct TokenUsageSheet {
           Scroll() {
             Column({ space: Tokens.spaceM }) {
               this.totalsSummaryCard()
+              this.paceComparisonCard()
               if (this.heatmap.columns.length > 0) {
                 this.heatmapCard()
               }

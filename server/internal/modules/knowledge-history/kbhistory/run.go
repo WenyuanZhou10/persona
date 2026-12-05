@@ -37,7 +37,7 @@ func (d *historyDriver) step(ctx context.Context, w historyWork) (bool, error) {
 	}
 	st, err := d.loadState(e, w)
 	if err != nil {
-		return false, halt(true, "state_unreadable", "chat", historyHash(d.key, w.chat.Filing(d.source), w.chat.ID))
+		return false, halt(true, "state_unreadable", "chat", historyHash(d.key, w.chat.FiledAs, w.chat.ID))
 	}
 	if st.Finished() {
 		return true, nil
@@ -70,13 +70,13 @@ func (d *historyDriver) loadState(e *kb.Engine, w historyWork) (kb.HistoryState,
 	if err != nil {
 		return kb.HistoryState{}, err
 	}
-	if ok && (st.Source != w.chat.Filing(d.source) || st.Connector != "" && st.Connector != d.source ||
+	if ok && (st.Source != w.chat.FiledAs || st.Connector != "" && st.Connector != d.source ||
 		st.SourceID != "" && st.SourceID != w.chat.ID) {
 		return kb.HistoryState{}, errors.New("history: checkpoint belongs to another conversation")
 	}
 	mode := historyMode(w.need)
 	if !ok || !Covers(st.Plan, w.need) {
-		st = kb.HistoryState{Source: w.chat.Filing(d.source), Mode: mode, State: kb.HistoryRunning, Read: st.Read, Written: st.Written}
+		st = kb.HistoryState{Source: w.chat.FiledAs, Mode: mode, State: kb.HistoryRunning, Read: st.Read, Written: st.Written}
 	}
 	if !st.Finished() {
 		need := w.need
@@ -103,7 +103,7 @@ func (d *historyDriver) kbChat(w historyWork) *kb.Chat {
 	if kind == Unlisted {
 		kind = connectorwire.HistoryKindGroup
 	}
-	return &kb.Chat{Connector: d.source, Source: w.chat.Filing(d.source), SourceID: w.chat.ID, Kind: kind, Name: w.chat.Name}
+	return &kb.Chat{Connector: d.source, Source: w.chat.FiledAs, SourceID: w.chat.ID, Kind: kind, Name: w.chat.Name}
 }
 
 // historyMine picks the owner's own messages: the anchors the mine rule's context is read around.
@@ -193,7 +193,7 @@ func (d *historyDriver) page(ctx context.Context, w historyWork, q connectorwire
 		q.Limit = d.pacer.pace.PageLimit
 	}
 	var page connectorwire.HistoryPage
-	c, err := d.call(ctx, "history", w.chat.Filing(d.source), w.chat.ID, false, func(cctx context.Context) (int, string, string, error) {
+	c, err := d.call(ctx, "history", w.chat.FiledAs, w.chat.ID, false, func(cctx context.Context) (int, string, string, error) {
 		p, err := d.src.Page(cctx, d.source, q)
 		page = p
 		return len(p.Messages), pageResult(p), paceText(p.Pace), err
@@ -318,7 +318,7 @@ func (d *historyDriver) write(ctx context.Context, e *kb.Engine, w historyWork, 
 	if len(msgs) == 0 {
 		return 0, nil
 	}
-	facts := w.chat.facts(d.source)
+	facts := chatFacts(d.source, w.chat)
 	opt := kb.HistoryWrite{Mode: historyMode(w.need), Chat: &facts}
 	if d.info.Media {
 		opt.Download = d.download(ctx, w)
@@ -420,7 +420,7 @@ func historyFrom(msgs []kb.SourceMessage, cut time.Time) []kb.SourceMessage {
 // image again. A stop (a timeout, an unknown error, the gate during the wait, a pause that ran out) aborts the page's
 // write (kb.ErrDownloadAborted): the halt is acted on once WriteHistory returns, and the page is read again later.
 func (d *historyDriver) download(ctx context.Context, w historyWork) kb.DownloadFunc {
-	filing := w.chat.Filing(d.source)
+	filing := w.chat.FiledAs
 	abort := func(err error) error {
 		d.halted = err
 		return kb.ErrDownloadAborted

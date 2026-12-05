@@ -22,12 +22,14 @@ const item: InboxItem = {
 };
 const target = { kind: "conversation" as const, machine_id: machineID("studio"), session_id: sessionID("planning"), title: "Project planning" };
 const ask = { id: "background", title: "Look into it", ask: "Look into the dates" };
+const legacyWrites = () => requests.filter((r) => r.method === "POST" && r.url.pathname.endsWith("/handoff"));
 const requests: { url: URL; method: string; manager: string | null; body: Record<string, unknown> }[] = [];
 
 function hub(offered = true) {
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const request = { url: new URL(url, "http://hub"), method: init?.method ?? "GET", manager: new Headers(init?.headers).get("X-Persona-Manager"), body: JSON.parse(String(init?.body ?? "{}")) };
     requests.push(request);
+    if (request.url.pathname.endsWith("/handoff/queue")) return new Response(null, { status: 404 });
     const all = request.url.searchParams.get("handoff_conversations") === "all";
     return new Response(JSON.stringify({ ...item, handoff: {
       presets: [ask], targets: [], more: 0, more_conversations: all ? 0 : 1,
@@ -58,7 +60,7 @@ describe("Hand off to an existing Persona conversation", () => {
     vi.mocked(retryOutboxEntry).mockReturnValueOnce({ id: "queued-message", sent: Promise.resolve(true) });
     const id = queueHandOff(item, target, { text: "Check the dates" }, { sendNow: true, markDone: false });
     await vi.waitFor(() => expect(handOffs.snapshot()[0]?.phase).toBe("failed"));
-    expect(requests.filter((r) => r.method === "POST")).toHaveLength(0);
+    expect(legacyWrites()).toHaveLength(0);
     expect(adoptConversation).toHaveBeenCalledWith("team-two", "planning", "studio");
     expect(queueToSession).toHaveBeenCalledWith("studio", "planning", { text: expect.stringContaining("<persona-context") });
 
@@ -66,9 +68,9 @@ describe("Hand off to an existing Persona conversation", () => {
     await vi.waitFor(() => expect(handOffs.snapshot()[0]?.phase).toBe("sent"));
     expect(queueToSession).toHaveBeenCalledTimes(1);
     expect(retryOutboxEntry).toHaveBeenCalledWith("studio", "planning", "queued-message");
-    expect(requests.filter((r) => r.method === "GET")).toHaveLength(1);
+    expect(requests.filter((r) => r.method === "GET")).toHaveLength(2);
     expect(requests.every((r) => r.manager === "team-two")).toBe(true);
-    const writes = requests.filter((r) => r.method === "POST");
+    const writes = legacyWrites();
     expect(writes).toHaveLength(1);
     expect(writes[0].url.pathname).toBe("/api/v1/inbox/github:shared/handoff");
     expect(writes[0].body).toEqual({ session: { machine_id: "studio", session_id: "planning" }, kind: "conversation", title: "Project planning", client_id: expect.any(String) });
@@ -86,7 +88,7 @@ describe("Hand off to an existing Persona conversation", () => {
     await vi.waitFor(() => expect(handOffs.snapshot()[0]?.phase).toBe("failed"));
     expect(handOffs.snapshot()[0]?.error).toBe(t("inbox-quick.conversation_unavailable"));
     expect(queueToSession).not.toHaveBeenCalled();
-    expect(requests.every((r) => r.method === "GET")).toBe(true);
+    expect(legacyWrites()).toHaveLength(0);
   });
 
   it("uses a remembered overflow conversation for a row action", async () => {

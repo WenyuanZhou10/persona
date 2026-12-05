@@ -3,8 +3,9 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { t } from "../../i18n";
+import { initI18n, t } from "../../i18n";
 import { emptyTaskIndex } from "../../lib/tasks";
+import { getState } from "../../lib/store";
 import type { Item } from "../../lib/types";
 import { segments, segmentIdentity, type Segment, type Step } from "../../lib/turns";
 import type { WorkLineStyle } from "../../lib/work-groups";
@@ -57,6 +58,88 @@ const openInnerRuns = () => {
 const running = [tool(1), words(2, "First progress."), tool(3), words(4, "Latest progress."), tool(5, false)];
 const finished = [...running.slice(0, -1), tool(5), words(9, "Final result.")];
 
+describe("friendly live working status", () => {
+  const conn = getState().conn;
+  const summary = "Search GitHub for related latency and progress UI across existing issues";
+  const command = "gh issue list --search 'progress UI'";
+  const bash = tool(5, false) as Extract<Step, { kind: "tool" }>;
+  const active = { ...bash, use: { ...bash.use, tool_input: { command, toolSummary: summary, description: summary, cwd: "/example/project", timeout: 120 } } };
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    getState().conn = conn;
+    await initI18n("zh-Hans");
+  });
+
+  it.each([
+    ["en", "Checking GitHub", "2 steps finished", "21s", "22s"],
+    ["zh-Hans", "正在查 GitHub", "已完成 2 步", "21 秒", "22 秒"],
+    ["ja", "GitHub を確認中", "2 ステップ完了", "21秒", "22秒"],
+  ])("in %s shows confirmed progress and exposes the original call on demand", async (lang, label, count, elapsed, nextElapsed) => {
+    await initI18n(lang);
+    vi.useFakeTimers();
+    vi.setSystemTime(T0 + 21_000);
+    getState().conn = "online";
+    const steps = [tool(1), words(2, "First update"), tool(3), words(4, "Latest update"), active];
+    draw("assistant", seg(steps), true);
+    expect(header().getAttribute("aria-expanded")).toBe("false");
+    expect(header().textContent).toContain(label);
+    expect(header().textContent).toContain(count);
+    expect(header().querySelector("[data-work-elapsed]")?.textContent).toBe(elapsed);
+    expect(header().textContent).not.toContain(summary);
+    expect(header().textContent).not.toContain(command);
+    expect(detail()).toBeNull();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(header().querySelector("[data-work-elapsed]")?.textContent).toBe(nextElapsed);
+    tap();
+    openInnerRuns();
+    const row = host.querySelector<HTMLButtonElement>('[data-tool-use="c-5"] > button')!;
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    expect(row.textContent).toContain(label);
+    expect(row.title).not.toContain(summary);
+    act(() => row.click());
+    const input = row.parentElement!.querySelector("[data-inline-detail]")!;
+    expect(input.textContent).toContain(summary);
+    expect(input.textContent).toContain(command);
+    expect(input.textContent).toContain("/example/project");
+    expect(input.textContent).toContain("timeout: 120");
+  });
+
+  it.each([
+    ["zh-Hans", "正在运行命令"],
+    ["ja", "コマンドを実行中"],
+  ])("keeps legacy English description-only calls inside the %s Agent trace", async (lang, label) => {
+    await initI18n(lang);
+    const legacy = { ...active, use: { ...active.use, tool_input: { description: summary } } };
+    draw("agents", seg([legacy]), true);
+    expect(header().textContent).toContain(label);
+    expect(header().textContent).not.toContain("Search GitHub");
+    tap();
+    const row = host.querySelector<HTMLButtonElement>('[data-tool-use="c-5"] > button')!;
+    expect(row.textContent).toContain(label);
+    expect(row.title).not.toContain("Search GitHub");
+    act(() => row.click());
+    expect(detailText()).toContain(summary);
+  });
+
+  it("opens the recorded summary and line bounds for a file call", () => {
+    const read = {
+      ...active,
+      use: { ...active.use, tool_name: "Read", tool_input: { file_path: "/example/notes.md", StartLine: 2, EndLine: 18, toolSummary: summary } },
+    };
+    draw("assistant", seg([read]), true);
+    expect(header().textContent).toContain("正在读文件 · notes.md");
+    tap();
+    const row = host.querySelector<HTMLButtonElement>('[data-tool-use="c-5"] > button')!;
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    act(() => row.click());
+    expect(detailText()).toContain(summary);
+    expect(detailText()).toContain('"EndLine": 18');
+    expect(detailText()).toContain('"/example/notes.md"');
+  });
+});
+
 describe.each(["assistant", "agents"] as const)("%s compact execution", (style) => {
   it("starts folded with one latest text, no tool or thinking preview", () => {
     draw(style, seg(running), true);
@@ -65,12 +148,9 @@ describe.each(["assistant", "agents"] as const)("%s compact execution", (style) 
     expect(slot()?.textContent).toContain("Latest progress.");
     expect(host.textContent).not.toContain("First progress.");
     expect(host.textContent).not.toContain("echo 1");
-    if (style === "agents") {
-      expect(header().textContent).toContain("正在运行 echo 5");
-      expect(host.textContent).not.toContain("echo 3");
-    } else {
-      expect(host.textContent).not.toContain("echo 5");
-    }
+    expect(header().textContent).toContain("正在运行命令");
+    expect(host.textContent).not.toContain("echo 5");
+    expect(host.textContent).not.toContain("echo 3");
     expect(host.querySelectorAll("[data-work-group]")).toHaveLength(1);
     expect(host.querySelector("[data-live-preview]")).toBeNull();
   });

@@ -1,7 +1,9 @@
 package nodekit
 
 import (
+	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode"
@@ -21,9 +23,19 @@ var shells = map[string]bool{
 	"csh": true, "nu": true, "pwsh": true, "elvish": true, "xonsh": true,
 }
 
-// ShellProgram reports whether name or path ("-zsh", "/bin/bash") names a shell.
+// ShellProgram reports whether a program name or path identifies a shell.
 func ShellProgram(name string) bool {
-	return shells[strings.TrimPrefix(filepath.Base(name), "-")]
+	return shellProgram(name, runtime.GOOS == "windows")
+}
+
+func shellProgram(name string, windows bool) bool {
+	if windows {
+		name = name[strings.LastIndexAny(name, `/\`)+1:]
+		name = strings.TrimSuffix(strings.ToLower(name), ".exe")
+	} else {
+		name = path.Base(name)
+	}
+	return shells[strings.TrimPrefix(name, "-")]
 }
 
 // StripSpinner drops a leading non-alphanumeric Unicode glyph and space that a busy TUI puts before its title.

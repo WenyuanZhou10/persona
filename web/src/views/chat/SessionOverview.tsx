@@ -17,6 +17,7 @@ import { AgentMark } from "../../ui/AgentMark";
 import { cx, useNow } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
+import { usePanelMotion } from "../../ui/use-panel-motion";
 import { BackgroundList } from "./BackgroundPanel";
 import { SessionInfoDialog } from "./SessionDialogs";
 export { SubagentPanel } from "./SubagentPanel";
@@ -39,7 +40,22 @@ interface OverviewProps {
   hidden?: boolean;
 }
 
-export function SessionOverview({ id, session, machineName, items, tasks, children, onJumpToCall, focusSubagents, hidden }: OverviewProps) {
+/** Over the chat while it opens or closes (SessionOverview.css, a wide session only): the chat keeps its layout. */
+const floatOverview = (el: HTMLElement, over: boolean) => el.toggleAttribute("data-floating", over);
+/** Beside the chat, not stacked over it (a narrow chat: SessionOverview.css): only then does it slide in. */
+const besideChat = (el: HTMLElement) => Boolean(el.parentElement) && getComputedStyle(el.parentElement!).flexDirection !== "column";
+/** The chat beside it, whose parts slide along. */
+const chatBeside = (el: HTMLElement) => el.parentElement?.querySelector<HTMLElement>(":scope > [data-chat-pane]") ?? null;
+
+/** The overview beside the chat (ui/use-panel-motion.ts): it opens and closes with the side panels' motion, so ChatView
+ *  keeps it mounted from its first opening on and says whether it is `open`. */
+export function SessionOverview({ open = true, ...props }: OverviewProps & { open?: boolean }) {
+  const presence = usePanelMotion(open ? true : null, { enabled: !props.hidden, side: "right", push: true, page: chatBeside, float: floatOverview, when: besideChat });
+  if (!presence.shown) return null;
+  return <OverviewBody {...props} panelRef={presence.ref} floating={presence.floating} leaving={presence.leaving} />;
+}
+
+function OverviewBody({ id, session, machineName, items, tasks, children, onJumpToCall, focusSubagents, hidden, panelRef, floating, leaving }: OverviewProps & { panelRef: (el: HTMLElement | null) => void; floating: boolean; leaving: boolean }) {
   const [infoOpen, setInfoOpen] = useState(false);
   const subagentsSection = useRef<HTMLElement>(null);
   const finished = useMemo(() => finishedBackgroundTasks(items, tasks), [items, tasks]);
@@ -72,7 +88,7 @@ export function SessionOverview({ id, session, machineName, items, tasks, childr
   };
 
   return (
-    <aside id={id} data-session-overview aria-labelledby={`${id}-title`} hidden={hidden}
+    <aside ref={panelRef} id={id} data-session-overview data-floating={floating || undefined} inert={leaving || undefined} aria-labelledby={`${id}-title`} hidden={hidden}
       className="session-overview flex min-h-0 shrink-0 flex-col bg-surface">
       <h2 id={`${id}-title`} className="shrink-0 border-b border-line px-3 py-2.5 text-sm font-semibold text-ink">{t("chat-chatview.session_overview")}</h2>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3">

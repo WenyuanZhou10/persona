@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -24,42 +26,71 @@ type cardlessClaimStore struct {
 	afterOutbox       func()
 }
 
-func (s *cardlessClaimStore) PutSetting(ctx context.Context, key string, value any) error {
+func (s *cardlessClaimStore) checkOutboxWrite(key string, value any) (bool, error) {
+	if key != relayKey {
+		return false, nil
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return false, err
+	}
+	var state relayState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	fail := s.failOutbox
+	s.mu.Unlock()
 	cardless := false
-	if key == relayKey {
-		raw, err := json.Marshal(value)
-		if err != nil {
-			return err
-		}
-		var state relayState
-		if err := json.Unmarshal(raw, &state); err != nil {
-			return err
-		}
-		s.mu.Lock()
-		fail := s.failOutbox
-		s.mu.Unlock()
-		for _, g := range state.SupervisePending {
-			if g.Kind == sigCardlessWait {
-				cardless = true
-				if fail {
-					return errors.New("injected cardless outbox failure")
-				}
+	for _, g := range state.SupervisePending {
+		if g.Kind == sigCardlessWait {
+			cardless = true
+			if fail {
+				return false, errors.New("injected cardless outbox failure")
 			}
 		}
+	}
+	return cardless, nil
+}
+
+func (s *cardlessClaimStore) fireAfterOutbox(cardless bool) {
+	if !cardless {
+		return
+	}
+	s.mu.Lock()
+	after := s.afterOutbox
+	s.afterOutbox = nil
+	s.mu.Unlock()
+	if after != nil {
+		after()
+	}
+}
+
+func (s *cardlessClaimStore) PutSetting(ctx context.Context, key string, value any) error {
+	cardless, err := s.checkOutboxWrite(key, value)
+	if err != nil {
+		return err
 	}
 	if err := s.DB.PutSetting(ctx, key, value); err != nil {
 		return err
 	}
-	if cardless {
-		s.mu.Lock()
-		after := s.afterOutbox
-		s.afterOutbox = nil
-		s.mu.Unlock()
-		if after != nil {
-			after()
-		}
-	}
+	s.fireAfterOutbox(cardless)
 	return nil
+}
+
+func (s *cardlessClaimStore) CompareSettingRevision(ctx context.Context, key string, expectedRev int64, value any) (int64, bool, error) {
+	cardless, err := s.checkOutboxWrite(key, value)
+	if err != nil {
+		return 0, false, err
+	}
+	rev, saved, err := s.DB.CompareSettingRevision(ctx, key, expectedRev, value)
+	if err != nil {
+		return rev, saved, err
+	}
+	if saved {
+		s.fireAfterOutbox(cardless)
+	}
+	return rev, saved, nil
 }
 
 func restartCardlessClaim(t *testing.T, store Store) (*Service, *fakeHub) {
@@ -92,34 +123,6 @@ func restartCardlessClaimWithManualDigest(t *testing.T, store *cardlessClaimStor
 	}
 	s.restoreSupervisePending(t.Context())
 	return s, f
-}
-
-// cardlessRuns holds, for each manager runCardlessManager started, what cancels its run context.
-var cardlessRuns sync.Map
-
-// runCardlessManager gives s a run context that stopCardlessManager cancels, as a manager's Run has. A digest timer
-// reads the run context when it fires (sendDigest(s.runCtx())). Without one of its own, a timer that fired just
-// before the stop read context.Background, waited for digestMu, and digested after the stop. The store's failure
-// was cleared by then, so it spent the claim the next manager had to recover (#13631). Call it before the watch
-// whose failure the restart recovers.
-func runCardlessManager(t *testing.T, s *Service) {
-	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	s.running.Store(&ctx)
-	cardlessRuns.Store(s, cancel)
-	t.Cleanup(func() {
-		cardlessRuns.Delete(s)
-		cancel()
-	})
-}
-
-// A restart ends the old manager before the failed store recovers. Its retry timer must not race the new manager
-// and turn this process-crash fixture into two writers sharing one outbox.
-func stopCardlessManager(s *Service) {
-	if stop, ok := cardlessRuns.LoadAndDelete(s); ok {
-		stop.(context.CancelFunc)() // what a timer that already fired read
-	}
-	stopSupervisionTimers(s)
 }
 
 // drainMainRelays gives s the idle main conversation as the hub's next session list does (SessionsChanged drains the

@@ -123,6 +123,9 @@ object MachineManagementModule {
         override suspend fun <T> withPinnedConnection(block: suspend KnowledgeSelection.() -> T): T =
             HttpKnowledgeSelection(runtime.connection()).block()
         override suspend fun candidates(source: String) = api().candidates(source)
+        // The interface gives sources() a null default for older fakes, but the production Hilt binding must
+        // forward it: without this override the shipped app silently keeps the legacy capability guess (K2b #16266).
+        override suspend fun sources() = api().sources()
         override suspend fun documents() = api().documents()
         override suspend fun document(id: String) = api().document(id)
     }

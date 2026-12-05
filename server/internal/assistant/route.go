@@ -205,7 +205,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 		s.settingsChanged(ctx)
 	}
 	if project == "" && newProject != "" {
-		if e, err := s.kbGet(ctx); err == nil && e != nil {
+		if e, err := s.knowledge.Get(ctx); err == nil && e != nil {
 			slug, err := e.Apply(kb.KindProject, newProject, kb.Update{Name: newProject, Kind: "long"})
 			if err != nil {
 				s.logf("direction %s: project %q: %v (filed under none)", short(id), newProject, err)
@@ -244,6 +244,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	view := leaderView{By: d.By, At: d.At}
 	view.ID, view.Project = id, d.Project
 	b.mu.Unlock()
+	s.directionTreeSoon()
 	if title = strings.TrimSpace(title); title != "" {
 		if by, _ := s.titleOf(id); by != titleByUser {
 			s.titleSet(c.MachineID, id, title, titleByAssistant)

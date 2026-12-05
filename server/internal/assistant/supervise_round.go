@@ -69,33 +69,23 @@ func toolSetOf(ctx context.Context) string {
 // connector, is listed when the install gives it.
 // roundTools keeps them in the order of the lists they come from, so the cached prefix stays the same from round to
 // round. Every tool a round's own message names is here, and the descriptions of these tools and the background
-// supervisor's context name the others only in passing (TestRoundListsTheToolsItsMessageNames, roundPassingMentions
-// there); every other tool the supervision instructions name is in roundToolsWithheld with why, and the instructions'
-// background line sends that work elsewhere too (TestRoundToolsAgreeWithSupervisionInstructions). Left out as well, and
-// why: the phone's, mail, inbox, view, place and routine tools (the owner's own errands; an inbox signal leaves replies
-// to the Inbox's own draft); the model, settings, secret, skill and concern tools (the owner's changes, made in the
-// main conversation); the repository and other to-do writing tools (the background supervisor is not a direction and
-// records no work of its own); and the other agent, conversation, leader and direction tools (a supervised replacement
-// starts with task_plan on the same todo, and what needs another conversation is the main conversation's).
+// supervisor's context name the others only in passing. The other tools the supervision instructions name are left out,
+// and the instructions' background line sends their work elsewhere: ask_user (an owner decision from the background
+// supervisor is a task_review needs_user conclusion card), conversation_send (leader_stuck goes to the main
+// conversation, digestTo), the start remedies task_start_screen, task_start_keys and task_retry (only the main
+// conversation or the task's current supervising conversation handles a failed start, startRemedyAllowed),
+// agent_supervise (only the main conversation and a direction's lead adopt an agent, toolAgentSupervise), and
+// todo_create, todo_complete and leader_progress (a direction's own work: the background supervisor is not a direction
+// and records no to-dos). Left out as well, and why: the phone's, mail, inbox, view, place and routine tools (the
+// owner's own errands; an inbox signal leaves replies to the Inbox's own draft); the model, settings, secret, skill and
+// concern tools (the owner's changes, made in the main conversation); the repository and other to-do writing tools
+// (the background supervisor is not a direction and records no work of its own); and the other agent, conversation,
+// leader and direction tools (a supervised replacement starts with task_plan on the same todo, and what needs another
+// conversation is the main conversation's).
 var roundToolNames = []string{"notify_user", "supervision_finish", "schedule_followup", "list_followups", "cancel_followup",
 	"machines_list", "agents_list", "agent_read", "agent_send", "agent_interrupt", "agent_archive", "interaction_answer",
 	"ask_escalate", "kb_search", "kb_get", "kb_update", "conversation_read", "task_plan", "task_review", "task_scope",
-	"task_decided", "todo_get", "todo_list", "lark_search", "larkcli_search"}
-
-// roundToolsWithheld are the tools the supervision instructions name that a round does not list, each with why the
-// background supervisor has no use for it in a round. The instructions every supervisor reads also tell it so (their
-// background line), so the supervision instructions never send a round to a tool it lacks.
-var roundToolsWithheld = map[string]string{
-	"ask_user":          "an owner decision from the background supervisor is a task_review needs_user conclusion card, never ask_user (the instructions' background line)",
-	"conversation_send": "leader_stuck goes to the main conversation (digestTo)",
-	"task_start_screen": "only the main conversation or the task's current supervising conversation can inspect a failed start (startRemedyAllowed)",
-	"task_start_keys":   "only the main conversation or the task's current supervising conversation can answer a failed start (startRemedyAllowed)",
-	"task_retry":        "only the main conversation or the task's current supervising conversation can retry a failed start (startRemedyAllowed)",
-	"agent_supervise":   "only the main conversation and a direction's lead adopt an agent opened outside supervision (toolAgentSupervise)",
-	"todo_create":       "a direction's own work: the background supervisor is not a direction and records no to-dos",
-	"todo_complete":     "a direction's own work: the background supervisor is not a direction and records no to-dos",
-	"leader_progress":   "a direction's own work: only a leader conversation reports progress (toolLeaderProgress)",
-}
+	"task_decided", "todo_get", "todo_list", "lark_search", "larkcli_search", expandEventTool}
 
 // roundTools are the tools of list a round lists, in list's order.
 func roundTools(list []proto.Tool) []proto.Tool {

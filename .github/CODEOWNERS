@@ -41,6 +41,7 @@
 /scripts/test/test_core_references_no_module.py @chyroc @szupzj18
 /scripts/test/test_merge_pr_sh.py @chyroc @szupzj18
 /scripts/test/test_module_classification.py @chyroc @szupzj18
+/scripts/test/test_module_e2e_console.py @chyroc @szupzj18
 /scripts/test/test_module_flags.py @chyroc @szupzj18
 /scripts/test/test_module_schema.py @chyroc @szupzj18
 /sdk/go/ @chyroc @szupzj18

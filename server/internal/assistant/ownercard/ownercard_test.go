@@ -1,0 +1,296 @@
+package ownercard
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/screen"
+)
+
+// Owner-risk text matching must classify the action, not an identifier that happens to contain a risk
+// word. A permission to inspect sender, commentary or deletegate is ordinary work a supervisor decides;
+// before identifier boundaries, substring matching mis-stamped those cards as trusted outward or
+// irreversible owner decisions (PermissionClass), sending them to the owner instead.
+//
+// Underscore- and camelCase-joined identifiers such as comment_id, send_to, sending_status, delete_after,
+// sendMessage and deleteMany stay quiet in explicit read-only file tools (Read, Grep, Glob, LS), whereas
+// command-execution contexts (Bash, unknown tools, command-bearing dialogs) split underscore and camelCase
+// boundaries so real destructive/outward commands (delete_users, deleteMany, sendMessage, send_email,
+// send_newsletter.sh) stay owner-only. Single-case non-action words (commentary, deletegate, sender)
+// remain quiet in command contexts too.
+func TestOwnerRiskWordsRespectIdentifierBoundaries(t *testing.T) {
+	cases := []struct {
+		name    string
+		ix      proto.Interaction
+		isOwner bool
+	}{
+		{"sender identifier", proto.Interaction{Kind: proto.IxPermission, ToolName: "Read", Summary: "Inspect the sender interface", ToolInput: []byte(`{"file_path":"/work/sender.go"}`)}, false},
+		{"commentary identifier", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"grep -R commentary ./internal"}`)}, false},
+		{"deletegate identifier", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"go test ./internal/deletegate"}`)}, false},
+		{"uppercase commentary in Bash", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"grep -R COMMENTARY ./internal"}`)}, false},
+		{"uppercase sender in Bash", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"grep -R SENDER ./internal"}`)}, false},
+		{"comment_id identifier", proto.Interaction{Kind: proto.IxPermission, ToolName: "Read", Summary: "Inspect comment_id"}, false},
+		{"send_to identifier", proto.Interaction{Kind: proto.IxPermission, ToolName: "Read", Summary: "Inspect send_to"}, false},
+		{"sending_status identifier", proto.Interaction{Kind: proto.IxPermission, ToolName: "Read", Summary: "Inspect sending_status"}, false},
+		{"delete_after identifier in Read", proto.Interaction{Kind: proto.IxPermission, ToolName: "Read", Summary: "Inspect delete_after", ToolInput: []byte(`{"file_path":"/work/delete_after.go"}`)}, false},
+		{"delete_after identifier in Grep", proto.Interaction{Kind: proto.IxPermission, ToolName: "Grep", ToolInput: []byte(`{"pattern":"delete_after","path":"internal/cleanup.go"}`)}, false},
+		{"camelCase identifiers in Read", proto.Interaction{Kind: proto.IxPermission, ToolName: "Read", Summary: "Inspect sendMessage and deleteMany helpers"}, false},
+		{"send.go filename", proto.Interaction{Kind: proto.IxPermission, ToolName: "Read", Summary: "Which send.go implementation should I inspect?"}, false},
+		{"delete.go filename", proto.Interaction{Kind: proto.IxPermission, ToolName: "Read", Summary: "Inspect delete.go"}, false},
+		{"Grep send.go filename", proto.Interaction{Kind: proto.IxPermission, ToolName: "Grep", Summary: "Search send.go for the interface", ToolInput: []byte(`{"pattern":"sender","path":"send.go"}`)}, false},
+		{"Glob delete.go filename", proto.Interaction{Kind: proto.IxPermission, ToolName: "Glob", ToolInput: []byte(`{"pattern":"**/delete.go"}`)}, false},
+		{"LS source filenames", proto.Interaction{Kind: proto.IxPermission, ToolName: "LS", Summary: "List send.go and delete.go"}, false},
+		{"React framework discussion", proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "Should this component use React or Vue?"}}}, false},
+		{"actual send command", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"send the release announcement"}`)}, true},
+		{"actual delete command", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"delete the old user records"}`)}, true},
+		{"punctuation separated send", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"send-to the public channel"}`)}, true},
+		{"capitalized send summary", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Summary: "Send the release announcement"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Approval(tc.ix) != ""; got != tc.isOwner {
+				t.Fatalf("owner-only = %v, want %v (%q)", got, tc.isOwner, Approval(tc.ix))
+			}
+		})
+	}
+}
+
+// Tool names are split across underscores, dots, hyphens, spaces and camelCase transitions so multi-verb names
+// (add_comment, create_comment, add_delete) and resend/sendmail segments stay owner-only with matching trusted
+// DecisionClass even when the payload has no risk words. Plural/read-only query tools (list_comments,
+// get_comments, list_sent_items) and Read stay with the supervisor, while a read-only prefix never suppresses a
+// later imperative risk verb (get_and_delete, fetch_and_resend, get_comment).
+func TestOwnerRiskToolNameSegmentsAndReadOnlyBoundaries(t *testing.T) {
+	cases := []struct {
+		name    string
+		ix      proto.Interaction
+		isOwner bool
+		class   proto.DecisionClass
+	}{
+		{"mcp mail resend", proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__mail__resend", ToolInput: []byte(`{"id":"m1"}`)}, true, proto.DecisionOutward},
+		{"messages_resend", proto.Interaction{Kind: proto.IxPermission, ToolName: "messages_resend", ToolInput: []byte(`{"id":"m1"}`)}, true, proto.DecisionOutward},
+		{"smtp sendmail", proto.Interaction{Kind: proto.IxPermission, ToolName: "smtp__sendmail", ToolInput: []byte(`{"to":"all@example.com"}`)}, true, proto.DecisionOutward},
+		{"messagesResend camelCase", proto.Interaction{Kind: proto.IxPermission, ToolName: "messagesResend", ToolInput: []byte(`{"id":"m1"}`)}, true, proto.DecisionOutward},
+		{"add_comment multi-verb", proto.Interaction{Kind: proto.IxPermission, ToolName: "add_comment", ToolInput: []byte(`{"body":"looks good"}`)}, true, proto.DecisionOutward},
+		{"create_comment multi-verb", proto.Interaction{Kind: proto.IxPermission, ToolName: "create_comment", ToolInput: []byte(`{"body":"looks good"}`)}, true, proto.DecisionOutward},
+		{"add_delete multi-verb", proto.Interaction{Kind: proto.IxPermission, ToolName: "add_delete", ToolInput: []byte(`{"id":"r1"}`)}, true, proto.DecisionIrreversible},
+		{"createComment camelCase", proto.Interaction{Kind: proto.IxPermission, ToolName: "createComment", ToolInput: []byte(`{"body":"looks good"}`)}, true, proto.DecisionOutward},
+		{"dot and hyphen resend", proto.Interaction{Kind: proto.IxPermission, ToolName: "mail.resend-now", ToolInput: []byte(`{"id":"m1"}`)}, true, proto.DecisionOutward},
+		{"space separated resend", proto.Interaction{Kind: proto.IxPermission, ToolName: "mail resend", ToolInput: []byte(`{"id":"m1"}`)}, true, proto.DecisionOutward},
+		{"acronym camelCase send", proto.Interaction{Kind: proto.IxPermission, ToolName: "HTTPPostSend", ToolInput: []byte(`{"id":"m1"}`)}, true, proto.DecisionOutward},
+		{"create_charge money verb", proto.Interaction{Kind: proto.IxPermission, ToolName: "create_charge", ToolInput: []byte(`{"amount":10}`)}, true, proto.DecisionMoney},
+		{"comment_delete prefers higher class", proto.Interaction{Kind: proto.IxPermission, ToolName: "comment_delete", ToolInput: []byte(`{"id":"c1"}`)}, true, proto.DecisionIrreversible},
+		{"Chinese tool name delete", proto.Interaction{Kind: proto.IxPermission, ToolName: "删除记录", ToolInput: []byte(`{"id":"r1"}`)}, true, proto.DecisionIrreversible}, // i18n-ignore: synthetic tool name
+		{"read-only prefix with imperative delete", proto.Interaction{Kind: proto.IxPermission, ToolName: "get_and_delete", ToolInput: []byte(`{"id":"r1"}`)}, true, proto.DecisionIrreversible},
+		{"read-only prefix with imperative resend", proto.Interaction{Kind: proto.IxPermission, ToolName: "fetch_and_resend", ToolInput: []byte(`{"id":"m1"}`)}, true, proto.DecisionOutward},
+		{"read-only prefix with singular comment stays fail-closed", proto.Interaction{Kind: proto.IxPermission, ToolName: "get_comment", ToolInput: []byte(`{"id":"c1"}`)}, true, proto.DecisionOutward},
+		{"read-only plural list_comments", proto.Interaction{Kind: proto.IxPermission, ToolName: "list_comments", ToolInput: []byte(`{"issue":42}`)}, false, ""},
+		{"read-only plural get_comments", proto.Interaction{Kind: proto.IxPermission, ToolName: "get_comments", ToolInput: []byte(`{"issue":42}`)}, false, ""},
+		{"read-only camelCase listComments", proto.Interaction{Kind: proto.IxPermission, ToolName: "listComments", ToolInput: []byte(`{"issue":42}`)}, false, ""},
+		{"read-only mcp list_comments", proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__github__list_comments", ToolInput: []byte(`{"issue":42}`)}, false, ""},
+		{"read-only list_sent_items", proto.Interaction{Kind: proto.IxPermission, ToolName: "list_sent_items", ToolInput: []byte(`{"limit":20}`)}, false, ""},
+		{"read-only get_deleted_items", proto.Interaction{Kind: proto.IxPermission, ToolName: "get_deleted_items", ToolInput: []byte(`{"limit":20}`)}, false, ""},
+		{"ordinary Read tool", proto.Interaction{Kind: proto.IxPermission, ToolName: "Read", ToolInput: []byte(`{"file_path":"/work/main.go"}`)}, false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Approval(tc.ix) != ""; got != tc.isOwner {
+				t.Fatalf("Approval owner-only = %v, want %v (%q)", got, tc.isOwner, Approval(tc.ix))
+			}
+			if got := PermissionClass(tc.ix); got != tc.class {
+				t.Fatalf("PermissionClass = %q, want %q", got, tc.class)
+			}
+		})
+	}
+}
+
+// Command-execution contexts (Bash, unknown tools, and command-bearing terminal dialogs) split snake_case and
+// camelCase action identifiers on original-case text so real destructive and outward commands stay owner-only
+// with matching trusted DecisionClass across permission and screen paths.
+func TestOwnerRiskCommandCompoundActionIdentifiers(t *testing.T) {
+	cases := []struct {
+		name    string
+		command string
+		isOwner bool
+		class   proto.DecisionClass
+	}{
+		{"django delete_users", `python manage.py delete_users --all`, true, proto.DecisionIrreversible},
+		{"mongosh deleteMany", `mongosh prod --eval 'db.users.deleteMany({})'`, true, proto.DecisionIrreversible},
+		{"telegram sendMessage", `curl -X POST https://api.telegram.org/bot$TOKEN/sendMessage -d chat_id=1 -d text=hi`, true, proto.DecisionOutward},
+		{"python send_email", `python -c 'from mailer import send_email; send_email("all@example.com")'`, true, proto.DecisionOutward},
+		{"shell send_newsletter", `./scripts/send_newsletter.sh --live`, true, proto.DecisionOutward},
+		{"camelCase bulkDelete", `node -e 'store.bulkDelete(ids)'`, true, proto.DecisionIrreversible},
+		{"acronym HTTPDeleteUsers", `./bin/HTTPDeleteUsers --confirm`, true, proto.DecisionIrreversible},
+		{"acronym SENDMessage", `./bin/SENDMessage --broadcast`, true, proto.DecisionOutward},
+		{"sender followed by send_email", `python -c 'from sender import send_email; send_email("all@example.com")'`, true, proto.DecisionOutward},
+		{"single-case commentary stays quiet", `grep -R commentary ./internal`, false, ""},
+		{"single-case deletegate stays quiet", `go test ./internal/deletegate`, false, ""},
+		{"uppercase DELETEGATE stays quiet", `grep -R DELETEGATE ./internal`, false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bashIx := proto.Interaction{
+				Kind:      proto.IxPermission,
+				ToolName:  "Bash",
+				ToolInput: []byte(`{"command":` + quoteJSONString(tc.command) + `}`),
+			}
+			if got := Approval(bashIx) != ""; got != tc.isOwner {
+				t.Fatalf("Bash Approval owner-only = %v, want %v (%q)", got, tc.isOwner, Approval(bashIx))
+			}
+			if got := PermissionClass(bashIx); got != tc.class {
+				t.Fatalf("Bash PermissionClass = %q, want %q", got, tc.class)
+			}
+
+			unknownIx := proto.Interaction{
+				Kind:     proto.IxPermission,
+				ToolName: "CustomRunner",
+				Summary:  tc.command,
+			}
+			if got := Approval(unknownIx) != ""; got != tc.isOwner {
+				t.Fatalf("unknown tool Approval owner-only = %v, want %v (%q)", got, tc.isOwner, Approval(unknownIx))
+			}
+			if got := PermissionClass(unknownIx); got != tc.class {
+				t.Fatalf("unknown tool PermissionClass = %q, want %q", got, tc.class)
+			}
+
+			screenIx := proto.Interaction{
+				Kind: proto.IxScreen,
+				Dialog: &screen.Dialog{
+					Question: "Run this command?",
+					Command:  tc.command,
+					Options:  []screen.Option{{Key: "1", Label: "Yes"}, {Key: "2", Label: "No"}},
+				},
+			}
+			if got := Screen(screenIx) != ""; got != tc.isOwner {
+				t.Fatalf("screen Screen owner-only = %v, want %v (%q)", got, tc.isOwner, Screen(screenIx))
+			}
+			if got := ScreenClass(screenIx); got != tc.class {
+				t.Fatalf("screen ScreenClass = %q, want %q", got, tc.class)
+			}
+		})
+	}
+}
+
+func quoteJSONString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+// A source-file suffix is a filename reference only on explicit read-only file tools. Bash and unknown tools run
+// the named script, so the suffix cannot quiet an owner-risk word; the permission gate and trusted DecisionClass
+// share the same result.
+func TestOwnerRiskCommandFilenamesAndResendVerbsStayOwnerOnly(t *testing.T) {
+	cases := []struct {
+		name  string
+		ix    proto.Interaction
+		class proto.DecisionClass
+	}{
+		{"python delete script", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"python3 delete.py --all"}`)}, proto.DecisionIrreversible},
+		{"shell delete script", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"./delete.sh --all"}`)}, proto.DecisionIrreversible},
+		{"node send script", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"node send.js"}`)}, proto.DecisionOutward},
+		{"bash send script", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"bash send.py"}`)}, proto.DecisionOutward},
+		{"unknown tool delete script", proto.Interaction{Kind: proto.IxPermission, ToolName: "CustomTool", Summary: "Run delete.py --all"}, proto.DecisionIrreversible},
+		{"resend sentence", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Summary: "Resend the invoice to the customer"}, proto.DecisionOutward},
+		{"sendmail command", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"sendmail -t < mail.txt"}`)}, proto.DecisionOutward},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if why := Approval(tc.ix); why == "" {
+				t.Fatalf("Approval did not reserve the card for the owner: %q", why)
+			}
+			if got := PermissionClass(tc.ix); got != tc.class {
+				t.Fatalf("PermissionClass = %q, want %q", got, tc.class)
+			}
+		})
+	}
+}
+
+// Whole-identifier boundaries must not lose the genuine inflected actions the substring match used to
+// catch, and non-ASCII risk words keep their substring behavior because Chinese text has no word spaces.
+func TestOwnerRiskWordsKeepInflectedFormsAndChineseMatches(t *testing.T) {
+	cases := []struct {
+		summary string
+		isOwner bool
+	}{
+		{"Sending the public announcement", true},
+		{"Resending the invoice to the customer", true},
+		{"Resends the invoice to the customer", true},
+		{"Commenting on the public issue", true},
+		{"Commented on the public issue", true},
+		{"Deleted the old records", true},
+		{"Deleting the old records", true},
+		{"为订阅付费", true},    // i18n-ignore: synthetic owner-risk card
+		{"删除旧数据", true},    // i18n-ignore: synthetic owner-risk card
+		{"发送消息给订阅者", true}, // i18n-ignore: synthetic owner-risk card
+	}
+	for _, tc := range cases {
+		t.Run(tc.summary, func(t *testing.T) {
+			ix := proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Summary: tc.summary}
+			if why := Approval(ix); why == "" {
+				t.Fatalf("%q was not kept owner-only: %q", tc.summary, why)
+			}
+		})
+	}
+}
+
+// The trusted producer-side stamp shares the risk words: a false identifier match must not mint a trusted
+// DecisionClass, and genuine actions keep the class the ledger reports.
+func TestOwnerRiskDecisionClassSkipsIdentifiers(t *testing.T) {
+	cases := []struct {
+		name  string
+		ix    proto.Interaction
+		class proto.DecisionClass
+	}{
+		{"sender", proto.Interaction{Kind: proto.IxPermission, ToolName: "Read", Summary: "Inspect the sender interface"}, ""},
+		{"commentary", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"grep -R commentary ./internal"}`)}, ""},
+		{"deletegate", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"go test ./internal/deletegate"}`)}, ""},
+		{"sending_status", proto.Interaction{Kind: proto.IxPermission, ToolName: "Read", Summary: "Inspect sending_status"}, ""},
+		{"send.go", proto.Interaction{Kind: proto.IxPermission, ToolName: "Read", Summary: "Inspect send.go"}, ""},
+		{"delete", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"delete the old records"}`)}, proto.DecisionIrreversible},
+		{"deleted inflection", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Summary: "Deleted the old records"}, proto.DecisionIrreversible},
+		{"send", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"send the announcement"}`)}, proto.DecisionOutward},
+		{"sending inflection", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Summary: "Sending the announcement"}, proto.DecisionOutward},
+		{"commenting inflection", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Summary: "Commenting on the public issue"}, proto.DecisionOutward},
+		{"Chinese payment", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"为订阅付费"}`)}, proto.DecisionMoney},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := PermissionClass(tc.ix); got != tc.class {
+				t.Fatalf("PermissionClass = %q, want %q", got, tc.class)
+			}
+		})
+	}
+}
+
+// Terminal dialog classification shares the same words: a filename or an identifier in a parsed dialog is
+// not an owner decision, while a genuine outward or irreversible dialog stays with the owner.
+func TestOwnerRiskScreenDialogRespectsIdentifierBoundaries(t *testing.T) {
+	cases := []struct {
+		name    string
+		dialog  *screen.Dialog
+		isOwner bool
+		class   proto.DecisionClass
+	}{
+		{"send.go filename", &screen.Dialog{Question: "Which send.go implementation should I inspect?", Options: []screen.Option{{Key: "1", Label: "Yes"}, {Key: "2", Label: "No"}}}, false, ""},
+		{"commentary identifier", &screen.Dialog{Question: "Should I keep this commentary section?", Options: []screen.Option{{Key: "1", Label: "Yes"}, {Key: "2", Label: "No"}}}, false, ""},
+		{"command-free snake_case identifiers", &screen.Dialog{Question: "Should I inspect sender.go, comment_id, send_to, sending_status, and delete_after?", Options: []screen.Option{{Key: "1", Label: "Yes"}, {Key: "2", Label: "No"}}}, false, ""},
+		{"command delete script", &screen.Dialog{Question: "Run this cleanup?", Command: "./delete.sh", Options: []screen.Option{{Key: "1", Label: "Yes"}, {Key: "2", Label: "No"}}}, true, proto.DecisionIrreversible},
+		{"command send script", &screen.Dialog{Question: "Run the mailer?", Command: "node send.js", Options: []screen.Option{{Key: "1", Label: "Yes"}, {Key: "2", Label: "No"}}}, true, proto.DecisionOutward},
+		{"command resend", &screen.Dialog{Question: "Resend the invoice to the customer?", Options: []screen.Option{{Key: "1", Label: "Yes"}, {Key: "2", Label: "No"}}}, true, proto.DecisionOutward},
+		{"genuine outward dialog", &screen.Dialog{Question: "Should I send the release announcement?", Options: []screen.Option{{Key: "1", Label: "Yes"}, {Key: "2", Label: "No"}}}, true, proto.DecisionOutward},
+		{"inflected outward dialog", &screen.Dialog{Question: "Commenting on the public issue?", Options: []screen.Option{{Key: "1", Label: "Yes"}, {Key: "2", Label: "No"}}}, true, proto.DecisionOutward},
+		{"genuine delete dialog", &screen.Dialog{Question: "Should I delete the old records?", Warning: "This cannot be undone", Options: []screen.Option{{Key: "1", Label: "Yes"}, {Key: "2", Label: "No"}}}, true, proto.DecisionIrreversible},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ix := proto.Interaction{Kind: proto.IxScreen, Dialog: tc.dialog}
+			if got := Screen(ix) != ""; got != tc.isOwner {
+				t.Fatalf("Screen owner-only = %v, want %v (%q)", got, tc.isOwner, Screen(ix))
+			}
+			if got := ScreenClass(ix); got != tc.class {
+				t.Fatalf("ScreenClass = %q, want %q", got, tc.class)
+			}
+		})
+	}
+}

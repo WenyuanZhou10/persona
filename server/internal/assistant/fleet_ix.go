@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -157,52 +156,7 @@ func orcaOwnerItemCard(ix proto.Interaction) bool {
 // supervising conversation first (ask_route.go); a question the assistant may answer for the user goes to it first
 // (fleet_delegate.go).
 func (s *Service) announce(ix proto.Interaction) {
-	// The owner answers this in Orca. Do not delegate it, route it to a supervisor, or fold a quiet task's
-	// copy into the main conversation: an answer from there cannot be written back.
-	if orcaOwnerItemCard(ix) {
-		if s.directoryHiddenSession(ix.MachineID, ix.SessionID) {
-			s.tellApps(ix)
-			return
-		}
-		s.tellUser(s.tellApps(ix), true)
-		return
-	}
-	// Standing authorizations answer first, as for any session: hiding a folder changes what is shown, not what the
-	// user already approved.
-	if s.approveStandingInteraction(ix) {
-		return
-	}
-	if s.directoryHiddenSession(ix.MachineID, ix.SessionID) {
-		s.tellApps(ix) // Retain the card for explicit inspection without routing it into Assistant context.
-		return
-	}
-	// The owner is in this turn and no task supervises the agent. Do not relay the question, and do not let a
-	// word list call it an outward send. The source stamped here is what the ledger records.
-	if s.claimOwnerTurnQuestion(ix) {
-		s.tell(ix)
-		return
-	}
-	// The owner switched on "Agents' cards come straight to me" (#20354): announce an ordinary Agent's
-	// non-private card to the owner at once, stamping its subscribed ledger source for non-six-class cards.
-	if !ix.Private && s.ownerKeepsAgentCard(context.Background(), ix) {
-		s.stampOwnerAgentCard(ix)
-		s.tell(ix)
-		return
-	}
-	if s.routeAsk(ix) {
-		return
-	}
-	if forget := s.delegable(ix); forget != nil {
-		s.delegate(ix, forget)
-		return
-	}
-	if s.handNonOwnerCard(ix) {
-		return
-	}
-	if !s.wasEscalated(context.Background(), ix) && s.holdUnroutedInternalAgentCard(ix, "route_unavailable") {
-		return
-	}
-	s.tell(ix)
+	s.routeCard(ix) // card_route.go
 }
 
 // holdUnroutedInternalAgentCard keeps a non-six-class Agent card on the apps when no supervisor route can hold it.
@@ -579,42 +533,12 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	if ix.Kind == proto.IxQuestion && proto.HasDuplicateQuestionText(ix.Questions) {
 		return proto.Resolution{}, i18n.Err("hub-hub.duplicate_question")
 	}
-	// Plan mode enforces a read-only task's launch constraint. Its supervisor report and strictly read-only
-	// inspection Bash commands may run once without a card, while exiting plan mode stays denied and any write,
-	// ambiguous, credential-touching or inbox-origin Bash command still asks. Neither path registers a card or grants permissions.
-	report := ix.Kind == proto.IxPermission && slices.Contains(compat.MCPToolNames([]string{"report_to_supervisor"}), ix.ToolName)
-	safeReadonlyBash := ix.Kind == proto.IxPermission && ix.ToolName == "Bash" &&
-		!s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) &&
-		readonlyTaskSafeBash(ix.ToolInput, ix.Cwd)
-	if ix.Kind == proto.IxPlan && ix.ToolName == "ExitPlanMode" || report || safeReadonlyBash {
-		if todo, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID); ok {
-			plans, err := s.conversationPlans(ctx, todo.Origin)
-			if err != nil {
-				return proto.Resolution{}, err
-			}
-			for _, plan := range plans {
-				if plan.State != planStarted {
-					continue
-				}
-				for _, task := range plan.Tasks {
-					if task.TodoID == todo.ID && task.Readonly {
-						if report {
-							if todo.Supervision == nil || todo.Supervision.Supervisor == "" {
-								continue
-							}
-							allow := true
-							return proto.Resolution{Allow: &allow}, nil
-						}
-						if safeReadonlyBash {
-							allow := true
-							return proto.Resolution{Allow: &allow}, nil
-						}
-						approve := false
-						return proto.Resolution{Approve: &approve, Feedback: prompts.RenderReadonlyTaskPlanExit()}, nil
-					}
-				}
-			}
-		}
+	// Step 1 of a card's route (card_route.go): the level of the session that raised it decides first. Within it a
+	// report, a read, a web read and a strictly read-only inspection command run without a card; past a read-only
+	// level a write or leaving plan mode is refused with the reason. Neither registers a card or grants permissions;
+	// an ambiguous, credential-touching or inbox-origin command still asks.
+	if r, decided, err := s.capabilityDecide(ctx, ix); decided || err != nil {
+		return r, err
 	}
 	inAssistant := s.ixInAssistant(ctx, ix)
 	inboxWholeBash := s.isInboxWholeBashAlways(ctx, ix)
@@ -796,6 +720,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	// A Just me turn's card, the node's or the manager's own (ask_user, a confirmation): pushed without its content,
 	// never to Lark or a channel (meeting_justme.go).
 	ix.Private = ix.Private || s.justMeNow(ix.MachineID, ix.SessionID)
+	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	if ix.CreatedAt.IsZero() && prepared != nil {
 		ix.CreatedAt = time.Now().UTC()
 	}
@@ -2357,9 +2282,6 @@ func (s *Service) cardStateChanged(ix proto.Interaction) {
 			return
 		}
 		s.todoRunsChanged(machine)
-		if s.todoRunsOn(machine) {
-			s.directionTreeSoon()
-		}
 	}
 	notify(mid)
 	if under != "" {
@@ -2405,6 +2327,7 @@ func (s *Service) expireLoop(ctx context.Context) {
 			s.syncPlanInteractions(m) // also converge after a lost rev/status event
 		}
 		s.expireLocalInteractions(time.Now())
+		s.questionTimeoutTick(time.Now()) // Agents' questions nobody answered in time go on (ask_timeout.go)
 	}
 }
 
@@ -2538,6 +2461,7 @@ func honest(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 // nowhere else, and the tool gets its name for people when the catalog has one. Manager-owned permission cards have no
 // computer terminal to hand back to, so NoHandBack is always set.
 func (s *Service) ownCard(ctx context.Context, ix proto.Interaction) proto.Interaction {
+	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	if ix.Kind != proto.IxPermission {
 		return ix
 	}
@@ -2780,6 +2704,7 @@ func (s *Service) keepAlways(ix proto.Interaction, r proto.Resolution) {
 // NodeDetached: a machine's node connection ended (devices.Options.Detached): the cards waiting on it that cannot be
 // claimed again end (resumable ones wait for their hook through the next connection), its list shows it.
 func (s *Service) NodeDetached(machine string) {
+	s.invalidateDevicesList()
 	s.invalidateLauncherListCache(machine)
 	s.noteNodeOffline(machine, time.Now())
 	if !s.fleetOn() {
@@ -3099,6 +3024,9 @@ var errCardHandedToOwner = errors.New("this interaction was handed to the user")
 // restart is not kept: a question that may have rung then only goes back on the apps when its time is up, while an
 // approval rings (ringAsks). True when it was routed.
 func (s *Service) restoreRoute(ctx context.Context, ix proto.Interaction) bool {
+	if s.restoreOnChain(ctx, ix) {
+		return true // a dispatched agent's card climbs its custody chain again (card_route.go)
+	}
 	if s.activeInternalCard(ix) {
 		return s.handNonOwnerCard(ix)
 	}

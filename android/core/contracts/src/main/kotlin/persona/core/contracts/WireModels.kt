@@ -131,6 +131,34 @@ data class ItemsResponse(
     val more: Boolean = false,
     /** Detached read-only branches from pure rewinds with no replacement message yet (#18238); empty on older hubs. */
     @SerialName("tail_branches") val tailBranches: List<TailBranch> = emptyList(),
+    /** True when the hub returned a degraded fallback page instead of an authoritative tail. */
+    val fallback: Boolean = false,
+)
+
+/** Response of `GET /api/v1/inbox/{id}/senders` and `GET /api/v1/messaging/{source}/conversations/{id}/senders`. */
+@Serializable
+data class OutboundSendersResponse(
+    val options: List<SenderOption> = emptyList(),
+    @SerialName("default_sender") val defaultSender: String = "",
+)
+
+/** Structured mention entry for `POST /api/v1/messaging/{source}/conversations/{id}/outbound`. */
+@Serializable
+data class OutboundMention(
+    val ref: String,
+    val name: String,
+)
+
+/** Request body for `POST /api/v1/messaging/{source}/conversations/{id}/outbound`. */
+@Serializable
+data class MessagingOutboundRequest(
+    @SerialName("selected_sender") val selectedSender: String,
+    val text: String,
+    @SerialName("client_id") val clientId: String,
+    val account: String? = null,
+    @SerialName("reply_to") val replyTo: String? = null,
+    val thread: Boolean? = null,
+    val mentions: List<OutboundMention>? = null,
 )
 
 @KeepGeneratedSerializer

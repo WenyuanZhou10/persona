@@ -189,3 +189,99 @@ func TestSilentlyDroppedConnIsRedialed(t *testing.T) {
 		t.Fatalf("the round took %v: the dead connection was used instead of probed", took)
 	}
 }
+
+// Actively polled IMAP accounts stay well under idleTimeout (10m) on every poll, so without maxConnAge
+// they keep one connection open until the server drops it mid-command. Both getConn and sweepOnce must
+// proactively rotate connections older than maxConnAge (#22224).
+func TestMaxConnAgeRotatesActiveConnectionsInGetConnAndSweep(t *testing.T) {
+	srv := newTestIMAP(t)
+	s := newServiceWithAccount(t, srv)
+	clock := &fakeClock{t: time.Now()}
+	s.now = clock.now
+	s.maxConnAge = 15 * time.Minute
+	logins := countLogins(s, fmt.Sprintf("%s:%d", srv.host, srv.port))
+	srv.appendMessage(t, "INBOX", rawMessage("Hello", "a@example.com", "x"))
+	ctx := context.Background()
+
+	// Poll every 4 minutes (< idleTimeout=10m): rounds at 0m, 4m, 8m, 12m reuse connection #1.
+	for i := 0; i < 4; i++ {
+		if i > 0 {
+			clock.advance(4 * time.Minute)
+			s.sweepOnce()
+		}
+		if _, err := s.ListMessages(ctx, ListOptions{AccountID: "acc_test"}); err != nil {
+			t.Fatalf("round %d: %v", i, err)
+		}
+	}
+	if n := logins.Load(); n != 1 {
+		t.Fatalf("expected 1 login while under maxConnAge, got %d", n)
+	}
+
+	// Advance 4 more minutes (total age 16m >= 15m, idle only 4m <= 10m): getConn proactively rotates without sweep.
+	clock.advance(4 * time.Minute)
+	if _, err := s.ListMessages(ctx, ListOptions{AccountID: "acc_test"}); err != nil {
+		t.Fatalf("round at 16m: %v", err)
+	}
+	if n := logins.Load(); n != 2 {
+		t.Fatalf("expected getConn to rotate connection past maxConnAge, got %d logins", n)
+	}
+
+	// Keep connection #2 active (polled every 4m) up to 12m, then advance 4m (age 16m, idle 4m) and run sweepOnce:
+	// sweepOnce must retire it proactively even though idle < idleTimeout.
+	for i := 0; i < 3; i++ {
+		clock.advance(4 * time.Minute)
+		if _, err := s.ListMessages(ctx, ListOptions{AccountID: "acc_test"}); err != nil {
+			t.Fatalf("active round %d on conn 2: %v", i, err)
+		}
+	}
+	if n := logins.Load(); n != 2 {
+		t.Fatalf("expected conn 2 still reused at 12m, got %d logins", n)
+	}
+	clock.advance(4 * time.Minute) // conn 2 age = 16m >= 15m, idle = 4m < 10m
+	s.sweepOnce()
+	s.mu.Lock()
+	remaining := len(s.conns)
+	s.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("sweepOnce did not retire aged connection: %d cached", remaining)
+	}
+	if _, err := s.ListMessages(ctx, ListOptions{AccountID: "acc_test"}); err != nil {
+		t.Fatalf("round after sweep rotation: %v", err)
+	}
+	if n := logins.Load(); n != 3 {
+		t.Fatalf("expected 3rd login after sweepOnce retired aged conn, got %d", n)
+	}
+}
+
+// A failed NOOP probe must not advance cached.lastUsed before alive() succeeds (#22224).
+func TestFailedAliveProbeDoesNotAdvanceLastUsed(t *testing.T) {
+	srv := newTestIMAP(t)
+	s := newServiceWithAccount(t, srv)
+	clock := &fakeClock{t: time.Now()}
+	s.now = clock.now
+	s.probe = connProbe{after: time.Minute, wait: 100 * time.Millisecond}
+	proxy := newBlackhole(t, fmt.Sprintf("%s:%d", srv.host, srv.port))
+	_ = countLogins(s, proxy.ln.Addr().String())
+	ctx := context.Background()
+
+	acct := s.accts["acc_test"]
+	if _, err := s.getConn(ctx, acct); err != nil {
+		t.Fatalf("initial getConn: %v", err)
+	}
+	s.mu.Lock()
+	first := s.conns["acc_test"]
+	initialLastUsed := first.lastUsed
+	s.mu.Unlock()
+
+	proxy.drop()
+	clock.advance(3 * time.Minute)
+	// Cancel caller ctx shortly after NOOP starts so getConn exits on ctx error instead of dialing a new conn.
+	probeCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer cancel()
+	if _, err := s.getConn(probeCtx, acct); err == nil {
+		t.Fatal("expected getConn to fail on dropped connection with cancelled ctx")
+	}
+	if !first.lastUsed.Equal(initialLastUsed) {
+		t.Fatalf("failed alive() probe mutated lastUsed from %v to %v", initialLastUsed, first.lastUsed)
+	}
+}

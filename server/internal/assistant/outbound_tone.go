@@ -2,8 +2,6 @@ package assistant
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -130,17 +128,11 @@ func outboundTonePromptLanguage(l i18n.Lang) string {
 	}
 }
 
-func newOutboundToneDraftTag(draft string) string {
-	lowerDraft := strings.ToLower(draft)
-	var raw [8]byte
-	for range 4 {
-		_, _ = rand.Read(raw[:])
-		tag := "draft_" + hex.EncodeToString(raw[:])
-		if !strings.Contains(lowerDraft, tag) {
-			return tag
-		}
-	}
-	return "draft_" + hex.EncodeToString(raw[:])
+func newOutboundToneDraftTag(draft string, samples []string, profile string) string {
+	combined := make([]string, 0, len(samples)+2)
+	combined = append(combined, draft, profile)
+	combined = append(combined, samples...)
+	return newIsolatedStyleNonceTag("draft_", nil, combined)
 }
 
 func (s *Service) resolveOutboundToneModel(ctx context.Context) (outboundToneChatModel, error) {
@@ -190,23 +182,36 @@ func validateOutboundToneConversation(source string, conv assistantwire.Outbound
 	return source, rawConv, true
 }
 
-func formatOutboundToneUserPrompt(draftTag, draft, styleTag string, styleSamples []string) string {
+func formatOutboundToneUserPrompt(draftTag, draft, styleTag string, styleSamples []string, profileTag, styleProfile string) string {
 	draftBlock := "<" + draftTag + ">\n" + draft + "\n</" + draftTag + ">"
-	if styleTag == "" || len(styleSamples) == 0 {
+	hasSamples := styleTag != "" && len(styleSamples) > 0
+	hasProfile := profileTag != "" && styleProfile != ""
+	if !hasSamples && !hasProfile {
 		return draftBlock
 	}
 	var b strings.Builder
-	b.WriteString("<")
-	b.WriteString(styleTag)
-	b.WriteString(">\n")
-	for _, sample := range styleSamples {
-		b.WriteString("- ")
-		b.WriteString(prompts.StyleSampleBody(sample, styleTag, draftTag))
-		b.WriteByte('\n')
+	if hasSamples {
+		b.WriteString("<")
+		b.WriteString(styleTag)
+		b.WriteString(">\n")
+		for _, sample := range styleSamples {
+			b.WriteString("- ")
+			b.WriteString(prompts.StyleSampleBody(sample, styleTag, profileTag, draftTag))
+			b.WriteByte('\n')
+		}
+		b.WriteString("</")
+		b.WriteString(styleTag)
+		b.WriteString(">\n\n")
 	}
-	b.WriteString("</")
-	b.WriteString(styleTag)
-	b.WriteString(">\n\n")
+	if hasProfile {
+		b.WriteString("<")
+		b.WriteString(profileTag)
+		b.WriteString(">\n- ")
+		b.WriteString(prompts.StyleSampleBody(styleProfile, styleTag, profileTag, draftTag))
+		b.WriteString("\n</")
+		b.WriteString(profileTag)
+		b.WriteString(">\n\n")
+	}
 	b.WriteString(draftBlock)
 	return b.String()
 }
@@ -280,14 +285,18 @@ func (s *Service) outboundToneRoutes() {
 		if fromID == connectorwire.OutboundIdentityBot && toID == connectorwire.OutboundIdentityUser {
 			direction = "bot_to_user"
 		}
-		draftTag := newOutboundToneDraftTag(req.Text)
-		var styleSamples []string
-		var styleSamplesTag string
+		var styleGuidance ownerStyleGuidance
 		if direction == "bot_to_user" && convSource != "" && convID != "" {
-			styleSamples = s.ownerStyleSamples(ctx, convSource, convID)
-			if len(styleSamples) > 0 {
-				styleSamplesTag = newOutboundToneStyleTag(draftTag, req.Text, styleSamples)
-			}
+			styleGuidance = s.ownerStyleGuidance(ctx, convSource, convID)
+		}
+		draftTag := newOutboundToneDraftTag(req.Text, styleGuidance.Samples, styleGuidance.Profile)
+		var styleSamplesTag string
+		var styleProfileTag string
+		if len(styleGuidance.Samples) > 0 {
+			styleSamplesTag = newOutboundToneStyleTag(draftTag, req.Text, styleGuidance.Samples, styleGuidance.Profile)
+		}
+		if styleGuidance.Profile != "" {
+			styleProfileTag = newOutboundToneStyleProfileTag(draftTag, styleSamplesTag, req.Text, styleGuidance.Samples, styleGuidance.Profile)
 		}
 		systemPrompt := prompts.RenderAssistantOutboundToneAdapt(prompts.AssistantOutboundToneAdapt{
 			Direction:       direction,
@@ -295,8 +304,9 @@ func (s *Service) outboundToneRoutes() {
 			Language:        outboundTonePromptLanguage(locale),
 			DraftTag:        draftTag,
 			StyleSamplesTag: styleSamplesTag,
+			StyleProfileTag: styleProfileTag,
 		})
-		userPrompt := formatOutboundToneUserPrompt(draftTag, req.Text, styleSamplesTag, styleSamples)
+		userPrompt := formatOutboundToneUserPrompt(draftTag, req.Text, styleSamplesTag, styleGuidance.Samples, styleProfileTag, styleGuidance.Profile)
 
 		model, err := s.resolveOutboundToneModel(ctx)
 		if err != nil {
@@ -338,7 +348,7 @@ func (s *Service) outboundToneRoutes() {
 			return
 		}
 
-		cleaned, ok := validateAdaptedOutboundTone(req.Text, reply.Text, ownerName, draftTag, styleSamplesTag)
+		cleaned, ok := validateAdaptedOutboundTone(req.Text, reply.Text, ownerName, draftTag, styleSamplesTag, styleProfileTag)
 		if !ok {
 			apierr.WriteCode(w, http.StatusUnprocessableEntity, assistantwire.CodeToneAdaptInvariantFailed, errOutboundToneInvariantFailed)
 			return
@@ -522,7 +532,7 @@ func stripOuterCodeFence(original, reply string) string {
 // delimiter leakage, or fabrication. Invariants are extracted strictly from
 // original (never from style samples), so any fact/number/URL/mention copied
 // from style samples fails validation.
-func validateAdaptedOutboundTone(original, rawReply, ownerName, draftTag, styleSamplesTag string) (string, bool) {
+func validateAdaptedOutboundTone(original, rawReply, ownerName, draftTag, styleSamplesTag, styleProfileTag string) (string, bool) {
 	normOrig := normalizeToneNewlines(original)
 	cleaned := stripUnsafeToneControls(normalizeToneNewlines(rawReply))
 	cleaned = stripOuterCodeFence(normOrig, cleaned)
@@ -535,6 +545,9 @@ func validateAdaptedOutboundTone(original, rawReply, ownerName, draftTag, styleS
 		return "", false
 	}
 	if styleSamplesTag != "" && strings.Contains(lowerCleaned, strings.ToLower(styleSamplesTag)) {
+		return "", false
+	}
+	if styleProfileTag != "" && strings.Contains(lowerCleaned, strings.ToLower(styleProfileTag)) {
 		return "", false
 	}
 	origRunes := utf8.RuneCountInString(strings.TrimSpace(normOrig))

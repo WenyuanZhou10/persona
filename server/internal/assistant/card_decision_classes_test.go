@@ -48,8 +48,9 @@ func TestAllAssistantPushesTagCardSource(t *testing.T) {
 			switch sel.Sel.Name {
 			case "push", "pushResult":
 				// Service.push(ctx, n) / pushResult(ctx, n) always take 2 arguments (excluding
-				// Service.push itself in service.go and unrelated 1-arg helpers like r.push(kind)).
-				if name == "service.go" || len(call.Args) != 2 {
+				// Service.push itself in service.go, the platform.Base forwarder Push in platform_host.go that hands
+				// on its caller's ctx, and unrelated 1-arg helpers like r.push(kind)).
+				if name == "service.go" || name == "platform_host.go" || len(call.Args) != 2 {
 					return true
 				}
 				if !isWithCardExpr(call.Args[0]) {
@@ -255,19 +256,27 @@ func TestPersonaSettingsDecisionClassesAndZeroBugs(t *testing.T) {
 // 3. An expired owner ask_user retains its owner decision source on overdue deadline reminders (0 category-0).
 func TestAskUserPrivateInternalAndOverdueDeadline(t *testing.T) {
 	t.Run("private_internal_ask_user_rejected_and_suppressed", func(t *testing.T) {
-		e := newRouteEnv(t, nil, true)
-		e.s.justMeSent("server", "conv1")
-		e.s.justMeStarted("server", "conv1", true, false)
-
 		args := json.RawMessage(`{"decision_scope":"internal","questions":[{"question":"Which flag?","options":[{"label":"A"},{"label":"B"}]}]}`)
-		if _, err := e.s.toolAskUser(context.Background(), "server", "conv1", args); err == nil {
-			t.Fatal("private internal ask_user was not rejected by toolAskUser")
-		}
-		if len(e.f.pushed()) != 0 {
-			t.Fatalf("rejected private internal ask_user pushed %d times", len(e.f.pushed()))
-		}
+		// Just me is the recording module's: where the build leaves it out no turn is private, and the tool would
+		// route the question and wait for its answer. The check below on a private card runs in every build.
+		t.Run("tool_rejects_during_just_me", func(t *testing.T) {
+			needsRecordingModule(t)
+			e := newRouteEnv(t, nil, true)
+			e.s.justMeSent("server", "conv1")
+			e.s.justMeStarted("server", "conv1", true, false)
+			if !e.s.justMeNow("server", "conv1") {
+				t.Fatal("fixture did not activate Just me turn")
+			}
+			if _, err := e.s.toolAskUser(context.Background(), "server", "conv1", args); err == nil {
+				t.Fatal("private internal ask_user was not rejected by toolAskUser")
+			}
+			if len(e.f.pushed()) != 0 {
+				t.Fatalf("rejected private internal ask_user pushed %d times", len(e.f.pushed()))
+			}
+		})
 
 		// Defense-in-depth: even if a private internal ask_user reaches announce, handNonOwnerCard closes it without pushing.
+		e := newRouteEnv(t, nil, true)
 		now := time.Now().UTC()
 		ix := proto.Interaction{
 			ID: "ix_private_internal_ask", MachineID: "server", SessionID: "conv1",

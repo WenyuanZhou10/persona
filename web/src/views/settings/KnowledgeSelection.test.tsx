@@ -8,7 +8,8 @@ import { DOC_RULES, MESSAGE_RULES, type KBSelection } from "../../lib/kb-selecti
 import { KnowledgeSelectionEditor } from "./KnowledgeSelection";
 
 const events = vi.hoisted(() => new Map<string, (msg: Record<string, unknown>) => void>());
-vi.mock("../../lib/store", () => ({ onHubEvent: (type: string, callback: (msg: Record<string, unknown>) => void) => { events.set(type, callback); return () => events.delete(type); } }));
+const hello = vi.hoisted(() => ({ features: [] as string[] }));
+vi.mock("../../lib/store", () => ({ useStore: (select: (s: unknown) => unknown) => select({ features: hello.features, loaded: true }), onHubEvent: (type: string, callback: (msg: Record<string, unknown>) => void) => { events.set(type, callback); return () => events.delete(type); } }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const fixture = (): KBSelection => ({
   version: 1,
@@ -20,6 +21,8 @@ const fixture = (): KBSelection => ({
 let host: HTMLDivElement, root: Root;
 let saved: KBSelection[];
 let readFails: boolean, writeFails: boolean;
+// undefined: the hub has no /kb/selection/sources route (an older hub) and the fetch stub rejects it.
+let sourcesAnswer: unknown;
 const response = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
 const fetcher = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), "http://localhost");
@@ -38,6 +41,10 @@ const fetcher = async (input: RequestInfo | URL, init?: RequestInit) => {
     { id: "chat/one", name: "Same name", source: "example-chat" },
     { id: "chat/two", name: "Same name", source: "example-chat" },
   ] });
+  if (url.pathname.endsWith("/kb/selection/sources")) {
+    if (sourcesAnswer === undefined) throw new Error(`Unexpected request: ${url.pathname}`);
+    return response(sourcesAnswer);
+  }
   if (url.pathname.endsWith("/kb/docs")) return response({ items: [{ kind: "docs", id: "sanitized-file", name: "Same name" }, { kind: "docs", id: "legacy-file", name: "Legacy document" }] });
   if (url.pathname.endsWith("/kb/docs/sanitized-file")) return response({ detail: { id: "sanitized-file", meta: { id: "source/token:exact", source: "example-docs" } } });
   if (url.pathname.endsWith("/kb/docs/legacy-file")) return response({ detail: { id: "legacy-file", meta: {} } });
@@ -57,7 +64,8 @@ const render = async (manager = "assistant") => { await act(async () => root.ren
 beforeEach(async () => {
   await initI18n("en");
   setToken("fixture-token");
-  saved = []; readFails = false; writeFails = false;
+  hello.features = ["modules", "module.knowledge-ui"];
+  saved = []; readFails = false; writeFails = false; sourcesAnswer = undefined;
   vi.stubGlobal("fetch", vi.fn(fetcher));
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
@@ -119,6 +127,28 @@ it("uses candidate source/id, filters other managers and distinguishes equal nam
   expect(button("added").disabled).toBe(true);
   await click("add"); await click("save");
   expect(saved[0].items?.map((i) => i.id)).toEqual(["chat/one", "chat/two"]);
+});
+it("lists exactly the manager-advertised importable sources", async () => {
+  sourcesAnswer = { available: true, sources: [{ id: "example-chat" }, { id: "no-history", history_anchors: true }] };
+  await render(); await click("add_chat");
+  const select = host.querySelector<HTMLSelectElement>("select")!;
+  // The advertisement is authoritative: no-history lacks the history capability but the manager
+  // advertises it; the other-manager connector is excluded by manager ownership.
+  expect([...select.options].map((o) => o.value)).toEqual(["", "example-chat", "no-history"]);
+  expect(select.options[2].textContent).toContain("No history");
+});
+it("shows the no-sources state when the manager advertises the importer unavailable", async () => {
+  sourcesAnswer = { available: false, reason: "history_unavailable", sources: [] };
+  await render(); await click("add_chat");
+  const select = host.querySelector<HTMLSelectElement>("select")!;
+  expect([...select.options].map((o) => o.value)).toEqual([""]);
+  expect(host.textContent).toContain(label("no_sources"));
+});
+it("falls back to the capabilities check when the advertisement shape is unknown", async () => {
+  sourcesAnswer = { future: true };
+  await render(); await click("add_chat");
+  const select = host.querySelector<HTMLSelectElement>("select")!;
+  expect([...select.options].map((o) => o.value)).toEqual(["", "example-chat"]);
 });
 it("uses original document metadata rather than the KB filename and preserves different item semantics", async () => {
   await render(); await click("add_doc"); await click("add");
@@ -234,4 +264,14 @@ it("clears its own change echo only after confirming the saved document through 
   expect(host.textContent).not.toContain(label("external_change"));
   expect(host.textContent).toContain(label("saved"));
   type(input(), "11"); expect(button("save").disabled).toBe(false);
+});
+
+it("offers the chat-history picker only while the knowledge-ui module is on; documents and chosen items stay", async () => {
+  for (const [features, chat] of [[["modules", "module.knowledge-ui"], true], [["modules"], false], [["other-feature"], true], [[], true]] as const) {
+    hello.features = [...features];
+    await render();
+    expect(Boolean(button("add_chat")), features.join()).toBe(chat);
+    expect(button("add_doc")).toBeTruthy();
+    expect(host.textContent).toContain("Same name");
+  }
 });

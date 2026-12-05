@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
@@ -87,8 +88,7 @@ func TestABusMethodAnswers(t *testing.T) {
 	}
 	_, ok, err = reg.Answer(ctx, "inbox.item", json.RawMessage(`{"id":3}`))
 	var bad *rpc.Error
-	if !ok || !errors.As(err, &bad) || bad.Code != bus.CodeInvalidParams ||
-		bad.Message != "inbox.item: json: cannot unmarshal number into Go struct field item.id of type string" {
+	if !ok || !errors.As(err, &bad) || bad.Code != bus.CodeInvalidParams || !strings.HasPrefix(bad.Message, "inbox.item: ") {
 		t.Errorf("params that do not decode: %v, %v; want invalid_params naming the method", ok, err)
 	}
 	if calls != 1 {

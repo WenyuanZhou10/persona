@@ -1,4 +1,4 @@
-Write settled facts to the KB. Projects: the fields below (dirs: `<machine>:<path>`, linking Agents); merge_into folds a duplicate, unmerge reverses it, each alone in its call. Other kinds take annotations; recordings (phone-owned) only tags, pinned, projects; topics only name, note, aliases, tags. Explicit tags beat automatic ones. remove_* (ids) unlinks only that link, for good. At the user's word only: parent ("" = top level); milestone adds (no id), edits or removes (id, remove) a flag; its result has the undo. project_mode/source_urls: reference-only keeps pointers and aliases, details stay at the source; full, alone, restores detail writes.{{template "shared/mcp_language" .}}
+Write settled facts to the KB. Projects: fields below (dirs: `<machine>:<path>` links Agents); merge_into folds a duplicate, unmerge reverses it, each alone. Other kinds take annotations (chats/people: communication_style); recordings (phone-owned) only tags, pinned, projects; topics only name, note, aliases, tags. Explicit tags beat automatic ones. remove_* (ids) permanently unlinks that link. At user's word only: parent ("" = top level); milestone adds (no id), edits or removes (id, remove); result has undo. project_mode/source_urls: reference-only keeps pointers/aliases, details stay at source; full alone restores detail writes.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -11,15 +11,15 @@ Write settled facts to the KB. Projects: the fields below (dirs: `<machine>:<pat
     },
     "id": {
       "type": "string",
-      "description": "id, or a project's name (created when new)"
+      "description": "id or project name (creates if new)"
     },
     "merge_into": {
       "type": "string",
-      "description": "projects: fold into this target (slug or name)"
+      "description": "projects: fold into slug or name"
     },
     "unmerge": {
       "type": "boolean",
-      "description": "projects: undo its merge"
+      "description": "projects: undo merge"
     },
     "parent": {
       "type": "string"
@@ -49,7 +49,7 @@ Write settled facts to the KB. Projects: the fields below (dirs: `<machine>:<pat
     "source_urls": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "user-directed; replace; empty list clears"
+      "description": "user-directed; replace; [] clears"
     },
     "status": {
       "type": "string",
@@ -63,6 +63,10 @@ Write settled facts to the KB. Projects: the fields below (dirs: `<machine>:<pat
     },
     "note": {
       "type": "string"
+    },
+    "communication_style": {
+      "type": "string",
+      "description": "chats/people: owner tone; \"\" clears"
     },
     "importance": {
       "type": "string",
@@ -79,11 +83,11 @@ Write settled facts to the KB. Projects: the fields below (dirs: `<machine>:<pat
     },
     "summary": {
       "type": "string",
-      "description": "Markdown, replaces summary.md"
+      "description": "replaces summary.md"
     },
     "log": {
       "type": "string",
-      "description": "one line appended to a project's timeline"
+      "description": "one line appended to project timeline"
     },
     "aliases": {
       "type": "array",
@@ -96,7 +100,7 @@ Write settled facts to the KB. Projects: the fields below (dirs: `<machine>:<pat
       "items": {
         "type": "string"
       },
-      "description": "projects: aliases that are not this project's (another's name, too generic)"
+      "description": "projects: drop wrong or generic aliases"
     },
     "chats": {
       "type": "array",

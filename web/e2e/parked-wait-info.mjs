@@ -98,6 +98,7 @@ try {
     }, { theme: mode.theme, lang: mode.lang, size: mode.size });
     await context.route("**/*", async route => {
       const url = new URL(route.request().url());
+      if (url.href === contact.url) { await route.fulfill({ contentType: "text/plain", body: "Synthetic contact" }); return; }
       if (url.origin !== origin.origin) { await route.abort(); return; }
       if (url.pathname.startsWith("/api/v1/")) { await api(route); return; }
       await route.continue();
@@ -191,10 +192,43 @@ try {
       assert((await person.locator("[data-wait-wake]").innerText()).includes("They confirm a date"));
       assert((await person.locator("[data-wait-reason]").innerText()).includes("design team"));
       if (mode.view === "phone") {
-        for (const control of ["[data-wait-contact]", "[data-wait-toggle]", '[data-testid="wait-reminder"]']) {
-          const box = await person.locator(control).boundingBox();
-          assert(box && box.width >= 44 && box.height >= 44, `touch control ${control} has a 44px target`);
-        }
+        assert(await page.evaluate(() => matchMedia("(pointer: coarse)").matches && navigator.maxTouchPoints > 0));
+        const toggle = person.locator("[data-wait-toggle]");
+        const contactLink = person.locator("[data-wait-contact]");
+        await toggle.scrollIntoViewIfNeeded();
+        const [toggleBox, contactBox] = await Promise.all([toggle.boundingBox(), contactLink.boundingBox()]);
+        assert(toggleBox && contactBox);
+        const centerDistancePx = contactBox.y + contactBox.height / 2 - (toggleBox.y + toggleBox.height / 2);
+        await person.evaluate((row) => {
+          row.addEventListener("click", (event) => {
+            const control = event.target.closest("[data-wait-contact], [data-wait-toggle]");
+            if (!control) return;
+            const contactHit = control.hasAttribute("data-wait-contact");
+            window.__waitTouch = { target: contactHit ? "contact" : "toggle", trusted: event.isTrusted, x: event.clientX, y: event.clientY };
+          }, true);
+        });
+        const tap = async (control, offsetY = 0) => {
+          const box = await control.boundingBox();
+          assert(box);
+          await page.evaluate(() => { window.__waitTouch = null; });
+          await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2 + offsetY);
+          const hit = await page.evaluate(() => window.__waitTouch);
+          assert.equal(hit?.trusted, true, `expected a trusted touch ${offsetY}px below the control center`);
+          return hit;
+        };
+        const [contactPopup, contactHit] = await Promise.all([page.waitForEvent("popup"), tap(contactLink)]);
+        assert.equal(contactHit.target, "contact");
+        await contactPopup.waitForURL(contact.url);
+        await contactPopup.close();
+        assert.equal(await person.getAttribute("data-wait-collapsed"), "false");
+        const edge = await tap(toggle, 21);
+        const collapsed = await person.getAttribute("data-wait-collapsed");
+        console.log(`TOUCH ${stem} ${JSON.stringify({ centerDistancePx, contactHit, edge, collapsed })}`);
+        assert.equal(edge.target, "toggle", "a tap 21px below the toggle center must not activate the contact link");
+        assert.equal(collapsed, "true", "the lower edge tap collapses the panel");
+        assert(centerDistancePx >= 44, "the two 44px targets must not overlap vertically");
+        assert.equal((await tap(toggle)).target, "toggle");
+        assert.equal(await person.getAttribute("data-wait-collapsed"), "false");
       }
       await person.scrollIntoViewIfNeeded();
       await shot("progress");
@@ -204,7 +238,7 @@ try {
       await dialog.locator("textarea").fill("Edited synthetic reminder draft");
       const words = {
         en: { copy: "Copy draft", cancel: "Cancel", all: "All" },
-        "zh-Hans": { copy: "复制话术", cancel: "取消", all: "全部" },
+        "zh-Hans": { copy: "复制草稿", cancel: "取消", all: "全部" },
         ja: { copy: "下書きをコピー", cancel: "キャンセル", all: "すべて" },
       }[mode.lang];
       await shot("draft");
@@ -249,7 +283,7 @@ try {
       assert.equal(await rows.locator('[data-task-wait-info="wait-legacy"] [data-wait-contact-missing]').count(), 1);
       assert.equal(await rows.locator('[data-task-wait-info="wait-active"]').count(), 0);
       await shot("todos");
-      await page.locator('[data-todo="wait-person"] [data-wait-target]').click();
+      await page.locator('[data-todo="wait-person"] [data-testid="todo-row-open"]').press("Enter");
       const details = page.locator('[data-testid="review-checklist"] [data-task-wait-info="wait-person"]');
       await details.locator("[data-wait-request]").waitFor({ state: "visible" });
       assert.equal(await details.locator("[data-wait-contact]").getAttribute("href"), contact.url);

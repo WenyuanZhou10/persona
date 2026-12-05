@@ -302,3 +302,92 @@ test('a failed manual check still acknowledges quota and identifies its actual d
   assert.equal(result.model, 'test-model')
   assert.match(result.error, /Individual quota reached/)
 })
+
+const CLI_ANSWER = JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [
+  { name: 'Gemini Models', buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.4, reset_time: '2099-01-01T00:00:00Z' }] },
+  { name: 'Claude and GPT models', buckets: [{ id: '3p-5h', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' }] },
+] } } })
+
+async function knownAccount(t, extraOptions = {}) {
+  const stamp = { value: 'file:account:a keychain:off' }
+  const f = await fixture(t, ['usage_windows'], { sharedAcpIdleMs: 250, readCredentialStamp: async () => stamp.value, ...extraOptions })
+  await until('initial empty session list', () => f.node.last('runtime.sessions'))
+  writeFileSync(join(f.home, 'user-status.json'), JSON.stringify({
+    userStatus: { email: 'me@example.com', userTier: { name: 'Google AI Ultra' } },
+  }))
+  writeNativeTranscript(f.home)
+  await refreshOnHubReconnect(f.node)
+  const first = await until('quota and account from the ACP worker', () => f.node.last('usage.windows'))
+  assert.equal(first.name, 'me@example.com')
+  assert.equal(first.windows[0].used_percent, 25)
+  const [pid] = f.starts()
+  await waitForWorkerExit(pid)
+  const cliCalls = () => {
+    try { return readFileSync(join(f.home, 'usage-cli-calls.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse) } catch { return [] }
+  }
+  const now = Date.now.bind(Date)
+  const clock = { advanceMs: 0 }
+  t.mock.method(Date, 'now', () => now() + clock.advanceMs)
+  return { ...f, stamp, first, cliCalls, clock }
+}
+
+test('with the account known, agy usage --json replaces a cold ACP worker for quota', async (t) => {
+  const { home, node, starts, first, cliCalls, clock } = await knownAccount(t)
+  writeFileSync(join(home, 'usage-cli.json'), CLI_ANSWER)
+  clock.advanceMs = 16 * 60_000
+  await refreshOnHubReconnect(node)
+  const report = await until('quota from agy usage --json', () => node.last('usage.windows')?.windows?.[0]?.used_percent === 60 && node.last('usage.windows'))
+  assert.equal(report.name, 'me@example.com')
+  assert.equal(report.plan, 'Google AI Ultra')
+  assert.equal(report.account_key, first.account_key)
+  assert.deepEqual(report.windows, [
+    { label: '5h', window_minutes: 300, used_percent: 60, resets_at: '2099-01-01T00:00:00.000Z', model: 'Gemini Models' },
+    { label: '5h', window_minutes: 300, used_percent: 0, model: 'Claude and GPT models' },
+  ])
+  assert.equal(starts().length, 1, 'no ACP worker started for this read')
+  const [call] = cliCalls()
+  assert.deepEqual(call.args, ['usage', '--json'])
+  assert.match(call.cwd, /persona-usage-agy-/)
+  assert.equal(cliCalls().length, 1)
+})
+
+test('a changed sign-in or a stale account reads through ACP, never an anonymous agy usage --json', async (t) => {
+  const { home, node, starts, cliCalls, clock, stamp } = await knownAccount(t)
+  writeFileSync(join(home, 'usage-cli.json'), CLI_ANSWER)
+  stamp.value = 'file:account:b keychain:off'
+  writeFileSync(join(home, 'user-status.json'), JSON.stringify({ userStatus: { email: 'other@example.com' } }))
+  clock.advanceMs = 16 * 60_000
+  await refreshOnHubReconnect(node)
+  await until('quota from a new ACP worker', () => node.last('usage.windows')?.name === 'other@example.com')
+  assert.equal(starts().length, 2)
+  assert.deepEqual(cliCalls(), [])
+  await waitForWorkerExit(starts()[1])
+
+  clock.advanceMs += 7 * 60 * 60_000 // past the six hours a cached account labels agy usage --json
+  writeNativeTranscript(home, new Date(Date.now()))
+  const reports = node.all('usage.windows').length
+  await refreshOnHubReconnect(node)
+  await until('another ACP read', () => node.all('usage.windows').length > reports)
+  assert.equal(starts().length, 3)
+  assert.deepEqual(cliCalls(), [])
+})
+
+test('an agy without usage --json falls back to ACP and is not asked again', async (t) => {
+  const { home, node, starts, cliCalls, clock, logs } = await knownAccount(t)
+  clock.advanceMs = 16 * 60_000
+  const reports = node.all('usage.windows').length
+  await refreshOnHubReconnect(node)
+  await until('quota through the ACP fallback', () => node.all('usage.windows').length > reports)
+  assert.equal(cliCalls().length, 1)
+  assert.equal(starts().length, 2)
+  assert.ok(logs.some((line) => line.includes('no usage --json')))
+  await waitForWorkerExit(starts()[1])
+
+  clock.advanceMs += 16 * 60_000
+  writeNativeTranscript(home, new Date(Date.now()))
+  const more = node.all('usage.windows').length
+  await refreshOnHubReconnect(node)
+  await until('the next ACP read', () => node.all('usage.windows').length > more)
+  assert.equal(cliCalls().length, 1, 'the refusal is remembered')
+  assert.equal(starts().length, 3)
+})

@@ -38,7 +38,8 @@ import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { MarkdownText } from './MarkdownText';
 import { Tokens } from '../design/Tokens';
 import { DeviceLook, deviceLook } from '../models/DeviceLook';
-import { tr } from '../design/Strings';
+import { tr, trError } from '../design/Strings';
+import { KBConfirmedFactsCard, KBCorrectionsSection, KBTrashSheet } from './KBCorrectionsViews';
 import { common } from '@kit.AbilityKit';
 import { nativeMeetingServices } from '../platform/NativeMeetingServices';
 import { MeetingOccurrence } from '../models/MeetingCalendarReminders';
@@ -53,6 +54,9 @@ import { PhoneMeetingOptions, meetingCaptureHeight, meetingDefaultTitle, meeting
 import { PhoneMeetingTranscription } from '../models/PhoneMeetingTranscription';
 import { MeetingHubChoice } from '../models/MeetingHubAudio';
 import { meetingAudioNetwork } from '../platform/MeetingAudioNetwork';
+import { ActiveRecordingsStore, activeRecordingsStore } from '../models/ActiveRecordingsStore';
+import type { ActiveHubRecording } from '../core/SupervisionFleet';
+import { formatElapsedRecordingClock, recordingDeviceLabelKey } from '../core/SupervisionFleet';
 import type { Binding } from '@kit.ArkUI';
 
 const KB_KINDS: string[] = ['projects', 'topics', 'chats', 'people', 'docs', 'meetings', 'events'];
@@ -222,6 +226,7 @@ export struct KnowledgeWorkspacePage {
   @Param editRevision: number = 0;
   @Param phoneRecordingDetail: boolean = false;
   @Local metadataSheet: boolean = false;
+  @Local trashSheetOpen: boolean = false;
   @Local localMeetings: boolean = false;
   @Param meetingMenu:PhoneMeetingOptions|undefined=undefined;
   @Local fallbackMeetingMenu:PhoneMeetingOptions=new PhoneMeetingOptions();
@@ -356,6 +361,9 @@ export struct KnowledgeWorkspacePage {
   @Local chatInboxDoneShown: boolean = false;
   @Local recordingOpen: boolean = false;
   @Local recording: KnowledgeRecording = new KnowledgeRecording(new NativeRecording());
+  @Local private activeRecordings: ActiveRecordingsStore = activeRecordingsStore;
+  @Local private recordingClockNow: number = Date.now();
+  private recordingClockTimer: number = -1;
   private lastVisible: boolean = true;
   private workspaceOpening: boolean = false;
   private queuedRefresh: boolean = false;
@@ -372,9 +380,17 @@ export struct KnowledgeWorkspacePage {
   }
   aboutToAppear(): void {
     this.pageAvailable = true; this.syncMeetingOptions();this.syncLandingMenu(); this.meetingFeaturesChanged(); this.lastVisible = this.visible; this.syncRowBindings(); this.openWorkspace();
-    if (this.initialKind === 'recordings' && !this.row) this.loadRecordings().catch(() => undefined);
+    if (!this.row || this.initialKind === 'recordings') {
+      this.activeRecordings.configure(this.model);
+    }
+    this.syncRecordingClockTimer();
+    if (this.initialKind === 'recordings' && !this.row) {
+      this.loadRecordings().catch(() => undefined);
+      this.activeRecordings.refresh(this.model).catch(() => undefined);
+    }
   }
   aboutToDisappear(): void {
+    if (this.recordingClockTimer !== -1) { clearInterval(this.recordingClockTimer); this.recordingClockTimer = -1; }
     this.landingMenu?.clear(this.workspace);
     this.pageAvailable=false;this.options().clear(this.recording);this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;this.resetMeetingMode(); this.meetingSpeech.close(); this.meetingPreferences.close(); this.calendarRequest++; this.localOwner=''; this.localOpening=undefined; this.openSerial++; this.workspaceOpening=false; this.queuedRefresh=false;
     this.workspace.hide(); this.recording.dispose().catch(() => undefined);
@@ -390,6 +406,9 @@ export struct KnowledgeWorkspacePage {
   @Monitor('row') rowChanged(): void { this.metadataSheet=false; this.facts.close(); this.removedFacts=''; this.removedFactsOwner=''; this.recordingTools=false; this.transcriptReviewOpen=false; this.transcriptSearchQuery=''; this.transcriptSelectedId=''; this.transcriptBookmarksOnly=false; this.chatInboxDoneShown=false; this.syncRowBindings(); this.openWorkspace(); }
 
   @Monitor('model.profile') profileChanged(): void {
+    if (!this.row || this.initialKind === 'recordings') {
+      this.activeRecordings.configure(this.model);
+    }
     this.options().clear(this.recording);
     this.metadataSheet=false; this.facts.close(); this.removedFacts=''; this.removedFactsOwner=''; this.recordingTools=false; this.transcriptReviewOpen=false; this.transcriptSearchQuery=''; this.transcriptSelectedId=''; this.transcriptBookmarksOnly=false; this.chatInboxDoneShown=false; this.showIgnored=false; this.recordingOpen = false;
     this.selectedCalendarEvent=''; this.calendarRequest++; this.calendarEvents=[]; this.calendarState=''; this.meetingTitle=''; this.meetingKind='meeting';
@@ -399,13 +418,27 @@ export struct KnowledgeWorkspacePage {
   }
   @Monitor('model.connected') connectionChanged(): void {
     this.meetingFeaturesChanged();
-    if (this.model.connected) { this.refreshWhenReady(); if (this.recordingOpen || this.initialKind === 'recordings') this.loadRecordings().catch(() => undefined); }
+    if (this.model.connected) {
+      this.refreshWhenReady();
+      if (this.recordingOpen || this.initialKind === 'recordings') {
+        this.loadRecordings().catch(() => undefined);
+      }
+      if (!this.row || this.initialKind === 'recordings') {
+        this.activeRecordings.refresh(this.model).catch(() => undefined);
+      }
+    }
   }
   @Monitor('visible') visibilityChanged(): void {
     const becameVisible = !this.lastVisible && this.visible;
     this.lastVisible = this.visible;
     if (!this.visible) { this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;this.resetMeetingMode(); }
-    else if (becameVisible && this.pageAvailable && this.initialKind==='recordings') this.meetingFeaturesChanged();
+    else if (becameVisible && this.pageAvailable && this.initialKind==='recordings') {
+      this.meetingFeaturesChanged();
+      if (!this.row || this.initialKind === 'recordings') {
+        this.activeRecordings.refresh(this.model).catch(() => undefined);
+      }
+    }
+    this.syncRecordingClockTimer();
     if (becameVisible && this.pageAvailable && !this.row) this.refreshWhenReady();
   }
   @Monitor('workspace.entries', 'workspace.results', 'workspace.agents') rowSourcesChanged(): void { this.syncRowBindings(); }
@@ -454,11 +487,63 @@ export struct KnowledgeWorkspacePage {
     }
     return this.pageAvailable && this.visible && key === this.localOwner && this.recordingScope() === key;
   }
+  @Monitor('activeRecordings.recordings', 'visible', 'initialKind')
+  syncRecordingClockTimer(): void {
+    const needsTick = this.pageAvailable && this.visible && this.initialKind === 'recordings' && this.otherActiveRecordings().length > 0;
+    if (needsTick && this.recordingClockTimer === -1) {
+      this.recordingClockNow = Date.now();
+      this.recordingClockTimer = setInterval(() => { this.recordingClockNow = Date.now(); }, 1000);
+    } else if (!needsTick && this.recordingClockTimer !== -1) {
+      clearInterval(this.recordingClockTimer);
+      this.recordingClockTimer = -1;
+    }
+  }
+  private confirmStopActiveRecording(item: ActiveHubRecording): void {
+    const owner = this.model;
+    const scope = owner.scope(), generation = owner.connectionGeneration();
+    this.getUIContext().showAlertDialog({
+      title: tr('supervision_meeting_stop_title'),
+      message: tr('supervision_meeting_stop_body'),
+      primaryButton: { value: tr('supervision_meeting_keep_recording'), action: () => {} },
+      secondaryButton: {
+        value: tr('supervision_meeting_stop'),
+        fontColor: Colors.danger,
+        action: () => {
+          if (!owner.owns(generation, scope)) return;
+          Haptics.attention();
+          void this.activeRecordings.stopRecording(owner, item.id).then((state) => {
+            if (!owner.owns(generation, scope)) return;
+            if (!state && this.activeRecordings.lastError) {
+              toastCenter.error(tr(this.activeRecordings.lastError));
+            }
+          });
+        }
+      }
+    });
+  }
   private requestRecordingStart():void {
     if (!this.model.isRecordingModuleAllowed()) {
       this.getUIContext().getPromptAction().showToast({ message: tr('xiaoyi_recording_module_off') });
       return;
     }
+    if (!this.pageAvailable || !this.visible || !this.recording.canStart()) return;
+    const other = this.otherActiveRecordings()[0];
+    if (other && this.meetingKind === 'meeting') {
+      const device = tr(recordingDeviceLabelKey(other.device));
+      this.getUIContext().showAlertDialog({
+        title: tr('supervision_meeting_already_title').replace('{device}', device),
+        message: tr('supervision_meeting_already_body').replace('{device}', device).replace('{name}', other.name || tr('knowledge_kind_meetings')),
+        primaryButton: { value: tr('cancel'), action: () => {} },
+        secondaryButton: {
+          value: tr('supervision_meeting_start_anyway'),
+          action: () => { this.proceedRecordingStart(); }
+        }
+      });
+      return;
+    }
+    this.proceedRecordingStart();
+  }
+  private proceedRecordingStart(): void {
     if (!this.pageAvailable || !this.visible || !this.recording.canStart()) return;
     if (!this.pickedHub()) {
       this.openRecording('',true).catch(() => undefined);
@@ -494,6 +579,11 @@ export struct KnowledgeWorkspacePage {
     }
   }
 
+  private otherActiveRecordings(): ActiveHubRecording[] {
+    const ownId = this.recording?.captureState === 'recording' ? (this.recording.entry?.id || '') : '';
+    return this.activeRecordings ? this.activeRecordings.otherThan(ownId) : [];
+  }
+
   // Calendar lookup only fills the local draft. Starting an attended or cloud-transcribed meeting uses the selected title.
   private async readMeetingCalendar(): Promise<void> {
     const context=this.getUIContext().getHostContext() as common.UIAbilityContext, owner=this.recordingScope();
@@ -521,7 +611,7 @@ export struct KnowledgeWorkspacePage {
   }
 
   @Builder recordingSheet() {
-    Scroll() { KnowledgeRecordingView({ model:this.recording,recordingAllowed:this.model.isRecordingModuleAllowed(),onStart:():void => this.requestRecordingStart(),onDeleteLocal: (): void => this.deleteRecording() }) }
+    Scroll() { KnowledgeRecordingView({ model:this.recording,clientModel:this.model,recordingAllowed:this.model.isRecordingModuleAllowed(),onStart:():void => this.requestRecordingStart(),onDeleteLocal: (): void => this.deleteRecording() }) }
       .width('100%').height('100%').align(Alignment.TopStart).backgroundColor(Colors.grouped)
   }
 
@@ -797,6 +887,16 @@ export struct KnowledgeWorkspacePage {
             .responseRegion(ButtonStyles.touchRegion(38))
             .bindMenu(this.knowledgeFilters).id('knowledge.filters')
         if (this.initialKind !== 'recordings') {
+          if (this.workspace.kind === 'projects') {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph($r('sys.symbol.trash')).fontSize('16vp').fontColor([Colors.link])
+            }
+            .width(38).height(38).padding(0).backgroundColor(Colors.surface)
+            .responseRegion(ButtonStyles.touchRegion(38))
+            .accessibilityText(tr('kb_trash_title'))
+            .onClick(() => { Haptics.tap(); this.trashSheetOpen = true; })
+            .id('knowledge.trash.open')
+          }
           Button({type:ButtonType.Capsule}) {
             Row({space:4}) {
               SymbolGlyph($r('sys.symbol.book')).fontSize('14vp').fontColor([Colors.link]).accessibilityLevel('no')
@@ -884,6 +984,13 @@ export struct KnowledgeWorkspacePage {
       }.cachedCount(5).width('100%').height('100%') }.onRefreshing(() => {
         this.workspace.refresh().finally(() => { this.refreshing=false; });
       }).layoutWeight(1).width('100%').id('knowledge.entries')
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.trashSheetOpen, this.trashSheetBuilder(), {
+          height: SheetSize.LARGE,
+          showClose: false,
+          backgroundColor: Colors.sheetBackground
+        })
     }.width('100%').height('100%').padding({left:this.knowledgeSidePadding(),right:this.knowledgeSidePadding(),top:this.landingMenu ? 4 : 6,bottom:8}).backgroundColor(Colors.grouped)
       .onAreaChange((_:Area,area:Area)=>{ const w=Number(area.width); if (Number.isFinite(w) && w>0 && Math.abs(w-this.rootWidth)>0.5) this.rootWidth=w; })
   }
@@ -1044,6 +1151,52 @@ export struct KnowledgeWorkspacePage {
             .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
             .lineHeight(String(this.recordingMetric(15.7,22.5))+'vp').fontColor(Colors.secondary).padding({left:20,right:20,top:7,bottom:7})
         }
+        ForEach(this.otherActiveRecordings(), (activeItem: ActiveHubRecording) => {
+          ListItem() {
+            Row({ space: 10 }) {
+              NeedsYouPulseDot({ dotSize: 8, tint: Colors.danger, surface: Colors.surface, bordered: false })
+              Column({ space: 2 }) {
+                Text(tr('supervision_meeting_now_on').replace('{device}', tr(recordingDeviceLabelKey(activeItem.device))))
+                  .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                  .fontWeight(600).fontColor(Colors.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text([activeItem.name || tr('knowledge_kind_meetings'), formatElapsedRecordingClock(activeItem.startedAtMs, this.recordingClockNow)].filter((s: string) => !!s).join(' · '))
+                  .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontFeature(Tokens.tabularNumerals)
+                  .fontColor(Colors.secondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              if (this.activeRecordings.isStopping(activeItem.id)) {
+                Text(tr('supervision_meeting_stopping'))
+                  .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+                  .id('recordings.active.stopping.' + activeItem.id)
+              } else {
+                Button(tr('supervision_meeting_stop'), { type: ButtonType.Capsule })
+                  .constraintSize({ minHeight: Tokens.controlCompact })
+                  .padding({ left: 12, right: 12 })
+                  .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+                  .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                  .fontColor(Colors.danger)
+                  .backgroundColor(Colors.dangerWash)
+                  .onClick(() => {
+                    Haptics.attention();
+                    this.confirmStopActiveRecording(activeItem);
+                  })
+                  .id('recordings.active.stop.' + activeItem.id)
+              }
+            }
+            .width('100%')
+            .padding(14)
+            .borderRadius(PhoneStyle.cardRadius)
+            .backgroundColor(Colors.surface)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+            .shadow(PhoneStyle.cardElevation(this.environment.dark))
+            .id('recordings.active.' + activeItem.id)
+          }.margin({ top: 10 })
+        }, (activeItem: ActiveHubRecording) => activeItem.id + ':' + activeItem.name + ':' + (this.activeRecordings.isStopping(activeItem.id) ? '1' : '0'))
         if (this.visibleLocal().length) ListItem() { PhoneSectionTitle({text:tr('phone_record_local'),trailing:String(this.visibleLocal().length)}) }.margin({top:18})
         ForEach(this.visibleLocal(), (entry:KnowledgeRecordingEntry) => {
           ListItem() {
@@ -1137,6 +1290,45 @@ export struct KnowledgeWorkspacePage {
 
   private askPersona(): void {
     this.workspace.askPersona().then((row: ResourceRow | undefined) => { if (row) this.onChat(row); }).catch(() => undefined);
+  }
+
+  @Builder trashSheetBuilder() {
+    KBTrashSheet({
+      workspace: this.workspace,
+      onRestored: () => { void this.workspace.refresh(); },
+      onClose: () => { this.trashSheetOpen = false; }
+    })
+  }
+
+  private confirmDeleteProject(): void {
+    if (!this.workspace.canDeleteProject()) return;
+    const title = this.workspace.selected.title || this.workspace.selected.id;
+    const generation = this.model.connectionGeneration(), scope = this.model.scope(), target = this.workspace.selected.key();
+    this.getUIContext().showAlertDialog({
+      title: tr('kb_project_delete'),
+      message: tr('kb_project_delete_confirm') + '\n' + title,
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('delete'),
+        action: () => {
+          if (!this.model.owns(generation, scope) || this.workspace.selected.key() !== target) return;
+          void this.runDeleteProject();
+        }
+      }
+    });
+  }
+
+  private async runDeleteProject(): Promise<void> {
+    const trashed = await this.workspace.deleteProject();
+    if (!trashed) {
+      if (this.workspace.error) toastCenter.error(trError(this.workspace.error));
+      return;
+    }
+    Haptics.success();
+    const id = trashed.id;
+    toastCenter.success(tr('kb_project_deleted_toast').replace('{name}', trashed.name || trashed.slug), tr('undo'), () => {
+      void this.workspace.restoreTrashedProject(id);
+    });
   }
 
   private confirmDeleteRecording(): void {
@@ -1714,10 +1906,25 @@ export struct KnowledgeWorkspacePage {
           }.width('100%').alignItems(HorizontalAlign.Start)
         }
         this.relatedEntries(UIUtils.makeBinding((): Record<string, Object> => this.workspace.detail))
+        if (this.workspace.selected.path !== 'recordings') {
+          KBConfirmedFactsCard({ workspace: this.workspace, compact: this.listCompact() })
+        }
+        KBCorrectionsSection({
+          workspace: this.workspace,
+          compact: this.listCompact(),
+          onOpenLink: (item: Record<string, Object>) => this.openRelated(item)
+        })
         if (Wire.text(Wire.object(this.workspace.detail, 'meta'), 'url')) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_open_link')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_open_link', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_open_link')).bindTips(tr('knowledge_open_link')).onClick(() => this.openSafeLink(Wire.text(Wire.object(this.workspace.detail, 'meta'), 'url')))
         if (Wire.text(this.workspace.detail, 'path')) Text(Wire.text(this.workspace.detail, 'path'))
           .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor($r('sys.color.font_secondary')).width('100%')
+        if (this.workspace.selected.path === 'projects') {
+          Button(tr('kb_project_delete')).attributeModifier(ButtonStyles.quiet)
+            .fontColor(Colors.danger)
+            .enabled(this.workspace.canDeleteProject())
+            .onClick(() => this.confirmDeleteProject())
+            .id('knowledge.project.delete')
+        }
         if (this.workspace.selected.path === 'recordings') Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_forget_recording')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_forget_recording', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_forget_recording')).bindTips(tr('knowledge_forget_recording')).enabled(this.workspace.canDeleteRecording()).onClick(() => this.confirmDeleteRecording()).id('knowledge.recording.delete')
       }.padding(Tokens.page).width('100%').alignItems(HorizontalAlign.Start)
     }.align(Alignment.TopStart).scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto).width('100%').height('100%')

@@ -2,37 +2,125 @@ package assistant
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Agents' cards stay with the owner (Settings.AgentCardsToOwner, #20354; docs/assistant/unified-entry.md "Agents'
-// cards to the owner"). Off (the default): an ordinary Agent's question, permission, plan or terminal dialog goes to
-// a supervising conversation first, its task's supervisor through askLadder or the main conversation as an internal
-// reviewer through handNonOwnerCard. On: neither route takes it and the card is announced to the owner at once.
+// Supervisor scope for ordinary Agents' cards (Settings.AgentCardSupervision, #22285; older on/off form
+// Settings.AgentCardsToOwner, #20354; docs/assistant/unified-entry.md "Agents' cards to the owner").
 //
-// Only ordinary Agents' cards are kept: an assistant conversation's own internal cards (the main, a lead, the
+// Four scopes control which ordinary Agents' questions, permissions, plans and terminal dialogs go to a supervising
+// conversation first:
+//   - "off": no ordinary Agent goes to a supervisor first (all go straight to the owner; also suppresses agents.delegate;
+//     matches legacy agent_cards_to_owner=true).
+//   - "main_only" (default): only ordinary Agents on an open supervised to-do originated by Persona's main conversation
+//     go to a supervisor first; standalone Agents and Agents started by other conversations go straight to the owner.
+//   - "supervised": any ordinary Agent on an open supervised to-do (main, direction leads, live side conversations) goes
+//     to its supervisor first; standalone Agents with no open supervised to-do go straight to the owner.
+//   - "all": every ordinary Agent goes to a supervisor first (supervised tasks via askLadder, standalone Agents' ordinary
+//     permissions/questions via handNonOwnerCard to the main conversation).
+//
+// Only ordinary Agents' cards are affected: an assistant conversation's own internal cards (the main, a lead, the
 // background supervisor, a scheduled or hub-opened conversation: #18619, #18719), ask_user, confirm-outbound, extension
-// and manager-tool approvals keep their routes, because their reviewer is part of their safety boundary.
+// and manager-tool approvals keep their routes in every scope, because their reviewer is part of their safety boundary.
+
+// The scopes of Settings.AgentCardSupervision, in picker order.
+const (
+	agentCardSupervisionOff        = "off"
+	agentCardSupervisionMainOnly   = "main_only"
+	agentCardSupervisionSupervised = "supervised"
+	agentCardSupervisionAll        = "all"
+)
+
+var agentCardSupervisionScopes = []string{
+	agentCardSupervisionOff,
+	agentCardSupervisionMainOnly,
+	agentCardSupervisionSupervised,
+	agentCardSupervisionAll,
+}
 
 // askOwnerLookup bounds ownerKeepsAgentCard's lookups, as the routes it precedes bound theirs.
 var askOwnerLookup = 3 * time.Second
 
-// agentCardsToOwner reports whether the switch is on.
-func (s *Service) agentCardsToOwner(ctx context.Context) bool {
-	v := s.settings(ctx).AgentCardsToOwner
-	return v != nil && *v
+// agentCardSupervisionOf resolves the effective scope from Settings: an explicit valid AgentCardSupervision wins;
+// otherwise an explicit legacy AgentCardsToOwner=true resolves to "off", and an untouched profile defaults to "main_only".
+func agentCardSupervisionOf(v Settings) string {
+	if slices.Contains(agentCardSupervisionScopes, v.AgentCardSupervision) {
+		return v.AgentCardSupervision
+	}
+	if v.AgentCardsToOwner != nil && *v.AgentCardsToOwner {
+		return agentCardSupervisionOff
+	}
+	return agentCardSupervisionMainOnly
 }
 
-// ownerKeepsAgentCard reports whether card ix skips every supervisor route because the switch is on and an ordinary
-// Agent raised it.
+// agentCardsToOwnerOf projects the scope to the legacy boolean: true only when scope is "off".
+func agentCardsToOwnerOf(v Settings) bool {
+	return agentCardSupervisionOf(v) == agentCardSupervisionOff
+}
+
+// agentCardSupervision reports the active ordinary-Agent card supervision scope.
+func (s *Service) agentCardSupervision(ctx context.Context) string {
+	return agentCardSupervisionOf(s.settings(ctx))
+}
+
+// agentCardsToOwner reports whether all ordinary Agents' cards go straight to the owner (scope == "off").
+func (s *Service) agentCardsToOwner(ctx context.Context) bool {
+	return agentCardsToOwnerOf(s.settings(ctx))
+}
+
+// cardInSupervisionScope reports whether ix belongs to an open supervised task covered by scope
+// (agentCardSupervisionMainOnly or agentCardSupervisionSupervised). An error loading the to-do store
+// is returned so callers fail closed toward the existing route.
+func (s *Service) cardInSupervisionScope(ctx context.Context, cfg Settings, scope string, ix proto.Interaction) (bool, error) {
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return false, err
+	}
+	machine := ix.MachineID
+	if s.devs != nil {
+		machine = s.devs.Canonical(machine)
+	}
+	t, found := s.taskOf(ctx, machine, ix.SessionID)
+	if !found {
+		t, found = s.dedicatedTaskWorkspaceCard(ctx, ix)
+	}
+	if !found || t.Supervision == nil {
+		return false, nil
+	}
+	switch t.Supervision.state(t) {
+	case reviewAccepted, reviewCancelled:
+		return false, nil
+	}
+	if scope == agentCardSupervisionSupervised {
+		return true, nil
+	}
+	// agentCardSupervisionMainOnly: strictly tasks originated by Persona's main conversation
+	// (including a task-leader worker whose parent task was originated by main).
+	if cfg.Main == "" {
+		return false, nil
+	}
+	if t.Origin == cfg.Main {
+		return true, nil
+	}
+	if s.agentSupervised(t) {
+		if lead, _, ok := s.leaderAbove(t); ok && lead.Origin == cfg.Main {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// ownerKeepsAgentCard reports whether card ix skips supervisor routes because it was raised by an ordinary Agent
+// outside the configured AgentCardSupervision scope.
 func (s *Service) ownerKeepsAgentCard(ctx context.Context, ix proto.Interaction) bool {
 	// Every caller announces a card: the lookups below never hold it past their own bound (SUPER_RULES 5).
 	ctx, cancel := context.WithTimeout(ctx, askOwnerLookup)
 	defer cancel()
 	cfg := s.settings(ctx)
-	if cfg.AgentCardsToOwner == nil || !*cfg.AgentCardsToOwner || ix.SessionID == "" || ix.ToolName == "ask_user" {
+	scope := agentCardSupervisionOf(cfg)
+	if scope == agentCardSupervisionAll || ix.SessionID == "" || ix.ToolName == "ask_user" {
 		return false
 	}
 	switch ix.Kind {
@@ -47,10 +135,25 @@ func (s *Service) ownerKeepsAgentCard(ctx context.Context, ix proto.Interaction)
 	if cfg.supervisorConversation(ix.SessionID) {
 		return false
 	}
+	// A dispatched agent outside an open supervised to-do climbs its custody chain (card_route.go), so the scope
+	// governs only to-do agents and agents no party started. "off" is the owner's own switch and still hands them
+	// every card.
+	if scope != agentCardSupervisionOff && !s.openTaskSupervises(ctx, ix.MachineID, ix.SessionID) &&
+		s.dispatchedAgent(ctx, ix.MachineID, ix.SessionID) {
+		return false
+	}
 	// A scheduled or hub-opened assistant conversation is known from what the manager persisted, so it keeps its
 	// reviewer while its node cannot be asked (#18619).
 	if s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID) {
 		return false
+	}
+	// Check whether the card falls within the configured supervision scope before querying the node:
+	// a to-do store error fails closed toward the existing route.
+	if scope == agentCardSupervisionMainOnly || scope == agentCardSupervisionSupervised {
+		inScope, err := s.cardInSupervisionScope(ctx, cfg, scope, ix)
+		if err != nil || inScope {
+			return false
+		}
 	}
 	// Only a node's answer that the session is an ordinary Agent hands the card to the owner. A failed or missing
 	// answer keeps the existing route: an assistant conversation's card must never lose its reviewer by default.
@@ -71,7 +174,8 @@ func isNonOwnerAgentCardSource(src string) bool {
 }
 
 // stampOwnerAgentCard records the producer-side cardAgentCardsToOwner source for a non-six-class card
-// kept for the owner by Settings.AgentCardsToOwner, leaving genuine six-class and owner-turn sources intact.
+// kept for the owner by Settings.AgentCardSupervision / Settings.AgentCardsToOwner, leaving genuine
+// six-class and owner-turn sources intact.
 func (s *Service) stampOwnerAgentCard(ix proto.Interaction) {
 	if ix.ID == "" || ix.Private {
 		return
@@ -81,10 +185,11 @@ func (s *Service) stampOwnerAgentCard(ix proto.Interaction) {
 	}
 }
 
-// releaseOwnerAgentCards hands the owner the Agents' cards a supervisor still holds once the switch is on, as when
-// their hold runs out (ringAsks): turning the switch on must not leave a card waiting on a conversation for minutes.
+// releaseOwnerAgentCards hands the owner any ordinary Agent cards a supervisor still holds that now fall outside
+// Settings.AgentCardSupervision (via ringAsks): narrowing the scope must not leave a card waiting on a conversation
+// for minutes.
 func (s *Service) releaseOwnerAgentCards(ctx context.Context) {
-	if !s.agentCardsToOwner(ctx) {
+	if s.agentCardSupervision(ctx) == agentCardSupervisionAll {
 		return
 	}
 	var held []proto.Interaction

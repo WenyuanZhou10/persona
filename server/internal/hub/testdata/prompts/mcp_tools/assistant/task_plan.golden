@@ -254,15 +254,24 @@
             },
             "ultracode": {
               "type": "boolean",
-              "description": "large tasks only; never in prompt/title"
+              "description": "large tasks; not in prompt"
+            },
+            "agy_mode": {
+              "type": "string",
+              "enum": [
+                "boost",
+                "goal",
+                "teamwork"
+              ],
+              "description": "agy only; empty: none"
             },
             "multi_issue_report": {
               "type": "boolean",
-              "description": "several-issue report; needs findings"
+              "description": "multi-issue; needs findings"
             },
             "readonly": {
               "type": "boolean",
-              "description": "true: no edits, commits or outward writes"
+              "description": "true: no edits/writes"
             },
             "work_mode": {
               "type": "string",
@@ -271,7 +280,7 @@
                 "research",
                 "coordinate"
               ],
-              "description": "new task; default by readonly"
+              "description": "default by readonly"
             },
             "completion_mode": {
               "type": "string",
@@ -282,7 +291,7 @@
                 "landed",
                 "verified"
               ],
-              "description": "new task; inherit: settings"
+              "description": "inherit: settings"
             },
             "user_requested": {
               "type": "boolean",
@@ -299,7 +308,7 @@
             },
             "why": {
               "type": "string",
-              "description": "One-line reason in Chinese for machine, directory and model."
+              "description": "Chinese reason: machine, dir, model."
             },
             "done_when": {
               "type": "array",
@@ -311,7 +320,7 @@
             },
             "goal": {
               "type": "string",
-              "description": "One-line outcome in Chinese; required for read-only tasks."
+              "description": "Chinese outcome; read-only tasks."
             },
             "out_of_bounds": {
               "type": "array",
@@ -412,7 +421,7 @@
             },
             "tier": {
               "type": "string",
-              "description": "preset from 模型档位; launcher/model/effort/speed override it"
+              "description": "preset shortcut; launcher/model/effort/speed override it"
             },
             "speed": {
               "type": "string",

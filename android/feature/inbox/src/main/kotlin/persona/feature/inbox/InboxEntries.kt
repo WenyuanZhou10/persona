@@ -142,7 +142,7 @@ val LocalMailTransport = staticCompositionLocalOf<persona.core.contracts.api.Mai
 internal val ItemDetailPrefixes = listOf(
     listOf("lark", "conversations"), listOf("lark", "messages"), listOf("lark", "users"), listOf("lark", "moments"),
     listOf("lark", "media"), listOf("lark", "pinned"), listOf("lark", "documents"), listOf("lark", "raw"),
-    listOf("mail", "messages"), listOf("connectors"),
+    listOf("mail", "messages"), listOf("connectors"), listOf("messaging"),
 )
 
 /**

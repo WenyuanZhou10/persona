@@ -401,7 +401,7 @@ func (rh *RuntimeHost) dialDaemon(ctx context.Context, c daemonConfig) (connecte
 	stream := &wsStream{c: ws, ctx: lctx}
 	l := &daemonLink{cfg: c}
 	l.dp = rpc.New("n", stream)
-	l.dp.Cancels = map[string]bool{"session.start": true}
+	l.dp.Cancels = map[string]bool{"session.start": true, "session.items": true, "session.item": true, "session.image": true}
 	l.rp = rpc.New("d", linkEnd)
 	l.dp.OnRequest = l.fromDaemon
 	l.dp.OnEvent = l.fromDaemonEvent
@@ -639,7 +639,7 @@ func (l *daemonLink) a2aTool(ctx context.Context, method string, params json.Raw
 		return nil, errUnsupportedForDaemons("tools without an owned session")
 	}
 	p.Name = compat.MCPToolIdentity(p.Name)
-	if method == "mcp.call" && !assistantwire.IsA2ATool(p.Name) {
+	if method == "mcp.call" && !assistantwire.IsA2ATool(p.Name) && p.Name != assistantwire.ExpandEventTool {
 		return nil, errUnsupportedForDaemons("non-A2A tools")
 	}
 	var res json.RawMessage

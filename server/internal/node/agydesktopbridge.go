@@ -41,6 +41,9 @@ var (
 	agyDesktopBridgeProbeEvery = 15 * time.Second
 	agyDesktopBridgeSteady     = 5 * time.Minute
 	agyDesktopBridgeStopWait   = 3 * time.Second
+	// agyDesktopBridgeStartSettle gives a reconnecting external LaunchAgent a brief window to connect on startup
+	// before spawning the first built-in companion (avoiding spawn-then-yield EPIPE churn).
+	agyDesktopBridgeStartSettle = 2 * time.Second
 
 	// The restart loop's clock, replaced in tests so they need not wait.
 	agyDesktopBridgeNow   = time.Now
@@ -301,14 +304,35 @@ func (rh *RuntimeHost) agyDesktopConnected() bool {
 	return external || rh.reservedID(agyDesktopRuntimeID)
 }
 
+func (rh *RuntimeHost) waitAgyDesktopStartSettle(ctx context.Context, wake <-chan struct{}) bool {
+	d := agyDesktopBridgeStartSettle
+	if d <= 0 {
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	for !rh.agyDesktopConnected() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-wake:
+		case <-timer.C:
+			return !rh.agyDesktopConnected()
+		}
+	}
+	return false
+}
+
 func (rh *RuntimeHost) agyDesktopBridgeLoop(ctx context.Context, done chan struct{}, wake <-chan struct{}) {
 	defer close(done)
 	wait := agyDesktopBridgeRestartMin
 	loggedMissingJS := false
+	settled := agyDesktopBridgeStartSettle <= 0
 	for ctx.Err() == nil {
 		hub, ok := findAgyDesktopHub()
 		if !ok || rh.agyDesktopConnected() {
 			wait = agyDesktopBridgeRestartMin
+			settled = true
 			select {
 			case <-ctx.Done():
 				return
@@ -316,6 +340,16 @@ func (rh *RuntimeHost) agyDesktopBridgeLoop(ctx context.Context, done chan struc
 			case <-time.After(agyDesktopBridgeProbeEvery):
 			}
 			continue
+		}
+		if !settled {
+			settled = true
+			if !rh.waitAgyDesktopStartSettle(ctx, wake) {
+				continue
+			}
+			hub, ok = findAgyDesktopHub()
+			if !ok || rh.agyDesktopConnected() {
+				continue
+			}
 		}
 		started := agyDesktopBridgeNow()
 		run, err := rh.runAgyDesktopBridge(ctx, hub, wake)

@@ -587,7 +587,7 @@ extension AppModel {
                         }
                     }
                     backgroundRoutes[key] = route
-                    let picker = live.route
+                    let picker = live.route ?? routePicker(group)
                     route.start { [weak self] in
                         guard let self else { return nil }
                         if let picker { return await picker() }

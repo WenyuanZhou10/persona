@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // The single-center mesh end to end (docs/archive/operations/plan-hub-center.md): hubs in this process on 127.0.0.1 over TLS, nodes in
@@ -553,6 +554,7 @@ func TestCredsRevokedTakesOnlyAppCredentials(t *testing.T) {
 // One computer over two paths (the center's own and through a member): listed once, the direct path used; when it
 // breaks the other takes over at once; when it is back the center returns to it once, and then stays.
 func TestCenterOneComputerTwoPaths(t *testing.T) {
+	testkit.Slow(t, "waits out real settle windows and path back-offs between two hubs")
 	mac := newMeshNode("uid-mac", "mac", "s1")
 	mac.resident = true
 	center := startTestHub(t, hubB, "Office", []MachineConfig{{ID: "mac", Name: "Mac", Kind: "ssh"}}, []*meshNode{mac})
@@ -911,8 +913,9 @@ func TestCredsImportForgetsEarlierUnknownTokenAnswer(t *testing.T) {
 func TestCenterMemberPairingViaAndTokenExchange(t *testing.T) {
 	box := newMeshNode("uid-box", "box", "s1")
 	box.resident = true
-	center := startTestHub(t, hubB, "Office", []MachineConfig{{ID: "box", Name: "Box", Kind: "ssh"}}, []*meshNode{box})
-	center.h.cfg.PublicURL = "http://" + ip4(192, 168, 10, 2) + ":18660"
+	center := startTestHubOpts(t, hubB, "Office", newMeshStore(), "",
+		[]MachineConfig{{ID: "box", Name: "Box", Kind: "ssh"}}, []*meshNode{box},
+		testHubOpts{publicURL: "http://" + ip4(192, 168, 10, 2) + ":18660"})
 	member := startTestHub(t, hubA, "Cloud", []MachineConfig{{ID: "lap", Name: "Laptop", Kind: kindLink}}, nil)
 
 	const memberPublicURL = "https://member.example.test:18662"
@@ -1272,5 +1275,266 @@ func TestCenterMemberPairTokenFailureNotDoubleCounted(t *testing.T) {
 	}
 	if cb, ok, _ := bucketOf(center.h, linkIPv4Key); ok {
 		t.Fatalf("center unexpectedly counted member-local link-pair failure: %+v", cb)
+	}
+}
+
+// End-to-end member-only pairing (#19592): a client whose transport explicitly blocks the center's direct addresses
+// pairs from the real `personad hub pair` links printed by both center and member, rejects an unrelated third hub
+// without sending the pairing token, exchanges `jp_` through the `via` member, verifies authenticated WS `hello.hub_id`,
+// and reads the center's machines.
+func TestCenterBlockedClientPairsOnlyThroughMemberVia(t *testing.T) {
+	box := newMeshNode("uid-box-blocked", "box", "s1")
+	box.resident = true
+	centerPrivateAddr := ip4(192, 168, 10, 2) + ":18660"
+	centerPublicURL := "http://" + centerPrivateAddr
+	center := startTestHubOpts(t, hubB, "Office", newMeshStore(), "",
+		[]MachineConfig{{ID: "box", Name: "Box", Kind: "ssh"}}, []*meshNode{box},
+		testHubOpts{publicURL: centerPublicURL})
+	member := startTestHub(t, hubA, "Cloud", nil, nil)
+	stranger := startTestHub(t, hubC, "Stranger", nil, nil)
+
+	const (
+		memberHost      = "member.example.test:18662"
+		memberPublicURL = "https://" + memberHost
+		strangerHost    = "stranger.example.test:18662"
+		strangerURL     = "https://" + strangerHost
+	)
+	member.h.public.mu.Lock()
+	member.h.public.endpoints = append(member.h.public.endpoints,
+		Endpoint{URL: memberPublicURL, Kind: "name", Port: 18662, Scheme: "https"},
+	)
+	member.h.public.mu.Unlock()
+	member.h.meshPublish(true)
+
+	joinHubs(t, member, center)
+	member.waitCenter(t, hubB)
+	center.waitCenter(t, hubB)
+	center.waitReachable(t, hubA)
+	eventually(t, 10*time.Second, "center receives member public endpoint", func() bool {
+		v := center.h.meshView()
+		if v == nil {
+			return false
+		}
+		vh := v.hubs[hubA]
+		return vh != nil && vh.reachable && vh.rec != nil && vh.rec.Center == hubB && slices.Contains(vh.rec.Endpoints, memberPublicURL)
+	})
+	tok, _ := center.deviceToken(t, roleFull)
+	eventually(t, 15*time.Second, "box online on center", func() bool {
+		return center.machines(t, tok)["box"].Online
+	})
+
+	centerActualAddr := center.srv.Listener.Addr().String()
+	memberActualAddr := member.srv.Listener.Addr().String()
+	strangerActualAddr := stranger.srv.Listener.Addr().String()
+
+	var blockedCenterDials atomic.Int32
+	baseDialer := &net.Dialer{Timeout: 5 * time.Second}
+	blockedClient := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				switch addr {
+				case centerPrivateAddr, centerActualAddr:
+					blockedCenterDials.Add(1)
+					return nil, errors.New("network unreachable: center blocked")
+				case memberHost:
+					return baseDialer.DialContext(ctx, network, memberActualAddr)
+				case strangerHost:
+					return baseDialer.DialContext(ctx, network, strangerActualAddr)
+				default:
+					return nil, errors.New("unexpected dial target: " + addr)
+				}
+			},
+		},
+	}
+	t.Cleanup(blockedClient.CloseIdleConnections)
+
+	centerCLI := httptest.NewServer(center.h.routes())
+	defer centerCLI.Close()
+	memberCLI := httptest.NewServer(member.h.routes())
+	defer memberCLI.Close()
+
+	sources := []struct {
+		name string
+		cfg  *Config
+	}{
+		{"center CLI", &Config{Listen: centerCLI.Listener.Addr().String(), Token: center.h.cfg.Token, PublicURL: centerPublicURL}},
+		{"member CLI", &Config{Listen: memberCLI.Listener.Addr().String(), Token: member.h.cfg.Token, PublicURL: memberPublicURL}},
+	}
+
+	for _, src := range sources {
+		t.Run(src.name, func(t *testing.T) {
+			var cliOut bytes.Buffer
+			if err := src.cfg.printPair(context.Background(), false, &cliOut); err != nil {
+				t.Fatalf("printPair (%s): %v", src.name, err)
+			}
+			var rawLink string
+			for _, field := range strings.Fields(cliOut.String()) {
+				if strings.HasPrefix(field, "persona://pair?") {
+					rawLink = field
+					break
+				}
+			}
+			if rawLink == "" {
+				t.Fatalf("no persona://pair link printed:\n%s", cliOut.String())
+			}
+			parsed, err := url.Parse(rawLink)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := parsed.Query()
+			primaryURL := q.Get("url")
+			pairTok := q.Get("token")
+			wantHub := q.Get("hub")
+			vias := q["via"]
+			if primaryURL != centerPublicURL || wantHub != hubB || !strings.HasPrefix(pairTok, "jp_") || !slices.Equal(vias, []string{memberPublicURL}) {
+				t.Fatalf("unexpected printed link %q (url=%q hub=%q via=%v)", rawLink, primaryURL, wantHub, vias)
+			}
+
+			// 1. Direct probe to the center's URL fails because center is blocked on this network.
+			if resp, err := blockedClient.Get(primaryURL + "/api/v1/health"); err == nil {
+				resp.Body.Close()
+				t.Fatalf("direct center probe unexpectedly succeeded: %d", resp.StatusCode)
+			}
+
+			// 2. An unrelated hub's health matches neither hub_id nor center.hub_id and is rejected without sending the token.
+			strangerResp, err := blockedClient.Get(strangerURL + "/api/v1/health")
+			if err != nil {
+				t.Fatalf("stranger health: %v", err)
+			}
+			var strangerHealth struct {
+				OK     bool          `json:"ok"`
+				HubID  string        `json:"hub_id"`
+				Center *healthCenter `json:"center"`
+			}
+			err = json.NewDecoder(strangerResp.Body).Decode(&strangerHealth)
+			strangerResp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strangerHealth.OK || strangerHealth.HubID == wantHub || (strangerHealth.Center != nil && strangerHealth.Center.HubID == wantHub) {
+				t.Fatalf("stranger health unexpectedly matched center: %+v", strangerHealth)
+			}
+
+			// 3. Probe the `via` member: accepted via center.hub_id == hub.
+			viaBase := vias[0]
+			healthResp, err := blockedClient.Get(viaBase + "/api/v1/health")
+			if err != nil {
+				t.Fatalf("via health: %v", err)
+			}
+			var memberHealth struct {
+				OK     bool          `json:"ok"`
+				HubID  string        `json:"hub_id"`
+				Center *healthCenter `json:"center"`
+			}
+			err = json.NewDecoder(healthResp.Body).Decode(&memberHealth)
+			healthResp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !memberHealth.OK || memberHealth.HubID != hubA || memberHealth.Center == nil || memberHealth.Center.HubID != wantHub {
+				t.Fatalf("via health mismatch: %+v", memberHealth)
+			}
+
+			// 4. Exchange temporary pairing token through `via` member; center issues and stores the credential.
+			exReq, err := http.NewRequest(http.MethodPost, viaBase+"/api/v1/auth/tokens", strings.NewReader(`{"name":"Blocked Client","kind":"phone"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			exReq.Header.Set("Authorization", "Bearer "+pairTok)
+			exReq.Header.Set("Content-Type", "application/json")
+			exResp, err := blockedClient.Do(exReq)
+			if err != nil {
+				t.Fatalf("via token exchange: %v", err)
+			}
+			exBody, _ := io.ReadAll(exResp.Body)
+			exResp.Body.Close()
+			if exResp.StatusCode != http.StatusOK {
+				t.Fatalf("via token exchange: %d %s", exResp.StatusCode, exBody)
+			}
+			var issued struct {
+				ID    string `json:"id"`
+				Token string `json:"token"`
+				Role  string `json:"role"`
+			}
+			if err := json.Unmarshal(exBody, &issued); err != nil {
+				t.Fatal(err)
+			}
+			if issued.Role != roleFull || !strings.HasPrefix(issued.Token, "jd_") || issued.ID == "" {
+				t.Fatalf("unexpected issued credential: %+v", issued)
+			}
+			if dt, err := center.store.DeviceTokenByHash(context.Background(), hashToken(issued.Token)); err != nil || dt == nil || dt.ID != issued.ID {
+				t.Fatalf("center store missing issued credential: %+v %v", dt, err)
+			}
+			if dt, err := member.store.DeviceTokenByHash(context.Background(), hashToken(issued.Token)); err != nil || dt != nil {
+				t.Fatalf("member store unexpectedly kept center credential: %+v %v", dt, err)
+			}
+			if dt, err := stranger.store.DeviceTokenByHash(context.Background(), hashToken(issued.Token)); err != nil || dt != nil {
+				t.Fatalf("stranger store unexpectedly received credential: %+v %v", dt, err)
+			}
+
+			// 5. Authenticate WS through `via` member: hello.hub_id confirms the center's identity.
+			wsCtx, wsCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer wsCancel()
+			conn, _, err := websocket.Dial(wsCtx, "wss"+strings.TrimPrefix(viaBase, "https")+"/api/v1/ws",
+				&websocket.DialOptions{
+					HTTPClient: blockedClient,
+					HTTPHeader: http.Header{"Authorization": {"Bearer " + issued.Token}},
+				})
+			if err != nil {
+				t.Fatalf("via ws dial: %v", err)
+			}
+			defer conn.CloseNow()
+			_, frame, err := conn.Read(wsCtx)
+			if err != nil {
+				t.Fatalf("via ws hello read: %v", err)
+			}
+			var hello struct {
+				Type  string `json:"type"`
+				HubID string `json:"hub_id"`
+			}
+			if err := json.Unmarshal(frame, &hello); err != nil {
+				t.Fatal(err)
+			}
+			if hello.Type != "hello" || hello.HubID != wantHub {
+				t.Fatalf("via ws hello = %+v, want hub_id=%s", hello, wantHub)
+			}
+
+			// 6. Read center's machines through `via` member with the center-issued credential.
+			mReq, err := http.NewRequest(http.MethodGet, viaBase+"/api/v1/machines", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mReq.Header.Set("Authorization", "Bearer "+issued.Token)
+			mResp, err := blockedClient.Do(mReq)
+			if err != nil {
+				t.Fatalf("via machines: %v", err)
+			}
+			mBody, _ := io.ReadAll(mResp.Body)
+			mResp.Body.Close()
+			if mResp.StatusCode != http.StatusOK {
+				t.Fatalf("via machines: %d %s", mResp.StatusCode, mBody)
+			}
+			var machinesOut struct {
+				Machines []proto.Machine `json:"machines"`
+			}
+			if err := json.Unmarshal(mBody, &machinesOut); err != nil {
+				t.Fatal(err)
+			}
+			foundBox := false
+			for _, m := range machinesOut.Machines {
+				if m.ID == "box" && m.Online {
+					foundBox = true
+					break
+				}
+			}
+			if !foundBox {
+				t.Fatalf("center machine box not online through member: %+v", machinesOut.Machines)
+			}
+		})
+	}
+	if blockedCenterDials.Load() < int32(len(sources)) {
+		t.Fatalf("blocked center dials = %d, want at least %d", blockedCenterDials.Load(), len(sources))
 	}
 }

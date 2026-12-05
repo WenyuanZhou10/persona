@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -35,7 +34,10 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 		return nil, rewindError(rewindBusy, "Wait for the session to become idle before rewinding.")
 	}
 	if p != nil && p.alive() {
-		p.refreshIdleCodexTasks(ctx)
+		if err := n.checkLiveAssistantDir(p); err != nil {
+			return nil, rewindError(rewindFailed, "%v", err)
+		}
+		p.refreshIdleCodexTasks(ctx, false)
 		p.mu.Lock()
 		other := p.agent != "codex"
 		busy := p.workingLocked() || len(p.queuedLocked()) > 0
@@ -84,9 +86,8 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 		if n.state != nil {
 			st, _ = n.state.get(id)
 		}
-		cwd := cmp.Or(st.Cwd, identity.AssistantDir(n.home))
 		launcher := cmp.Or(st.Launcher, "codex")
-		spawned, err := n.spawnCodexWithMode(id, cwd, launcher, true, false, n.codexPermissionMode(id))
+		spawned, err := n.spawnCodexWithMode(id, st.Cwd, launcher, true, false, n.codexPermissionMode(id))
 		if err != nil {
 			return nil, rewindError(rewindFailed, "Could not resume the Codex assistant to rewind: %v", err)
 		}
@@ -100,21 +101,27 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 	if cx == nil || busy || cx.turn() != "" {
 		return nil, rewindError(rewindBusy, "Wait for Codex to become idle before rewinding.")
 	}
+	cx.mu.Lock()
+	rawID := cx.threadID
+	cx.mu.Unlock()
+	if rawID == "" {
+		return nil, rewindError(rewindFailed, "%v", errCodexAssistantThreadUnresolved)
+	}
 
 	var state struct {
 		Thread remoteThreadData `json:"thread"`
 	}
-	if err := cx.call(rctx, "thread/read", map[string]any{"threadId": id, "includeTurns": false}, &state); err != nil {
+	if err := cx.call(rctx, "thread/read", map[string]any{"threadId": rawID, "includeTurns": false}, &state); err != nil {
 		return nil, rewindError(rewindFailed, "Could not read Codex thread status: %v", err)
 	}
-	if state.Thread.ID != "" && state.Thread.ID != id {
+	if state.Thread.ID != "" && state.Thread.ID != rawID {
 		return nil, rewindError(rewindMismatch, "The Codex conversation changed.")
 	}
 	if state.Thread.Status.Type == "active" {
 		return nil, rewindError(rewindBusy, "Wait for Codex to become idle before rewinding.")
 	}
 
-	turns, err := readCodexRewindTurns(rctx, cx, id)
+	turns, err := readCodexRewindTurns(rctx, cx, rawID)
 	if err != nil {
 		return nil, rewindError(rewindFailed, "Could not read Codex turns: %v", err)
 	}
@@ -129,18 +136,18 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 	var reverted struct {
 		Thread remoteThreadData `json:"thread"`
 	}
-	err = cx.call(rctx, "thread/revert", map[string]any{"threadId": id, "beforeTurnId": turns[target].ID}, &reverted)
+	err = cx.call(rctx, "thread/revert", map[string]any{"threadId": rawID, "beforeTurnId": turns[target].ID}, &reverted)
 	if codexMethodMissing(err) {
-		err = cx.call(rctx, "thread/rollback", map[string]any{"threadId": id, "numTurns": len(turns) - target}, &reverted)
+		err = cx.call(rctx, "thread/rollback", map[string]any{"threadId": rawID, "numTurns": len(turns) - target}, &reverted)
 	}
 	if err != nil {
 		return nil, rewindError(rewindFailed, "Codex refused to rewind: %v", err)
 	}
 
+	if reverted.Thread.ID != "" && reverted.Thread.ID != rawID {
+		return nil, rewindError(rewindFailed, "Codex rewound the conversation and returned an unexpected history segment.")
+	}
 	if newPath := reverted.Thread.Path; newPath != "" {
-		if reverted.Thread.ID != "" && reverted.Thread.ID != id {
-			return nil, rewindError(rewindFailed, "Codex rewound the conversation and returned an unexpected history segment.")
-		}
 		deadline := time.Now().Add(3 * time.Second)
 		for {
 			if _, whole := readRolloutMeta(newPath); whole {
@@ -170,7 +177,7 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 	}
 
 	// Verify readback before publishing success.
-	remaining, err := readCodexRewindTurns(rctx, cx, id)
+	remaining, err := readCodexRewindTurns(rctx, cx, rawID)
 	if err != nil {
 		return nil, rewindError(rewindFailed, "Codex rewound the conversation. Could not verify its current history: %v", err)
 	}
@@ -184,8 +191,8 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 	}
 
 	if n.codexAppHistoryDir() != "" {
-		if _, ok := n.codexSource(id); ok {
-			invalidateCodexPaginated(n.codexHome())
+		if source, ok := n.codexSource(id); ok {
+			invalidateCodexPaginated(source.home)
 			_ = n.refreshCodexAppHistory(id)
 		}
 	}

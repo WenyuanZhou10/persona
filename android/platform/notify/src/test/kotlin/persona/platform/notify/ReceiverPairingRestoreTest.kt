@@ -63,7 +63,7 @@ import persona.core.contracts.generated.ExtensionNotifyAction
 /** #4055 AC2: process entry points keep their original work pending until pairings are restored. */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], application = NotifyRestoreApplication::class)
+@Config(sdk = [35], application = NotifyRestoreApplication::class)
 class ReceiverPairingRestoreTest {
     private lateinit var app: NotifyRestoreApplication
 

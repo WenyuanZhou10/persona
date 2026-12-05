@@ -58,7 +58,7 @@ func (h *Hub) scopedDeviceRoute(r *http.Request) string {
 func deviceAgentScope(scope string) bool {
 	switch scope {
 	case extwire.ScopeAgentsRead, extwire.ScopeAgentsControl, extwire.ScopeAgentsPermissionMode, assistantwire.ScopeA2A,
-		extwire.ScopeHealthArchiveRead:
+		extwire.ScopeHealthArchiveRead, extwire.ScopeConversationsQuietWrite:
 		return true
 	default:
 		return false

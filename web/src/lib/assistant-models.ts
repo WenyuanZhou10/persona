@@ -46,6 +46,8 @@ export type SetupSource = "pick" | "default" | "own";
 /** What the chat's next message runs on: model absent is the launcher's default entry, effort absent the default's. */
 export interface AssistantSetup {
   provider: string;
+  runtime?: string;
+  channel?: string;
   model?: string;
   effort?: string;
   /** Speed selected for this start, or acknowledged on the running native thread. */
@@ -194,7 +196,7 @@ export function assistantSetup(c: AssistantChat, info: AssistantLaunchers | unde
   const speed = tier ? { speed: speedId(tier) } : {};
   // An Antigravity variant pick carries its effort in the new model ID.
   const sessionEffort = (model?: string) => s?.agent === "agy" && model && model !== s.model ? undefined : s?.effort;
-  if (pick) return { provider: pick.launcher || (pick.runtime && pick.channel ? executionProviderId(pick.channel, pick.runtime) : pick.channel || pick.runtime || ""), model: pick.model, effort: pick.effort ?? sessionEffort(pick.model), ...speed, source: "pick" };
+  if (pick) return { provider: pick.launcher || (pick.runtime && pick.channel ? executionProviderId(pick.channel, pick.runtime) : pick.channel || pick.runtime || ""), ...(pick.runtime ? { runtime: pick.runtime } : {}), ...(pick.channel ? { channel: pick.channel } : {}), model: pick.model, effort: pick.effort ?? sessionEffort(pick.model), ...speed, source: "pick" };
   const def = c.def === undefined ? info?.def : c.def;
   const mismatch = mainChatAgentMismatch(c, info);
   if (s && mismatch) return { provider: mismatch.actualLauncher, model: s.model, effort: s.effort, ...speed, source: "own" };

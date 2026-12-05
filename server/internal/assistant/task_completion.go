@@ -196,7 +196,7 @@ func taskAgentSettledReported(c proto.Session, reportedDone bool, reportAt time.
 		return false
 	}
 	w := c.Work
-	return w == nil || w.Phase != proto.WorkBlocked || w.On != proto.WaitTransient || w.WakeAt == nil
+	return w == nil || w.Phase != proto.WorkBlocked || w.On != proto.WaitTransient || w.WakeAt.IsZero()
 }
 
 // stoppedOnPerson: c's current turn, as its work state has it, ended with a closeout that says it stopped on a person.

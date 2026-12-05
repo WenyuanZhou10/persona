@@ -11,6 +11,15 @@ type LarkRule struct {
 	Action string         `json:"action"`
 }
 
+// CommandGatePolicy holds opt-in, file-only operator overrides for the assistant's Bash command gate.
+// Every flag defaults to false (strictest behavior). Hard redlines (outward writes, credential paths,
+// explicit deny/confirm rules, and Inbox mutation/outbound boundaries) are never relaxed.
+type CommandGatePolicy struct {
+	AllowLocalDownloadPaths     bool `json:"allow_local_download_paths,omitempty"`
+	RelaxNonGatedBypassScripts  bool `json:"relax_non_gated_bypass_scripts,omitempty"`
+	AllowInboxLocalReadOnlyBash bool `json:"allow_inbox_local_readonly_bash,omitempty"`
+}
+
 // AssistantLark is what the assistant's machine needs to gate its skills' Feishu commands: the write gate's extra
 // rules, lark-cli and the plugins' command gates. Sent by the hub to the assistant's node only; never written to disk
 // or logs. (It no longer carries the Lark gateway's base and token: that is an extension's now, which supplies its own gate
@@ -24,6 +33,8 @@ type AssistantLark struct {
 	Gates []CommandGate `json:"gates,omitempty"`
 	// MCPServers are the extensions' MCP servers for the assistant (mcp_servers, docs/extensions/extensions.md "MCP servers").
 	MCPServers []AssistantMCPServer `json:"mcp_servers,omitempty"`
+	// Policy holds opt-in, file-only operator overrides from manager.json. Omitted on the wire when all flags are false.
+	Policy CommandGatePolicy `json:"policy,omitzero"`
 }
 
 // AssistantMCPServer is one extension's MCP server for the Claude assistant: a command line on its machine, its tools

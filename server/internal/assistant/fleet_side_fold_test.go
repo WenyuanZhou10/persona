@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -58,7 +60,7 @@ func TestSideFoldFollowsTheSharedFixtures(t *testing.T) {
 	}
 	for _, c := range file.Cases {
 		t.Run(c.Name, func(t *testing.T) {
-			s := &Service{}
+			s := withKnowledge(&Service{})
 			list := c.Input.Sessions
 			if !c.Input.Paged {
 				var machines []string
@@ -145,7 +147,7 @@ func jsonOf(v any) string {
 // the cards sent to the apps name where they go; the next complete list without the parent makes the side a row
 // again (#7944).
 func TestFoldSubsetAndInteractionsSide(t *testing.T) {
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	side := func(state string) proto.Session {
 		return foldRow("side", state, func(s *proto.Session) { s.SetParentAgentID("parent") })
 	}

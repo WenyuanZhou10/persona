@@ -83,6 +83,7 @@ fun AssistantPane(
     onUpdateDraft: (SessionKey, String) -> Unit,
     onSendMessage: (SessionKey, String) -> Unit,
     onToggleToolGroup: (String) -> Unit,
+    onRetryItems: ((SessionKey) -> Unit)? = null,
     photoActions: PhotoComposerActions? = null,
 ) {
     val activeSession = state.activeAssistantSession
@@ -105,6 +106,7 @@ fun AssistantPane(
         onUpdateDraft = onUpdateDraft,
         onSendMessage = onSendMessage,
         onToggleToolGroup = onToggleToolGroup,
+        onRetryItems = onRetryItems,
         photoActions = photoActions,
     )
 }
@@ -185,9 +187,11 @@ fun ConversationPane(
     onUpdateDraft: (SessionKey, String) -> Unit,
     onSendMessage: (SessionKey, String) -> Unit,
     onToggleToolGroup: (String) -> Unit,
+    onRetryItems: ((SessionKey) -> Unit)? = null,
     photoActions: PhotoComposerActions? = null,
 ) {
     val rawItems = state.itemsBySession[session.key].orEmpty()
+    val itemsLoad = state.itemsLoadBySession[session.key]
     val optimistic = state.optimisticMessages[session.key].orEmpty()
     val rows = remember(rawItems, optimistic) { projectTranscriptRows(rawItems, optimistic) }
     val draft = state.drafts[session.key].orEmpty()
@@ -221,19 +225,28 @@ fun ConversationPane(
             .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
+        val showsItemsError = itemsLoad != null && itemsLoad.errorKind != null && (rawItems.isEmpty() || !itemsLoad.anchored)
+        if (showsItemsError) {
+            SpatialItemsLoadErrorBanner(
+                loadState = itemsLoad,
+                onRetry = { onRetryItems?.invoke(session.key) },
+            )
+        }
         if (rows.isEmpty()) {
             Box(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentAlignment = Alignment.Center,
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
-                ) {
-                    SessionMark(R.drawable.ic_lucide_messages_square)
-                    Text(speaker, style = spatialTitleStyle(), color = PicoTheme.colorScheme.labelPrimary)
-                    Text(stringResource(if (session.canSend) R.string.spacepro_empty_chat else R.string.spacepro_no_messages), style = spatialBodyStyle(),
-                        color = PicoTheme.colorScheme.labelSecondary)
+                if (!showsItemsError) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+                    ) {
+                        SessionMark(R.drawable.ic_lucide_messages_square)
+                        Text(speaker, style = spatialTitleStyle(), color = PicoTheme.colorScheme.labelPrimary)
+                        Text(stringResource(if (session.canSend) R.string.spacepro_empty_chat else R.string.spacepro_no_messages), style = spatialBodyStyle(),
+                            color = PicoTheme.colorScheme.labelSecondary)
+                    }
                 }
             }
         } else {

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -453,5 +456,173 @@ func TestNotificationsLogDeduplicatesLongRoutineRuns(t *testing.T) {
 	}
 	if !sawLongDone || !sawLegacyDone || !sawLegacy2 {
 		t.Fatalf("unexpected notification set (long=%v legacy=%v legacy2=%v): %+v", sawLongDone, sawLegacyDone, sawLegacy2, list.Notifications)
+	}
+}
+
+// TestNotificationsLogNamesConversationsForTheOwner: the main conversation is called by that name in the reader's
+// language (also on records written before, which carry the node's title), and a conversation not named yet gives no
+// title rather than the directory's name.
+func TestNotificationsLogNamesConversationsForTheOwner(t *testing.T) {
+	hub := newFakeHub()
+	hub.sessions = map[string][]proto.Session{
+		"mac": {
+			{MachineID: "mac", SessionID: "conv-main", Title: "assistant", Cwd: "/home/me/.persona/assistant", Assistant: true},
+			{MachineID: "mac", SessionID: "conv-new", Title: "assistant", Cwd: "/home/me/.persona/assistant", Assistant: true},
+			{MachineID: "mac", SessionID: "conv-trip", Title: "Trip to Osaka", Cwd: "/home/me/.persona/assistant", Assistant: true},
+		},
+	}
+	s := newTestService(t, hub)
+	setSettings(t, s, func(v *Settings) { v.Main = "conv-main" })
+	ctx := context.Background()
+	at := time.Now().UTC().Add(-time.Hour)
+
+	s.recordNotification(ctx, notificationEntry{id: "ntf_main", kind: assistantwire.NotificationKindNotifyUser, title: "Leave now", machineID: "mac", sessionID: "conv-main", at: at})
+	s.recordNotification(ctx, notificationEntry{id: "ntf_new", kind: assistantwire.NotificationKindNotifyUser, title: "Draft ready", machineID: "mac", sessionID: "conv-new", at: at})
+	s.recordNotification(ctx, notificationEntry{id: "ntf_trip", kind: assistantwire.NotificationKindNotifyUser, title: "Hotel booked", machineID: "mac", sessionID: "conv-trip", at: at})
+	// A record written before this rule kept the node's title.
+	s.recordNotification(ctx, notificationEntry{id: "ntf_old", kind: assistantwire.NotificationKindNotifyUser, title: "Flight check-in", machineID: "mac", sessionID: "conv-main", conversationTitle: "assistant", at: at})
+
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/notifications", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET notifications status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var list assistantwire.NotificationsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	titles := map[string]string{}
+	for _, n := range list.Notifications {
+		titles[string(n.ID)] = n.ConversationTitle
+	}
+	mainName := i18n.T(s.lang(ctx), "assistant-feishu_cards.main_chat")
+	want := map[string]string{"ntf_main": mainName, "ntf_old": mainName, "ntf_new": "", "ntf_trip": "Trip to Osaka"}
+	for id, w := range want {
+		if got, ok := titles[id]; !ok || got != w {
+			t.Errorf("%s conversation_title = %q (listed %v), want %q", id, got, ok, w)
+		}
+	}
+}
+
+// listNotificationsForTest reads GET /api/v1/assistant/notifications into id → record.
+func listNotificationsForTest(t *testing.T, s *Service) map[string]assistantwire.NotificationRecord {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/notifications", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET notifications status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var list assistantwire.NotificationsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	out := make(map[string]assistantwire.NotificationRecord, len(list.Notifications))
+	for _, n := range list.Notifications {
+		out[string(n.ID)] = n
+	}
+	return out
+}
+
+func ackNotificationForTest(t *testing.T, s *Service, id, state string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/assistant/notifications/"+id+"/ack", strings.NewReader(`{"state":"`+state+`"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ack %s %s status = %d body=%s", id, state, rec.Code, rec.Body.String())
+	}
+}
+
+// TestNotificationsLogScheduledRunsStartHandledUnlessTheyNeedTheOwner (#22038): a scheduled run that went as planned is
+// history, listed handled; a failed one starts unhandled; the owner can reopen a handled run and it stays reopened.
+func TestNotificationsLogScheduledRunsStartHandledUnlessTheyNeedTheOwner(t *testing.T) {
+	hub := newFakeHub()
+	s := newTestService(t, hub)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	sc, err := s.lockedSchedule(ctx)
+	if err != nil {
+		t.Fatalf("lockedSchedule: %v", err)
+	}
+	sc.tasks = []Task{{ID: "job-1", Title: "Evening review", RunMachineID: "mac", RunSessionID: "sess-1"},
+		{ID: "job-2", Title: "Weekly report", RunMachineID: "mac", RunSessionID: "sess-2"}}
+	sc.runs = []ScheduleRun{
+		{ID: "ok1", Kind: "routine", RefID: "job-1", Title: "Evening review", At: now.Add(-3 * time.Hour), Status: runOK, MachineID: "mac", SessionID: "sess-1"},
+		{ID: "bad1", Kind: "routine", RefID: "job-2", Title: "Weekly report", At: now.Add(-2 * time.Hour), Status: runFailed, Error: "calendar sign-in expired", MachineID: "mac", SessionID: "sess-2"},
+	}
+	sc.mu.Unlock()
+
+	got := listNotificationsForTest(t, s)
+	if ack := got["run:ok1"].Ack; !ack.Handled() || !ack.At.Equal(now.Add(-3*time.Hour)) {
+		t.Fatalf("a run that went as planned should start handled at its time, got %+v", ack)
+	}
+	if ack := got["run:bad1"].Ack; ack.Handled() {
+		t.Fatalf("a failed run should start unhandled, got %+v", ack)
+	}
+
+	ackNotificationForTest(t, s, "run:ok1", "unhandled")
+	if ack := listNotificationsForTest(t, s)["run:ok1"].Ack; ack.Handled() {
+		t.Fatalf("a reopened run should stay unhandled, got %+v", ack)
+	}
+	// The reopen outlives a restart of the manager (it is in the persisted book).
+	s.notifs.mu.Lock()
+	s.notifs.loaded, s.notifs.items, s.notifs.ackedRuns, s.notifs.reopenedRuns = false, nil, nil, nil
+	s.notifs.mu.Unlock()
+	if ack := listNotificationsForTest(t, s)["run:ok1"].Ack; ack.Handled() {
+		t.Fatalf("a reopened run should stay unhandled after a reload, got %+v", ack)
+	}
+	ackNotificationForTest(t, s, "run:ok1", "handled")
+	if ack := listNotificationsForTest(t, s)["run:ok1"].Ack; !ack.Handled() {
+		t.Fatalf("a run handled again should be handled, got %+v", ack)
+	}
+}
+
+// TestNotificationsLogRoutinePushesStartHandledUnlessTheyNeedTheOwner (#22038): a scheduled task's pushed result
+// starts handled; a question or cut-off turn, a failed run and an undelivered push start (or turn) unhandled;
+// notify_user alerts always start unhandled.
+func TestNotificationsLogRoutinePushesStartHandledUnlessTheyNeedTheOwner(t *testing.T) {
+	hub := newFakeHub()
+	s := newTestService(t, hub)
+	ctx := context.Background()
+	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	routine := func(id string) notificationEntry {
+		return notificationEntry{id: id, kind: assistantwire.NotificationKindRoutinePush, source: "routine_done", title: "3 things done",
+			machineID: "mac", sessionID: "sess-1", taskID: "job-1", taskTitle: "Evening review", runStatus: assistantwire.NotificationRunStatusOK, at: at}
+	}
+	s.recordNotification(ctx, routine("ntf_done"))
+	asks := routine("ntf_asks")
+	asks.needsOwner = true
+	s.recordNotification(ctx, asks)
+	failed := routine("ntf_failed")
+	failed.runStatus = assistantwire.NotificationRunStatusFailed
+	s.recordNotification(ctx, failed)
+	undelivered := routine("ntf_undelivered")
+	undelivered.deliveryFailed, undelivered.deliveryReason = true, "hub unreachable"
+	s.recordNotification(ctx, undelivered)
+	s.recordNotification(ctx, routine("ntf_later_failed"))
+	s.recordNotification(ctx, notificationEntry{id: "ntf_alert", kind: assistantwire.NotificationKindNotifyUser, title: "Leave now", at: at})
+
+	got := listNotificationsForTest(t, s)
+	if ack := got["ntf_done"].Ack; !ack.Handled() || !ack.At.Equal(at) {
+		t.Fatalf("a pushed result that asks nothing should start handled at its time, got %+v", ack)
+	}
+	for _, id := range []string{"ntf_asks", "ntf_failed", "ntf_undelivered", "ntf_alert"} {
+		if got[id].Ack.Handled() {
+			t.Errorf("%s should start unhandled, got %+v", id, got[id].Ack)
+		}
+	}
+
+	// The hub reports later that no device took the push: nobody was told, so it needs the owner now.
+	s.PushDeliveryFailed(ctx, PushDeliveryFailed{NotificationID: "ntf_later_failed", Outcome: assistantwire.PushDeliveryOutcomeRefused})
+	s.notifs.deliveryWG.Wait()
+	if ack := listNotificationsForTest(t, s)["ntf_later_failed"].Ack; ack.Handled() {
+		t.Fatalf("a routine push no device took should turn unhandled, got %+v", ack)
+	}
+
+	// Written again (the same id), a record the owner reopened keeps the owner's state.
+	ackNotificationForTest(t, s, "ntf_done", "unhandled")
+	s.recordNotification(ctx, routine("ntf_done"))
+	if ack := listNotificationsForTest(t, s)["ntf_done"].Ack; ack.Handled() {
+		t.Fatalf("a rewrite should keep the owner's reopen, got %+v", ack)
 	}
 }

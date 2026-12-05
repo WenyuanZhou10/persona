@@ -27,7 +27,7 @@ export struct AssistantChatTitle {
   @Param identity: string = '';
   @Local private env: NativeEnvironment = nativeEnvironment;
   build() {
-    Flex({direction:FlexDirection.Row,alignItems:ItemAlign.Center,space:{main:LengthMetrics.vp(this.gap)}}) {
+    Flex({direction:FlexDirection.Row,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(this.gap)}}) {
       Text() {
         Span(assistantChatTitleParts(this.title)[0]).fontColor(Colors.secondary)
         Span(assistantChatTitleParts(this.title)[1]).fontColor(Colors.ink)

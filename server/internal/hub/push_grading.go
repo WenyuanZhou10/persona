@@ -16,14 +16,15 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// Push grading: when its switch is on, the hub delivers pushes by urgency instead of pushing
-// everything. P0 still interrupts, P1 is held for the "Needs you" list / briefings, P2 stays silent, and the same
-// related key may interrupt at most once in 12 hours. Every push the switch holds back is recorded with its reason,
-// in memory and in hub_settings, behind a read-only API for extensions and the nightly review. With the switch off
-// (the default) every push goes out exactly as before; the filter is a no-op. Every push that goes out is counted in
-// memory and appended to the store's hub_push_sent table (pushSentStore), never by rewriting the whole record (#8257).
-// A build from before that table reads only the whole-list hub.push_sent setting, so the hub keeps the setting for a
-// switch back to one: written when the hub stops and at most hourly (mirrorSent), never per push.
+// Push grading: when its switch is on (the default when hub.ln_mode is unset), the hub delivers pushes by urgency
+// instead of pushing everything. P0 still interrupts, P1 is held for the "Needs you" list / briefings, P2 stays silent,
+// and the same related key may interrupt at most once in 12 hours. Every push the switch holds back is recorded with its
+// reason, in memory and in hub_settings, behind a read-only API for extensions and the nightly review. When explicitly
+// turned off (hub.ln_mode = false), non-decision pushes go out without grading (notify_user / phone_notify still obey
+// the server-side decision-rights gate). Every push that goes out is counted in memory and appended to the store's
+// hub_push_sent table (pushSentStore), never by rewriting the whole record (#8257). A build from before that table reads
+// only the whole-list hub.push_sent setting, so the hub keeps the setting for a switch back to one: written when the hub
+// stops and at most hourly (mirrorSent), never per push.
 
 const (
 	gradingSwitchSettingKey = "hub.ln_mode"
@@ -69,6 +70,9 @@ const (
 	interceptReasonP1    = "ln_p1_held"   // P1 while push grading is on: kept for the list / briefing
 	interceptReasonP2    = "ln_p2_silent" // P2 while push grading is on: silent
 	interceptReasonDedup = "ln_dedup_12h" // the same related key pushed within the last 12 hours
+	// These are delivery-drop reasons, not grading holds: neither creates a held-push intercept.
+	interceptReasonMuted          = "muted"                  // the owner muted this session or its space
+	interceptReasonNotifyCooldown = "ln_notify_cooldown_10m" // the same keyless alert already reached a device route
 )
 
 // summaryBody keeps at most pushInterceptBodyMaxRunes runes of a held push's body, adding an ellipsis where it cut.
@@ -237,13 +241,14 @@ func levelFor(kind, given string) string {
 	}
 }
 
-// pushGradingOn says whether the switch is on. It never waits on the database: the switch is read once at startup
-// (loadPushGradingState), written through setPushGrading, and refreshed in the background when the cached answer is older than
-// gradingConfigTTL (another hub process may have changed it). A database that does not answer keeps the last known answer,
-// off before the first successful read, so an outage never turns filtering on by itself.
-func (p *Pusher) pushGradingOn() bool {
+// pushGradingState reports whether the owner's push grading switch is on and whether hub.ln_mode was explicitly
+// persisted (true or false) rather than defaulting to on. It never waits on the database: the switch is read once at
+// startup (loadPushGradingState), written through setPushGrading, and refreshed in the background when the cached answer
+// is older than gradingConfigTTL (another hub process may have changed it). A database that does not answer keeps the
+// last known answer, or defaults to on before the first successful read.
+func (p *Pusher) pushGradingState() (enabled, explicit bool) {
 	if p == nil {
-		return false
+		return false, false
 	}
 	p.gradingMu.Lock()
 	defer p.gradingMu.Unlock()
@@ -251,13 +256,22 @@ func (p *Pusher) pushGradingOn() bool {
 		p.gradingRefreshing = true
 		go p.refreshPushGrading(p.gradingVersion)
 	}
-	return p.gradingCached != nil && *p.gradingCached
+	if p.gradingCached == nil {
+		return true, false
+	}
+	return *p.gradingCached, p.gradingExplicit
 }
 
-// refreshPushGrading reads the switch from hub_settings into the cache (pushGradingOn starts it, one at a time). version is
-// gradingVersion when it started: a setPushGrading meanwhile wins over what this read saw.
+// pushGradingOn says whether the switch is on.
+func (p *Pusher) pushGradingOn() bool {
+	enabled, _ := p.pushGradingState()
+	return enabled
+}
+
+// refreshPushGrading reads the switch from hub_settings into the cache (pushGradingState starts it, one at a time).
+// version is gradingVersion when it started: a setPushGrading meanwhile wins over what this read saw.
 func (p *Pusher) refreshPushGrading(version uint64) {
-	enabled, ok := p.readPushGrading()
+	enabled, explicit, ok := p.readPushGrading()
 	p.gradingMu.Lock()
 	defer p.gradingMu.Unlock()
 	p.gradingRefreshing = false
@@ -265,24 +279,28 @@ func (p *Pusher) refreshPushGrading(version uint64) {
 		return
 	}
 	if ok {
-		p.gradingCached, p.gradingCachedAt = &enabled, p.now()
+		p.gradingCached, p.gradingExplicit, p.gradingCachedAt = &enabled, explicit, p.now()
 	} else if p.gradingCached != nil {
 		p.gradingCachedAt = p.now() // keep the last answer; try again after another TTL
 	}
 }
 
-// readPushGrading reads the switch; ok false when the database did not answer. No row is off.
-func (p *Pusher) readPushGrading() (enabled, ok bool) {
+// readPushGrading reads the switch; ok false when the database did not answer.
+// No row defaults to on (explicit=false); explicit true/false rows preserve their saved value.
+func (p *Pusher) readPushGrading() (enabled, explicit, ok bool) {
 	if p.store == nil {
-		return false, false
+		return true, false, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), p.storeTimeout)
 	defer cancel()
 	found, err := p.store.Setting(ctx, gradingSwitchSettingKey, &enabled)
 	if err != nil {
-		return false, false
+		return false, false, false
 	}
-	return found && enabled, true
+	if !found {
+		return true, false, true
+	}
+	return enabled, true, true
 }
 
 // setPushGrading writes the owner's switch (hub_settings) and refreshes the cache immediately.
@@ -314,7 +332,7 @@ func (p *Pusher) setPushGrading(ctx context.Context, enabled bool) error {
 		}
 	}
 	p.gradingMu.Lock()
-	p.gradingCached, p.gradingCachedAt = &enabled, p.now()
+	p.gradingCached, p.gradingExplicit, p.gradingCachedAt = &enabled, true, p.now()
 	p.gradingVersion++
 	p.gradingMu.Unlock()
 	p.invalidatePushGradingCache()
@@ -378,7 +396,8 @@ func (p *Pusher) resolveEffectiveFromSnapshot(
 	draft *pushGradingLayer,
 	dropLayer bool,
 ) (cfg pushGradingEffective, baseCfg pushGradingEffective, layerSource string, ownerEnabled bool) {
-	ownerEnabled = p.pushGradingOn()
+	var ownerExplicit bool
+	ownerEnabled, ownerExplicit = p.pushGradingState()
 	var base *pushGradingConfig
 	var layer *pushGradingConfig
 	if hasSnap {
@@ -394,10 +413,10 @@ func (p *Pusher) resolveEffectiveFromSnapshot(
 	}
 	baseCfg = resolvePushGrading(base, nil, "")
 	cfg = resolvePushGrading(base, layer, layerSource)
-	if ownerEnabled && (base == nil || !base.Enabled.set || base.Enabled.null) {
-		baseCfg.Enabled = true
+	if ownerExplicit && (base == nil || !base.Enabled.set || base.Enabled.null) {
+		baseCfg.Enabled = ownerEnabled
 		baseCfg.By["enabled"] = "base"
-		cfg.Enabled = true
+		cfg.Enabled = ownerEnabled
 		cfg.By["enabled"] = "base"
 	}
 	return cfg, baseCfg, layerSource, ownerEnabled
@@ -826,14 +845,14 @@ func cloneIntercepts(in []heldPushRecord) []heldPushRecord {
 	return out
 }
 
-// loadPushGradingState reads the switch and the held-push list once at startup; an absent or unreadable row is off / empty.
+// loadPushGradingState reads the switch and the held-push list once at startup; an absent switch row defaults to on.
 func (p *Pusher) loadPushGradingState() {
 	if p == nil || p.store == nil {
 		return
 	}
-	if enabled, ok := p.readPushGrading(); ok {
+	if enabled, explicit, ok := p.readPushGrading(); ok {
 		p.gradingMu.Lock()
-		p.gradingCached, p.gradingCachedAt = &enabled, p.now()
+		p.gradingCached, p.gradingExplicit, p.gradingCachedAt = &enabled, explicit, p.now()
 		p.gradingMu.Unlock()
 	}
 	load := func(key string, dst any) bool {

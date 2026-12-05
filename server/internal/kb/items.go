@@ -41,15 +41,25 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 	for _, w := range items {
 		it := ItemFromWire(w)
 		it.Source = source
-		if it.Kind == KindDoc && sel != nil && !sel.DocSelected(ret, DocFacts{Source: source, ID: it.ID, Signals: it.Signals}) {
-			continue
-		}
 		old, ok := e.Store.Item(it.Kind, it.ID)
 		if it.CanonicalKey != "" {
 			// The same content from several sources (the Lark user sync's bindings, the Lark gateway): one item, kept
 			// under the ID and owner it was first stored with (items_canonical.go).
 			if !ok {
 				old, ok = aligned.find(e.Store, &it)
+			}
+			if it.Kind == KindDoc && sel != nil {
+				if x := sel.Item(source, ItemDoc, it.ID); x != nil && !x.Read {
+					continue
+				}
+				checkSource, checkID, checkSignals := source, it.ID, it.Signals
+				if ok {
+					checkSource, checkID = e.itemSource(old), old.ID
+					checkSignals = kbwire.CanonicalSignals(append(slices.Clone(old.Signals), it.Signals...))
+				}
+				if !sel.DocSelected(ret, DocFacts{Source: checkSource, ID: checkID, Signals: checkSignals}) {
+					continue
+				}
 			}
 			if ok {
 				merged, err := e.mergeCanonical(old, &it, source)
@@ -69,6 +79,9 @@ func (e *Engine) CollectItems(ctx context.Context, src ItemSource, sources ...st
 				return err
 			}
 			aligned.add(&it)
+			continue
+		}
+		if it.Kind == KindDoc && sel != nil && !sel.DocSelected(ret, DocFacts{Source: source, ID: it.ID, Signals: it.Signals}) {
 			continue
 		}
 		if ok {

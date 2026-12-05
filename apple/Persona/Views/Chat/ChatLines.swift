@@ -918,12 +918,13 @@ extension ChatLines {
         loadedOnce: Bool,
         hasMore: Bool,
         reloadingHistory: Bool,
-        items: S
+        items: S,
+        anchored: Bool = true
     ) -> FeedWindow where S.Element == Item {
         guard assistant, !viewingBranchHistory else {
             return FeedWindow(holdUnanchored: false, earliest: nil)
         }
-        if !loadedOnce && items.isEmpty {
+        if (!loadedOnce || !anchored) && items.isEmpty {
             return FeedWindow(holdUnanchored: true, earliest: nil)
         }
         guard hasMore || reloadingHistory else {

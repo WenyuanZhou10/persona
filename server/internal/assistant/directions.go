@@ -116,7 +116,7 @@ func directionName(d *direction, title, projectName string) string {
 // (directionProjects): each is one meta.json, where listing every project read thousands of them every few seconds
 // (#21958).
 func (s *Service) projectNames(ctx context.Context, slugs ...string) (map[string]string, bool) {
-	e, err := s.kbGet(ctx)
+	e, err := s.knowledge.Get(ctx)
 	if err != nil || e == nil {
 		return nil, false
 	}
@@ -268,9 +268,6 @@ func (s *Service) directionsSoon() {
 	f := func() {
 		s.directionsSync(context.Background())
 		s.leaderReportsSync(context.Background(), time.Now(), false) // a review just written (leader_reports.go)
-		// A name or a record changed without a publish (setDirectionName, a new leader's project) changes the
-		// direction tree's names too; an unchanged tree is not told again (direction_tree.go).
-		s.directionTreeSoon()
 	}
 	if after != nil {
 		after(directionsSettle, f)
@@ -501,6 +498,9 @@ func (s *Service) directionsSync(ctx context.Context) {
 	labelsChanged := !maps.Equal(b.todoLabels, labels)
 	b.todoLabels = labels
 	b.mu.Unlock()
+	if changed || labelsChanged {
+		s.directionTreeSoon()
+	}
 	if labelsChanged {
 		s.todoRevisionChanged()
 	}

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -111,7 +113,7 @@ func TestRuntimeStepDesyncContinuesOncePerInput(t *testing.T) {
 	triage(t, s, "s1")
 	stopped := desyncStoppedLine(s.lang(context.Background()), "")
 	stopped = strings.TrimRight(stopped[:strings.LastIndexAny(stopped, ":：")], " ")
-	if e := entryOf(t, s, "s1"); e.WakeAt != nil || e.Work.WakeAt != nil || !strings.HasPrefix(e.Work.Line, stopped) ||
+	if e := entryOf(t, s, "s1"); e.WakeAt != nil || !e.Work.WakeAt.IsZero() || !strings.HasPrefix(e.Work.Line, stopped) ||
 		!strings.Contains(e.Work.Wait, "mcp_github_search") {
 		t.Fatalf("a second desync in a row was scheduled again: %+v", e)
 	}

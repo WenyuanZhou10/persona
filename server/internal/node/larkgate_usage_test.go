@@ -21,10 +21,10 @@ import (
 func commandGateUsageNode(t *testing.T) (*Node, *fakeHub, string) {
 	t.Helper()
 	n := codexTestNode(t)
-	n.dir = t.TempDir()
+	n.dir = filepath.Join(n.home, ".persona")
 	fh := withFakeHub(t, n)
 	fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: proto.Bool(false)} }
-	cwd := filepath.Join(t.TempDir(), ".persona", "assistant")
+	cwd := filepath.Join(n.dir, "assistant")
 	n.procs[testThread] = &assistantProc{id: testThread, agent: "claude", cwd: cwd, exited: make(chan struct{})}
 	n.noteModes(testThread, proto.ModeBypass, "")
 	n.larkCfg, n.larkCfgAt = proto.AssistantLark{Gates: []proto.CommandGate{

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,21 +15,17 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
-// Persona's own Antigravity CLI hooks (docs/integrations/engines.md "Capabilities by engine", #13729), the way Moshi's
-// hook does it: two report-only entries in agy's global hooks file (PreInvocation names the conversation a pane is in,
-// Stop ends a turn) that tell the node which conversation runs in which terminal. The pane comes from the
-// environment the engine gave the process (nodeclient.HookPane), so this works under any engine and without herdr's
-// own antigravity-cli integration; the TUI stays the only writer of the conversation, the node only reads its files.
-//
-// Where the entries live: a top-level group "persona" in <agy config>/hooks.json, the file herdr, Moshi and Orca
-// already use for the TUI. The other way, an agy plugin directory (the companion's media guard is one), was not
-// chosen: a plugin needs agy to scan its directory and a manifest, the global file is the one agy is known to load
-// for every interactive session, and one owned key is as cleanly removable as a directory.
+// Persona's report-only hooks serve Agents using Antigravity in any terminal engine (#22019).
+// The versioned native plugin owns its files; other global hook groups are left alone.
+const agyHooksGroup = "persona-agy"
+const agyPluginManifest = `{"name":"persona-agy","version":"1.0.0"}`
 
-// agyHooksGroup is the group the node owns in agy's hooks.json; every other group is left as it is.
-const agyHooksGroup = "persona"
+func agyPluginFile(path, name string) string {
+	return filepath.Join(filepath.Dir(path), "plugins", agyHooksGroup, name)
+}
 
 // agyHookTimeout is agy's limit for a Persona entry (seconds); the hook gives up sooner (nodeclient.RunAgyHook).
 const agyHookTimeout = 5
@@ -39,11 +36,7 @@ const agyHooksOffFile = "agy-hooks.off"
 // agyHooksFile is agy's global hooks file: <agy config>/hooks.json beside the data directory
 // (~/.gemini/antigravity-cli and ~/.gemini/config by default; the companion's plugins sit there too).
 func (n *Node) agyHooksFile() string {
-	p := filepath.Join(filepath.Dir(n.agyDataRoot()), "config", "hooks.json")
-	if real, err := filepath.EvalSymlinks(p); err == nil {
-		return real // a dotfiles repo's link: edit the target
-	}
-	return p
+	return filepath.Join(filepath.Dir(n.agyDataRoot()), "config", "hooks.json")
 }
 
 // agyInstalled says agy is on this computer: its data directory or config directory is there, or the program is found.
@@ -67,50 +60,120 @@ func agyHookCommand(bin, dir, home, event string) string {
 	return cmd + nodeclient.AgyFlag + " " + event
 }
 
-// agyHooksWanted is the group's JSON as the file should have it: entries in agy's own key order (command, timeout, type).
+func stableAgyHookBin(bin, home string) string {
+	return stableAgyHookBinIn(bin, "", home)
+}
+
+func stableAgyHookBinIn(bin, dir, home string) string {
+	baseDir := dir
+	if baseDir == "" {
+		baseDir = filepath.Join(home, ".persona")
+	}
+	stable := filepath.Join(baseDir, "bin", execName(nodeproto.ProgramPersonaNode))
+	st, err := os.Stat(stable)
+	if err != nil || !isExecutableFileInfo(st) {
+		return bin
+	}
+	if bin == "" {
+		return stable
+	}
+	current, err := os.Stat(bin)
+	if err != nil {
+		return bin
+	}
+	if os.SameFile(st, current) {
+		return stable
+	}
+	// On split-binary installs, personad and persona-node are distinct regular executables in the same bin directory.
+	// Resolve sibling personad to persona-node so doctor and agy-hooks match what the running persona-node writes.
+	if !splitProgramsDisabled() && isDaemonProgram(bin) {
+		dirA, errA := os.Stat(filepath.Dir(bin))
+		dirB, errB := os.Stat(filepath.Dir(stable))
+		if errA == nil && errB == nil && os.SameFile(dirA, dirB) {
+			return stable
+		}
+	}
+	return bin
+}
+
+// agyHooksWanted uses native matcher groups for tool hooks and flat entries for lifecycle hooks.
 func agyHooksWanted(bin, dir, home string) (json.RawMessage, error) {
+	bin = stableAgyHookBinIn(bin, dir, home)
 	type entry struct {
 		Command string `json:"command"`
 		Timeout int    `json:"timeout"`
 		Type    string `json:"type"`
 	}
+	type matcherGroup struct {
+		Matcher string  `json:"matcher"`
+		Hooks   []entry `json:"hooks"`
+	}
 	var g jsonObject
 	for _, ev := range nodeclient.AgyEvents {
-		g.set(ev, []entry{{Command: agyHookCommand(bin, dir, home, ev), Timeout: agyHookTimeout, Type: "command"}})
+		hooks := []entry{{Command: agyHookCommand(bin, dir, home, ev), Timeout: agyHookTimeout, Type: "command"}}
+		if ev == "PostToolUse" {
+			g.set(ev, []matcherGroup{{Matcher: "*", Hooks: hooks}})
+		} else {
+			g.set(ev, hooks)
+		}
 	}
 	return marshalPlain(g)
 }
 
-// installAgyHooks adds Persona's group to the hooks file at path (created when missing) or replaces it when it is
-// not what it should be now; returns whether the file changed. Other groups keep their place and value.
+// installAgyHooks reconciles the native plugin beside global path, then removes its legacy group.
 func installAgyHooks(path string, want json.RawMessage) (bool, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	plugin := agyPluginFile(path, "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(plugin), 0o755); err != nil {
 		return false, err
 	}
-	return editSettings(path, true, func(top *jsonObject) (bool, error) {
+	manifest := agyPluginFile(path, "plugin.json")
+	changed := false
+	if cur, _ := os.ReadFile(manifest); !sameGroups([]json.RawMessage{cur}, []json.RawMessage{json.RawMessage(agyPluginManifest)}) {
+		if err := os.WriteFile(manifest, []byte(agyPluginManifest+"\n"), 0o600); err != nil {
+			return false, err
+		}
+		changed = true
+	}
+	written, err := editSettings(plugin, true, func(top *jsonObject) (bool, error) {
 		if cur, ok := top.get(agyHooksGroup); ok && sameGroups([]json.RawMessage{cur}, []json.RawMessage{want}) {
 			return false, nil
 		}
 		top.set(agyHooksGroup, want)
 		return true, nil
 	})
+	if err != nil {
+		return changed, err
+	}
+	cleaned, err := removeLegacyAgyHooks(path)
+	return changed || written || cleaned, err
 }
 
-// uninstallAgyHooks removes Persona's group and returns whether it did; a file without it is not rewritten.
-func uninstallAgyHooks(path string) (bool, error) {
+func removeLegacyAgyHooks(path string) (bool, error) {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real // preserve a dotfiles repo's link
+	}
 	return editSettings(path, false, func(top *jsonObject) (bool, error) {
-		if _, ok := top.get(agyHooksGroup); !ok {
+		if _, ok := top.get("persona"); !ok {
 			return false, nil
 		}
-		top.remove(agyHooksGroup)
+		top.remove("persona")
 		return true, nil
 	})
+}
+
+// uninstallAgyHooks removes both plugin files and legacy hooks without touching other groups.
+func uninstallAgyHooks(path string) (bool, error) {
+	changed, err := removeLegacyAgyHooks(path)
+	plugin := filepath.Dir(agyPluginFile(path, "hooks.json"))
+	_, statErr := os.Lstat(plugin)
+	removeErr := os.RemoveAll(plugin)
+	return changed || statErr == nil && removeErr == nil, errors.Join(err, removeErr)
 }
 
 // agyHooksState is what the doctor reports: "installed", "missing", or "stale" (a group that differs from what this
 // node would write now, a binary that moved).
 func agyHooksState(path string, want json.RawMessage) (string, error) {
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(agyPluginFile(path, "hooks.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return "missing", nil
 	}
@@ -126,7 +189,10 @@ func agyHooksState(path string, want json.RawMessage) (string, error) {
 	case !ok:
 		return "missing", nil
 	case sameGroups([]json.RawMessage{cur}, []json.RawMessage{want}):
-		return "installed", nil
+		manifest, err := os.ReadFile(agyPluginFile(path, "plugin.json"))
+		if err == nil && sameGroups([]json.RawMessage{manifest}, []json.RawMessage{json.RawMessage(agyPluginManifest)}) {
+			return "installed", nil
+		}
 	}
 	return "stale", nil
 }
@@ -177,6 +243,7 @@ func AgyHooksCommand(args []string, out interface{ Write([]byte) (int, error) })
 	if err != nil {
 		return err
 	}
+	bin = nodeProgramForDir(context.Background(), nodeclient.SocketPath(), home, dir, bin)
 	n := &Node{home: home, dir: dir, bin: bin}
 	path := n.agyHooksFile()
 	say := func(format string, a ...any) { fmt.Fprintf(out, format+"\n", a...) }
@@ -232,6 +299,8 @@ type agyHookReport struct {
 	promptDigest    string
 	invocationSteps int
 	settled         bool
+	loopbackAddr    string
+	pid             int
 }
 
 // agyReportBytes bounds one report's input; the fields are a few hundred bytes.
@@ -269,7 +338,19 @@ func (n *Node) agyHookKind(req sockRequest) map[string]any {
 	prev := n.agyReports[req.Pane]
 	next := agyHookReport{conversation: identity.Conversation, path: identity.TranscriptPath, event: identity.Event, at: time.Now(),
 		promptDigest: rep.PromptDigest}
-	if next.event == "PreInvocation" {
+	if next.conversation == prev.conversation {
+		next.loopbackAddr, next.pid = prev.loopbackAddr, prev.pid
+	}
+	if addr := nodeclient.AgyLoopbackAddr(rep.LoopbackAddr); addr != "" {
+		next.loopbackAddr = addr
+	}
+	if rep.PID > 0 {
+		next.pid = rep.PID
+	}
+	if next.event == "PostToolUse" && next.conversation == prev.conversation {
+		next.path, next.event, next.promptDigest = prev.path, prev.event, prev.promptDigest
+		next.invocationSteps, next.settled = prev.invocationSteps, prev.settled
+	} else if next.event == "PreInvocation" {
 		next.invocationSteps = rep.InvocationSteps
 	} else if next.conversation == prev.conversation && next.promptDigest != "" && next.promptDigest == prev.promptDigest {
 		// Stop carries no step count. Keep the current invocation's position so a later repetition of the same
@@ -345,9 +426,9 @@ func checkAgyHooks(opts DoctorOptions) DoctorCheck {
 }
 
 // fixAgyHooks is --fix for the check above: writes the entries again when they are missing or stale, unless the person
-// removed them. True when the file changed.
+// removed them or the check is running inside the node RPC (read-only). True when the file changed.
 func fixAgyHooks(opts DoctorOptions) bool {
-	if opts.AgyHooksFile == "" {
+	if opts.AgyHooksFile == "" || opts.InsideNode {
 		return false
 	}
 	if _, off := os.Stat(filepath.Join(opts.Dir, agyHooksOffFile)); off == nil {

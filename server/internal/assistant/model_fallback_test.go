@@ -118,7 +118,7 @@ func TestRefusalFallbackCancelsEarlierContinue(t *testing.T) {
 	f.setSessions("box", c)
 	ctx := context.Background()
 	s.workTick(ctx, e.WakeAt.Add(time.Second))
-	if got := entryOf(t, s, c.SessionID); got.WakeAt != nil || got.Work.WakeAt != nil {
+	if got := entryOf(t, s, c.SessionID); got.WakeAt != nil || !got.Work.WakeAt.IsZero() {
 		t.Fatalf("old continuation still queued: %+v", got)
 	}
 	s.workTick(ctx, time.Now().Add(time.Hour))

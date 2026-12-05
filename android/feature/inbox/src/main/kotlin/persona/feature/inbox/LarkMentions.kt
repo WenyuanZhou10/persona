@@ -107,6 +107,7 @@ internal fun LarkReplyComposerField(
     onSend: () -> Unit,
     placeholder: String,
     modifier: Modifier = Modifier,
+    sendEnabled: Boolean = true,
     accessory: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val query = mentionFeed?.takeIf { state.canEdit }?.let { larkMentionQuery(state.draft.text) }
@@ -123,7 +124,7 @@ internal fun LarkReplyComposerField(
             emptyList()
         }
     }
-    ReplyComposerField(state, composer::update, onSend, placeholder, modifier, accessory = {
+    ReplyComposerField(state, composer::update, onSend, placeholder, modifier, sendEnabled = sendEnabled, accessory = {
         if (query != null) {
             LarkMentionPicker(query, members, onPick = { picked ->
                 composer.mention(picked)

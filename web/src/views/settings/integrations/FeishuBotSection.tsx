@@ -1,4 +1,4 @@
-// Dedicated L1-L4 Feishu Bot detail composition for integrations_v2 (Phase 3 PR 5, #18077 / Refs #14802):
+// Dedicated L1-L4 Feishu Bot detail composition in unified Settings:
 //   - L1 Hero: unique master enable switch, paired owner + last message summary, quick actions (Send test / Scan to create / Get pairing code),
 //     and conditional alert strip for errors, missing lark-cli scopes, or unauthorized reading.
 //   - L2-A Chat & group conversations: Card 1 (Conversation routing & topic groups), Card 2 (Group access with folded Blocked disclosure),
@@ -20,7 +20,7 @@ import {
   type ConnectorTone, type HubConnector,
 } from "../../../lib/connectors";
 import {
-  botStateText, botTone, credentialsChanged, credentialsOf, credentialsUpdate,
+  botStateText, botStatus, botTone, credentialsChanged, credentialsOf, credentialsUpdate,
   DEFAULT_FEATURES, DEFAULT_NUDGE_AFTER, featureEdit, livePairing, nudgeChoices,
   nudgeLabel, pairBot, pairingLeft, testBot, unpairBot, updateBot,
   type BotCredentials, type BotFeatures, type FeishuBotStatus,
@@ -33,24 +33,27 @@ import { documentPage, visiblePoll } from "../../../lib/visible-poll";
 import { Button, copyText, cx, Dialog, Spinner, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { scrollBehavior } from "../../../ui/stream/motion";
-import { BindSteps, ChannelTargetControls } from "../Channels";
-import { FEATURES, SOURCE_REPORT_DELAYS, STEPS, TopicGroups, useBot } from "../FeishuBot";
-import { LarkCLIDocuments, LarkCLITriage, SignInSteps, useActions } from "../HubConnector";
+import { BindSteps, ChannelTargetControls } from "./ChannelControls";
+import { LarkCLIDocuments, LarkCLITriage, useActions } from "./ConnectorControls";
+import { SignInSteps } from "./ConnectorSignIn";
 import { LarkSyncSection } from "../LarkSyncSection";
 import { Group, Row, settingsInputClass, SettingsHint, Switch } from "../SettingsParts";
 import { useChannelController } from "./ChannelSection";
 import { ConnectorConnectionBlock } from "./ConnectorSection";
 import {
   BuiltinMark, ConnectorReadError, IntegrationDetailShell, IntegrationSubscriptionsRow,
-  KnowledgeScopeRow, LastChannelEvent, originBadgeLabel, ProjectedStatus,
+  KnowledgeScopeRow, LastChannelEvent, originBadgeLabel, IntegrationStatus,
   type IntegrationDetailSlots,
 } from "./DetailShell";
+import { FEATURES, STEPS, TopicGroups } from "./FeishuBotControls";
 import { FeishuGroupAccess } from "./FeishuGroupAccess";
-import { resolveBuiltinChannelId, type IntegrationTarget } from "./model";
+import { type IntegrationTarget } from "./model";
 import { DangerZone, DisclosureRow, SectionHeading } from "./primitives";
-import { editableSection, projectedSections, type ProjectedDetail } from "./projectedDetail";
+import { withChannelAccess, type IntegrationDetailModel } from "./detailModel";
 import { useDetailConnectors } from "./useDetailConnectors";
 import { useScopedAssistant } from "./useScopedAssistant";
+
+const SOURCE_REPORT_DELAYS = [0, 1, 2, 5, 10, 15, 30, 60];
 
 const BOT_DOT: Record<"green" | "red" | "orange", string> = {
   green: "bg-green",
@@ -131,6 +134,52 @@ export interface FeishuBotController {
   edit: (next: BotCredentials) => void;
   run: (what: string, call: () => Promise<FeishuBotStatus>, done?: string, replace?: boolean) => Promise<boolean>;
   sendTest: () => Promise<void>;
+}
+
+/** Order status reads and confirmed writes for the detail. */
+function useBot(client: ScopedAssistantClient, enabled: boolean) {
+  const [status, setStatus] = useState<FeishuBotStatus | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const requests = useRef({ issued: 0, confirmed: 0, loading: 0, live: false });
+  // Reads are ordered by when they started, but only successful responses advance the confirmed state.
+  // A confirmed write takes a new position at receipt time, fencing every read already in flight.
+  const accept = useCallback((next: FeishuBotStatus, sequence = ++requests.current.issued) => {
+    const state = requests.current;
+    if (!state.live || sequence < state.confirmed) return false;
+    state.confirmed = sequence;
+    setStatus(next);
+    setError("");
+    if (sequence >= state.loading) setLoading(false);
+    return true;
+  }, []);
+  const readStatus = useCallback(async (feedback = false) => {
+    const sequence = ++requests.current.issued;
+    if (feedback) {
+      requests.current.loading = sequence;
+      setLoading(true);
+    }
+    try {
+      const next = await botStatus(client);
+      if (!accept(next, sequence)) return;
+      return { status: next, current: () => requests.current.live && requests.current.confirmed === sequence };
+    } catch (e) {
+      if (feedback && requests.current.live && sequence >= requests.current.confirmed) {
+        setError(t("settings-feishubot.status_error", { error: errorText(e) }));
+      }
+      throw e;
+    } finally {
+      if (feedback && requests.current.live && requests.current.loading === sequence) setLoading(false);
+    }
+  }, [accept, client]);
+  const load = useCallback(() => readStatus(true).then(() => {}, () => {}), [readStatus]);
+  useEffect(() => {
+    if (!enabled) return;
+    requests.current.live = true;
+    void load();
+    return () => { requests.current.live = false; };
+  }, [enabled, load]);
+  return { status, accept, readStatus, loading, error, setError, load };
 }
 
 /** Shared Feishu Bot state powering Hero, Chat & group conversations, Message reading, and Credentials. */
@@ -236,12 +285,6 @@ export function useFeishuBotController(
   return { client, status, loading, saving, error, form, changed, created, now, load, reloadAll, edit, run, sendTest };
 }
 
-function projectedChannel(ctl: ReturnType<typeof useChannelController>, projection?: ProjectedDetail) {
-  if (!projection || !ctl.detail) return ctl;
-  const section = projectedSections(projection, "conversation_and_push", "channel").find(({ ref }) => ref.id === ctl.detail?.id);
-  return section && editableSection(section) ? ctl : { ...ctl, detail: { ...ctl.detail, read_only: true } };
-}
-
 /** L2-B Card 4: Read Feishu messages as you (lark-cli) with inline Inbox/Knowledge switches and folded triage/docs. */
 function FeishuReadCard({
   connector,
@@ -260,7 +303,7 @@ function FeishuReadCard({
   reload: () => Promise<void>;
   onSaved: (next: HubConnector) => void;
 }) {
-  const actions = useActions(connector.id, reload, client);
+  const actions = useActions(reload, client);
   const [rechecking, setRechecking] = useState(false);
   const [switching, setSwitching] = useState(false);
 
@@ -442,7 +485,7 @@ function FeishuReadCard({
 export function FeishuBotDetail({
   resourceKey,
   target,
-  projection,
+  model,
   manager,
   onBack,
   onSwitchAssistant,
@@ -451,37 +494,36 @@ export function FeishuBotDetail({
 }: {
   resourceKey: string;
   target: Extract<IntegrationTarget, { kind: "builtin" }>;
-  projection?: ProjectedDetail;
+  model: IntegrationDetailModel;
   manager: string;
   onBack?: () => void;
   onSwitchAssistant?: () => void;
   onSettings?: (url: string, manager?: string) => void;
   onOpenSources?: (state?: string, manager?: string) => void;
 }) {
-  const channelId = projection ? target.channelId ?? null : resolveBuiltinChannelId(target) ?? "feishu";
-  const connectorId = projection ? target.connectorId ?? null : "larkcli";
+  const channelId = target.channelId ?? null;
+  const connectorId = target.connectorId ?? null;
   const { client } = useScopedAssistant(ownedAssistant(manager), "service", target.id);
 
-  const channelCtl = projectedChannel(useChannelController(channelId, manager), projection);
+  const channelCtl = withChannelAccess(useChannelController(channelId, manager), model);
   const { connectors: [larkcli], load: loadLarkcli, loading: connectorLoading, error: connectorError, onSaved } =
-    useDetailConnectors(connectorId ? [connectorId] : [], manager, !!projection);
+    useDetailConnectors(connectorId ? [connectorId] : [], manager, model.readConnectors);
 
-  const serviceConnection = projectedSections(projection, "connection", "service")[0];
-  const botEditable = !projection || (!!serviceConnection && editableSection(serviceConnection));
-  const channelSection = projectedSections(projection, "conversation_and_push", "channel")[0];
-  const canDeliver = !projection || (!!channelSection && editableSection(channelSection));
-  const editInbox = !projection || projectedSections(projection, "inbox_and_sync", "connector").some(editableSection);
-  const showExternalSources = !!channelId && (!projection || projectedSections(projection, "external_sources", "channel").some(editableSection));
+  const showService = model.canShow("connection", "service");
+  const botEditable = model.canEdit("connection", "service");
+  const canDeliver = !!channelId && model.canEdit("conversation_and_push", "channel", channelId);
+  const editInbox = model.canEdit("inbox_and_sync", "connector", connectorId ?? undefined);
+  const showExternalSources = !!channelId && model.canEdit("external_sources", "channel", channelId);
 
   const feishuCtl = useFeishuBotController(client, botEditable || canDeliver, loadLarkcli, channelCtl.load);
   const { status, loading, saving, error, form, changed, created, now, reloadAll, edit, run, sendTest } = feishuCtl;
-  const credentialsReadOnly = serviceConnection?.credentials_read_only === true || status?.from_config === true;
+  const credentialsReadOnly = model.credentialsReadOnly === true || status?.from_config === true;
 
   const subscriptions = countsOf(useSubscriptionSummary(manager), (l) => l.connector === connectorId);
   const bindingSummary = useExternalBindingSummary(manager, "lark");
   const machines = useStore((s) => s.machines);
   const fullReplyDetail = useId();
-  const larkcliActions = useActions("larkcli", () => loadLarkcli({ fresh: true }), client);
+  const larkcliActions = useActions(() => loadLarkcli({ fresh: true }), client);
 
   const [scanStarted, setScanStarted] = useState(false);
   const [hasLarkSync, setHasLarkSync] = useState(false);
@@ -493,7 +535,7 @@ export function FeishuBotDetail({
   const handleLarkSyncPresence = useCallback((present: boolean) => setHasLarkSync(present), []);
 
   const refreshAll = () => {
-    projection?.refresh();
+    model.refresh();
     void loadLarkcli({ fresh: true });
     if (channelId) void channelCtl.load();
     if (botEditable || canDeliver) void feishuCtl.load();
@@ -503,7 +545,7 @@ export function FeishuBotDetail({
   const description = target.description ?? t("settings-integrations.feishu_bot_description");
   const pairing = livePairing(status, now);
   const noApp = Boolean(botEditable && status && !status.has_secret && !credentialsReadOnly);
-  const serviceReadOnly = Boolean(serviceConnection && !botEditable);
+  const serviceReadOnly = showService && !botEditable;
 
   // Determine channel settings link (avoid self-link back to feishu-bot).
   const channelDetail: ChannelDetail | null = channelCtl.detail;
@@ -531,8 +573,8 @@ export function FeishuBotDetail({
       <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", tone ? BOT_DOT[tone] : "bg-line-strong")} />
       <span className="truncate">{heroStatusParts.join(" · ")}</span>
     </>
-  ) : projection ? (
-    <ProjectedStatus projection={projection} channel={channelDetail} />
+  ) : model.status ? (
+    <IntegrationStatus status={model.status} channel={channelDetail} />
   ) : channelDetail ? (
     <>
       <span className="truncate">{channelDetail.account?.name}</span>
@@ -655,7 +697,7 @@ export function FeishuBotDetail({
       )}
       {noApp && scanStarted && (
         <BindSteps
-          c={{ id: "feishu", name: t("settings-feishubot.lark_name"), bind: "fields" }}
+          c={{ name: t("settings-feishubot.lark_name"), bind: "fields" }}
           bind={channelCtl.bind}
           title={t("settings-feishubot.create_title")}
           footer={t(larkcli ? "settings-feishubot.create_footer_shared" : "settings-feishubot.create_footer")}
@@ -689,7 +731,7 @@ export function FeishuBotDetail({
           loading={connectorLoading}
           showStatusCard={false}
           hideDanger
-          readOnly={!projectedSections(projection, "connection", "connector").some(editableSection)}
+          readOnly={!model.canEdit("connection", "connector", larkcli.id)}
         />
       )}
     </>
@@ -834,7 +876,7 @@ export function FeishuBotDetail({
   ) : undefined;
 
   // L2-B: Message reading & daily sync (Card 4 lark-cli + Card 5 LarkSync + Card 6 PolicySummaryGroup & Subscriptions).
-  const showInboxSlot = !projection || projectedSections(projection, "inbox_and_sync").length > 0 || showExternalSources;
+  const showInboxSlot = model.canShow("inbox_and_sync") || showExternalSources;
   const hasPolicySubsOtherRows = Boolean((subscriptions && larkcli) || !hasLarkSync);
   const showPolicySubsCard = Boolean(showExternalSources || hasPolicySubsOtherRows);
 
@@ -1245,10 +1287,10 @@ export function FeishuBotDetail({
       onBack={onBack}
       onSwitchAssistant={onSwitchAssistant}
       onRefresh={refreshAll}
-      refreshDisabled={connectorLoading || channelCtl.loading || loading || projection?.loading}
+      refreshDisabled={connectorLoading || channelCtl.loading || loading || model.loading}
       mark={<BuiltinMark id={target.id} channel={channelDetail} />}
       title={title}
-      badge={originBadgeLabel(projection?.detail.item.origin, "builtin")}
+      badge={originBadgeLabel(model.item?.origin, "builtin")}
       status={heroStatus}
       headerLoading={(channelCtl.loading || loading) && !channelDetail && !status}
       headerBody={description ? <p className="text-meta leading-relaxed text-ink-2">{description}</p> : undefined}
@@ -1256,7 +1298,7 @@ export function FeishuBotDetail({
       heroActionStrip={heroActionStrip}
       heroActionTone={heroActionTone}
       readOnlyNotice={serviceReadOnly ? `${t("settings-integrations.projection_read_only")} · ${t("settings-integrations.read_only_admin_hint")}` : undefined}
-      projection={projection}
+      model={model}
       slots={slots}
       sectionTitles={{
         channel: t("settings-integrations.feishu_section_chat"),

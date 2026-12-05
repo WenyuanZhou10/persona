@@ -368,7 +368,7 @@ func routedCardRelay(ix proto.Interaction, src string, now time.Time, data promp
 var errStandalonePermissionStale = errors.New("the main conversation no longer holds this permission")
 
 func (msg relayMsg) standalonePermission() bool {
-	return msg.Card != "" && (msg.Tool == cardAgentPermission || msg.Tool == cardAgentQuestion || msg.Tool == cardExtensionApproval || msg.Tool == cardToolPermission || msg.Tool == cardAskUser || msg.Tool == cardConfirmOutbound)
+	return msg.Card != "" && (msg.Tool == cardAgentPermission || msg.Tool == cardAgentQuestion || msg.Tool == cardExtensionApproval || msg.Tool == cardParkWatchApproval || msg.Tool == cardToolPermission || msg.Tool == cardAskUser || msg.Tool == cardConfirmOutbound)
 }
 
 // pendingStandalonePermission binds a relay to the same card and route that queued it.

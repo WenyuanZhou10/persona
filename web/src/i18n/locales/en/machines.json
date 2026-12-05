@@ -68,7 +68,7 @@
   "res_now": "Now {tokens}",
   "res_projected_end": "Projected {tokens}",
   "res_usual_end": "Usual {tokens}",
-  "res_chart_label": "Today's tokens so far, with the projection and a usual day",
+  "res_chart_label": "Today's usage so far, with the projection and a usual day",
   "res_per_minute": "Per minute now",
   "res_hits": "Cache hits",
   "res_requests": "Requests",

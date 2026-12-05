@@ -30,7 +30,10 @@ import { StatusMark } from "../../ui/StatusMark";
 import { useNow } from "../../ui/atoms";
 import { AgentRowMenu } from "../AgentMenus";
 import { DeleteSessionDialog, RenameDialog } from "../chat/SessionDialogs";
+import { lazyDialog } from "../LazyOverlay";
 import { LinkTodoDialog } from "../LinkTodoDialog";
+
+const MoveToDirectionDialog = lazyDialog(() => import("../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog));
 import { type GoFn, GroupCount, type RegFn, type RowMenuFn, Section, SidebarGroup } from "../SidebarParts";
 import { SessionRow } from "../SidebarRows";
 import { NeedsCount, ShowMoreRow } from "../SidebarSection";
@@ -204,6 +207,7 @@ export function HighlightsList({
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [deleting, setDeleting] = useState<Session | null>(null);
   const [linkTarget, setLinkTarget] = useState<Session | null>(null);
+  const [moveTarget, setMoveTarget] = useState<Session | null>(null);
   const onRowMenu = useCallback<RowMenuFn>((s, anchor, at, readSource) => {
     setRowMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at, readSource }));
   }, []);
@@ -363,6 +367,7 @@ export function HighlightsList({
           onRename={setRenaming}
           onDelete={setDeleting}
           onLinkTodo={setLinkTarget}
+          onMoveToDirection={setMoveTarget}
         />
       )}
       {renaming && <RenameDialog open session={renaming} onClose={() => setRenaming(null)} />}
@@ -375,6 +380,7 @@ export function HighlightsList({
         />
       )}
       <LinkTodoDialog open={Boolean(linkTarget)} session={linkTarget ?? undefined} onClose={() => setLinkTarget(null)} />
+      <MoveToDirectionDialog open={Boolean(moveTarget)} session={moveTarget ?? undefined} onClose={() => setMoveTarget(null)} />
     </div>
   );
 }

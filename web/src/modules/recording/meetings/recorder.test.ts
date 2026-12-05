@@ -62,6 +62,7 @@ function harness(transcription = "hub") {
       return { gaps: [] as [number, number][] };
     }),
     locks: null,
+    keep: vi.fn(async (_id: string, _reason: string) => ({ kept: true })),
     now: () => 1_764_000_000_000,
     uuid: () => "0d3c2b1a-0000-4000-8000-000000000001",
     setTimer: (f: () => void, ms: number) => timers.push({ f, ms }),
@@ -383,5 +384,89 @@ describe("a meeting recorded in this browser", () => {
     r.setRecorderDeps(h.deps);
     await r.startRecording("tab", "");
     expect(r.recording()).toMatchObject({ phase: "failed", error: "not_allowed" });
+  });
+});
+
+// #22551, #22594: any device or tab can end it through the hub; it ends here as after the page's End.
+describe("ended elsewhere through the hub", () => {
+  async function recording(h: ReturnType<typeof harness>) {
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+    await r.startRecording("mic", "");
+    const s = h.sockets[0];
+    s.onopen?.({});
+    h.say(s, { type: "ready", from: 0, gaps: [], next: 0 });
+    h.speak(1.5);
+    return { r, s };
+  }
+
+  it("ends on the socket's stop: the end, what is kept, the complete upload, and says it was ended elsewhere", async () => {
+    const h = harness();
+    const { r, s } = await recording(h);
+    h.say(s, { type: "stop" });
+    await settle();
+    expect(s.sent.filter((d) => typeof d === "string").map((d) => JSON.parse(d as string).type)).toContain("end");
+    expect(h.audio.close).toHaveBeenCalled();
+    expect(h.uploads.at(-1)).toMatchObject({ complete: true });
+    expect(r.recording()).toMatchObject({ phase: "ended", endedElsewhere: true });
+    expect(r.finishingMeetings()).toEqual([]);
+  });
+
+  it("ends when the hub ended it (recording_stopped), dropping sound the hub takes no more", async () => {
+    const h = harness();
+    h.deps.uploadAudio.mockRejectedValue(Object.assign(new Error("stopped"), { status: 409, code: "recording_stopped" }));
+    const { r, s } = await recording(h);
+    h.say(s, { type: "error", code: "recording_stopped", fatal: true });
+    await settle();
+    expect(r.recording()).toMatchObject({ phase: "ended", endedElsewhere: true, error: null });
+    expect(h.store.seconds("0d3c2b1a-0000-4000-8000-000000000001")).toEqual([]);
+    expect(r.finishingMeetings()).toEqual([]); // nothing left waiting to be sent
+  });
+
+  it("ends when an upload's 200 says stop (its socket down)", async () => {
+    const h = harness();
+    const { r } = await recording(h);
+    h.deps.upload.mockImplementation(async (_id: string, body: Record<string, unknown>) => {
+      h.uploads.push(body);
+      return { transcription: "hub", stop: true } as never;
+    });
+    h.timers.find((x) => x.ms === 30_000)!.f(); // the 30-second upload
+    await settle();
+    expect(r.recording()).toMatchObject({ phase: "ended", endedElsewhere: true });
+  });
+
+  it("ends when another tab of this browser asks (the hub too old to end it)", async () => {
+    const h = harness();
+    const { r } = await recording(h);
+    const { MEETINGS_CHANNEL } = await import("./meeting-parts");
+    const other = new BroadcastChannel(MEETINGS_CHANNEL);
+    other.postMessage({ type: "end", id: "someone-else" });
+    other.postMessage({ type: "end", id: "0d3c2b1a-0000-4000-8000-000000000001" });
+    other.close();
+    await vi.waitFor(() => expect(r.recording()).toMatchObject({ phase: "ended", endedElsewhere: true }));
+  });
+
+  it("shows the hub's reminder until Keep Recording tells the hub, and drops it when it ends (#22603)", async () => {
+    const h = harness();
+    const { r, s } = await recording(h);
+    h.say(s, { type: "reminder", reason: "quiet", minutes: 20 });
+    expect(r.recording()?.reminder).toEqual({ reason: "quiet", minutes: 20 });
+    h.say(s, { type: "reminder", reason: "loud", minutes: 5 }); // a reason this page does not know: none
+    expect(r.recording()?.reminder).toEqual({ reason: "quiet", minutes: 20 });
+    r.keepRecording();
+    expect(r.recording()?.reminder).toBeNull();
+    expect(h.deps.keep).toHaveBeenCalledWith("0d3c2b1a-0000-4000-8000-000000000001", "quiet");
+    h.say(s, { type: "reminder", reason: "long", minutes: 180 });
+    await r.stopRecording();
+    expect(r.recording()?.reminder).toBeNull();
+  });
+
+  it("holds the page's own reload for a new build while it records, and lets go once it ends", async () => {
+    const h = harness();
+    const nv = await import("../../../lib/new-version");
+    const { r } = await recording(h);
+    expect(nv.reloadHeld()).toBeTruthy();
+    await r.stopRecording();
+    expect(nv.reloadHeld()).toBeUndefined();
   });
 });

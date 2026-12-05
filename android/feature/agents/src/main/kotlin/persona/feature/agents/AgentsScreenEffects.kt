@@ -91,6 +91,15 @@ internal fun AgentsScreenEffects(
             model.refresh()
         }
     }
+    LaunchedEffect(creation?.startedCompareGroupId) {
+        creation?.startedCompareGroupId?.let { groupId ->
+            newAgent = false
+            historyMachine = null
+            historySession = null
+            navigator.navigate(CompareRunsRoute(groupId))
+            creationModel?.compareOpened()
+        }
+    }
     val cardRequest by cardRequests.requests.collectAsStateWithLifecycle()
     LaunchedEffect(cardRequest, everyRequest) {
         val asked = cardRequest ?: return@LaunchedEffect

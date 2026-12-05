@@ -334,11 +334,15 @@ describe("the task-workspace module", () => {
     expect(
       host.querySelector('[data-testid="tw-direction-section"][data-direction-id="dir_arch"]')?.textContent,
     ).toContain("Ship task workspace board");
-    // Direction is elevated to TaskDetailView's sticky top bar breadcrumb; repositories integrate natively.
+    // Direction is elevated to TaskDetailView's sticky top bar breadcrumb; bound repositories merge into
+    // Tier 2 External Sources, and the unified Relations & Orchestration module sits at the bottom after Tier 2.
     expect(host.querySelector('[data-testid="task-detail-breadcrumb"]')?.textContent).toContain("Tasks Architecture");
-    expect(host.querySelector('[data-testid="task-workspace-detail-context"]')?.textContent).toContain(
-      "nwverse/persona",
-    );
+    const linksEl = host.querySelector('[data-testid="task-links-section"]')!;
+    expect(linksEl?.textContent).toContain("nwverse/persona");
+    const slotEl = host.querySelector('[data-testid="task-workspace-detail-context"]')!;
+    expect(slotEl).not.toBeNull();
+    expect(slotEl.querySelector('[data-testid="tw-orch-btn-hierarchy"]')?.getAttribute("aria-selected")).toBe("true");
+    expect(Boolean(linksEl.compareDocumentPosition(slotEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
     // Switch back to minimalist Core flat list, then return to Workspace Board via SegmentedTrack switcher.
     // The mounted TaskDetailView node is preserved across both switches with zero detail re-fetches!

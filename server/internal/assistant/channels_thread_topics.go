@@ -5,7 +5,6 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -60,36 +59,6 @@ func (b *channelThreadTopics) clone() *channelThreadTopics {
 	return next
 }
 
-// restoreThreadTopics imports rows left by older managers. An older manager refreshed both known aliases to
-// the same conversation, so those rows already supply evidence of shared identity.
-func restoreThreadTopics(rows map[string]*channelThread) *channelThreadTopics {
-	b := newChannelThreadTopics()
-	byConversation := make(map[[2]string]channelTopicID)
-	for _, key := range slices.Sorted(maps.Keys(rows)) {
-		binding := rows[key]
-		if key == "" || binding == nil || binding.SessionID == "" {
-			continue
-		}
-		conversation := [2]string{binding.MachineID, binding.SessionID}
-		id := byConversation[conversation]
-		if !id.present() {
-			id = newChannelTopicID()
-			byConversation[conversation] = id
-			b.Entities[id] = channelTopic{Generation: 1, Binding: *binding}
-		}
-		topic := b.Entities[id]
-		if binding.At.After(topic.Binding.At) {
-			topic.Binding = *binding
-		}
-		if strings.HasPrefix(key, "v2:topic:") {
-			topic.StructuredKey = key
-		}
-		b.Entities[id] = topic
-		b.Aliases[key] = id
-	}
-	return b
-}
-
 // matchingKeys protects a different structured topic from an opaque key that the producer has reused.
 func (b *channelThreadTopics) matchingKeys(keys threadRouteKeys) threadRouteKeys {
 	if keys.alias == "" || b == nil {
@@ -124,17 +93,6 @@ func (b *channelThreadTopics) join(primary, alias channelTopicID, now time.Time,
 			b.Aliases[key] = primary
 		}
 	}
-}
-
-// legacyBindings is the projection for an older manager reading the channels setting after a downgrade.
-func (b *channelThreadTopics) legacyBindings() map[string]*channelThread {
-	rows := make(map[string]*channelThread)
-	for key, id := range b.Aliases {
-		if binding := b.Entities[id].Binding; binding.SessionID != "" {
-			rows[key] = &binding
-		}
-	}
-	return rows
 }
 
 const (

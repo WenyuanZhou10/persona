@@ -204,10 +204,12 @@ export async function sendKept(d: SendDeps, id: string, only?: [number, number][
  *  it is gone: what it lacked stays out), or waiting (the hub could not be reached: tried again later). */
 export type FinishOutcome = { kind: "sent" } | { kind: "too_late"; seconds: number } | { kind: "waiting" };
 
-/** The hub's refusals that no later try changes: the final pass started, the transcript expired, the recording gone. */
+/** The hub's refusals that no later try changes: the final pass started, the transcript expired, the recording gone, or
+ *  the hub ended the meeting and takes nothing past its end (#22551). */
 export function finalRefusal(e: unknown): boolean {
   const err = e as { status?: number; code?: string } | null;
-  return err?.status === 404 || err?.status === 410 || err?.code === "transcription_final" || err?.code === "transcript_expired" || err?.code === "not_hub";
+  return err?.status === 404 || err?.status === 410 || err?.code === "transcription_final" || err?.code === "transcript_expired" || err?.code === "not_hub" ||
+    err?.code === "recording_stopped";
 }
 
 /** Finishes a meeting this browser did not: its kept sound, then the complete upload, then the copy forgotten. */

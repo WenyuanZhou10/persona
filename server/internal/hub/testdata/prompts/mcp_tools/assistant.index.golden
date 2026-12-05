@@ -47,10 +47,6 @@ kb_search
 kb_list
 kb_get
 kb_update
-kb_history_plan
-kb_history_status
-kb_history_stop
-kb_history_resume
 persona_settings
 secret_run
 skill_import
@@ -77,6 +73,7 @@ conversation_rename
 conversation_archive
 conversation_unarchive
 conversation_tags_set
+owner_messages
 conversation_new
 conversation_send
 task_plan
@@ -105,6 +102,10 @@ leader_progress
 decision_record
 decisions_query
 rulebook_read
+kb_history_plan
+kb_history_status
+kb_history_stop
+kb_history_resume
 todo_split
 todo_merge
 todo_external_run

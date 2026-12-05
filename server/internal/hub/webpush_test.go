@@ -179,6 +179,7 @@ func webOpened(t *testing.T, b *webpushtest.Browser, r pushedRequest) map[string
 func TestWebPushDeliversNotifyEventsToASubscribedBrowser(t *testing.T) {
 	f := newFakePushService(t)
 	h := webPushHub(t, f)
+	disablePushGradingForTest(t, h.push)
 	mux := h.routes()
 	code, out := call(t, mux, "GET", "/api/v1/push/web", h.cfg.Token, "")
 	key, _ := out["key"].(string)
@@ -241,6 +242,7 @@ func TestWebPushDeliversNotifyEventsToASubscribedBrowser(t *testing.T) {
 func TestWebPushSkipsABrowserWithAPageOpen(t *testing.T) {
 	f := newFakePushService(t)
 	h := webPushHub(t, f)
+	disablePushGradingForTest(t, h.push)
 	mux := h.routes()
 	b := f.browser(t, "/push/open")
 	subscribe(t, h, mux, "web-open", b, "")
@@ -281,6 +283,7 @@ func TestWebPushSkipsABrowserWithAPageOpen(t *testing.T) {
 func TestWebPushFollowsTheBrowsersSettings(t *testing.T) {
 	f := newFakePushService(t)
 	h := webPushHub(t, f)
+	disablePushGradingForTest(t, h.push)
 	mux := h.routes()
 	b := f.browser(t, "/push/prefs")
 	subscribe(t, h, mux, "web-prefs", b, "")
@@ -349,6 +352,7 @@ func TestWebPushIsWrittenInTheBrowsersLanguage(t *testing.T) {
 func TestWebPushRetriesAndDropsAGoneSubscription(t *testing.T) {
 	f := newFakePushService(t)
 	h := webPushHub(t, f)
+	disablePushGradingForTest(t, h.push)
 	h.push.web.retryWaits = []time.Duration{time.Millisecond, time.Millisecond}
 	mux := h.routes()
 	b := f.browser(t, "/push/gone")
@@ -419,6 +423,7 @@ func TestWebPushDispatchFinishesAnOlderAlertBeforeANewerOne(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakePushService(t)
 			h := webPushHub(t, f)
+			disablePushGradingForTest(t, h.push)
 			h.push.web.retryWaits = []time.Duration{500 * time.Millisecond}
 			mux := h.routes()
 			b := f.browser(t, "/push/fifo")
@@ -454,6 +459,7 @@ func TestWebPushDispatchAdvancesAfterTerminalFailure(t *testing.T) {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			f := newFakePushService(t)
 			h := webPushHub(t, f)
+			disablePushGradingForTest(t, h.push)
 			mux := h.routes()
 			b := f.browser(t, "/push/terminal")
 			subscribe(t, h, mux, "web-terminal", b, "")
@@ -499,6 +505,7 @@ func TestWebPushDispatchAdvancesAfterTerminalFailure(t *testing.T) {
 func TestWebPushDispatchAdvancesAfterTimeout(t *testing.T) {
 	f := newFakePushService(t)
 	h := webPushHub(t, f)
+	disablePushGradingForTest(t, h.push)
 	h.push.web.client.Timeout = 75 * time.Millisecond
 	mux := h.routes()
 	b := f.browser(t, "/push/timeout")
@@ -633,6 +640,7 @@ func TestWebPushDispatchDoesNotBlockAnotherSubscription(t *testing.T) {
 func TestWebPushDispatchRetainsDifferentAndUntaggedAlerts(t *testing.T) {
 	f := newFakePushService(t)
 	h := webPushHub(t, f)
+	disablePushGradingForTest(t, h.push)
 	mux := h.routes()
 	b := f.browser(t, "/push/retain")
 	subscribe(t, h, mux, "web-retain", b, "")
@@ -969,6 +977,7 @@ func TestDoctorListsWebPushBrowsers(t *testing.T) {
 func TestWebPushUntaggedNoticesHaveNoTopic(t *testing.T) {
 	f := newFakePushService(t)
 	h := webPushHub(t, f)
+	disablePushGradingForTest(t, h.push)
 	mux := h.routes()
 	b := f.browser(t, "/push/one")
 	subscribe(t, h, mux, "web-one", b, "")

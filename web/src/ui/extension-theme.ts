@@ -1,5 +1,5 @@
 import tokens from "../styles.css?page-tokens";
-import { SCHEME_ATTR } from "../lib/terminal-appearance";
+import { SCHEME_ATTR } from "../lib/terminal-scheme-attr";
 import type { Tone } from "./tone";
 
 export interface ExtensionTheme {

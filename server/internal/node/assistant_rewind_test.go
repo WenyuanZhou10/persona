@@ -524,3 +524,55 @@ func TestNodeSessionBranchesAndSubtreeRPC(t *testing.T) {
 		t.Fatalf("unexpected branch subtree items: %+v", subItems)
 	}
 }
+
+func TestClaudeAssistantOfflineListStateRewindAndResend(t *testing.T) {
+	n, argv, _ := claudeRewindTestNode(t, rewindAssistantTranscript("2.1.322"), false)
+	n.claudeV.set("2.1.322")
+	n.setKept([]string{roundConversation}) // as the hub keeps the main/direction assistant conversations listed at rest
+
+	// Idle/at-rest Claude assistant (no live entry in n.procs) is listed from disk with StatusOffline
+	// while still advertising send, rewind, and edit_in_place capabilities (#22457).
+	if roundProc(n) != nil {
+		t.Fatal("expected no live assistant process before rewind")
+	}
+	listed := byID(listSessions(t, n))
+	row, ok := listed[roundConversation]
+	if !ok {
+		t.Fatalf("offline assistant conversation %s not listed; got keys=%v", roundConversation, listed)
+	}
+	if row.Status != proto.StatusOffline {
+		t.Fatalf("expected at-rest assistant status %q, got %q", proto.StatusOffline, row.Status)
+	}
+	if row.Capabilities == nil || !row.Capabilities.Send || row.Capabilities.Rewind == nil || !*row.Capabilities.Rewind ||
+		row.Capabilities.RewindCode == nil || *row.Capabilities.RewindCode || !row.Capabilities.EditInPlace {
+		t.Fatalf("expected offline assistant rewind=true rewind_code=false edit_in_place=true, got %+v", row.Capabilities)
+	}
+
+	// Rewind succeeds while offline without requiring a running process.
+	res, err := n.rewind(context.Background(), roundConversation, rewindOpts{
+		TargetItemID: "u2#0",
+		Restore:      RestoreConversation,
+		Reason:       proto.RewindReasonEdit,
+	})
+	if err != nil {
+		t.Fatalf("offline assistant rewind failed: %v", err)
+	}
+	if res["prompt"] != "second question" || res["anchor_uuid"] != "a1" || res["code_restored"] != false {
+		t.Fatalf("unexpected offline rewind result: %+v", res)
+	}
+
+	// Follow-up send (Phase 2 of in-place edit) spawns a fresh Claude turn resuming at anchor a1.
+	if _, err := n.assistantSend(context.Background(), roundConversation, "", "", "edited while offline", nil, "", ""); err != nil {
+		t.Fatalf("post-rewind send on offline assistant failed: %v", err)
+	}
+	starts := roundStarts(t, argv)
+	if len(starts) != 1 {
+		t.Fatalf("expected 1 fresh Claude spawn after offline rewind, got %d (%v)", len(starts), starts)
+	}
+	if got := argAfter(starts[0], "--resume"); got != roundConversation {
+		t.Fatalf("expected --resume %s, got %q (args=%v)", roundConversation, got, starts[0])
+	}
+	if got := argAfter(starts[0], "--resume-session-at"); got != "a1" {
+		t.Fatalf("expected --resume-session-at a1, got %q (args=%v)", got, starts[0])
+	}
+}

@@ -840,18 +840,15 @@ test('settled Persona ACP turn survives transient unspecified/empty summary_not_
   await node.peer.call('session.send', { session_id: SESSION, text: 'Run work' })
   await until('Persona-owned ACP prompt settled', () => runtime.idle())
 
-  // Transient empty and UNSPECIFIED summary statuses keep settled done in-memory and across restart
-  // when step_count does not exceed the exported steps (lagging or caught up at maxStep + 1 = 6).
+  // Transient empty and UNSPECIFIED summary statuses keep settled done in-memory and across restart,
+  // including when step_count exceeds maxStep + 1 because agy counts internal non-exported steps.
   for (const transientStatus of ['', 'CASCADE_RUN_STATUS_UNSPECIFIED']) {
-    for (const stepCount of [4, 6]) {
+    for (const stepCount of [4, 6, 7]) {
       db.prepare('UPDATE conversation_summaries SET status = ?, step_count = ? WHERE conversation_id = ?').run(transientStatus, stepCount, RAW)
       assert.equal((await refresh(`in-mem-${transientStatus || 'empty'}-${stepCount}`)).status, 'done')
       await restart()
       assert.equal(row().status, 'done', `restarted settled turn stays done under ${transientStatus || '<empty>'} (step_count=${stepCount})`)
     }
-    // Unexported native steps (step_count > maxStep + 1) must stay fail-closed unknown even under UNSPECIFIED/empty.
-    db.prepare('UPDATE conversation_summaries SET status = ?, step_count = 7 WHERE conversation_id = ?').run(transientStatus, RAW)
-    assert.equal((await refresh(`ahead-${transientStatus || 'empty'}`)).status, 'unknown')
   }
   db.prepare('UPDATE conversation_summaries SET status = ?, step_count = 4 WHERE conversation_id = ?').run('CASCADE_RUN_STATUS_UNSPECIFIED', RAW)
 

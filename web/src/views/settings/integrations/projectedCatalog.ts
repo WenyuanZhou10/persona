@@ -1,7 +1,7 @@
 import { t } from "../../../i18n";
 import type { IntegrationAvailability, IntegrationCatalogItem, IntegrationKind, IntegrationRef, IntegrationSourceAvailability } from "../../../lib/integrations-projection-wire";
 import { subscriptionSourceState } from "../../../lib/subscriptions";
-import type { IntegrationView } from "../integrations-route";
+import type { IntegrationView } from "../../../lib/settings-href";
 import type { IntegrationItem, IntegrationTone } from "./catalog";
 
 export const capabilityLabel = {

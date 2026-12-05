@@ -212,6 +212,7 @@ func TestClientHelloAskingForLinkDesktopsGetsThem(t *testing.T) {
 // Persona Link shows; finished turns, reply reminders and other alerts still come.
 func TestWSNotifyMuteWhileLinkDesktop(t *testing.T) {
 	h := newTestHub(t)
+	disablePushGradingForTest(t, h.push)
 	phone := &client{device: "test-device", out: make(chan []byte, 16)}
 	h.mu.Lock()
 	h.clients[phone] = struct{}{}

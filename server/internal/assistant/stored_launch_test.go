@@ -8,9 +8,10 @@ import (
 // What the plan keeps of a start (storedLaunch): the task's own launcher, model, effort, speed and tier, never what the
 // try resolved for it; what the try put in place of the resolved launch (a launcher the computer has for a default it
 // lacks, what an engine ran instead) unless a policy decided it; the permission the try settled unless a policy's preset
-// brought it; and the task's own ultracode where a policy filled it in. CallerPermission separately drives the next start.
+// brought it; and the task's own ultracode and agy_mode where a policy filled them in. CallerPermission separately drives the next start.
 func TestStoredLaunchIsTheTasksOwn(t *testing.T) {
 	on := true
+	boost, none := "boost", ""
 	emptyPermission, explicitPermission := "", "acceptEdits"
 	for _, c := range []struct {
 		name   string
@@ -58,6 +59,12 @@ func TestStoredLaunchIsTheTasksOwn(t *testing.T) {
 			startPick{permission: "acceptEdits"}},
 		{"a policy's ultracode", PlanTask{Launcher: "first", Ultracode: &on}, startPick{}, nil, startFill{ultracode: true}, startNamed{},
 			startPick{}},
+		{"a policy's agy_mode", PlanTask{Launcher: "agy", AgyMode: &boost}, startPick{}, nil, startFill{agyMode: true}, startNamed{},
+			startPick{}},
+		{"a caller's explicit agy_mode opt-out", PlanTask{Launcher: "agy", AgyMode: &none}, startPick{agyMode: &none}, nil, startFill{}, startNamed{},
+			startPick{agyMode: &none}},
+		{"a caller's own agy_mode", PlanTask{Launcher: "agy", AgyMode: &boost}, startPick{agyMode: &boost}, nil, startFill{}, startNamed{},
+			startPick{agyMode: &boost}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			task := c.task

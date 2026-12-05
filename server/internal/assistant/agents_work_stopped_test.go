@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -9,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A stopped Agent cannot receive Continue, but the manager can still retire its own card. Resolving that card removes
@@ -33,7 +36,7 @@ func TestStoppedAgentWorkCardDismissClearsNeedsYou(t *testing.T) {
 	if ix.Questions[0].Options[0].Action != "" || ix.Questions[0].Options[1].Action != proto.QuestionOptionDefer {
 		t.Fatalf("work-card actions were not explicit: %+v", ix.Questions[0].Options)
 	}
-	w.InteractionID = ix.ID
+	w.InteractionID = wireids.InteractionID(ix.ID)
 	entry := db.SessionWork{MachineID: "mac", SessionID: row.SessionID, TurnAt: turn, InteractionID: ix.ID, Work: w}
 	s.work.mu.Lock()
 	s.work.init()

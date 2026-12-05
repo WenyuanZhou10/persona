@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -64,13 +65,13 @@ func (s *Service) reconcileLogicalInput(ctx context.Context, st logicalSwitchSto
 	if receipt.Accepted {
 		outcome = "accepted"
 	}
+	operation := ""
 	if input.DispatchEpoch < c.Epoch {
 		err = delivery.ResolveHistoricalConversationDelivery(ctx, c.MachineID, c.SessionID, c.Epoch, input, outcome)
 	} else {
 		if input.DispatchEpoch != c.Epoch || input.DispatchSegment != active.ID || input.DispatchMachine != active.MachineID || input.DispatchSession != active.SessionID {
 			return blocked("dispatch identity conflicts with current activation; explicit audited resolution required")
 		}
-		operation := ""
 		if c.Switch != nil && c.Switch.Phase == "active" && c.Switch.ExpectedEpoch+1 == c.Epoch && c.Switch.TargetSegment == input.DispatchSegment {
 			operation = c.Switch.OperationID
 		}
@@ -84,6 +85,9 @@ func (s *Service) reconcileLogicalInput(ctx context.Context, st logicalSwitchSto
 		return err
 	}
 	s.logicalRebind(ctx, next)
+	if operation != "" && outcome == "rejected" && c.Switch != nil && clearIntent(c.Switch) == nil {
+		s.logicalSwitchRejectedNotice(ctx, cmp.Or(next, c), c.Switch, "first turn refused")
+	}
 	s.logicalChanged()
 	s.publishSoon()
 	s.historyWake()

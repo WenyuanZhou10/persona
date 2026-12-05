@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,7 +126,7 @@ func TestAgyHookReportValidation(t *testing.T) {
 	n := agyNode(t, map[string][]host.Agent{host.Herdr: {row}})
 	for name, in := range map[string]nodeclient.AgyReport{
 		"not a uuid":     {Event: "PreInvocation", Conversation: "../etc"},
-		"unknown event":  {Event: "PostToolUse", Conversation: hookConvA},
+		"unknown event":  {Event: "UnknownEvent", Conversation: hookConvA},
 		"path outside":   {Event: "Stop", Conversation: hookConvA, TranscriptPath: "/etc/passwd"},
 		"path traversal": {Event: "Stop", Conversation: hookConvA, TranscriptPath: filepath.Join(n.agyDataRoot(), "..", "x")},
 		"empty conv":     {Event: "Stop"},
@@ -156,12 +157,15 @@ func TestAgyHookReportOnlyForAgyRows(t *testing.T) {
 
 func TestAgyHooksInstall(t *testing.T) {
 	dir := t.TempDir()
+	const token = "csrf-test-sentinel-not-a-credential"
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", token)
 	path := filepath.Join(dir, "config", "hooks.json")
 	other := `{
   "herdr": {
     "PreInvocation": [{"command": "bash x", "timeout": 10, "type": "command"}]
   },
-  "moshi-hook": {"Stop": [{"command": "m", "timeout": 5, "type": "command"}], "enabled": true}
+  "moshi-hook": {"Stop": [{"command": "m", "timeout": 5, "type": "command"}], "enabled": true},
+  "persona": {"Stop": [{"command": "old hook"}]}
 }
 `
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -186,13 +190,39 @@ func TestAgyHooksInstall(t *testing.T) {
 	}
 	var top map[string]map[string]json.RawMessage
 	b, _ := os.ReadFile(path)
+	if !strings.Contains(string(b), `"herdr"`) || !strings.Contains(string(b), `"moshi-hook"`) || !strings.Contains(string(b), `"enabled": true`) || !strings.Contains(string(b), "bash x") || strings.Contains(string(b), `"persona"`) {
+		t.Fatalf("legacy cleanup changed other groups: %s", b)
+	}
+	b, _ = os.ReadFile(agyPluginFile(path, "hooks.json"))
 	if err := json.Unmarshal(b, &top); err != nil {
 		t.Fatal(err)
 	}
-	if len(top) != 3 || top["herdr"] == nil || top["moshi-hook"]["enabled"] == nil || top["persona"]["PreInvocation"] == nil || top["persona"]["Stop"] == nil {
+	if len(top) != 1 || len(top[agyHooksGroup]) != 4 {
 		t.Fatalf("groups after install: %s", b)
 	}
-	cmd := string(top["persona"]["Stop"])
+	manifest, _ := os.ReadFile(filepath.Join(dir, "config", "plugins", "persona-agy", "plugin.json"))
+	var meta map[string]string
+	if json.Unmarshal(manifest, &meta) != nil || meta["name"] != "persona-agy" || meta["version"] != "1.0.0" {
+		t.Fatalf("manifest: %s", manifest)
+	}
+	for _, event := range []string{"SessionStart", "PreInvocation", "PostToolUse", "Stop"} {
+		if !strings.Contains(string(top[agyHooksGroup][event]), "--agy "+event) {
+			t.Errorf("missing hook command for %s", event)
+		}
+		var entries []map[string]json.RawMessage
+		if json.Unmarshal(top[agyHooksGroup][event], &entries) != nil || len(entries) != 1 {
+			t.Fatalf("invalid %s entries", event)
+		}
+		if event == "PostToolUse" {
+			var hooks []map[string]json.RawMessage
+			if string(entries[0]["matcher"]) != `"*"` || entries[0]["command"] != nil || json.Unmarshal(entries[0]["hooks"], &hooks) != nil || len(hooks) != 1 || hooks[0]["command"] == nil {
+				t.Fatal("PostToolUse must use a native matcher group")
+			}
+		} else if entries[0]["command"] == nil || entries[0]["hooks"] != nil {
+			t.Fatalf("%s must use flat hook entries", event)
+		}
+	}
+	cmd := string(top[agyHooksGroup]["Stop"])
 	for _, part := range []string{"'/opt/my tools/personad' hook --persona-home /data/persona --agy Stop", `"timeout": 5`} {
 		if !strings.Contains(cmd, part) {
 			t.Errorf("Stop entry %s lacks %q", cmd, part)
@@ -208,6 +238,18 @@ func TestAgyHooksInstall(t *testing.T) {
 	if changed, _ = installAgyHooks(path, moved); !changed {
 		t.Error("a stale entry was not rewritten")
 	}
+	if err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() {
+			data, readErr := os.ReadFile(path)
+			if strings.Contains(string(data), token) || strings.Contains(string(data), "ANTIGRAVITY_CSRF_TOKEN") {
+				t.Error("CSRF credential written to disk")
+			}
+			return readErr
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if changed, err = uninstallAgyHooks(path); err != nil || !changed {
 		t.Fatalf("uninstall: %v %v", changed, err)
 	}
@@ -220,6 +262,93 @@ func TestAgyHooksInstall(t *testing.T) {
 	}
 	if changed, _ = uninstallAgyHooks(path); changed {
 		t.Error("uninstall of nothing rewrote the file")
+	}
+}
+
+func TestAgyHooksStableBinary(t *testing.T) {
+	home := t.TempDir()
+	stable := filepath.Join(home, ".persona", "bin", "persona-node")
+	writeFile(t, stable, "")
+	siblingDaemon := filepath.Join(home, ".persona", "bin", "personad")
+	writeFile(t, siblingDaemon, "#!/bin/sh\necho personad\n")
+	if err := os.Chmod(siblingDaemon, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias, other := filepath.Join(home, "current"), filepath.Join(home, "other")
+	writeFile(t, other, "")
+	if err := os.Symlink(stable, alias); err != nil {
+		t.Fatal(err)
+	}
+	stStable, err := os.Stat(stable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stDaemon, err := os.Stat(siblingDaemon)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(stStable, stDaemon) {
+		t.Fatal("fixture requires distinct inodes for personad and persona-node")
+	}
+	for _, tc := range []struct {
+		mode      os.FileMode
+		bin, want string
+	}{
+		{0o600, alias, alias}, {0o600, siblingDaemon, siblingDaemon}, {0o600, "", ""},
+		{0o700, alias, stable}, {0o700, stable, stable}, {0o700, siblingDaemon, stable},
+		{0o700, other, other}, {0o700, "/moved/persona-node", "/moved/persona-node"}, {0o700, "", stable},
+	} {
+		if err := os.Chmod(stable, tc.mode); err != nil {
+			t.Fatal(err)
+		}
+		want, err := agyHooksWanted(tc.bin, "", home)
+		if err != nil || stableAgyHookBin(tc.bin, home) != tc.want || !strings.Contains(string(want), tc.want+" hook") {
+			t.Fatalf("binary selection for %o %q: %s %v", tc.mode, tc.bin, want, err)
+		}
+	}
+	t.Setenv("PERSONA_SPLIT_PROGRAMS", "0")
+	if got := stableAgyHookBin(siblingDaemon, home); got != siblingDaemon {
+		t.Fatalf("split-disabled stableAgyHookBin(%q) = %q, want %q", siblingDaemon, got, siblingDaemon)
+	}
+}
+
+func TestAgyHooksUninstallWithInvalidLegacyJSON(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config", "hooks.json")
+	writeFile(t, path, "{invalid")
+	writeFile(t, agyPluginFile(path, "hooks.json"), "{}")
+	writeFile(t, agyPluginFile(path, "plugin.json"), agyPluginManifest)
+	if changed, err := uninstallAgyHooks(path); !changed || err == nil {
+		t.Fatalf("uninstall must remove plugin and report legacy error: %v %v", changed, err)
+	}
+	if _, err := os.Stat(filepath.Dir(agyPluginFile(path, "hooks.json"))); !os.IsNotExist(err) {
+		t.Fatalf("plugin directory remains: %v", err)
+	}
+}
+
+func TestAgyPostToolUsePreservesLifecycle(t *testing.T) {
+	n := agyNode(t, nil)
+	for _, event := range []string{"PreInvocation", "Stop"} {
+		prev := agyHookReport{conversation: hookConvA, path: filepath.Join(n.agyDataRoot(), "original"), event: event, promptDigest: "turn", invocationSteps: 7, settled: event == "Stop"}
+		n.agyReports = map[string]agyHookReport{"w1:p1": prev}
+		in, _ := json.Marshal(nodeclient.AgyReport{Event: "PostToolUse", Conversation: hookConvA, TranscriptPath: filepath.Join(n.agyDataRoot(), "tool"), PromptDigest: "tool", InvocationSteps: 99,
+			Settled: !prev.settled, LoopbackAddr: "127.0.0.1:12345", PID: 42})
+		n.agyHookKind(sockRequest{Pane: "w1:p1", Input: in})
+		got := n.agyReports["w1:p1"]
+		if !got.at.After(prev.at) || got.loopbackAddr != "127.0.0.1:12345" || got.pid != 42 {
+			t.Fatalf("tool observation metadata: %+v", got)
+		}
+		n.hookReport("w1:p1", "PostToolUse", hookConvA)
+		if later := n.agyReports["w1:p1"]; later.loopbackAddr != got.loopbackAddr || later.pid != got.pid {
+			t.Fatalf("tool observation lost endpoint metadata: %+v", later)
+		}
+		got.at, got.loopbackAddr, got.pid = prev.at, prev.loopbackAddr, prev.pid
+		if got != prev {
+			t.Fatalf("tool observation erased %s lifecycle: %+v", event, got)
+		}
+	}
+	n.hookReport("w1:p1", "PostToolUse", hookConvB)
+	if got := n.agyReports["w1:p1"]; got.event != "PostToolUse" || got.promptDigest != "" || got.invocationSteps != 0 || got.settled || got.loopbackAddr != "" || got.pid != 0 {
+		t.Fatalf("new conversation inherited lifecycle or endpoint metadata: %+v", got)
 	}
 }
 
@@ -384,5 +513,21 @@ func TestAgyHookOverTheSocket(t *testing.T) {
 	}
 	if got := n.agyReported(row); got != hookConvA {
 		t.Errorf("node's conversation = %q", got)
+	}
+	env["ANTIGRAVITY_LS_ADDRESS"] = "[::1]:12345"
+	for _, event := range []string{"SessionStart", "PostToolUse"} {
+		nodeclient.RunAgyHook(ctx, []string{event}, strings.NewReader(input), &out, func(k string) string {
+			if k == "ANTIGRAVITY_CSRF_TOKEN" {
+				t.Error("hook read CSRF credential")
+			}
+			return env[k]
+		})
+		n.mu.Lock()
+		report := n.agyReports[row.PaneID]
+		n.mu.Unlock()
+		if report.event != "SessionStart" || report.loopbackAddr != "[::1]:12345" || report.pid != os.Getppid() {
+			t.Fatalf("%s metadata: %+v", event, report)
+		}
+		delete(env, "ANTIGRAVITY_LS_ADDRESS") // later hooks preserve SessionStart's endpoint
 	}
 }

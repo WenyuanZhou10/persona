@@ -1,10 +1,10 @@
-// Native Task Workspace detail integration (`tasks.detail` slot, #19908 P4-6 / P4-14b).
-// Eliminates the legacy heavy "Workspace context" wrapper box and N+1 subtask hydration storm:
+// Native Task Workspace detail integration (`tasks.detail` slot, #19908 P4-6 / P4-14b / P4-19c).
+// Mounted at Tier 5 (bottom of TaskDetailView, right before audit/timeline):
 // - Contributes clickable Direction › Parent breadcrumb + subtask progress to TaskDetailView's sticky header.
+// - Contributes bound repositories to TaskDetailView's Tier-2 External Sources section (zero duplicate rows).
 // - Consumes P4-14a `hierarchy.parent` and `hierarchy.child_items` directly (zero N+1 requests).
-// - Renders active subtasks as compact single-line rows with Core phase dots; folds done/cancelled
-//   subtasks using the exact todos_v2 rule (`openChildren.length === 0 && doneChildren.length <= 3`).
-// - Natively integrates bound repositories and progressive-disclosure orchestration.
+// - Renders a single unified bottom "Relations & orchestration" module with SegmentedTrack tabs:
+//   Hierarchy (default active: Direction -> Parent -> Current -> Subtasks + quick-add) | Split | Merge | Causal trace.
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { TaskDetailSlotProps } from "../../core/module-host";
 import {
@@ -19,7 +19,7 @@ import {
 } from "../../features/tasks";
 import { formatDate, t } from "../../i18n";
 import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
-import { ago, safeWebURL } from "../../lib/format";
+import { ago } from "../../lib/format";
 import { composing } from "../../lib/send-history";
 import type { TodoBoardProjection } from "../../lib/todo-board-wire";
 import { cx, IconButton, Spinner, toast } from "../../ui/atoms";
@@ -298,6 +298,15 @@ export function TaskWorkspaceDetailContext({
     summaryNeedsYou,
   ]);
 
+  // Sync workspace-bound repositories into Tier 2 External Sources so they merge into repo cards
+  // without rendering a redundant isolated "Repositories" row.
+  const boundRepos = context?.repositories;
+  useEffect(() => {
+    if (!headerBridge?.setRepositories) return;
+    headerBridge.setRepositories(boundRepos ?? []);
+    return () => headerBridge.setRepositories?.([]);
+  }, [headerBridge, boundRepos]);
+
   const candidateTasks = useMemo<CandidateTaskOption[]>(() => {
     const map = new Map<string, CandidateTaskOption>();
     for (const item of getCachedTaskList(manager)?.tasks ?? []) {
@@ -407,17 +416,23 @@ export function TaskWorkspaceDetailContext({
     }
   };
 
+  // Only show a subtle KB project tag when explicitly bound to a distinct KB project
+  // whose label differs from the direction label (ignoring case & whitespace).
+  const explicitProjectLabel = useMemo(() => {
+    const raw = context?.projectLabel?.trim();
+    if (!raw) return undefined;
+    const dirLabel = context?.direction?.label?.trim();
+    if (dirLabel && raw.toLowerCase() === dirLabel.toLowerCase()) return undefined;
+    const matchedGroup = (board?.project_groups ?? []).find((pg) =>
+      pg.todo_ids.includes(taskId as never),
+    );
+    if (matchedGroup && !matchedGroup.project?.trim()) return undefined;
+    return raw;
+  }, [context?.projectLabel, context?.direction?.label, board?.project_groups, taskId]);
+
   // Stay completely absent when this Manager does not serve task-workspace routes (404).
   if (moduleUnavailable && !hasContext) return null;
   if (!hasContext && !hierarchy && !board) return null;
-
-  const hasSubtasksSection =
-    totalChildren > 0 || (context?.childSummary && context.childSummary.total > 0) || (canWrite && !moduleUnavailable);
-
-  const hasMetaStrip = Boolean(
-    context?.projectLabel ||
-      (context?.repositories.length ?? 0) > 0,
-  );
 
   const renderSubtaskRow = (child: SubtaskRowData) => {
     const parsed = child.phase ? parseCoreTaskPhase(child.phase) : undefined;
@@ -470,205 +485,111 @@ export function TaskWorkspaceDetailContext({
     );
   };
 
-  return (
-    <div
-      className="tw-detail-native"
-      data-testid="task-workspace-detail-context"
-      data-workspace-detail-anchor="p4-7"
-    >
-      {/* Inline direction/parent breadcrumb fallback ONLY when rendered standalone outside TaskDetailView */}
-      {!headerBridge && (context?.direction || parentId || context?.parentTitle) && (
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-label text-ink-2">
-          {context?.direction && (
-            <span className="inline-flex min-w-0 items-center gap-1" data-testid="tw-detail-direction">
-              <Icon name="target" size={12} className="shrink-0 text-ink-3" />
-              <span className="truncate">{context.direction.label}</span>
+  const subtasksBranch = (
+    <div className="tw-hierarchy-subtasks" data-testid="tw-detail-children">
+      {openChildren.length > 0 && (
+        <div className="flex flex-col gap-1.5" data-testid="tw-detail-children-open-list">
+          {openChildren.map(renderSubtaskRow)}
+        </div>
+      )}
+
+      {doneChildren.length > 0 && (
+        <div className={cx(openChildren.length > 0 && "pt-0.5")}>
+          <button
+            type="button"
+            data-testid="tw-detail-children-done-toggle"
+            aria-expanded={doneOpen}
+            onClick={() => setDoneOverride({ taskId, open: !doneOpen })}
+            className="tw-subtask-done-toggle"
+          >
+            <Icon
+              name="chevron"
+              size={10}
+              stroke={2.4}
+              className="shrink-0 opacity-60 transition-transform"
+              style={{ transform: doneOpen ? "none" : "rotate(-90deg)" }}
+            />
+            <span className="truncate tabular-nums">
+              {t("task-workspace.detail_subtasks_done_toggle", { count: doneChildren.length })}
             </span>
-          )}
-          {context?.direction && (parentId || context?.parentTitle) && (
-            <Icon name="chevronRight" size={11} className="shrink-0 text-ink-3" />
-          )}
-          {(parentId || context?.parentTitle) && (
-            <span className="inline-flex min-w-0 items-center gap-1" data-testid="tw-detail-parent">
-              {parentId ? (
-                <button
-                  type="button"
-                  className="tw-inline-link font-medium"
-                  onClick={() => onOpenTask(parentId, hierarchy?.parent?.manager || manager)}
-                >
-                  <Icon name="layers" size={12} className="shrink-0" />
-                  <span className="truncate">{parentLabel}</span>
-                </button>
-              ) : (
-                <span className="inline-flex min-w-0 items-center gap-1 text-ink-2">
-                  <Icon name="layers" size={12} className="shrink-0 text-ink-3" />
-                  <span className="truncate">{context?.parentTitle}</span>
-                </span>
-              )}
-            </span>
+          </button>
+          {doneOpen && (
+            <div data-testid="tw-detail-children-done-list" className="mt-1.5 flex flex-col gap-1.5">
+              {doneChildren.map(renderSubtaskRow)}
+            </div>
           )}
         </div>
       )}
 
-      {/* Native Subtasks Hierarchy (active single-line rows + inline quick-add + todos_v2 collapsed done bar) */}
-      {hasSubtasksSection && (
-        <section className="tasks-core-section flex flex-col gap-2" data-testid="tw-detail-children">
-          {(totalChildren > 0 || (context?.childSummary && context.childSummary.total > 0)) && (
-            <div className="tasks-core-section-heading">
-              <span className="tabular-nums">
-                {t("task-workspace.detail_subtasks_heading", {
-                  done: totalChildren > 0 ? doneChildren.length : (context?.childSummary?.done ?? 0),
-                  total: totalChildren > 0 ? totalChildren : (context?.childSummary?.total ?? 0),
-                })}
-              </span>
-            </div>
-          )}
-
-          <div className="flex flex-col gap-1.5">
-            {openChildren.length > 0 && (
-              <div className="flex flex-col gap-1.5" data-testid="tw-detail-children-open-list">
-                {openChildren.map(renderSubtaskRow)}
-              </div>
-            )}
-
-            {canWrite && !moduleUnavailable && (
-              quickAddOpen ? (
-                <div className="tw-subtask-quick-box" data-testid="tw-subtask-quick-add-box">
-                  <Icon name="plus" size={13} stroke={2.1} className="shrink-0 text-ink-3" />
-                  <input
-                    ref={quickAddInputRef}
-                    type="text"
-                    value={quickAddTitle}
-                    disabled={quickAddBusy}
-                    data-testid="tw-subtask-quick-add-input"
-                    aria-label={t("task-workspace.subtask_quick_add")}
-                    placeholder={t("task-workspace.subtask_quick_add_placeholder")}
-                    onChange={(e) => setQuickAddTitle(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (composing(e.nativeEvent)) return;
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void submitQuickAddSubtask();
-                      } else if (e.key === "Escape") {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        closeQuickAddSubtask();
-                      }
-                    }}
-                    className="tw-subtask-quick-input"
-                  />
-                  {quickAddBusy ? (
-                    <Spinner size={12} />
-                  ) : (
-                    <div className="flex shrink-0 items-center gap-0.5">
-                      <IconButton
-                        icon="enter"
-                        size={24}
-                        iconSize={12}
-                        label={t("task-workspace.subtask_quick_add")}
-                        disabled={!quickAddTitle.trim()}
-                        onClick={() => void submitQuickAddSubtask()}
-                      />
-                      <IconButton
-                        icon="x"
-                        size={24}
-                        iconSize={12}
-                        label={t("task-workspace.cancel")}
-                        onClick={closeQuickAddSubtask}
-                      />
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  data-testid="tw-subtask-quick-add-trigger"
-                  onClick={openQuickAddSubtask}
-                  className="tw-subtask-quick-trigger"
-                >
-                  <Icon name="plus" size={13} stroke={2.1} className="shrink-0" />
-                  <span>{t("task-workspace.subtask_quick_add")}</span>
-                </button>
-              )
-            )}
-
-            {doneChildren.length > 0 && (
-              <div className={cx(openChildren.length > 0 && "pt-0.5")}>
-                <button
-                  type="button"
-                  data-testid="tw-detail-children-done-toggle"
-                  aria-expanded={doneOpen}
-                  onClick={() => setDoneOverride({ taskId, open: !doneOpen })}
-                  className="tw-subtask-done-toggle"
-                >
-                  <Icon
-                    name="chevron"
-                    size={10}
-                    stroke={2.4}
-                    className="shrink-0 opacity-60 transition-transform"
-                    style={{ transform: doneOpen ? "none" : "rotate(-90deg)" }}
-                  />
-                  <span className="truncate tabular-nums">
-                    {t("task-workspace.detail_subtasks_done_toggle", { count: doneChildren.length })}
-                  </span>
-                </button>
-                {doneOpen && (
-                  <div data-testid="tw-detail-children-done-list" className="mt-1.5 flex flex-col gap-1.5">
-                    {doneChildren.map(renderSubtaskRow)}
-                  </div>
-                )}
+      {canWrite && !moduleUnavailable && (
+        quickAddOpen ? (
+          <div className="tw-subtask-quick-box" data-testid="tw-subtask-quick-add-box">
+            <Icon name="plus" size={13} stroke={2.1} className="shrink-0 text-ink-3" />
+            <input
+              ref={quickAddInputRef}
+              type="text"
+              value={quickAddTitle}
+              disabled={quickAddBusy}
+              data-testid="tw-subtask-quick-add-input"
+              aria-label={t("task-workspace.subtask_quick_add")}
+              placeholder={t("task-workspace.subtask_quick_add_placeholder")}
+              onChange={(e) => setQuickAddTitle(e.target.value)}
+              onKeyDown={(e) => {
+                if (composing(e.nativeEvent)) return;
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void submitQuickAddSubtask();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  closeQuickAddSubtask();
+                }
+              }}
+              className="tw-subtask-quick-input"
+            />
+            {quickAddBusy ? (
+              <Spinner size={12} />
+            ) : (
+              <div className="flex shrink-0 items-center gap-0.5">
+                <IconButton
+                  icon="enter"
+                  size={24}
+                  iconSize={12}
+                  label={t("task-workspace.subtask_quick_add")}
+                  disabled={!quickAddTitle.trim()}
+                  onClick={() => void submitQuickAddSubtask()}
+                />
+                <IconButton
+                  icon="x"
+                  size={24}
+                  iconSize={12}
+                  label={t("task-workspace.cancel")}
+                  onClick={closeQuickAddSubtask}
+                />
               </div>
             )}
           </div>
-        </section>
+        ) : (
+          <button
+            type="button"
+            data-testid="tw-subtask-quick-add-trigger"
+            onClick={openQuickAddSubtask}
+            className="tw-subtask-quick-trigger"
+          >
+            <Icon name="plus" size={13} stroke={2.1} className="shrink-0" />
+            <span>{t("task-workspace.subtask_quick_add")}</span>
+          </button>
+        )
       )}
+    </div>
+  );
 
-      {/* Native Project & Repositories strip (borderless integration; delivery links live in Core's Links section) */}
-      {hasMetaStrip && (
-        <section className="tasks-core-section flex flex-col gap-2" data-testid="tw-detail-workspace-meta">
-          {context?.projectLabel && (
-            <div className="tw-detail-meta-row" data-testid="tw-detail-project">
-              <span className="text-submeta font-medium text-ink-3">{t("task-workspace.detail_project")}</span>
-              <span className="tw-chip">
-                <Icon name="folder" size={11} className="shrink-0 text-ink-3" />
-                <span className="truncate">{context.projectLabel}</span>
-              </span>
-            </div>
-          )}
-
-          {context && context.repositories.length > 0 && (
-            <div className="tw-detail-meta-row" data-testid="tw-detail-repos">
-              <span className="text-submeta font-medium text-ink-3">{t("task-workspace.detail_repositories")}</span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {context.repositories.map((repo) => {
-                  const safeUrl = safeWebURL(repo.url);
-                  return safeUrl ? (
-                    <a
-                      key={repo.id}
-                      href={safeUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="tw-context-link"
-                    >
-                      <Icon name="git" size={11} className="shrink-0 text-ink-3" />
-                      <span className="truncate">{repo.label}</span>
-                      {repo.providerName && <span className="text-ink-3">· {repo.providerName}</span>}
-                    </a>
-                  ) : (
-                    <span key={repo.id} className="tw-chip">
-                      <Icon name="git" size={11} className="shrink-0 text-ink-3" />
-                      <span className="truncate">{repo.label}</span>
-                      {repo.providerName && <span className="text-ink-3">· {repo.providerName}</span>}
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Progressive-disclosure task orchestration (hierarchy editor, split, merge, causal trace) */}
+  return (
+    <section
+      className="tasks-core-section tw-detail-native"
+      data-testid="task-workspace-detail-context"
+      data-workspace-detail-anchor="p4-7"
+    >
       <TaskWorkspaceOrchestration
         taskId={taskId}
         manager={manager}
@@ -677,11 +598,26 @@ export function TaskWorkspaceDetailContext({
         canWrite={canWrite}
         hierarchy={hierarchy}
         candidateTasks={candidateTasks}
+        direction={
+          context?.direction
+            ? {
+                id: context.direction.id,
+                label: context.direction.label,
+                ...(hasWorkspaceScope ? { onOpen: () => openScopeRef.current?.(context.direction!.id) } : {}),
+              }
+            : undefined
+        }
+        explicitProjectLabel={explicitProjectLabel}
+        parentFallbackTitle={context?.parentTitle}
+        subtaskSummary={
+          summaryTotal > 0 ? { done: summaryDone, total: summaryTotal } : undefined
+        }
+        subtasksBranch={subtasksBranch}
         resolveTitle={resolveTaskTitle}
         onOpenTask={onOpenTask}
         onHierarchyChanged={setHierarchy}
         onMutated={onMutated}
       />
-    </div>
+    </section>
   );
 }

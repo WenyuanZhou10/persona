@@ -167,8 +167,16 @@ func TestAgyPaneAdvertisesModelAndCatalogEfforts(t *testing.T) {
 	if row.Capabilities == nil || row.Capabilities.Model == nil || !*row.Capabilities.Model {
 		t.Fatalf("expected Capabilities.Model=true on live agy pane, got %+v", row.Capabilities)
 	}
-	if row.Capabilities.Modes == nil || *row.Capabilities.Modes {
-		t.Fatalf("expected Capabilities.Modes=false on live agy pane, got %+v", row.Capabilities)
+	if row.Capabilities.Modes == nil || *row.Capabilities.Modes || row.Capabilities.PermissionModes != 0 {
+		t.Fatalf("expected no permission controls on Allow all agy pane, got %+v", row.Capabilities)
+	}
+	for _, mode := range []string{proto.ModeDefault, proto.ModePlan} {
+		n.noteModes(agyTestRow, mode, "")
+		switched := byID(listSessions(t, n))[agyTestRow]
+		if switched.PermissionMode != mode || switched.Capabilities == nil || switched.Capabilities.Modes == nil || !*switched.Capabilities.Modes ||
+			switched.Capabilities.PermissionModes != proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan) {
+			t.Fatalf("permission controls in %s: %+v", mode, switched)
+		}
 	}
 	if !slices.Equal(row.Efforts, []string{"low", "medium", "high", "xhigh"}) {
 		t.Fatalf("Efforts = %v, want [low medium high xhigh]", row.Efforts)

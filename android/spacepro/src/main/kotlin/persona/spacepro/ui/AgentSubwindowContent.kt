@@ -93,6 +93,7 @@ fun CompanionSubwindowContent(
     photoActions: PhotoComposerActions? = null,
     onMarkPlanRead: (String) -> Unit,
     onResolveInteraction: (Interaction, AnswerAction, AnswerDraft) -> Unit,
+    onRetryItems: ((SessionKey) -> Unit)? = null,
     onLaunchSystemQr: () -> Unit,
     onOpenVoiceOrb: () -> Unit,
 ) {
@@ -165,6 +166,7 @@ fun CompanionSubwindowContent(
                 photoActions = photoActions,
                 onMarkPlanRead = onMarkPlanRead,
                 onResolveInteraction = onResolveInteraction,
+                onRetryItems = onRetryItems,
             )
             is SubwindowMode.NeedsYouReviewer -> NeedsYouSubwindow(
                 state = state,
@@ -195,6 +197,7 @@ private fun ColumnScope.AgentInspectorSubwindow(
     photoActions: PhotoComposerActions?,
     onMarkPlanRead: (String) -> Unit,
     onResolveInteraction: (Interaction, AnswerAction, AnswerDraft) -> Unit,
+    onRetryItems: ((SessionKey) -> Unit)? = null,
 ) {
     val session = state.sessions.firstOrNull { it.key == mode.sessionKey }
 
@@ -239,6 +242,7 @@ private fun ColumnScope.AgentInspectorSubwindow(
                         onUpdateDraft = onUpdateDraft,
                         onSendMessage = onSendMessage,
                         onToggleToolGroup = onToggleToolGroup,
+                        onRetryItems = onRetryItems,
                         photoActions = photoActions,
                     )
                 } else {
@@ -505,7 +509,10 @@ fun PendingApprovalList(
         modifier = Modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
-        itemsIndexed(interactions, key = { _, it -> it.id }) { index, interaction ->
+        itemsIndexed(
+            interactions,
+            key = { _, it -> "${it.machineId}\u0000${it.sessionId}\u0000${it.id}\u0000${it.createdAt}" },
+        ) { index, interaction ->
             ApprovalCard(
                 interaction = interaction,
                 planReviewed = interaction.id in reviewedPlanIds,
@@ -614,51 +621,11 @@ private fun ApprovalCard(
         }
 
         when (interaction.kind) {
-            "permission" -> Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.DestructiveGap)) {
-                // Destructive Deny separated by >= 24 dp from Approve / Allow (zero accidental approvals!)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Button(
-                        onClick = { onResolve(AnswerAction.Deny, AnswerDraft()) },
-                        size = ButtonDefaults.Regular,
-                        modifier = Modifier.spatialHitTarget(),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = SpatialAccents.DangerContainer,
-                            contentColor = SpatialAccents.DangerRed,
-                        ),
-                    ) { Text(text = stringResource(R.string.spacepro_deny), style = spatialBodyStyle(), maxLines = 1) }
-
-                    Spacer(modifier = Modifier.width(SpatialTokens.DestructiveGap))
-                    Spacer(modifier = Modifier.weight(1f))
-
-                    Button(
-                        onClick = { onResolve(AnswerAction.Allow, AnswerDraft()) },
-                        size = ButtonDefaults.Regular,
-                        modifier = Modifier.spatialHitTarget(),
-                        colors = if (isPrimaryCard) {
-                            ButtonDefaults.buttonColors(
-                                containerColor = PicoTheme.colorScheme.fillPrimary,
-                                contentColor = PicoTheme.colorScheme.labelPrimaryLight,
-                            )
-                        } else {
-                            ButtonDefaults.buttonColors(
-                                containerColor = SpatialAccents.AttentionAmberContainer,
-                                contentColor = SpatialAccents.AttentionAmber,
-                            )
-                        },
-                    ) { Text(text = stringResource(R.string.spacepro_allow), style = spatialBodyStyle(), maxLines = 1) }
-                }
-
-                if (interaction.alwaysHonored != false) {
-                    Button(
-                        onClick = { onResolve(AnswerAction.Always, AnswerDraft()) },
-                        size = ButtonDefaults.Regular,
-                        modifier = Modifier.spatialHitTarget(),
-                    ) { Text(text = stringResource(R.string.spacepro_always_allow), style = spatialBodyStyle(), maxLines = 1) }
-                }
-            }
+            "permission" -> SpatialPermissionControls(
+                interaction = interaction,
+                isPrimaryCard = isPrimaryCard,
+                onResolve = onResolve,
+            )
 
             "plan" -> Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
                 val hasPlanBody = !interaction.plan.isNullOrBlank()

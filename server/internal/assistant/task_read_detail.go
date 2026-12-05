@@ -52,6 +52,8 @@ type taskDetailRow struct {
 	Delivery        *TodoDelivery                  `json:"delivery,omitempty"`
 	Check           *TodoCheck                     `json:"check,omitempty"`
 	ResultReport    *taskResultReport              `json:"result_report,omitempty"`
+	Stage           string                         `json:"stage,omitempty"`
+	StageKind       string                         `json:"stage_kind,omitempty"`
 	RuntimePhase    assistantwire.TaskPhase        `json:"runtime_phase,omitempty"`
 	WaitState       *assistantwire.TaskWaitState   `json:"wait_state,omitempty"`
 	ExternalRun     *assistantwire.TaskExternalRun `json:"external_run,omitempty"`
@@ -129,7 +131,8 @@ func taskDetailOf(t listedTodo, ext bool) taskDetailRow {
 		TaskSummary: *t.taskSummary, Notes: t.Notes, CreatedAt: t.CreatedAt, Origin: t.Origin, PlanID: t.PlanID, DoneAt: t.DoneAt,
 		DoneBy: t.DoneBy, DoneReason: t.DoneReason, CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason,
 		ReopenedAt: t.ReopenedAt, SeenAt: t.SeenAt, StartError: t.StartError, Quiet: t.Quiet,
-		Agents: nonNilSlice(t.Agents), Brief: t.Brief, Supervision: t.Supervision, RuntimePhase: t.Phase, WaitState: t.WaitState,
+		Agents: nonNilSlice(t.Agents), Brief: t.Brief, Supervision: t.Supervision,
+		Stage: t.Stage, StageKind: t.StageKind, RuntimePhase: t.Phase, WaitState: t.WaitState,
 		Ask: t.Ask, DecisionReview: t.DecisionReview, Delivery: t.Delivery, Check: t.Check, ResultReport: t.ResultReport, ExternalRun: taskview.ExternalRun(t.ExternalRun),
 	}
 	if !ext {

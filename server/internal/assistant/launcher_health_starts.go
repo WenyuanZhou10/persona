@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -34,14 +35,32 @@ type countedStart struct {
 	At      time.Time `json:"at"`
 }
 
-// StartEnded: an app's start the node ran before answering went as r says (the hub's POST /api/v1/sessions).
+// StartEnded: an app's start the node ran before answering went as r says (the hub's POST /api/v1/sessions). A
+// session it made in Claude's desktop app is named in the background (desktop_start_naming.go).
 func (s *Service) StartEnded(ctx context.Context, r StartEnded) {
+	if r.OK && r.Started != nil {
+		s.nameDesktopStart(r.MachineID, *r.Started)
+	}
 	launcher := cmp.Or(r.Launcher, "claude")
 	if r.OK {
 		s.recordStartSuccess(ctx, r.MachineID, launcher)
 		return
 	}
+	if r.SessionID != "" && isSingleSessionResumeError(r.Code, r.Error) {
+		return
+	}
 	s.recordStartFailure(ctx, r.MachineID, launcher, &rpc.Error{Code: r.Code, Message: r.Error, Data: r.Data})
+}
+
+// isSingleSessionResumeError reports an uncoded failure specific to resuming one existing session (including
+// older nodes that return plain text), so one unresumable session never marks the whole launcher unhealthy.
+func isSingleSessionResumeError(code, msg string) bool {
+	if code != "" {
+		return false
+	}
+	return strings.Contains(msg, "Failed to resume session") ||
+		strings.Contains(msg, "Codex 没有在新标签页里接上会话") || // i18n-ignore
+		strings.Contains(msg, "Codex 没有接上会话") // i18n-ignore
 }
 
 // followStarts follows d's starts answered at once: one that was starting and is listed now without an error worked,
@@ -166,6 +185,9 @@ func codedStartRefusal(err error) (string, map[string]string) {
 // user's language for a coded refusal (a launcher the new terminal tab cannot run, #1642), else err's own text.
 func (s *Service) startFailureText(ctx context.Context, machine string, err error) string {
 	code, args := codedStartRefusal(err)
+	if code == proto.CodeStartOutcomeUnknown || code == proto.CodeStartIdempotencyExpired {
+		return i18n.T(s.lang(ctx), "assistant-tasks.start_outcome_unknown")
+	}
 	var checkout taskCheckoutRefusal
 	if code == proto.CodeCheckoutDirty && errors.As(err, &checkout) {
 		return checkout.Text(s.lang(ctx))

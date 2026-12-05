@@ -77,6 +77,37 @@ BUILD="$(date -u +%Y%m%d%H%M)"
 VERSION="$(git describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || echo dev)-$BUILD"
 TARGETS=("$@")
 [ ${#TARGETS[@]} -eq 0 ] && read -ra TARGETS <<< "$PERSONA_MACHINES"
+HUB="$PERSONA_HUB_MACHINE"
+# machine <id> <field>: a field of a machine in the config (ssh host, os, arch, hostnames, via).
+field() { python3 ../scripts/persona_config.py machine "$1" | python3 -c "import json,sys;v=json.load(sys.stdin).get('$2','');print(' '.join(v) if isinstance(v,list) else v)"; }
+state_root() { python3 ../scripts/persona_identity.py --service "${1:-hub}" --prepare; }
+state_prefix() { python3 ../scripts/persona_identity.py --service "${1:-hub}" --prepare --prefix -; }
+remote_state() {
+  local host=$1 command=$2 role=${3:-hub}
+  ssh -o ConnectTimeout=10 "$host" "$(state_prefix "$role")
+$command"
+}
+# is_here <machine id>: the config lists this computer's host name for it. Only non-empty names count (#1725): a
+# machine without hostnames is remote, and an empty `hostname -s` or scutil (none on Linux) matches nothing.
+is_here() {
+  local here name
+  here=" $(field "$1" hostnames) "
+  [[ "$here" == *[![:space:]]* ]] || return 1
+  for name in "$(hostname -s 2>/dev/null)" "$(scutil --get LocalHostName 2>/dev/null)"; do
+    [ -n "$name" ] && [[ "$here" == *" $name "* ]] && return 0
+  done
+  return 1
+}
+hub_state() {
+  local command=$1 role=${2:-hub} prefix
+  if [ -n "${HUB:-}" ] && is_here "$HUB"; then
+    prefix=$(state_prefix "$role") || return $?
+    bash -c "$prefix
+$command"
+  else
+    remote_state "$PERSONA_HUB_SSH" "$command" "$role"
+  fi
+}
 
 # web_deps (in web/): npm ci when there is no node_modules or package-lock.json changed since the last install, so a
 # pull that adds or bumps a dependency builds with it. npm's own node_modules/.package-lock.json never equals
@@ -112,28 +143,23 @@ upload_web() {
   # COPYFILE_DISABLE stops the ._<name> AppleDouble entries GNU tar unpacks as files, --no-xattrs the LIBARCHIVE.xattr
   # pax headers GNU tar drops with a warning per file. GNU tar takes --no-xattrs too.
   local root script
-  root=$(python3 ../scripts/persona_identity.py --service hub --prepare --prefix -)
-  script="$root
+  if [ -n "${HUB:-}" ] && is_here "$HUB"; then
+    root=$(state_root hub)
+    COPYFILE_DISABLE=1 tar --no-xattrs -C ../web/dist -czf - . | PERSONA_HOME="$root" bash ../scripts/deploy/web-swap.sh
+  else
+    root=$(python3 ../scripts/persona_identity.py --service hub --prepare --prefix -)
+    script="$root
 $(cat ../scripts/deploy/web-swap.sh)"
-  COPYFILE_DISABLE=1 tar --no-xattrs -C ../web/dist -czf - . | ssh "$PERSONA_HUB_SSH" "$script"
+    COPYFILE_DISABLE=1 tar --no-xattrs -C ../web/dist -czf - . | ssh "$PERSONA_HUB_SSH" "$script"
+  fi
   echo "web: deployed to the hub state root"
 }
 if [ "${TARGETS[*]}" = web ]; then build_web; upload_web; exit 0; fi
-HUB="$PERSONA_HUB_MACHINE"
 # Other machines first, the hub (restart) last: the hub only picks up a new node binary when it reconnects.
 ORDERED=()
 for t in "${TARGETS[@]}"; do [ "$t" != "$HUB" ] && ORDERED+=("$t"); done
 for t in "${TARGETS[@]}"; do [ "$t" = "$HUB" ] && ORDERED+=("$t"); done
 TARGETS=("${ORDERED[@]}")
-# machine <id> <field>: a field of a machine in the config (ssh host, os, arch, hostnames, via).
-field() { python3 ../scripts/persona_config.py machine "$1" | python3 -c "import json,sys;v=json.load(sys.stdin).get('$2','');print(' '.join(v) if isinstance(v,list) else v)"; }
-state_root() { python3 ../scripts/persona_identity.py --service "${1:-hub}" --prepare; }
-state_prefix() { python3 ../scripts/persona_identity.py --service "${1:-hub}" --prepare --prefix -; }
-remote_state() {
-  local host=$1 command=$2 role=${3:-hub}
-  ssh -o ConnectTimeout=10 "$host" "$(state_prefix "$role")
-$command"
-}
 hub_program_recovery_guard='for marker in "$PERSONA_HOME/update/pending.json" "$PERSONA_HOME/update/pending.json.watch" "$PERSONA_HOME/update/development/adopting.json"; do
   if [ -e "$marker" ] || [ -L "$marker" ]; then
     echo "deploy: a Hub update is still pending. Finish its recovery before replacing programs." >&2
@@ -142,16 +168,21 @@ hub_program_recovery_guard='for marker in "$PERSONA_HOME/update/pending.json" "$
 done'
 # Run the candidate on the Hub machine before the database or rollback files can change.
 check_hub_upgrade() {
-  local id=$1 bin=$2 prefix result=0
+  local id=$1 bin=$2 prefix script result=0
   prefix=$(python3 ../scripts/persona_identity.py --service hub --prefix -) || return 1
-  ssh -o ConnectTimeout=10 "$PERSONA_HUB_SSH" "$prefix
+  script="$prefix
 set -e
 $hub_program_recovery_guard
 staging=\$(mktemp -d)
 trap 'rm -rf \"\$staging\"' EXIT
 cat > \"\$staging/personad\"
 chmod 700 \"\$staging/personad\"
-\"\$staging/personad\" upgrade check" < "$bin" || result=$?
+\"\$staging/personad\" upgrade check"
+  if declare -F is_here >/dev/null 2>&1 && is_here "$id"; then
+    bash -c "$script" < "$bin" || result=$?
+  else
+    ssh -o ConnectTimeout=10 "$PERSONA_HUB_SSH" "$script" < "$bin" || result=$?
+  fi
   case "$result" in
     126|127) echo "$id: the ${bin##*/personad-} build does not run there" >&2 ;;
   esac
@@ -247,15 +278,23 @@ for plat in "${WINDOWS_PLATFORMS[@]}"; do
     PACKAGES+=("$p-$plat.exe")
   done
 done
-# adhoc_identifiers <dir>: the darwin builds in dir, signed ad hoc again under their program's identifier
-# (com.nwverse.personad, com.nwverse.persona-node, ...) in place of the a.out Go's linker always writes. Only the name
-# changes: an ad-hoc signature's designated requirement stays the build's cdhash, so keeping macOS privacy permissions
-# across updates takes a certificate on the node's Mac (docs/operations/mac-node-signing.md). Only on a Mac, which has
-# codesign; builds made elsewhere keep a.out.
+# adhoc_identifiers <dir-or-binary>: the darwin builds in dir (or one darwin binary), signed ad hoc again under their
+# program's identifier (com.nwverse.personad, com.nwverse.persona-node, ...) in place of the a.out Go's linker always
+# writes. Only the name changes: an ad-hoc signature's designated requirement stays the build's cdhash, so keeping macOS
+# privacy permissions across updates takes a certificate on the node's Mac (docs/operations/mac-node-signing.md). Only
+# on a Mac, which has codesign; builds made elsewhere keep a.out.
 adhoc_identifiers() {
-  local f prog
+  local f prog files=()
   [ "$(uname -s)" = Darwin ] && command -v codesign >/dev/null 2>&1 || return 0
-  for f in "$1"/*-darwin-amd64 "$1"/*-darwin-arm64; do
+  if [ -d "$1" ]; then
+    files=("$1"/*-darwin-amd64 "$1"/*-darwin-arm64)
+  else
+    case "$1" in
+      *-darwin-amd64 | *-darwin-arm64) files=("$1") ;;
+      *) return 0 ;;
+    esac
+  fi
+  for f in "${files[@]}"; do
     [ -f "$f" ] || continue
     prog=${f##*/}
     prog=${prog%-darwin-*}
@@ -267,18 +306,6 @@ adhoc_identifiers bin
 echo "built $VERSION"
 # The web client goes with the hub: built here with the binaries, uploaded after the hub restarts.
 if [[ " ${TARGETS[*]} " == *" $HUB "* ]]; then build_web; fi
-
-# is_here <machine id>: the config lists this computer's host name for it. Only non-empty names count (#1725): a
-# machine without hostnames is remote, and an empty `hostname -s` or scutil (none on Linux) matches nothing.
-is_here() {
-  local here name
-  here=" $(field "$1" hostnames) "
-  [[ "$here" == *[![:space:]]* ]] || return 1
-  for name in "$(hostname -s 2>/dev/null)" "$(scutil --get LocalHostName 2>/dev/null)"; do
-    [ -n "$name" ] && [[ "$here" == *" $name "* ]] && return 0
-  done
-  return 1
-}
 
 # machine_platform <machine id>: the os-arch of the binary that machine runs ("<os>-<arch>", bin/personad-<os>-<arch>).
 # `os` and `arch` in the config win; whatever it leaves out is asked of the machine itself (`uname -s` / `uname -m`,
@@ -392,29 +419,49 @@ $command")
 # install_program <hub machine id> <os-arch> <program>: the hub and manager programs released with personad
 # (update.ProgramNames; docs/server/server.md). Keep a .prev for rollback after a failed switch.
 install_program() {
-  local id=$1 plat=$2 name=$3 bin keep=
+  local id=$1 plat=$2 name=$3 bin guard= save_prev= out
   bin="bin/$name-$plat"
   if [ "$name" != persona-manager ]; then
     if declare -F prepare_build_output >/dev/null 2>&1; then
       prepare_build_output "$bin" || return 1
     fi
     GOOS=${plat%-*} GOARCH=${plat#*-} CGO_ENABLED=0 go build -tags "$TAGS" -trimpath -ldflags "$LDFLAGS" -o "$bin" "./cmd/$name" || return 1
+    if declare -F adhoc_identifiers >/dev/null 2>&1; then
+      adhoc_identifiers "$bin"
+    fi
   fi
   case $name in persona-hub | persona-manager)
-    keep="$hub_program_recovery_guard"$'\n'"{ if [ -f \"\$PERSONA_HOME/bin/$name\" ]; then cp -p \"\$PERSONA_HOME/bin/$name\" \"\$PERSONA_HOME/bin/$name.prev\"; else rm -f \"\$PERSONA_HOME/bin/$name.prev\"; fi; } && " ;;
+    guard="$hub_program_recovery_guard"$'\n'
+    save_prev="{ if [ -f \"\$PERSONA_HOME/bin/$name\" ]; then cp -p \"\$PERSONA_HOME/bin/$name\" \"\$PERSONA_HOME/bin/$name.prev\"; else rm -f \"\$PERSONA_HOME/bin/$name.prev\"; fi; } && " ;;
   esac
   if is_here "$id"; then
-    local root
+    local root target
     root=$(state_root)
-    mkdir -p "$root/bin"
-    if [ -n "$keep" ]; then
-      PERSONA_HOME="$root" sh -c "${keep% && }" || return 1
+    mkdir -p "$root/bin" || return 1
+    if [ -n "$guard" ]; then
+      PERSONA_HOME="$root" sh -c "$guard" || return 1
     fi
-    local target="$root/bin/$name"
-    cp "$bin" "$target.new" && { [ ! -L "$target" ] || rm -f "$target"; } && mv "$target.new" "$target" || return 1
+    target="$root/bin/$name"
+    cp "$bin" "$target.new" && chmod 755 "$target.new" || return 1
+    if ! out=$(PERSONA_HOME="$root" "$target.new" version 2>&1); then
+      rm -f "$target.new"
+      echo "$id: the $name $plat build does not run there: $out" >&2
+      return 1
+    fi
+    if [ -n "$save_prev" ]; then
+      if [ -f "$target" ]; then
+        cp -p "$target" "$target.prev" || { rm -f "$target.new"; return 1; }
+      else
+        rm -f "$target.prev" || { rm -f "$target.new"; return 1; }
+      fi
+    fi
+    { [ ! -L "$target" ] || rm -f "$target"; } && mv "$target.new" "$target" || return 1
     python3 ../scripts/persona_identity.py --alias-binaries "$root/bin"
   else
-    remote_state "$PERSONA_HUB_SSH" "$keep""mkdir -p \"\$PERSONA_HOME/bin\" && cat > \"\$PERSONA_HOME/bin/$name.new\" && chmod 755 \"\$PERSONA_HOME/bin/$name.new\" && { [ ! -L \"\$PERSONA_HOME/bin/$name\" ] || rm -f \"\$PERSONA_HOME/bin/$name\"; } && mv \"\$PERSONA_HOME/bin/$name.new\" \"\$PERSONA_HOME/bin/$name\" && persona_alias_binaries \"\$PERSONA_HOME/bin\"" < "$bin"
+    if ! out=$(remote_state "$PERSONA_HUB_SSH" "$guard""mkdir -p \"\$PERSONA_HOME/bin\" && cat > \"\$PERSONA_HOME/bin/$name.new\" && chmod 755 \"\$PERSONA_HOME/bin/$name.new\" && if \"\$PERSONA_HOME/bin/$name.new\" version >/dev/null; then ${save_prev}{ [ ! -L \"\$PERSONA_HOME/bin/$name\" ] || rm -f \"\$PERSONA_HOME/bin/$name\"; } && mv \"\$PERSONA_HOME/bin/$name.new\" \"\$PERSONA_HOME/bin/$name\" && persona_alias_binaries \"\$PERSONA_HOME/bin\"; else result=\$?; rm -f \"\$PERSONA_HOME/bin/$name.new\"; exit \"\$result\"; fi" < "$bin" 2>&1); then
+      echo "$id: the $name $plat build is not installed or does not run there: $out" >&2
+      return 1
+    fi
   fi
 }
 
@@ -461,15 +508,14 @@ restart_resident() { ../scripts/deploy/node-launchd.sh restart-idle || true; }
 hub_admin_access() {
   local current out cmd
   if [ -z "$ADMIN_ACCESS" ]; then
-    current=$(remote_state "$PERSONA_HUB_SSH" '"$PERSONA_HOME/bin/personad" hub admin access --get' 2>/dev/null || true)
+    current=$(hub_state '"$PERSONA_HOME/bin/personad" hub admin access --get' 2>/dev/null || true)
     [ -n "$current" ] && return 0
     ask_admin_access || { admin_access_reminder; return 0; }
   fi
   # Both were checked against fixed shapes (admin_access_valid) before they get into a remote command line.
   cmd='"$PERSONA_HOME/bin/personad" hub admin access '"'$ADMIN_ACCESS'"
   [ "$ADMIN_ACCESS" = cidrs ] && cmd='"$PERSONA_HOME/bin/personad" hub admin access cidrs --cidrs '"'$ADMIN_CIDRS'"
-  # shellcheck disable=SC2029
-  if out=$(remote_state "$PERSONA_HUB_SSH" "$cmd" 2>/dev/null); then
+  if out=$(hub_state "$cmd" 2>/dev/null); then
     echo "hub: ${out%%$'\n'*}"
   else
     echo "hub: could not set the admin UI's scope (personad hub admin access on the hub machine)" >&2
@@ -481,13 +527,17 @@ for t in "${TARGETS[@]}"; do
     "$HUB")
       hub_plat=$(machine_platform "$t") || exit 2
       check_hub_upgrade "$t" "bin/personad-$hub_plat"
-      python3 ../scripts/persona_identity.py --service hub --prepare --prefix ../scripts/deploy/db.sh | ssh "$PERSONA_HUB_SSH" 'bash -s'
+      if declare -F is_here >/dev/null 2>&1 && is_here "$t"; then
+        python3 ../scripts/persona_identity.py --service hub --prepare --prefix ../scripts/deploy/db.sh | bash -s
+      else
+        python3 ../scripts/persona_identity.py --service hub --prepare --prefix ../scripts/deploy/db.sh | ssh "$PERSONA_HUB_SSH" 'bash -s'
+      fi
       install_bin "$t" "bin/personad-$hub_plat"
       for p in persona-hub persona-manager; do install_program "$t" "$hub_plat" "$p"; done
       # Use the same publisher as Hub self-update. The private staging directory
       # keeps a partial upload out of package lookup and away from release pointers.
       COPYFILE_DISABLE=1 tar -C bin -cf - "${PACKAGES[@]}" |
-        remote_state "$PERSONA_HUB_SSH" 'set -e
+        hub_state 'set -e
           staging=$(mktemp -d "$PERSONA_HOME/.node-packages.XXXXXXXX")
           trap '\''rm -rf "$staging"'\'' EXIT
           tar -xf - -C "$staging"
@@ -495,7 +545,7 @@ for t in "${TARGETS[@]}"; do
       # What this build contains, beside its binary: the hub's deploy checks read it before asking GitHub, and it names
       # the open PRs the build runs (docs/assistant/todo-status-sop.md "Without GitHub"). Never fails the deploy.
       if python3 ../scripts/deploy/deployed_commits.py ${COMMIT:+--commit "${COMMIT%-dirty}"} --out bin/deployed-commits.txt; then
-        remote_state "$PERSONA_HUB_SSH" 'cat > "$PERSONA_HOME/bin/deployed-commits.txt.new" && mv "$PERSONA_HOME/bin/deployed-commits.txt.new" "$PERSONA_HOME/bin/deployed-commits.txt"' < bin/deployed-commits.txt ||
+        hub_state 'cat > "$PERSONA_HOME/bin/deployed-commits.txt.new" && mv "$PERSONA_HOME/bin/deployed-commits.txt.new" "$PERSONA_HOME/bin/deployed-commits.txt"' < bin/deployed-commits.txt ||
           echo "hub: deployed-commits.txt not written; its deploy checks ask GitHub" >&2
       else
         echo "hub: deployed-commits.txt not made; its deploy checks ask GitHub" >&2
@@ -503,8 +553,12 @@ for t in "${TARGETS[@]}"; do
       ensure_herdr "$t"
       ensure_bwrap "$t"
       hub_admin_access
-      python3 ../scripts/persona_identity.py --service hub --prepare --prefix ../scripts/deploy/hub-systemd.sh | ssh "$PERSONA_HUB_SSH" 'bash -s'
-      remote_state "$PERSONA_HUB_SSH" '"$PERSONA_HOME/bin/personad" hub sync-local-node' ||
+      if is_here "$t"; then
+        python3 ../scripts/persona_identity.py --service hub --prepare --prefix ../scripts/deploy/hub-systemd.sh | bash -s
+      else
+        python3 ../scripts/persona_identity.py --service hub --prepare --prefix ../scripts/deploy/hub-systemd.sh | ssh "$PERSONA_HUB_SSH" 'bash -s'
+      fi
+      hub_state '"$PERSONA_HOME/bin/personad" hub sync-local-node' ||
         echo "hub: could not request an idle restart of its resident node" >&2
       echo "$t: hub on the new binary"
       upload_web ;;

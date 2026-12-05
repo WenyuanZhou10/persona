@@ -15,7 +15,7 @@ import persona.core.domain.answer.AnswerContext
 import persona.core.domain.answer.AnswerDraft
 import persona.core.domain.answer.AnswerRetry
 import persona.core.domain.answer.RequestExpiry
-import persona.core.domain.answer.needsFieldValues
+import persona.core.domain.answer.blocksQuickAllow
 import persona.core.contracts.api.QuietHours
 import androidx.annotation.StringRes
 import java.time.DateTimeException
@@ -49,8 +49,8 @@ internal object NotificationPolicy {
                     answer, draft, policy.retry, labelRes,
                 )
             when (policy.id) {
-                // A card with fields to fill in opens the app instead (#4987).
-                ApprovalAction.Allow -> if (ix.needsFieldValues) emptyList()
+                // A card with fields to fill in or selectable outbound senders opens the app instead (#4987).
+                ApprovalAction.Allow -> if (ix.blocksQuickAllow) emptyList()
                     else listOf(action(policy.id.wire, null, AnswerAction.Allow, labelRes = R.string.notify_action_allow))
                 ApprovalAction.Deny -> listOf(action(policy.id.wire, null, AnswerAction.Deny, labelRes = R.string.notify_action_deny))
                 ApprovalAction.ApproveEdits -> listOf(action(policy.id.wire, null, AnswerAction.ApproveEdits, labelRes = R.string.notify_action_approve))

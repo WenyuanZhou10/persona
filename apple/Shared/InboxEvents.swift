@@ -402,10 +402,13 @@ nonisolated struct InboxSuggestionBody: Encodable, Sendable, Equatable {
     var text: String?
     /// A to-do suggestion confirmed: its due as the card shows it (a day, or an RFC 3339 moment).
     var due: String? = nil
+    /// Chosen outbound sender key when confirming an outbound reply suggestion.
+    var selectedSender: String? = nil
     var clientID: String
 
     enum CodingKeys: String, CodingKey {
         case version, action, text, due
+        case selectedSender = "selected_sender"
         case clientID = "client_id"
     }
 }
@@ -444,6 +447,7 @@ nonisolated enum InboxSuggestionOutcome: Equatable, Sendable {
         guard let e = error as? APIError else { return .failed(error.localizedDescription, nil) }
         let item = e.status == 409 ? embeddedItem(e.details) : nil
         if e.status == 409 && e.code == staleCode { return .stale(item) }
+        if let senderMessage = OutboundSenderError.localizedMessage(for: e) { return .failed(senderMessage, item) }
         return .failed(e.userMessage != nil ? e.localizedDescription : e.message, item)
     }
 

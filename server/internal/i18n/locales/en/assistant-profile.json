@@ -1,6 +1,7 @@
 {
   "bad_labs_seen_id": "Use 1–64 lowercase letters, digits, hyphens or underscores for each experiment ID. Start with a letter or digit.",
   "too_many_labs_seen": "The seen list holds up to 64 Labs experiments.",
+  "integrations_v2_graduated": "Integrations & Extensions is now a standard feature and stays on.",
   "bad_readonly_mode": "Read-only task protection must be sandbox or prompt.",
   "launcher_agent": "{launcher} runs {agent}. The assistant can only use a launcher that starts Claude Code, Codex, or a runtime that can act as the assistant.",
   "manager_required": "Choose an assistant before changing its settings.",
@@ -23,7 +24,10 @@
   "bad_agy_idle_auto_compact_tokens": "agy_idle_auto_compact_tokens must be a whole number from 10000 to 10000000.",
   "bad_idle_release_minutes": "idle_release_minutes must be a whole number from 5 to 55.",
   "bad_supervision_batch_minutes": "supervision_batch_minutes must be a whole number from 0 to 1440.",
+  "bad_question_timeout_minutes": "question_timeout_minutes must be a whole number from 0 to 1440.",
   "bad_cache_keepalive": "The cache interval must be a whole number from 1 to 55 minutes, and the refresh limit from 1 to 144.",
   "bad_orchestration_policy": "Task orchestration policy must be guided or model_led.",
-  "bad_max_rework_rounds": "max_rework_rounds must be a whole number from 1 to {max}."
+  "bad_max_rework_rounds": "max_rework_rounds must be a whole number from 1 to {max}.",
+  "bad_autopull_idle_directions": "autopull_idle_directions must be true or false.",
+  "bad_autopull_replenish_idle_directions": "autopull_replenish_idle_directions must be true or false."
 }

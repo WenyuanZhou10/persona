@@ -117,22 +117,27 @@ Plan multi-step work. Main/lead, readonly, user_requested and preapproved tasks 
           },
           "ultracode": {
             "type": "boolean",
-            "description": "large tasks only; never in prompt/title"
+            "description": "large tasks; not in prompt"
           },
-          "multi_issue_report": {"type":"boolean","description":"several-issue report; needs findings"},
+          "agy_mode": {
+            "type": "string",
+            "enum": ["boost", "goal", "teamwork"],
+            "description": "agy only; empty: none"
+          },
+          "multi_issue_report": {"type":"boolean","description":"multi-issue; needs findings"},
           "readonly": {
             "type": "boolean",
-            "description": "true: no edits, commits or outward writes"
+            "description": "true: no edits/writes"
           },
           "work_mode": {
             "type": "string",
             "enum": ["execute", "research", "coordinate"],
-            "description": "new task; default by readonly"
+            "description": "default by readonly"
           },
           "completion_mode": {
             "type": "string",
             "enum": ["inherit", "draft", "ready", "landed", "verified"],
-            "description": "new task; inherit: settings"
+            "description": "inherit: settings"
           },
           "user_requested": {
             "type": "boolean",
@@ -141,7 +146,7 @@ Plan multi-step work. Main/lead, readonly, user_requested and preapproved tasks 
           "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"], "description": "needs owner Start"},
           "why": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}One-line reason in English for machine, directory and model.{{else if eq .Lang "ja"}}コンピュータ・ディレクトリ・モデルの理由を日本語で一行。{{else}}One-line reason in Chinese for machine, directory and model.{{end}}"
+            "description": "{{if eq .Lang "en"}}English reason: machine, dir, model.{{else if eq .Lang "ja"}}コンピュータ・ディレクトリ・モデルの理由（日本語）。{{else}}Chinese reason: machine, dir, model.{{end}}"
           },
           "done_when": {
             "type": "array",
@@ -153,7 +158,7 @@ Plan multi-step work. Main/lead, readonly, user_requested and preapproved tasks 
           },
           "goal": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}One-line outcome in English; required for read-only tasks.{{else if eq .Lang "ja"}}得られる結果を日本語で一行。読み取り専用タスクは必須。{{else}}One-line outcome in Chinese; required for read-only tasks.{{end}}"
+            "description": "{{if eq .Lang "en"}}English outcome; read-only tasks.{{else if eq .Lang "ja"}}得られる結果（日本語）。読み取り専用タスクは必須。{{else}}Chinese outcome; read-only tasks.{{end}}"
           },
           "out_of_bounds": {
             "type": "array",
@@ -251,7 +256,7 @@ Plan multi-step work. Main/lead, readonly, user_requested and preapproved tasks 
           },
           "tier": {
             "type": "string",
-            "description": "preset from 模型档位; launcher/model/effort/speed override it"
+            "description": "preset shortcut; launcher/model/effort/speed override it"
           },
           "speed": {
             "type": "string",

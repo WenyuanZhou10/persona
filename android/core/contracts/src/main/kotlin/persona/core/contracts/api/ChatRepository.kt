@@ -9,6 +9,13 @@ import persona.core.contracts.TailBranch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
+/** Classification of a `/items` page-load failure so the chat UI can show accurate localized recovery copy. */
+enum class ItemsErrorKind {
+    Timeout,
+    Failed,
+    Unavailable,
+}
+
 data class ChatSnapshot(
     val items: List<Item> = emptyList(),
     val loading: Boolean = true,
@@ -30,6 +37,18 @@ data class ChatSnapshot(
     val olderBoundaryKnown: Boolean = verified,
     /** Detached read-only branches from pure rewinds with no replacement message yet (#18238). */
     val tailBranches: List<TailBranch> = emptyList(),
+    /** Non-null when loading the latest `/items` page failed and the tail is still empty or unanchored. */
+    val pageError: String? = null,
+    /** Classification matching [pageError]; null when [pageError] is null. */
+    val pageErrorKind: ItemsErrorKind? = null,
+    /** True only after an authoritative (non-fallback) latest page or catch-up committed for the active session. */
+    val anchored: Boolean = verified,
+    /** True when the displayed items came from a degraded `fallback: true` page. */
+    val partial: Boolean = false,
+    /** True while an explicit or scheduled `/items` retry is in flight. */
+    val retrying: Boolean = false,
+    /** True while a bounded short-backoff auto-retry timer is armed for a retryable `/items` failure. */
+    val autoRetryPending: Boolean = false,
 )
 
 interface ChatRepository {
@@ -37,6 +56,8 @@ interface ChatRepository {
     fun observe(session: SessionKey): Flow<ChatSnapshot>
 
     suspend fun loadOlder(session: SessionKey)
+    /** Explicitly retries loading the latest `/items` page (cancelling any pending auto-retry backoff). */
+    suspend fun retryLatest(session: SessionKey) = Unit
     /** One read-only page of an earlier engine's transcript. Null only when the hub explicitly reports it gone. */
     suspend fun earlierEnginePage(session: SessionKey, beforeSeq: Int?): ItemsResponse? =
         throw UnsupportedOperationException("Earlier engine history unavailable")

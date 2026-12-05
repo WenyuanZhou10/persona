@@ -380,10 +380,17 @@ func (s *Service) applyMainConversationAttention(row *proto.Session, mainSession
 		return
 	}
 	entry, ok := s.conversationAttentionCached(row.MachineID, row.SessionID, row.Rev)
+	unseen := entry.HasVisible && (entry.VisibleAt.IsZero() || !seenFinishedTurn(entry.VisibleAt, row.SeenAt))
+	if row.UnseenResult {
+		// A nonblocking card can outlive a silent supervision round. Wait for
+		// the existing revision scan before adding a second mark to its row.
+		row.UnseenResult = ok && !entry.Failed && unseen
+		return
+	}
 	if !ok || !entry.Silent {
 		return
 	}
-	if entry.HasVisible && (row.SeenAt.IsZero() || entry.VisibleAt.IsZero() || row.SeenAt.Before(entry.VisibleAt.Add(-2*time.Second))) {
+	if unseen {
 		row.State = proto.StateUnread
 		return
 	}

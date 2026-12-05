@@ -122,7 +122,7 @@ the owner is persisted and broadcast as `task_plan`, but nothing has started unt
 
 | Operation | HTTP route | Data and state contract | Source evidence |
 | --- | --- | --- | --- |
-| Read a conversation feed | `GET /api/v1/assistant/conversations/{id}/feed` | Returns `items`, `plans`, `task_cards`, `views`, `view_actions`, and `view_blocks`; main-chat reads can add `pending_plan_ids`. `paginate=1` adds an opaque `next_cursor`; later pages use `cursor` without `since`. Invalid or cross-conversation cursors are rejected. | `server/internal/assistant/tasks.go` |
+| Read a conversation feed | `GET /api/v1/assistant/conversations/{id}/feed` | Returns `items`, `plans`, `task_cards`, `views`, `view_actions`, and `view_blocks`; main-chat reads can add `pending_plan_ids`. `paginate=1` adds an opaque `next_cursor`; later pages use `cursor` without `since`. Invalid or cross-conversation cursors are rejected. A read without `since`, `cursor` or `before_clear=1` from a client that does not declare `feed_full` in `X-Persona-Features` covers the last 24 hours plus the older cards that are still open (`docs/assistant/agent-work.md`, "Feed windows"). | `server/internal/assistant/tasks.go` |
 | Read a plan | `GET /api/v1/task-plans/{id}` | Returns `{plan:TaskPlan}`. | `server/internal/assistant/tasks.go` |
 | Start a plan | `POST /api/v1/task-plans/{id}/start` | Full role only. Optional `tasks`, `remember`, and `schedule_grant` start the already authored plan. Card edits cover execution settings, not `goal`, `out_of_bounds`, or `scope_revision`. Only one compare-and-set from `open` can win; another start returns 409. Starting binds or creates to-dos before Agents start asynchronously. | `server/internal/assistant/tasks.go`, `server/internal/assistant/tasks_start.go`, `server/internal/assistant/tasks_plan.go` |
 | Dismiss or withdraw a plan | `POST /api/v1/task-plans/{id}/dismiss` | Full role only. Only an `open` plan changes state; repeating after start, dismissal, or withdrawal returns 200 with the current plan. | `server/internal/assistant/tasks.go` |
@@ -426,12 +426,12 @@ Recordings are the current concrete implementation of this boundary:
 
 | Data | HTTP route | Module-off contract | Source evidence |
 | --- | --- | --- | --- |
-| Recording list | `GET /api/v1/kb/{kind}` | With `kind=recordings`, Core lists every stored recording as before. This is the registered generic route, not a separate literal `/kb/recordings` registration. | `server/internal/assistant/kb_routes.go` |
-| Recording detail | `GET /api/v1/kb/{kind}/{id}` | With `kind=recordings`, Core returns the stored transcript, minutes, recap, and other detail bytes as before. | `server/internal/assistant/kb_routes.go` |
-| Knowledge search | `GET /api/v1/kb-search` | Stored recording text remains searchable and indexed; `kind=recordings` selects that kind. | `server/internal/assistant/kb_routes.go` |
-| Stored photo | `GET /api/v1/recordings/{id}/photos/{n}` | Core serves the stored bytes with their content type and private, no-store headers; adding and deleting photos belong to the module. | `server/internal/assistant/kb_recording_media.go` |
-| Generic metadata edit | `PUT /api/v1/kb/{kind}/{id}` | Core's generic tags, pinned facts, and project metadata edit remains available unless the separate knowledge-base read-only mode applies. Module-off alone does not disable it. | `server/internal/assistant/kb_routes.go` |
-| Explicit delete | `DELETE /api/v1/kb/recordings/{id}` | Core performs the user's explicit deletion. Turning the module off never performs this action by itself. | `server/internal/assistant/kb_recording_routes.go` |
+| Recording list | `GET /api/v1/kb/{kind}` | With `kind=recordings`, Core lists every stored recording as before. This is the registered generic route, not a separate literal `/kb/recordings` registration. | `server/internal/assistant/knowledge/kb_routes.go` |
+| Recording detail | `GET /api/v1/kb/{kind}/{id}` | With `kind=recordings`, Core returns the stored transcript, minutes, recap, and other detail bytes as before. | `server/internal/assistant/knowledge/kb_routes.go` |
+| Knowledge search | `GET /api/v1/kb-search` | Stored recording text remains searchable and indexed; `kind=recordings` selects that kind. | `server/internal/assistant/knowledge/kb_routes.go` |
+| Stored photo | `GET /api/v1/recordings/{id}/photos/{n}` | Core serves the stored bytes with their content type and private, no-store headers; adding and deleting photos belong to the module. | `server/internal/assistant/knowledge/kb_recording_media.go` |
+| Generic metadata edit | `PUT /api/v1/kb/{kind}/{id}` | Core's generic tags, pinned facts, and project metadata edit remains available unless the separate knowledge-base read-only mode applies. Module-off alone does not disable it. | `server/internal/assistant/knowledge/kb_routes.go` |
+| Explicit delete | `DELETE /api/v1/kb/recordings/{id}` | Core performs the user's explicit deletion. Turning the module off never performs this action by itself. | `server/internal/assistant/knowledge/kb_recording_routes.go` |
 
 With no recording provider, `recordingwire.NoProvider` makes the minutes, title, recap, summary, and audio-provider
 calls no-ops. An interrupted upload or pending generated content stays as stored; a read derives

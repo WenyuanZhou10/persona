@@ -9,8 +9,11 @@ import java.io.File
 import java.io.IOException
 import java.util.Base64
 import java.util.UUID
+import java.util.logging.Level
+import java.util.logging.Logger
 import persona.core.contracts.HubScope
 import persona.core.contracts.api.MessageTransport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -409,10 +412,9 @@ class HubDataStore(
             val persistentPath = File(context.filesDir, "hub-data/${storage.path}/data.db").apply { parentFile!!.mkdirs() }
             val cachePath = File(context.cacheDir, "hub-data/${storage.path}/items.db").apply { parentFile!!.mkdirs() }
             persistent = Room.databaseBuilder(context, PersistentDatabase::class.java, persistentPath.absolutePath).build()
-            cache = Room.databaseBuilder(context, ItemsDatabase::class.java, cachePath.absolutePath).addMigrations(ItemsDatabase.MIGRATION_1_2, ItemsDatabase.MIGRATION_3_4, ItemsDatabase.MIGRATION_4_5, ItemsDatabase.MIGRATION_5_6, ItemsDatabase.MIGRATION_6_7).build()
-            // Force schema validation before returning a writable scope. Never destructively migrate.
+            // Force schema validation before returning a writable scope. Never destructively migrate persistent data.
             persistent.openHelper.writableDatabase
-            cache.openHelper.writableDatabase
+            cache = openItemsDatabase(context, cachePath)
             val replies = InboxReplyJournal(File(context.noBackupFilesDir, "hub-data/${storage.path}/inbox-replies"), storage.path)
             val sender = OutboxMessageSender(storage, RoomOutboxStore(persistent, storage, replies), transport(storage, credentials), coroutineScope)
             ScopedHubData(storage, credentials, sender, DraftStore(persistent, storage), SessionItemsCache(cache, storage, cacheBudgets.items),
@@ -477,6 +479,64 @@ internal fun scopeDirectories(roots: List<File>): List<HubScope> = roots.flatMap
 
 private fun dropEmptyParents(roots: List<File>, scope: HubScope) {
     roots.forEach { root -> File(root, "hub-data/${scope.hubId}").takeIf { it.isDirectory && it.list().isNullOrEmpty() }?.delete() }
+}
+
+private fun buildItemsDatabase(context: Context, path: File): ItemsDatabase =
+    Room.databaseBuilder(context, ItemsDatabase::class.java, path.absolutePath)
+        .addMigrations(
+            ItemsDatabase.MIGRATION_1_2,
+            ItemsDatabase.MIGRATION_3_4,
+            ItemsDatabase.MIGRATION_4_5,
+            ItemsDatabase.MIGRATION_5_6,
+            ItemsDatabase.MIGRATION_6_7,
+        )
+        .build()
+
+internal fun deleteItemsDatabaseFiles(path: File) {
+    val parent = path.parentFile ?: return
+    val base = path.name
+    listOf("", "-wal", "-shm", "-journal").forEach { suffix ->
+        File(parent, "$base$suffix").delete()
+    }
+}
+
+private fun closeQuietly(database: ItemsDatabase) {
+    try {
+        database.close()
+    } catch (_: Throwable) {
+        // Best-effort cleanup before rebuilding the disposable cache database.
+    }
+}
+
+/**
+ * Opens the disposable chat items cache at [path]. When opening or migrating fails, deletes `items.db` and its
+ * SQLite sidecar files (`-wal`, `-shm`, `-journal`) and rebuilds an empty database. Never use for [PersistentDatabase].
+ */
+internal fun openItemsDatabase(context: Context, path: File): ItemsDatabase {
+    path.parentFile?.mkdirs()
+    val initial = buildItemsDatabase(context, path)
+    return try {
+        initial.openHelper.writableDatabase
+        initial
+    } catch (cancelled: CancellationException) {
+        closeQuietly(initial)
+        throw cancelled
+    } catch (failure: Throwable) {
+        closeQuietly(initial)
+        Logger.getLogger(HubDataStore::class.java.name).log(
+            Level.WARNING, "Items cache database open failed; rebuilding ${path.name}", failure,
+        )
+        deleteItemsDatabaseFiles(path)
+        path.parentFile?.mkdirs()
+        val rebuilt = buildItemsDatabase(context, path)
+        try {
+            rebuilt.openHelper.writableDatabase
+            rebuilt
+        } catch (rebuildFailure: Throwable) {
+            closeQuietly(rebuilt)
+            throw rebuildFailure
+        }
+    }
 }
 
 class ScopedHubData internal constructor(

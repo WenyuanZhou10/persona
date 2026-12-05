@@ -78,7 +78,15 @@ struct AgentsListMenu: View {
     /// The grouping the list shows: a stored By To-do is By Project on a hub without todos (`DevGrouping.resolved`).
     private var shownGrouping: DevGrouping { DevGrouping.resolvedNow(grouping) }
     private var groupingChoice: Binding<DevGrouping> { Binding(get: { shownGrouping }, set: { grouping = $0 }) }
-    @StoredValue("dev.sort") private var sort: AgentSort = .state
+    @StoredValue("dev.sort") private var storedSort: AgentSort = .state
+    /// The hub's order where it keeps one, which a choice saves there for every device (#21953); else this device's.
+    private var sortStore: AgentsDisplayStore? { model.isDemo ? nil : model.hub?.agentsDisplay }
+    private var sortChoice: Binding<AgentSort> {
+        Binding(get: { sortStore?.sort ?? storedSort }, set: { next in
+            storedSort = next
+            if let store = sortStore, store.keepsSort { Task { await store.setSort(next) } }
+        })
+    }
     @StoredValue("dev.showEmptyWorkspaces") private var showEmptyWorkspaces = false
     #if os(iOS)
     /// The rows' style or Compact List (#2530), as Settings › Appearance › Layout sets it.
@@ -121,7 +129,7 @@ struct AgentsListMenu: View {
             if shownGrouping != .state, shownGrouping != .recent, shownGrouping != .app, shownGrouping != .direction {
                 // By Status is sectioned by state, and the rows in a section are by time already; Recently Used is by time
                 // only, as are By App's sections; By Pinned keeps the hub's order.
-                Picker("Sort", selection: $sort) {
+                Picker("Sort", selection: sortChoice) {
                     ForEach(AgentSort.allCases) { o in Label(o.title, systemImage: o.symbol).tag(o) }
                 }
             }

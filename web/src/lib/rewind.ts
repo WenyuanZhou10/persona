@@ -98,18 +98,22 @@ export function rewindTarget(items: Item[], messageId: string): RewindTarget | n
 
 /** Why "Rewind to here" is off for this session ("" when it is on). Short: it is the hint on the menu row. */
 export function rewindBlock(session: Session | undefined, busy: boolean): string {
+  const isAssistant = Boolean(session?.assistant);
   const supported = !session || session.is_subagent || session.session_id.includes("@") || session.guest
     ? false
-    : session.assistant
+    : isAssistant
       ? session.capabilities?.rewind === true
       : (session.capabilities?.rewind ?? Boolean(!session.source_kind && (!session.agent || session.agent === "claude")));
   if (!session || !supported) return t("rewind.unsupported");
   const state = activityOf(session);
-  if (state === "offline" || session.starting) return stateName("offline");
+  // Headless Assistant conversations release idle processes between turns (state === "offline"); rewind & edit still work (#22457).
+  if (!isAssistant && (state === "offline" || session.starting)) return stateName("offline");
   if (session.switching) return t("chat-rewind-edit.block_switching");
   if (state === "needs_you" || (session.pending_interactions ?? 0) > 0) return stateName("needs_you");
-  if (busy || state === "working") return stateName("working");
-  if ((session.queued?.length ?? 0) > (session.queued_relayed ?? 0) || session.pending_input) return t("chat-rewind-edit.block_queued");
+  if (busy || state === "working" || (isAssistant && session.starting) || session.compaction?.state === "running") return stateName("working");
+  if ((session.queued?.length ?? 0) > (session.queued_relayed ?? 0) || session.pending_input || session.undelivered?.some((m) => m.state === "waiting")) {
+    return t("chat-rewind-edit.block_queued");
+  }
   return "";
 }
 

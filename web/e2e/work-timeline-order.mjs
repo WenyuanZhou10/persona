@@ -121,9 +121,27 @@ try {
         assert.equal(await page.locator(".border-tool-rail").count(), 1, "one rail in the inspected trace");
       }
       for (const run of await runs.all()) if (await run.getAttribute("aria-expanded") === "false") await run.press("Enter");
-      assert.equal(await detail.locator('[data-tool-use="first"] [data-tool-duration]').count(), 0, "29 second call has no duration");
-      assert.equal(await detail.locator('[data-tool-use="first"] > button').getAttribute("title"), "Run the first check");
-      await detail.getByText(/echo later-check/).waitFor();
+      const firstAction = detail.locator('[data-tool-use="first"]');
+      const laterAction = detail.locator('[data-tool-use="later"]');
+      const laterLabel = state === "live" || trailingLive ? "Verify the example" : "echo later-check";
+      assert.equal(await firstAction.locator("[data-tool-duration]").count(), 0, "29 second call has no duration");
+      assert.equal(await firstAction.locator(":scope > button").getAttribute("title"), "echo first-check");
+      await laterAction.locator(":scope > button").getByText(laterLabel, { exact: true }).waitFor();
+      for (const [action, command, description] of [
+        [firstAction, "echo first-check", "Run the first check"],
+        [laterAction, "echo later-check", "Verify the example"],
+      ]) {
+        const actionButton = action.locator(":scope > button");
+        const input = action.locator("[data-inline-detail]");
+        assert.equal(await actionButton.getAttribute("aria-expanded"), "false");
+        await actionButton.press("Enter");
+        await input.waitFor();
+        const text = await input.innerText();
+        assert.ok(text.includes(command), `${state}: expanded input shows ${command}`);
+        assert.ok(text.includes(description), `${state}: expanded input shows ${description}`);
+        await actionButton.press("Enter");
+        await input.waitFor({ state: "hidden" });
+      }
       assert.equal(await count(current), 1, `${state}: latest text appears once`);
       assert.equal(await detail.getByText(current, { exact: true }).count(), Number(interleaved || trailingLive), `${state}: latest text placement`);
       if (trailingLive) {
@@ -143,7 +161,7 @@ try {
         assert.equal((await metrics(d)).color, ink, `${state}: narration uses secondary ink`);
       }
       const actual = await detail.innerText();
-      const expected = ["A: I’ll inspect", "echo first-check", "B: I found", "echo later-check"];
+      const expected = ["A: I’ll inspect", "echo first-check", "B: I found", laterLabel];
       let position = -1;
       for (const text of expected) {
         const next = actual.indexOf(text);

@@ -79,16 +79,21 @@ func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
 		if err != nil || res.Error != "" {
 			return map[string]any{"error": "A2A is temporarily unavailable"}
 		}
-		tools := slices.DeleteFunc(res.Tools, func(t proto.Tool) bool { return !assistantwire.IsA2ATool(t.Name) })
+		tools := slices.DeleteFunc(res.Tools, func(t proto.Tool) bool {
+			return !assistantwire.IsA2ATool(t.Name) && t.Name != assistantwire.ExpandEventTool
+		})
 		if tools == nil {
 			tools = []proto.Tool{}
 		}
 		return map[string]any{"tools": tools, "session": session, "revision": res.Revision, "unchanged": res.Unchanged}
 	}
-	if !assistantwire.IsA2ATool(req.Name) {
+	if !assistantwire.IsA2ATool(req.Name) && req.Name != assistantwire.ExpandEventTool {
 		return proto.TextResult("This MCP server exposes only A2A tools", true)
 	}
 	meta := map[string]any{"session_id": req.SessionID, "guest": guest, "name": req.Name, "args": req.Args}
+	if req.Name == assistantwire.ExpandEventTool {
+		meta["verified_event_caller"] = true
+	}
 	var res proto.ToolResult
 	if err := n.peer.Call(ctx, "mcp.call", meta, &res); err != nil {
 		return proto.TextResult("A2A is temporarily unavailable", true)

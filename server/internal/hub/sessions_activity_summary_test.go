@@ -86,3 +86,11 @@ func TestRuntimeSummaryKeepsJustFinished(t *testing.T) {
 		t.Fatalf("%s %v", b, err)
 	}
 }
+
+func TestRuntimeSummaryKeepsUnseenResultWithCards(t *testing.T) {
+	row := runtimeSummary(proto.Session{Status: proto.StatusDone, State: proto.StateNeedsYou, PendingInteractions: 2, UnseenResult: true})
+	data, err := json.Marshal(&row)
+	if err != nil || !strings.Contains(string(data), `"unseen_result":true`) || row.PendingInteractions != 2 || row.State != proto.StateNeedsYou {
+		t.Fatalf("summary: %s (%v)", data, err)
+	}
+}

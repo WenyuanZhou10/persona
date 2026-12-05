@@ -23,6 +23,10 @@ struct AssistantView: View {
     @Environment(\.horizontalSizeClass) private var widthClass
     /// The ChatGPT-style shell (docs/apple/ios.md「New shell」): it owns the drawer, and pushes its pages here.
     @Environment(\.shell) private var shell
+    @Environment(\.foldNavigation) private var foldNav
+    @Environment(\.builtTree) private var builtTree
+    @Environment(\.shownTree) private var shownTree
+    @State private var restoredFoldNav = false
     #if os(iOS)
     /// The iPad's tabs omit Inbox and Settings: the sidebar column lists them as the shell's does.
     @Environment(\.padRouter) private var padRouter
@@ -201,21 +205,12 @@ struct AssistantView: View {
                                 openSpace: places ? { show(.space($0)) } : { slug in drawer.close(); enterSpace(slug) },
                                 openNewSpace: places ? { show(.newSpace) } : { drawer.close(); backToRoot(); present(.newSpace) },
                                 openRecordingsPage: Self.recordingsPage(places ? { show(.recordings) } : { drawer.close(); showRecordings = true }),
-                                openStarred: sidebarStars,
-                                openNotifications: sidebarNotifications)
+                                openStarred: sidebarStars)
     }
 
     private var sidebarStars: (() -> Void)? {
         #if os(iOS)
         { show(.starred) }
-        #else
-        nil
-        #endif
-    }
-
-    private var sidebarNotifications: (() -> Void)? {
-        #if os(iOS)
-        { show(.notifications) }
         #else
         nil
         #endif
@@ -435,6 +430,10 @@ struct AssistantView: View {
                 guard let key else { return }
                 TasksStore.shared.fullAgent = nil
                 navPath.wrappedValue.append(key)
+                if !leaving {
+                    foldNav?.recordAssistantAgent(key: key, manager: nil, depth: navPath.wrappedValue.count,
+                                                  tree: builtTree, shown: shownTree)
+                }
             }
             // A task's detail asked for (a "Sent to" line, a card's task, a dispatch link): in the Sidebar layout's page a
             // value on its path, so it belongs to the root it was opened on (#13156). Pushed by view from the conversation
@@ -512,7 +511,14 @@ struct AssistantView: View {
             .onChange(of: model.assistantReveal) { leavePlace(); activeDrawer.close() }
             // Another assistant is current: a pushed page (the profile, scheduled tasks, memory…) read the one before and
             // would write to this one, so it closes.
-            .onChange(of: model.assistantSwitches) { forgetPlaces() })
+            .onChange(of: model.assistantSwitches) { forgetPlaces() }
+            .onChange(of: activeFoldPlace) { _, page in
+                if !leaving { foldNav?.recordPlace(page, tree: builtTree, shown: shownTree) }
+            }
+            .onChange(of: navPath.wrappedValue.count) { _, depth in
+                if !leaving { foldNav?.assistantPathDepthChanged(depth, tree: builtTree, shown: shownTree) }
+            }
+            .onAppear { restoreFoldNavigationIfNeeded() })
     }
 
     private var routedDebugChanges: AnyView {
@@ -581,9 +587,8 @@ struct AssistantView: View {
                 case "profile": show(.profile)
                 case "health": backToRoot(); showHealth = healthShellPage != nil // the page itself, for its screenshots
                 case "recordings": show(.recordings)
-                #if os(iOS)
-                case "notifications": show(.notifications)
-                #endif
+                // the former Notifications page: the Inbox's History tab (#22964)
+                case "notifications": model.inboxHistory = InboxHistoryRequest(focus: nil); show(.inbox)
                 default: break
                 }
                 // A conversation picked after the push (a launch with `-openChatsFresh` reads it from the hub, late on a
@@ -659,6 +664,77 @@ struct AssistantView: View {
             ShellTrace.shared.note("inbox chat push place=\(String(describing: places.current))")
             #endif
             navPath.wrappedValue.append(route)
+            if !leaving {
+                foldNav?.recordAssistantAgent(key: route.key, manager: route.manager, depth: navPath.wrappedValue.count,
+                                              tree: builtTree, shown: shownTree)
+            }
+        }
+    }
+
+    /// True while this Assistant view belongs to a departing tree after a fold/unfold swap (#2836, #22225).
+    private var leaving: Bool {
+        guard let builtTree, let shown = shownTree?.tree else { return false }
+        return shown !== builtTree
+    }
+
+    /// The Place currently open in this Assistant tree, carried across `ShellView` <-> `SidebarRoot` swaps (#22225).
+    private var activeFoldPlace: ShellPage? {
+        #if os(iOS)
+        if embedded, let unified { return unified.shownPlace }
+        #endif
+        if showHealth { return .health }
+        if let openedSpace {
+            switch openedSpace {
+            case .home(let slug): return .space(slug)
+            case .new: return .newSpace
+            }
+        }
+        if let current = places.current { return current }
+        if showTodos { return .todos }
+        if showRoutines { return .routines }
+        if showKnowledge { return .knowledge }
+        if showRecordings { return .recordings }
+        if let ext = openedExtension { return .extensionPage(ext) }
+        return nil
+    }
+
+    /// Restores the active Place and/or Assistant-pushed Agent chat carried over from a previous tree after a fold/unfold
+    /// swap (`ShellView` <-> `SidebarRoot`), deferred one runloop turn so the departing tree finishes tearing down (#22225).
+    private func restoreFoldNavigationIfNeeded() {
+        guard !restoredFoldNav, let foldNav else { return }
+        restoredFoldNav = true
+        DispatchQueue.main.async {
+            guard !leaving else { return }
+            #if DEBUG
+            let defaults = UserDefaults.standard
+            if defaults.string(forKey: "openAssistantPage") != nil || defaults.string(forKey: "openShellPage") != nil {
+                foldNav.claimAssistantWithoutRestore(tree: builtTree, shown: shownTree)
+                return
+            }
+            #endif
+            if embedded, model.selectedTab == .chats {
+                foldNav.claimAssistantWithoutRestore(tree: builtTree, shown: shownTree)
+                return
+            }
+            guard request == nil, model.openChat == nil, model.openPersonalAgent == nil else {
+                foldNav.claimAssistantWithoutRestore(tree: builtTree, shown: shownTree)
+                return
+            }
+            guard let restore = foldNav.consumeAssistantRestore(tree: builtTree, shown: shownTree) else { return }
+            guard atRoot, activeFoldPlace == nil, navPath.wrappedValue.isEmpty else { return }
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                if let place = restore.place, embedded || place != .messages {
+                    show(place)
+                }
+                if let agent = restore.agent {
+                    navPath.wrappedValue.append(InboxChatRoute(key: agent.key, manager: agent.manager))
+                    foldNav.recordAssistantAgent(key: agent.key, manager: agent.manager,
+                                                 depth: navPath.wrappedValue.count,
+                                                 tree: builtTree, shown: shownTree)
+                }
+            }
         }
     }
 
@@ -699,7 +775,6 @@ struct AssistantView: View {
             case .knowledge: if placesByValue { navPath.wrappedValue.append(ShellRoute.knowledge) } else { showKnowledge = true }
             #if os(iOS)
             case .starred: navPath.wrappedValue.append(ShellRoute.starred)
-            case .notifications: navPath.wrappedValue.append(ShellRoute.notifications)
             #endif
             case .inbox: navPath.wrappedValue.append(ShellRoute.inbox)
             case .todos: navPath.wrappedValue.append(ShellRoute.todos)
@@ -812,6 +887,7 @@ struct AssistantView: View {
     /// Another assistant or hub: the pages pushed, and every place's or root's kept path, were the one before's.
     private func forgetPlaces() {
         places.forget()
+        if !leaving { foldNav?.clearAll() }
         #if os(iOS)
         if embedded, let unified { unified.forget(path: navPath, keepingAsked: true) }
         #endif
@@ -821,6 +897,7 @@ struct AssistantView: View {
     /// Leaves the place in front for the conversation, keeping its path (`ShellPlaces`). The Sidebar layout: back at the
     /// conversation root, another conversation's starting at its root (#8359).
     private func leavePlace() {
+        if !leaving { foldNav?.clearAssistant(tree: builtTree, shown: shownTree) }
         #if os(iOS)
         if embedded, let unified {
             unified.select(.conversation, path: navPath, contentChanged: unified.atRoot)

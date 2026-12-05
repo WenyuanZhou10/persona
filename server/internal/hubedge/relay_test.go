@@ -4,13 +4,18 @@ package hubedge
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proxyproto"
 )
 
 type writeErrConn struct {
@@ -359,5 +364,194 @@ func TestRelayDoesNotReplayNonReplayableRequestArrivingDuringSwitch(t *testing.T
 	case <-fromDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("fromClient did not exit")
+	}
+}
+
+func TestReplayableProxyPrefixedAndPartialHeaders(t *testing.T) {
+	v2Hdr := proxyproto.AppendV2(nil, netip.MustParseAddrPort("203.0.113.7:50000"), netip.MustParseAddrPort("127.0.0.1:443"))
+	v2BadVer := append([]byte(nil), v2Hdr...)
+	v2BadVer[12] = 0x31
+	v2TooLong := append([]byte(nil), v2Hdr[:16]...)
+	binary.BigEndian.PutUint16(v2TooLong[14:16], proxyproto.V2MaxPayload+1)
+
+	tlsHello := []byte{0x16, 0x03, 0x01, 0x00, 0x20}
+	v1Hdr := []byte("PROXY TCP4 203.0.113.7 127.0.0.1 50000 443\r\n")
+
+	for _, tc := range []struct {
+		name string
+		sent []byte
+		want bool
+	}{
+		{"empty", nil, true},
+		{"direct_tls", tlsHello, true},
+		{"direct_get", []byte("GET / HTTP/1.1\r\n"), true},
+		{"direct_head", []byte("HEAD / HTTP/1.1\r\n"), true},
+		{"direct_options", []byte("OPTIONS * HTTP/1.1\r\n"), true},
+		{"direct_post", []byte("POST /api HTTP/1.1\r\n"), false},
+		{"ambiguous_P", []byte("P"), false},
+		{"ambiguous_PR", []byte("PR"), false},
+		{"ambiguous_crlf", []byte("\r\n\r\n"), false},
+		// PROXY v1
+		{"v1_tls", append(append([]byte(nil), v1Hdr...), tlsHello...), true},
+		{"v1_get", append(append([]byte(nil), v1Hdr...), []byte("GET / HTTP/1.1\r\n")...), true},
+		{"v1_head", append(append([]byte(nil), v1Hdr...), []byte("HEAD / HTTP/1.1\r\n")...), true},
+		{"v1_options", append(append([]byte(nil), v1Hdr...), []byte("OPTIONS / HTTP/1.1\r\n")...), true},
+		{"v1_post", append(append([]byte(nil), v1Hdr...), []byte("POST /api HTTP/1.1\r\n")...), false},
+		{"v1_bare", v1Hdr, true},
+		{"v1_partial", []byte("PROXY TCP4 203.0.113.7 "), true},
+		{"v1_bare_lf_malformed", []byte("PROXY TCP4 203.0.113.7 127.0.0.1 50000 443\nGET / HTTP/1.1\r\n"), false},
+		{"v1_overlong", []byte("PROXY " + strings.Repeat("x", proxyproto.V1MaxLen)), false},
+		// PROXY v2
+		{"v2_tls", append(append([]byte(nil), v2Hdr...), tlsHello...), true},
+		{"v2_get", append(append([]byte(nil), v2Hdr...), []byte("GET / HTTP/1.1\r\n")...), true},
+		{"v2_post", append(append([]byte(nil), v2Hdr...), []byte("POST /api HTTP/1.1\r\n")...), false},
+		{"v2_bare", v2Hdr, true},
+		{"v2_partial_sig_after_nul", v2Hdr[:7], true},
+		{"v2_partial_fixed_hdr", v2Hdr[:14], true},
+		{"v2_partial_addr_payload", v2Hdr[:20], true},
+		{"v2_bad_version", v2BadVer, false},
+		{"v2_too_long", v2TooLong, false},
+	} {
+		if got := replayable(tc.sent); got != tc.want {
+			t.Errorf("%s: replayable=%v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A PROXY v2 + TLS ClientHello arriving across a slot switch must replay cleanly onto the replacement slot (#22224).
+func TestRelayReplaysProxyPrefixedTLSAcrossSlotSwitch(t *testing.T) {
+	client, edgeClient := tcpPair(t)
+	edgeUp1, slot1 := tcpPair(t)
+	edgeUp2, slot2 := tcpPair(t)
+
+	v2Hdr := proxyproto.AppendV2(nil, netip.MustParseAddrPort("203.0.113.7:50000"), netip.MustParseAddrPort("127.0.0.1:443"))
+	prefix := append(v2Hdr, 0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05)
+
+	r := &relay{client: edgeClient, up: edgeUp1}
+	fromDone := make(chan struct{})
+	toDone := make(chan struct{})
+	go func() {
+		defer close(fromDone)
+		r.fromClient()
+	}()
+	go func() {
+		defer close(toDone)
+		r.toClient(func() net.Conn { return edgeUp2 })
+	}()
+
+	if _, err := client.Write(prefix); err != nil {
+		t.Fatal(err)
+	}
+	got1 := make([]byte, len(prefix))
+	_ = slot1.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(slot1, got1); err != nil {
+		t.Fatalf("slot1 read: %v", err)
+	}
+	// Released slot1 closes without answering -> relay must replay full PROXY+TLS prefix to slot2.
+	_ = slot1.Close()
+
+	got2 := make([]byte, len(prefix))
+	_ = slot2.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(slot2, got2); err != nil {
+		t.Fatalf("slot2 did not receive replayed PROXY+TLS prefix: %v", err)
+	}
+	if !bytes.Equal(got2, prefix) {
+		t.Fatalf("slot2 received mismatched bytes")
+	}
+	if _, err := slot2.Write([]byte("server-hello")); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, len("server-hello"))
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(client, reply); err != nil || string(reply) != "server-hello" {
+		t.Fatalf("client reply = %q %v", reply, err)
+	}
+	_ = client.Close()
+	_ = slot2.Close()
+	select {
+	case <-toDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("toClient did not exit")
+	}
+	select {
+	case <-fromDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fromClient did not exit")
+	}
+}
+
+type notifyWriteConn struct {
+	net.Conn
+	once    sync.Once
+	entered chan struct{}
+}
+
+func (c *notifyWriteConn) Write(p []byte) (int, error) {
+	c.once.Do(func() { close(c.entered) })
+	return c.Conn.Write(p)
+}
+
+// During slot-switch replay, nc.Write must not hold r.mu and must time out cleanly if the replacement slot stalls (#22224).
+func TestRelaySwitchReplayWriteDoesNotHoldLockAndTimesOut(t *testing.T) {
+	client, edgeClient := tcpPair(t)
+	edgeUp1, slot1 := tcpPair(t)
+	// net.Pipe has zero buffer so Write blocks until a reader reads or the write deadline fires.
+	edgeUp2Raw, slot2 := net.Pipe()
+	defer slot2.Close()
+	writeEntered := make(chan struct{})
+	edgeUp2 := &notifyWriteConn{Conn: edgeUp2Raw, entered: writeEntered}
+
+	r := &relay{client: edgeClient, up: edgeUp1, writeTimeout: 80 * time.Millisecond}
+	fromDone := make(chan struct{})
+	toDone := make(chan struct{})
+	go func() {
+		defer close(fromDone)
+		r.fromClient()
+	}()
+	go func() {
+		defer close(toDone)
+		r.toClient(func() net.Conn { return edgeUp2 })
+	}()
+
+	req := []byte("GET /health HTTP/1.1\r\nHost: example\r\n\r\n")
+	if _, err := client.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len(req))
+	_ = slot1.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(slot1, buf); err != nil {
+		t.Fatalf("slot1 read: %v", err)
+	}
+	_ = slot1.Close()
+
+	select {
+	case <-writeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("toClient did not attempt replay write to replacement slot")
+	}
+
+	// r.mu must be acquirable immediately while edgeUp2.Write is blocked.
+	lockOK := make(chan struct{})
+	go func() {
+		r.mu.Lock()
+		r.mu.Unlock()
+		close(lockOK)
+	}()
+	select {
+	case <-lockOK:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("r.mu was held across blocking replacement-slot Write")
+	}
+
+	// Replay write must time out via writeTimeout and close the relay promptly.
+	select {
+	case <-toDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("toClient hung on stalled replacement-slot Write")
+	}
+	select {
+	case <-fromDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fromClient did not exit after timed-out replay write")
 	}
 }

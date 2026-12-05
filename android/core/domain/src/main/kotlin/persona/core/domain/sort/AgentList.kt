@@ -272,10 +272,10 @@ data class AgentMachineGroup(
 
 /**
  * By Status's sections, one per phase of the manager's view in the order docs/protocol/agent-states.md ("Five phases")
- * gives: Needs you → Error → Working → Done → Idle. Each one's key (its group is `state/<key>`) and title.
+ * gives: Error → Needs you → Done → Working → Idle, so a section's index is its rank's tens. Each one's key (its group is `state/<key>`) and title.
  */
-val AgentStateSections: List<Pair<String, CoreText.Key>> = listOf("needs" to CoreText.Key.StateNeedsYou,
-    "error" to CoreText.Key.StateError, "working" to CoreText.Key.StateWorking, "done" to CoreText.Key.StateDone,
+val AgentStateSections: List<Pair<String, CoreText.Key>> = listOf("error" to CoreText.Key.StateError,
+    "needs" to CoreText.Key.StateNeedsYou, "done" to CoreText.Key.StateDone, "working" to CoreText.Key.StateWorking,
     "idle" to CoreText.Key.PhaseIdle)
 
 /**
@@ -283,11 +283,11 @@ val AgentStateSections: List<Pair<String, CoreText.Key>> = listOf("needs" to Cor
  * keeps the place it was shown in ([AgentSession.heldInList], #12514).
  */
 val AgentSession.statusSection: Int get() = when (phase) {
-    AgentPhase.NeedsYou -> 0
-    AgentPhase.Error -> 1
-    AgentPhase.Working -> 2
-    AgentPhase.Done -> 3
-    else -> if (heldInList && isQuiet) 3 else 4
+    AgentPhase.Error -> 0
+    AgentPhase.NeedsYou -> 1
+    AgentPhase.Done -> 2
+    AgentPhase.Working -> 3
+    else -> if (heldInList && isQuiet) 2 else 4
 }
 
 /** By Status's Seen, the long tail: it starts folded, and its id is kept in the folds once it is opened (iOS `foldedByDefault`). */

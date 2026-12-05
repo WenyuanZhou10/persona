@@ -163,6 +163,18 @@ fun DetachedAgentWindow(
                 return@CompositionLocalProvider
             }
 
+            val detachedNotice = state.bannerNotice?.let { localizedNotice(it) }
+                ?: state.approvalReceipt?.takeIf { it.sessionKey == session.key }?.let { formatApprovalReceipt(it) }
+            if (detachedNotice != null) {
+                NoticeStrip(
+                    notice = detachedNotice,
+                    onDismiss = {
+                        if (state.bannerNotice != null) controller.dismissBannerNotice()
+                        else controller.dismissApprovalReceipt()
+                    },
+                )
+            }
+
             val pendingForSession = state.actionableInteractions.filter { it.sessionKey == session.key }
             Row(
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(SpatialTokens.CardInset).readingSurface(),
@@ -190,6 +202,7 @@ fun DetachedAgentWindow(
                             onUpdateDraft = controller::updateDraft,
                             onSendMessage = controller::sendMessage,
                             onToggleToolGroup = controller::toggleToolGroupExpanded,
+                            onRetryItems = controller::retrySessionItems,
                             photoActions = photoActions,
                         )
                     }

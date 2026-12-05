@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -15,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	"github.com/nwverse/persona/server/internal/testkit"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
@@ -394,6 +397,7 @@ func TestTaskDispatchLinkOnlyRepoUsesLocalCheckout(t *testing.T) {
 }
 
 func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
+	testkit.Slow(t, "a new migrated database and service for each of 25 cases")
 	for _, tc := range []struct {
 		name          string
 		retry         bool

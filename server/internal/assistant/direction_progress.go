@@ -250,7 +250,10 @@ func (s *Service) directionSessionNames(ctx context.Context, cfg Settings, title
 
 // todoDirectionLabels includes recorded directions even after they stop receiving new work.
 func (s *Service) todoDirectionLabels(ctx context.Context, cfg Settings) map[string]string {
-	titles, _ := s.conversationTitles()
+	titles, ok := s.conversationTitles()
+	if !ok {
+		rejectTodoListCache(ctx)
+	}
 	return s.directionNames(ctx, cfg, titles, true)
 }
 
@@ -259,6 +262,9 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 	b := &s.directions
 	b.mu.Lock()
 	loaded := s.directionsLocked(ctx)
+	if !loaded {
+		rejectTodoListCache(ctx)
+	}
 	if !loaded && !includeEnded {
 		b.mu.Unlock()
 		return nil
@@ -284,14 +290,14 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 	b.mu.Unlock()
 
 	// A list validator needs only projects that supply a direction's fallback name.
-	opened := s.kb.cur.Load()
-	available := opened != nil && s.kbOn(ctx)
+	opened := s.knowledge.Current()
+	available := opened != nil && s.knowledge.On(ctx)
 	projects := map[string]string{}
 	names := make(map[string]string, len(records))
 	for id, d := range records {
 		if _, known := projects[d.Project]; available && d.Name == "" && d.Project != "" && !known {
 			projects[d.Project] = ""
-			if project, ok := opened.eng.Store.Project(d.Project); ok {
+			if project, ok := opened.Store.Project(d.Project); ok {
 				projects[d.Project] = project.Name
 			}
 		}

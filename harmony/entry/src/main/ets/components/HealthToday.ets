@@ -1,5 +1,6 @@
 import { i18n } from '@kit.LocalizationKit';
 import { Colors } from '../design/Colors';
+import { ButtonStyles } from '../design/Controls';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Motion } from '../design/Motion';
 import { Tokens } from '../design/Tokens';
@@ -170,7 +171,7 @@ export struct HealthToday {
           .minFontScale(Tokens.typeMinScale('pageTitle')).maxFontScale(Tokens.typeMaxScale('pageTitle'))
           .fontWeight(600).fontColor(Colors.ink)
         Button({type:ButtonType.Circle}) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('17vp').fontColor([Colors.secondary]) }
-          .width(40).height(40).accessibilityText(tr('close')).onClick(() => { Haptics.tap(); this.detail=false; }).id('health.intake.detail.close')
+          .width(40).height(40).responseRegion(ButtonStyles.touchRegion(40)).accessibilityText(tr('close')).onClick(() => { Haptics.tap(); this.detail=false; }).id('health.intake.detail.close')
       }.width('100%').padding({left:20,right:16,top:10,bottom:6})
       if (this.detailClient && this.detailClient===this.intake.currentClient()) {
         ExtensionPage({model:this.detailClient,extensionId:healthIntakePageId,uiId:'pages',healthIntake:true,

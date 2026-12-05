@@ -25,8 +25,8 @@ and scheduled post-merge CI are both required operational checks, not substitute
 `main-verify-fix-loop` (`docs/operations/main-verification.md`) also checks new main commits for Go build/vet and repository-rule
 failures and opens a bounded repair PR; the PR semantic-review/merge watcher does not repeat those full checks or own main repairs.
 
-`ci.yml` accepts only `workflow_dispatch`. Its `full` boolean defaults to **true**, so a plain dispatch runs all seven required
-platform lanes plus the independently reported Mac lane even on unchanged `main`; path filtering cannot silently turn a default run
+`ci.yml` accepts only `workflow_dispatch`. Its `full` boolean defaults to **true**, so a plain dispatch runs every platform lane
+even on unchanged `main`; path filtering cannot silently turn a default run
 into a collection of skipped jobs. Set `full=false` to use `lanes`: `all`, `auto` (diff against `origin/main`), or comma-separated
 `server,web,android,apple,core,runtimes,scripts`. `base` overrides the comparison for `auto`. Unknown lane names fail.
 Inspect selection locally with `python3 scripts/ci/paths.py --all` or `python3 scripts/ci/paths.py --base origin/main`.
@@ -42,10 +42,8 @@ gh workflow run apple-test.yml --ref main -f lane=macos
 gh workflow run pr-needs-issue.yml --ref main -f pr_number=<number>  # metadata enforcement
 ```
 
-The seven required lanes have independent reusable workflows. **CI required** rejects failed, cancelled, missing or unexpectedly skipped
-selected jobs, and any run whose path selection or guards did not succeed; it reads only the jobs' results, so it checks out one
-commit, not the whole history. iOS/Watch contributes to that aggregate; **Mac (non-blocking)** reports its actual independent result without
-`continue-on-error` and is not part of the aggregate. An unselected lane is never claimed as tested.
+Each lane has its own reusable workflow. **CI required** is `scripts/ci/required.py` (tests in `scripts/ci/test_ci.py`): it fails
+unless path selection and guards succeeded, every selected lane succeeded and every unselected one was skipped.
 All workflows except the image publisher accept only `workflow_dispatch` and, for reusable platform workflows, `workflow_call`.
 The image and Release publisher additionally retains `push` for **`v*` release tags**: Docker installations use its version and `latest` images, and the same tag gets a GitHub Release.
 No branch push or PR starts it. The issue-link Action also requires explicit dispatch from the default branch with a PR number.
@@ -70,12 +68,8 @@ A new file is named by the UTC second it is written, `YYYYMMDDHHMMSS_<name>.sql`
 a real time from 2026-11-18 00:00:00 UTC to a day after the check runs; a numbered `NNNN_<name>.sql` outside the frozen numbered
 files (up to `0561`) fails, whatever the base. Of two files of one set that share a version on the base, one may be renamed
 (`docs/server/server.md`, "Migrations").
-Each `_test.go` file under `server/` and `sdk/go/` has a committed count of `time.Sleep` calls (`scripts/ci/sleep_baseline.json`). The
-count may stay the same or go down, never up, and a new file starts at zero. Comments, string literals and a line carrying
-`// sleep-ok: <reason>` (the reason must be non-empty) do not count. `python3 scripts/ci/sleep_ratchet.py --update` only lowers
-the baseline; it refuses to raise a count or to add a file that still sleeps. See `docs/lessons/testing.md`.
-Each file under `web/src` has a committed count of hard-coded pixel font sizes (`text-[13px]`, `text-[length:13px]`, inline `fontSize: 13`, CSS `font-size: 13px`; tests excluded) in `scripts/ci/web_font_baseline.json`. `python3 scripts/ci/web_font_ratchet.py` (in `scripts/ci/guards.sh`) fails when a count rises or a new file has one; `--update` only lowers the baseline. Use the named sizes (`text-xs`, `text-sm`, the `--chat-*` variables) instead; the role table is `docs/design/task-cards.md` section 4.1.
-Both are count ratchets: only a rise fails, and lowering a baseline is tidying ("Count ratchets" below).
+The sleep (`scripts/ci/sleep_ratchet.py`; escape `// sleep-ok: <reason>`) and web font (`scripts/ci/web_font_ratchet.py`; use the
+named sizes of `docs/design/task-cards.md` section 4.1) ratchets are in "Count ratchets" below; their docstrings say what counts.
 Both ratchets also run when a PR merges (#7977): `scripts/hooks/merge-pr.sh` runs `scripts/ci/changed_ratchets.py --base <base sha> --head <head sha>`.
 It reads only the Go test files and `web/src` sources the PR changes and the baseline entries it edits, from Git objects and as the
 squash merge leaves them (`git merge-file` where `main` changed a file too), without a checkout. Each ratchet's own counting and
@@ -83,7 +77,8 @@ messages apply, the sleep ratchet's never-raise check included, and the merge is
 baseline than `main` has it; a file the PR leaves under its baseline merges, as the checkers pass it. A file `main` already fails is
 left to its own fix unless the PR moves it further; a file both sides change in conflicting ways is left to the merge, which refuses
 it. It does not hold a changed file to its count at the base the way the checkers' `--base` mode does. A new per-file ratchet goes
-into that script's `RATCHETS` too.
+into that script's `RATCHETS` too. It also refuses a merge that raises any count baseline the PR edits (#22564; its docstring has
+the reading of each format, moves and new ratchets): no count may rise and no entry, line or list item may be added.
 With `lanes=auto`, the base defaults to `origin/main`; an explicit `base` is resolved to a commit once, in `changes`, and the guards use that commit.
 
 Dispatched code runs with `contents: read`, without persisted checkout credentials, private config or new secrets. The issue-link
@@ -169,10 +164,14 @@ tracked in #1214; cache-based test substitution is not allowed.
 
 To check the iOS deployment floor (#10261), dispatch **Apple CI** with lane **ios18**
 (`gh workflow run apple-test.yml -f lane=ios18`). The regular CI workflow continues to select `ios`.
-Selecting `lane=ios` runs both the main `apple` job (`scripts/ci/apple.sh ios`, 120-minute limit) and the parallel
-`ios-core-only` job (`scripts/ci/apple.sh ios-core-only`, 60-minute limit, building `PERSONA_CORE_ONLY=YES` without
-feature modules) under the same `apple` workflow call, so a failure in either blocks **CI required** (#14496);
-`gh workflow run apple-test.yml -f lane=ios-core-only` runs the core-only build on its own.
+Selecting `lane=ios` runs the main `apple` job (`scripts/ci/apple.sh ios`, 120-minute limit) and two parallel jobs under
+the same `apple` workflow call, so a failure in any of them blocks **CI required**: `ios-core-only`
+(`scripts/ci/apple.sh ios-core-only`, 60-minute limit, building `PERSONA_CORE_ONLY=YES` without feature modules, #14496)
+and `ios-build` (`scripts/ci/apple.sh ios-build`, 60-minute limit: the unsigned iphoneos build of the app with its Watch
+app and extensions, and the no-CallKit, stack-frame and AppleDomain checks on it, #11828). The `ios` lane itself no longer
+runs the device build; the local `all` lane runs everything. `gh workflow run apple-test.yml -f lane=ios-core-only` or
+`-f lane=ios-build` runs one of them on its own. The offline unit-test build passes CI-only settings (no debug info, no
+index store, `-driver-batch-size-limit 150`) that `apple/project.yml`, local and release builds do not use.
 The compatibility job uses the runner's installed iOS 18.6 image, or requests that exact version from Xcode.
 Each dispatch resolves packages, builds the ad-hoc test host, and runs the offline suites with the regular iOS fixture exclusions.
 The About version comparisons use their English visual configuration and disposable screenshot directories. The compact suite
@@ -290,7 +289,9 @@ elsewhere (the gate runs web on a second slot when one is free).
   every package whose tests import any of those (`go list` in `server/`, under a second). check-fast's plan adds the
   packages whose tests read a changed fixture, schema, doc or client source, and the repo-wide guard tests. They run
   against a disposable Postgres the way a server shard does (`scripts/ci/server-shards.py affected`, the partitioned
-  packages in their partitions), with `go vet` for Linux and Windows.
+  packages in their partitions), with `go vet` for Linux and Windows. A change in an assistant component package
+  reaches `internal/assistant` this way, so this gate runs the root package's tests that check-fast's assistant
+  component rule leaves out ("Fast local checks" below, #22548).
 - **Everything else** is check-fast's own plan for the same diff (`scripts/test/check-fast.sh --base <ref> --no-server-go`):
   the privacy scan, the scripts suites a path selects, the web tests `vitest related` picks, site, sdk/ts, integrations,
   the ratchets.
@@ -324,14 +325,20 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | --- | --- | --- | --- | --- |
 | Fixed sleeps | `time.Sleep` calls per Go test file under `server/` and `sdk/go/` | `scripts/ci/sleep_baseline.json` | `scripts/ci/sleep_ratchet.py` (guards, check-fast, merge) | `--update` |
 | Web font sizes | hard-coded px font sizes per `web/src` file | `scripts/ci/web_font_baseline.json` | `scripts/ci/web_font_ratchet.py` (guards, merge) | `--update` |
+| Web design tokens | per `web/src` file and kind (token files exempt): hex colors, `rounded-[…]`, `shadow-[…]`, `duration-` / `delay-` / `ease-` / `animate-[…]`, and `sticky` beside `overflow-hidden` in one class list | `scripts/ci/web_token_baseline.json` | `scripts/ci/web_token_ratchet.py` (guards) | `--update` |
+| Web e2e waits | `networkidle` per browser end-to-end script (`scripts/test/*_e2e.py`, `web/e2e/`) | `scripts/ci/web_e2e_wait_baseline.json` | `scripts/ci/web_e2e_wait_ratchet.py` (guards) | `--update` |
 | Prompt language | CJK prompt templates without language handling | `scripts/ci/prompt_language_baseline.json` | `scripts/ci/prompt_language_ratchet.py` (guards) | `--update` |
 | Migration enums | columns the migrations leave unchecked, named `table.column` per set: a text column named `*status`, `*kind`, `*state`, `*role`, `*phase` or `*outcome` with no CHECK on it (one a later migration adds, `NOT VALID` included, counts), and a `json` / `jsonb` column with neither a CHECK on it nor an `opaque: <reason>` comment on its line, the lines just before it or `COMMENT ON COLUMN`; replayed from the SQL with no database, generated columns left out, no ignore marker (`docs/plans/plan-typed-core.md`, step P9) | `scripts/ci/migration_enum_baseline.json` | `scripts/ci/migration_enum_check.py` (guards) | `--update` |
+| Docs English only | lines with Chinese, Japanese or Korean text per Markdown file under `docs/` (`docs/archive/` excluded; a quoted string that must match real data carries `<!-- i18n-ignore -->` on its line) | `scripts/ci/docs_english_baseline.json` | `scripts/ci/docs_english_ratchet.py` (guards) | `--update` |
+| CLAUDE.md size | CLAUDE.md's lines and the bullets in `docs/lessons/common.md` "Most common pitfalls" | `scripts/ci/claude_md_size_baseline.json` | `scripts/ci/claude_md_size_ratchet.py` (guards) | `--update` |
 | Hub hard-coded text | CJK string literals per hub and command-line file | `server/internal/i18n/hardcoded-baseline.json`, `server/internal/i18n/hardcoded-terminal-baseline.json` | `TestHardcodedChineseBaseline`, `TestHardcodedTerminalBaseline` (server lane) | `UPDATE_I18N_BASELINE=1` |
 | Web hard-coded text | CJK strings per `web/src` file | `web/src/i18n/hardcoded-baseline.json` | `web/src/i18n/catalog.test.ts` (web lane) | `UPDATE_I18N_BASELINE=1` |
 | Prompt sizes | bytes per instruction section, tool description and supervision event | `server/internal/assistant/testdata/prompt_sizes.json` | `TestPromptSizeRatchet` (server lane) | `PROMPT_SIZE_UPDATE=1` |
 | Inbox book readers | places per file that reach the Inbox's in-memory book | `inboxBookReaders` in `server/internal/archguard/inbox_slice_test.go` | `TestInboxBookStaysInTheInbox` (server lane) | by hand |
 | Domain rules | the domain rules' findings per package in server code that predates them, and the application and library packages' exported-field records, named primitive types (adapters' too), `DoneAt` / `DoneBy` writes and uses of an adapter's `Wire` (`docs/server/architecture.md` "Domain model"; its strict rule `contract-bare-id` takes no count and reads the Wire types row's baseline instead: a bare `*ID` field of a contract package fails unless its name is in `scripts/ci/wire_types_baseline.json`) | `server/internal/archguard/testdata/domain_layers/baseline.txt` | `TestDomainLayers` (server lane; check-fast, with its merge base) and each declared package's `rules_test.go` | `DOMAIN_LAYERS_UPDATE=1`, which also takes an allowance whose type landed into its count; `scripts/test/name_freezes.py pending --write --only domain_layers_baseline`, on a checkout of `main`, drops one whose PRs closed; `scripts/test/name_freezes.py moves` carries a moved package's lines |
 | Wire types | weak types in the contract packages (`server/internal/archguard/testdata/contracts.txt`) and the hub's handlers: bare `string` enum and `*ID` fields, `map[string]any`, `json.RawMessage`, `*time.Time` / `*bool` / `*string` `*Error` fields, inline `map[string]any{"type": ...}` events, `writeJSON(map...)` calls, `.Call(ctx, "literal", ...)`; counted with `go/parser` by `server/internal/archguard/wirecount`, as names with an occurrence count and no package, so a type that moves between packages is neutral; the baseline's `wide` counts (the same field names over every non-test package under `server/internal`, modules included) also make a field lifted into a contract package from a Core package or a module neutral, while a field written anew raises both and fails; a rename is a new name (lower the old, add an exception) | `scripts/ci/wire_types_baseline.json` | `scripts/ci/wire_types_ratchet.py` (guards job); `scripts/hooks/merge-pr.sh` counts the merge result with `scripts/ci/merge_wire_types.py` and refuses a weak name the base does not already fail; with a base, both refuse an exception that adds room (an exception may only replace a name the change removed) | `--update`; an exception that must stay goes in the baseline's `exceptions` with a PR reference and a reason |
+| Apple design rules | per Swift file: `SecureField(` outside `SecretEntry.swift`, `AppStyle.current` outside `apple/Shared/Design` and `apple/Persona/DesignSystem`, `.launchPersona(` in the UI tests; the same file holds the zero-count rules (no direct glass, no branch on `AppStyle`, every UI-test launch pins a style) | `scripts/test/apple_design_rules_baseline.json` | `scripts/test/test_apple_design_rules.py` (scripts lane) | `--update` |
+| Assistant root package | source files, test files, the fields declared in `Service`, and source and test lines of the root package `server/internal/assistant` (hard; the lines since the platform base and the knowledge component landed, #22547), and its `Service` methods (printed only), counted from the source; the files and fields open PRs were adding the day it landed have a row each in `assistant_root_pending.txt` beside the baseline (`docs/server/architecture.md` "The assistant root package") | `server/internal/archguard/testdata/assistant_root.txt` | `TestAssistantRootOnlyShrinks` (server lane; check-fast, with its merge base; `scripts/hooks/merge-pr.sh` on the merge result through `scripts/ci/merge_assistant_root.py`) | `ASSISTANT_ROOT_UPDATE=1`; `scripts/test/assistant_root_pending.py fold --write`, on a checkout of `main`, takes a landed row into the baseline and drops a closed one |
 | Android text | hard-coded Chinese / Japanese and English UI text per Kotlin file | each module's `i18n-baseline.json` and `i18n-english-baseline.json` | `scripts/app/android_i18n_check.py` (Android lane, check-fast) | `--update` |
 | Android tokens | hard-coded values and Material 3 components per file | `android/core/designsystem/tools/token-baseline.json` | `scripts/app/android_token_baseline.py` (Android lane, check-fast) | `--update-baseline` |
 | Android motion | literal animation specs per file | `android/core/designsystem/tools/motion-baseline.json` | `scripts/app/android_motion_baseline.py` (Android lane, check-fast) | `--update-baseline` |
@@ -378,9 +385,51 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
   defect sites, `server/internal/archguard/testdata/recover_sites.txt` and
   `server/internal/archguard/testdata/catch_sites.txt` (`docs/server/architecture.md` "Validated and sealed"). Name lists
   such as `scripts/test/doc_sections_known.txt` and `scripts/test/committed_screenshots_baseline.txt` keep their own rules.
+- **Release-only budgets.** `TestDistBudget` (the runtime packages' size) is not a count ratchet and not part of
+  `go test ./...`: it builds only with the `releasecheck` tag and runs per release (`docs/operations/release.md`
+  "Publishing personad"), so a change that grows `integrations/` no longer edits it.
 - **Apple's ratchets** (`TokenRatchetTests` and the other PersonaTests baselines, `scripts/test/apple_perf_baseline.json`,
   `scripts/test/apple_state_initial_values_baseline.json`, `scripts/test/apple_isolation_baseline.json`) still fail when a count falls
   below its baseline; they change in a separate PR verified on a Mac.
+
+## Test files by feature
+
+A Go test goes into the test file of the feature it covers, not a file named for the review round that asked for it
+(#22918). One file per round (`*_review8_test.go`, `*_adversarial_r4_test.go`, `*_r6_fix_test.go`,
+`*_final_audit_test.go`, `*_hardening_test.go`, `*_regression_test.go`, `*_gaps_test.go`) left the same scenario tested
+in several places: in December 2026, 73 such files with 394 tests were folded back into their features' files, each
+overlap told from real coverage by a mutation check. `scripts/ci/changed_ratchets.py` (run by `scripts/hooks/merge-pr.sh`)
+refuses a `_test.go` file that a change adds, or renames to, under such a name: a segment `reviewN`, `roundN`, `rN_fix`,
+`adversarial` (with `_rN`), `final_audit` / `final_review` / `final_round`, `hardening`, `regression`, `gaps` or `fix`.
+The files the tree already has stay until someone folds them in. A feature's own name (`project_review`,
+`supervise_review_cards`) is no round.
+
+## Slow server tests
+
+A server test that spends seconds of real time (it waits out a production timeout, plays audio at its real pace,
+walks or compiles a large tree) and guards neither a never-allowed failure nor an everyday path leaves the per-run
+suite: it runs per release and on the test machine instead. Mark it on its first line, with one line saying what
+makes it slow:
+
+```go
+func TestRepliesAcrossLongAudio(t *testing.T) {
+	testkit.Slow(t, "plays 20 s of audio in real time") // server/internal/testkit
+```
+
+The test skips unless `PERSONA_SLOW_TESTS=1`, and the skip message carries the reason. A module's tests may not import
+`testkit` (archguard's `TestModulesUseOnlyTheSPI`): they read the same switch through the module's own `slow(t, reason)`
+(`server/internal/modules/voice/main_test.go`).
+
+- **Who runs them**: the hub's whole suite (`scripts/test/test-server.sh`, which deploys run) by default: its remote
+  command sets `PERSONA_SLOW_TESTS=${PERSONA_SLOW_TESTS:-1}`, written into the command because a local variable does not
+  travel over ssh, so a deploy needs no change and still runs everything (`PERSONA_SLOW_TESTS=0` leaves them out). The
+  release build sets it for every server test it runs (`scripts/release/build_hub_release.py`), and the test machine's
+  canary sets it too. `scripts/test/server_test_env.py` lets this one `PERSONA_*` variable through. Only `go test` run
+  directly (lanes, check-fast, CI shards) skips them.
+- **Running them yourself**: `PERSONA_SLOW_TESTS=1 go test -count=1 -run '<Test>' ./internal/<pkg>`, before merging
+  a change to what a marked test covers.
+- **What stays in every run**: tests of a never-allowed failure (leaks, lost data, double sends, approval bypass) and
+  the tests listed for each everyday path. Make those fast instead (fake time, smaller inputs).
 
 ## Bounded server package verification
 
@@ -417,6 +466,36 @@ their assertions. The normal node keeps its detached delivery lifetime and all p
 The Codex app-server fixture registers a reply waiter before sending each request and wakes it on the matching
 JSON-RPC response. Its five-second request budget, approval assertions and recorded responses remain intact;
 cancellation, transport errors and EOF remove pending waiters without leaving its reader blocked.
+
+### Shard tags for the assistant root package's tests (#22546)
+
+Compiling the test binary of `server/internal/assistant` builds every test file of the package, whatever `-run`
+selects. While the package is being split into components, the test files of its six largest clusters (todo,
+fleet, inbox, task, supervise, conversation) carry an opt-in, exclusive build tag:
+
+```go
+//go:build !assistant_shard || assistant_todo
+```
+
+A build without tags (CI, the pre-merge run, gopls, `go vet`, a plain `go test`) compiles every file, as before. A
+change that only touches one cluster's tests can compile the package's sources, the untagged tests and that
+cluster's tests only:
+
+```sh
+cd server
+go test -tags assistant_shard,assistant_todo -run 'TestTodo' ./internal/assistant
+```
+
+Helpers that tests outside a cluster also use live in `testkit_<cluster>_test.go` (and `fake_test.go`,
+`helpers_test.go`), which carry no tag, so every shard compiles them. `TestAssistantShardTags`
+(`server/internal/archguard/assistant_shard_test.go`) keeps testkit files untagged and free of Test, Benchmark,
+Fuzz and Example functions, and accepts only the clusters above in that form (after another constraint as
+`<constraint> && (!assistant_shard || assistant_<cluster>)`). A cluster is a set of file-name prefixes, not one
+prefix: `workspace_`, `decision_` and `plan_` files are todo tests, and some prefixes (`agent_`, `owner_`) are
+split between clusters. For a new test file, copy the tag of the existing test files that share the longest name
+prefix with it, or leave it untagged: every shard then compiles it, slower but complete. A shard build that fails because a test uses a helper from another
+cluster's file fails loudly at compile time; move the helper into that cluster's testkit file. The tags are
+temporary: remove them once the root package's tests are under 250,000 lines.
 
 ## Go build cache across worktrees
 
@@ -585,6 +664,7 @@ Runs only relevant second-scale checks based on git changes, with independent ch
 ./scripts/check-fast.sh --dry-run --changed-from <file|-> --each  # plan each listed path on its own
 ./scripts/check-fast.sh --compare-main   # after a failure, rerun only what failed at the merge base and say whose it is
 ./scripts/check-fast.sh --compare-tip    # --compare-main, and what the base fails too also at the base ref's tip
+./scripts/check-fast.sh --assistant-root-tests  # also run the assistant root package's tests for a component-only change
 ```
 
 After the plan, an `INFO` line names the CI lanes the change selects that check-fast runs no part of (for example `android`, `core`, `desktop`, or `apple` for a shared fixture), read from `python3 scripts/ci/paths.py --lanes-for`, the selection CI and the PR watcher use; run `bash scripts/ci/<lane>.sh` for one of them before pushing. See "What a change affects" below for how the three selections are kept in step.
@@ -605,7 +685,8 @@ Path mapping (a new mapping is a rule in check-fast's per-path table, `scripts/c
 | `sdk/ts/src/**` | In addition to the `sdk/ts/**` check, `go test ./internal/extension/denohost/...`: the trusted Deno adapter `server/internal/extension/denohost/adapter.mjs` bundles these sources, and `TestTrustedAdapterMatchesOfficialSDK` fails while the committed one is stale (#4221; regenerate it with `scripts/gen/deno_adapter.sh` and the Bun version `.github/workflows/server-test.yml` pins). Skipped with a reason when bun is absent; `pre-push` is not (see "Trusted Deno adapter" below). CI's server lane runs on these paths too (`scripts/ci/paths.py`) |
 | `sdk/go/**` | `go test ./...` in sdk/go module |
 | `server/internal/foo/**`, `server/cmd/bar/**`, `server/plugins/baz/**`, `server/scripts/tool/**` | Affected packages, e.g. `go test ./internal/foo/...`, through `scripts/test/go_test_partitioned.py` (#12765): `./internal/assistant/...` runs `internal/assistant` in its partitions beside its subpackages, inside the same 300 s, since its serial run alone takes longer; `internal/node/...` and every other group run exactly as given (`internal/node`'s `TestMain` splits itself). Unmappable server changes fall back to `go build ./...` |
-| `server/**`, `sdk/go/**` | In addition to other checks in this table, the server's repo-wide guards (`job_go_guards` in `scripts/test/check-fast.sh`): `go test` on `internal/lazyre`, `internal/archguard`, `internal/tzguard`, `plugins`, `internal/i18n` and `internal/prompts`, and named tests of `internal/hub`, `internal/assistant`, `internal/update`, `cmd/persona-hub`, `cmd/persona-manager` and `cmd/persona-node`: the hub's and the assistant's architecture guards, `TestOneBuild`, each program's link guard, and the cross-package contract tests (the prompt and MCP tool goldens `TestGolden.*`, `TestNoWholeListMCPToolGoldens`, `TestWireSamples`, `TestRouteScopes`, `TestEveryExtensionRouteIsBounded`, the prompt and instruction size budgets, and the model purpose, repository guidance and start path contracts). They read other packages' source, `go list` output, the migrations or `sdk/go`, or pin what other packages render, so they fail on code outside their own package (#1936); a change otherwise tests only its own group's subtree, and the Go breakages that reached `main` past a correct check-fast run were, besides gofmt and Windows vet (the next two rows), failures of tests like these outside the touched group (#12842, #10615). All run with `-count=1`. The list is curated: not every `*guard*_test.go` is repo-wide. `scripts/test/test_check_fast_guards.py` fails when an entry of `GO_GUARD_TESTS` names no `func Test…` of the listed packages, since `go test -run` silently matches nothing after a rename. `--all` runs them within `go test ./...` |
+| `server/internal/assistant/<component>/**`, and no other `server/` or `sdk/go/` path (no path in the root package `server/internal/assistant` itself) | The assistant component rule (#22548), in place of `./internal/assistant/...`: `go test` on the subtree of each changed component package and of each package under `internal/assistant` whose tests link one: it imports one directly or through other packages of the server module, inside `internal/assistant` or not (`kblark`'s tests reach `assistant/kernel` through `internal/modules/all`), never through the root package, which imports them all. The importers are found at run time with one `git grep` of the module's import path over `server/`, `//` comment lines, `testdata/`, `.*` and `_*` left out; a package only a `_test.go` imports it from runs, but its own importers are not followed. A component directory the diff deleted or moved away is not tested (its importers are). Then `go build ./internal/assistant` (about 12 s and 4 GiB against about 50 s and 17 GiB to compile the root package's test binary; a build failure fails check-fast). The root package's tests, the named guard and contract tests the repo-wide guard job runs there included, are left to the PR gate (`scripts/ci/affected.sh`, whose Go packages are every importer of a changed package, the root package among them; "Affected checks" above) and to CI on `main`; packages outside `internal/assistant` that import the component are not run here, as before. The whole subtree runs as before when any changed path counts for the root package (a file directly in `server/internal/assistant/`, its `testdata/`, or a directory without Go files there, such as one the root package embeds), when the diff also changes a `server/` or `sdk/go/` path outside `internal/assistant` (the root package's guard and contract tests check such a change; its own rows apply too), when a root package test reads a changed input (the `spec/fixtures/**` row below), when `server/go.mod` names no module, or with `CHECK_FAST_ASSISTANT_ROOT_TESTS=1` or `--assistant-root-tests`. An `INFO  assistant:` line names the rule that applied. Changed inputs outside `server/` and `sdk/go/` keep their own rows |
+| `server/**`, `sdk/go/**` | In addition to other checks in this table, the server's repo-wide guards (`job_go_guards` in `scripts/test/check-fast.sh`): `go test` on `internal/lazyre`, `internal/archguard`, `internal/tzguard`, `plugins`, `internal/i18n` and `internal/prompts`, and named tests of `internal/hub`, `internal/assistant` (left out under the assistant component rule above), `internal/update`, `cmd/persona-hub`, `cmd/persona-manager` and `cmd/persona-node`: the hub's and the assistant's architecture guards, `TestOneBuild`, each program's link guard, and the cross-package contract tests (the prompt and MCP tool goldens `TestGolden.*`, `TestNoWholeListMCPToolGoldens`, `TestWireSamples`, `TestRouteScopes`, `TestEveryExtensionRouteIsBounded`, the prompt and instruction size budgets, and the model purpose, repository guidance and start path contracts). They read other packages' source, `go list` output, the migrations or `sdk/go`, or pin what other packages render, so they fail on code outside their own package (#1936); a change otherwise tests only its own group's subtree, and the Go breakages that reached `main` past a correct check-fast run were, besides gofmt and Windows vet (the next two rows), failures of tests like these outside the touched group (#12842, #10615). All run with `-count=1`. The list is curated: not every `*guard*_test.go` is repo-wide. `scripts/test/test_check_fast_guards.py` fails when an entry of `GO_GUARD_TESTS` names no `func Test…` of the listed packages, since `go test -run` silently matches nothing after a rename. `--all` runs them within `go test ./...` |
 | `server/**`, `sdk/go/**` (vet) | Also `go vet` in a job of its own (`job_go_vet`, #12894): `go vet -ldflags= ./...` over the whole server module, then `GOOS=windows GOARCH=amd64 go vet -ldflags=` on each changed package group (`./internal/foo/...`), or on `./...` for a change outside every group (`server/go.mod`, a file directly in `server/plugins/`, `sdk/go/**`, which the server module imports). CI's server lane vets the module for both (`scripts/ci/server.sh`: "Server vet", "Windows node build and vet"), and Windows vet failures were among the breakages check-fast missed (#10615). The Windows step runs also when the first one failed, and its rerun line keeps its environment (`env GOOS=windows GOARCH=amd64 go vet …`). A group with no package that builds for Windows (every file of `server/scripts/fleetsoak` is `//go:build unix`, `server/cmd/password-wasm` is `js && wasm`), or whose directory is gone, is left out of the Windows step: given only such groups `go vet` says `no packages to vet` and exits 1, where CI's `./...` passes over them. It is left out only when `GOOS=windows go list` says its pattern matched no packages; any other answer, an error included, keeps it in. The PASS line names it (`PASS     server go vet (52s; windows vet left out ./scripts/fleetsoak/...: no package there builds for windows)`), and with no group left the Windows step does not run. Being a separate job, a vet that runs past its timeout on a cold build cache is a `TIMEOUT` of this job alone: in the guard job it would have made that job a `TIMEOUT` and hidden a contract test's `FAIL`. `--all` vets the whole module on both platforms |
 | `server/**/*.go`, `sdk/go/**/*.go` | `python3 scripts/ci/gofmt.py` on the changed `.go` files that still exist (`job_go_fmt`, #12894): the trees CI's Go formatting step covers, `testdata/` included; other `.go` files (`web/e2e/`, `sdk/templates/go/`) are not checked, as in CI. It takes no go slot, since gofmt compiles nothing, so it reports in seconds while the go slots are busy; without `gofmt` on `PATH` it is a `SKIP` line. `--all` checks both trees whole, as CI does |
 | `server/internal/db/migrations/**`, `scripts/ci/migration_freeze.py` | `python3 scripts/ci/migration_freeze.py`: a migration already on the base cannot be edited, deleted or renamed (comment-only and whitespace-only edits pass; a new file may be added, named `YYYYMMDDHHMMSS_<name>.sql` by the UTC second it is written, from 2026-11-18 to a day ahead; a numbered file outside the frozen ones up to `0561` fails). A rename out of the directory counts. `--all` runs it when the script is present |
@@ -1456,7 +1537,7 @@ activity it finds (`RecordingActivity`). If a test lands on a page in English wi
 
 ### Simulators: always `scripts/app/sim-boot.sh`, slim by default (simslim, #2287, #2801)
 
-**Create, reuse and boot simulators through `scripts/app/sim-boot.sh`**, not direct `simctl create` / `simctl boot` or letting `xcodebuild test` create one.
+**Create, reuse and boot simulators through `scripts/app/sim-boot.sh`**; `scripts/test/test_banned_commands.py` fails any other script that runs `simctl create` / `simctl boot` or `-destination name=`.
 It reuses/creates by name, disables unused services with [simslim](https://github.com/mobai-app/simslim) purpose-specific profiles, verifies (`simslim verify`),
 checks required capabilities (`simslim doctor --requires …`), prints udid to stdout. `sim.sh`, `ui-test.sh`, `relay_sim_e2e.sh`, `diag/stream-scroll/run-ios.sh` already use it.
 
@@ -1770,7 +1851,7 @@ Long-scroll uses `XCTOSSignpostMetric`; simulator reports duration, not dropped 
 - Verify swipe actions, long-press menu, Working cancellation, failed close retaining tab/confirmation, current close switches neighbor, other close doesn't switch, last close returns.
   Run existing create/switch regressions too; inspect light/dark. `sibling-*` attachments in `.xcresult`,
   export `xcrun xcresulttool export attachments --path <result> --output-path <directory>`; don't swallow failures writing directly from test process to host `/tmp`.
-- `GET /mock/session_close` returns attempts/closed targets; `?fail=1` returns 503 unchanged. `/mock/reset` resets.
+- `GET /mock/session_close` returns attempts/closed targets; `?fail=1` returns 503 unchanged; `?occupied=agent|command|shell` refuses a close with what the stopped Agent's terminal holds now and a `close_token`, and closes it once that token comes back as `terminal_token` (#22965). `/mock/reset` resets.
   `python3 -I scripts/mock/test_session_close_mock.py` checks retained history, other Agents unchanged, failure/reset.
 - Never close real-hub sessions for tests; command exit 0 doesn't replace checking actual run/skip counts.
 
@@ -1780,7 +1861,9 @@ Constant hub updates must preserve ongoing actions: Agents ⋯ menu scrolled to 
 search text/keyboard remain, a row's ⋯ menu stays open (#1244: rows no longer swipe); expanded work card and full-screen screenshot in working chat remain open.
 Each case records body counts/main-thread time per push (`PERF` logs/attachments, before/after in `docs/archive/apple/live-updates.md`).
 
-- Mock: `PORT=18797 MOCK_AGENTS=1 MOCK_CHURN=1 python3 scripts/mock/mock_hub.py &`; `GET /mock/churn?n=12&ms=400` pushes n rounds (each machine's session list—working text changes,
+- Mock: `PORT=18797 MOCK_AGENTS=1 MOCK_CHURN=1 MOCK_MANAGERS=1 python3 scripts/mock/mock_hub.py &`.
+  One manager keeps the MacBook on the default assistant's Agents list (#13574, #22027).
+  `GET /mock/churn?n=12&ms=400` pushes n rounds (each machine's session list—working text changes,
   two working Agents alternate newest—machine list, one new step per open chat, reply every 4 rounds). `&steps=N` steps/chat/round; `&final=1` ends turn after pushes (final reply, Working→done); `/mock/churned` progress. `MOCK_CHURN=1` adds first-chat screenshot +5 machines (menu scroll). `&inbox=1` changes Inbox/pending items each round; `&waiting=1` adds waiting Agent,
   answered next round (badge changes; real hub pushes these continually, session-only tests miss badge-driven rebuilds, `docs/archive/apple/live-updates.md` ("It came back")).
 - `TEST_RUNNER_PERSONA_CHURN_HUB=http://127.0.0.1:18797 xcodebuild test … -only-testing:PersonaUITests/LiveUpdateTests`.
@@ -1913,8 +1996,12 @@ TEST_RUNNER_PERSONA_HUB_A=http://127.0.0.1:18760 TEST_RUNNER_PERSONA_HUB_B=http:
   `-tab dev` merged Agents, `-tab settings -openHubs YES`, `-tab settings -openMachines YES` grouped Machines,
   `-openHub <group id or index>` current hub. `-openSession` accepts `group id|machine/session`, otherwise finds by session.
   On Xcode 27.2 put `--` before direct `simctl launch` DEBUG arguments so they reach `UserDefaults`; `MultiHubTests` uses the same separator.
-- Same-group failover: Settings › hub shows In use; `GET /mock/down?s=40` or stop by port. Within ~10+ seconds another group member becomes In use, title unchanged.
+- Same-group failover: Settings › Hub Connection shows In use; `GET /mock/down?s=40` or stop by port. Within ~10+ seconds another group member becomes In use, title unchanged.
 - Rejected group: `GET /mock/reject?s=30` on every member drops its sockets and answers 401 to API handshakes (`s=0` clears). Apply it to every member so the group cannot fail over. `testRevokedGroupSaysPairingExpiredAndOffersPairAgain` verifies the caution dot, reason, Pair Again, and the other group staying In use; screenshots wait for the system icon-change alert to finish disappearing.
+- Member-only pairing (`testPairThroughMemberOnlyRoute`, #19592): start two fresh `mock_hub.py` instances for every run (the pairing token trades once) using the `mesh_pair_mock` domain (`scripts/mock/mesh_pair_mock.py`) and pass `TEST_RUNNER_PERSONA_PAIR_CENTER` and `TEST_RUNNER_PERSONA_PAIR_MEMBER`:
+  - Center: `PORT=18771 MOCK_HUB_ID=hub-center MOCK_HUB_NAME=Center MOCK_PAIR_TOKEN=jp_mockpair MOCK_MESH_CENTER=hub-center MOCK_MACHINE_NAMES='{"server":"中心服务器"}' python3 scripts/mock/mock_hub.py &`
+  - Member: `PORT=18772 MOCK_HUB_ID=hub-member MOCK_HUB_NAME=Member MOCK_MESH_CENTER=hub-center MOCK_MESH_FORWARD=http://127.0.0.1:18771 python3 scripts/mock/mock_hub.py &`
+  - Run `TEST_RUNNER_PERSONA_PAIR_CENTER=http://127.0.0.1:18771 TEST_RUNNER_PERSONA_PAIR_MEMBER=http://127.0.0.1:18772 xcodebuild test … -only-testing:PersonaUITests/MultiHubTests/testPairThroughMemberOnlyRoute` (the test marks direct center access down with `/mock/down?s=180` while `X-Mock-Via-Member: 1` forwarded traffic succeeds; confirms the engine step, which names the center's hub machine and saves with a `PUT` the member relays; checks the member's `/mock/hits` for the token trade, the WebSocket and that `PUT`; verifies cold relaunch via the member, then clears `/mock/down?s=0` and verifies recovery to the center). The mock center does not list its member in `hello.mesh`, so the test exercises the member candidate the app learns from `via`; once back on the center, the Member row is gone from Settings › Hub Connection, where a real center, which lists its members, keeps it.
 - One-group zero change: build DEBUG before in detached worktree, same mock/group args/status bar/clock, 14 pages × light/dark;
   repeat after, pixel compare. Repeated shots from same build identify noise (system spinner/Liquid Glass highlights vary per launch); exclude noise, inspect remaining differences.
   Only allowed change: hub row added to Settings Server section.
@@ -2158,15 +2245,8 @@ Without the variable the tests skip. Safety:
 
 ## New-user copy guard (`scripts/test/test_onboarding_copy.py`, #287)
 
-Onboarding copy (guide cards, main-chat errors, login, add computer, model wizard, empty states) must not mention hub.json, token (pairing code allowed), jq, personad, TLS, node, herdr,
-launcher, localhost, `~/.` ([onboarding.md](../assistant/onboarding.md) 8.1). `SCOPES` at file top: web/hub i18n in three languages, Android prefixed keys in `values` / `values-zh` / `values-ja`,
-Chinese literals in some iOS/Mac Swift files (Apple has no catalog yet). Placeholders like `{name}`, `%1$s` excluded.
-
-- Legitimate advanced/details wording goes in `ALLOW`, with location/reason.
-- Known issues being fixed go in `PENDING`, issue/design work item (Android #4032, iOS M2–M4). Fixed entries trigger Remove from PENDING; no new violations added.
-- Add new onboarding catalogs/key prefixes to `SCOPES`.
-
-CI Scripts tests includes it; local `cd scripts/test && python3 -m unittest -v test_onboarding_copy`.
+Beginner-facing copy may not name setup internals ([onboarding.md](../assistant/onboarding.md) 8.1). The banned words and
+`SCOPES` / `ALLOW` / `PENDING` are in the test's docstring; run `cd scripts/test && python3 -m unittest -v test_onboarding_copy`.
 
 ## Privacy scan
 

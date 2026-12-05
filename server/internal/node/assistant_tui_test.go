@@ -141,7 +141,7 @@ func resetTUICooldown(t *testing.T) {
 // With claude_interactive a conversation starts through the bridge, which gets both commands; its fallback to
 // claude -p is visible in the execution report and holds the next starts in print mode for a while.
 func TestInteractiveStartGoesThroughTheBridgeAndItsFallbackIsVisible(t *testing.T) {
-	fakeClaudeHome(t, "read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	resetTUICooldown(t)
 	n := codexTestNode(t)
 	withFakeHub(t, n)
@@ -184,7 +184,7 @@ func TestInteractiveStartGoesThroughTheBridgeAndItsFallbackIsVisible(t *testing.
 
 // Without the setting nothing changes: claude -p itself, never the bridge.
 func TestPrintModeStartNeverRunsTheBridge(t *testing.T) {
-	fakeClaudeHome(t, "read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	resetTUICooldown(t)
 	n := codexTestNode(t)
 	withFakeHub(t, n)
@@ -393,7 +393,7 @@ func TestFallbackForwardsOnlyMessages(t *testing.T) {
 // A compaction that starts a stopped conversation starts it as a send would: through the bridge while the hub says
 // claude_interactive (assistant.model), not in print mode.
 func TestCompactingAStoppedConversationKeepsInteractive(t *testing.T) {
-	fakeClaudeHome(t, "read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	resetTUICooldown(t)
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
@@ -433,7 +433,7 @@ func TestCompactingAStoppedConversationKeepsInteractive(t *testing.T) {
 // A fallback whose claude -p prints nothing and exits failed to start, as claude -p without the bridge would: the
 // bridge's notice is no start, so the send is refused instead of taken.
 func TestFallbackThatDiesIsAFailedStart(t *testing.T) {
-	fakeClaudeHome(t, "read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
+	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	resetTUICooldown(t)
 	n := codexTestNode(t)
 	withFakeHub(t, n)

@@ -41,6 +41,9 @@ func (s *Service) resolveBotTarget(ctx context.Context, t botTarget) (resolvedTa
 	case targetAgent:
 		d, sess, err := s.findAgent(ctx, t.MachineID, t.SessionID)
 		if err != nil {
+			if errors.Is(err, errAgentStateUnknown) {
+				return resolvedTarget{}, errors.New(i18n.Localize(err, l))
+			}
 			return resolvedTarget{}, errors.New(i18n.T(l, "assistant-feishu.agent_not_found", i18n.Args{"id": short(t.SessionID)}))
 		}
 		if sess.SourceKind != "" && (sess.Capabilities == nil || !sess.Capabilities.Send) {

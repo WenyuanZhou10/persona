@@ -496,6 +496,10 @@ func LocalizeErrorJSON(l i18n.Lang, body []byte) []byte {
 			key = "rpc-errors.dialog_open"
 		case "engine_missing":
 			key, args = engineMissingWords(m)
+		case proto.MachineUnhealthy:
+			if p, ok := machineProblemOf(m); ok {
+				key, args = machineProblemWords(p)
+			}
 		case "node_reconnecting":
 			key = "rpc-errors.reconnecting"
 		case "delivery_unknown":
@@ -583,6 +587,7 @@ var rpcFailureKeys = map[string]string{
 	"prompt_changed":                  "rpc-errors.prompt_changed",
 	"attach_busy":                     "rpc-errors.attach_busy",
 	proto.CodeTerminalNotReady:        "rpc-errors.terminal_not_ready",
+	proto.CodeForkResumeFailed:        "rpc-errors.fork_resume_failed",         // a branch's first message that could not start it (node/fork.go, #22976)
 	proto.CodeCodexNotLoggedIn:        "rpc-errors.codex_not_logged_in",        // a start that met Codex's sign-in screen (node/codex_start.go)
 	proto.CodeCodexInvalidConfigModel: "rpc-errors.codex_invalid_config_model", // invalid model in ~/.codex/config.toml (node/codex_models_cache.go)
 	// a start that named the Antigravity companion while it is not connected (node/starthost.go, #13447)
@@ -710,6 +715,11 @@ var rpcFailureKeys = map[string]string{
 	proto.CodeSwitchFailed:          "rpc-errors.switch_failed",
 	proto.CodeSwitchFailedStopped:   "rpc-errors.switch_failed_stopped",
 	proto.CodeSwitchBusy:            "rpc-errors.switch_busy",
+	proto.CodeClearUnsupported:      "rpc-errors.clear_unsupported",
+	proto.CodeClearBusy:             "rpc-errors.clear_busy",
+	proto.CodeClearNotStopped:       "rpc-errors.clear_not_stopped",
+	proto.CodeClearFailed:           "rpc-errors.clear_failed",
+	proto.CodeClearFailedStopped:    "rpc-errors.clear_failed_stopped",
 	// a start Orca could not place: no project open there, or the chosen workspace gone (node/hostorca_launch.go)
 	"orca_not_registered":        "rpc-errors.orca_not_registered",
 	"orca_workspace_unavailable": "rpc-errors.orca_workspace_unavailable",
@@ -763,17 +773,29 @@ var reasonKeys = map[string]map[string]string{
 	},
 }
 
-// reasonKey is the key reasonKeys words a refusal by, its code and data reason; "" for any other.
+// reasonKey is the key reasonKeys words a refusal by, its code and data reason; "" for any other. A stopped Agent's
+// terminal that holds something else names it (occupant: agent, command or shell, node/close_occupant.go, #22965).
 func reasonKey(code string, data map[string]any) string {
 	reason, _ := data["reason"].(string)
+	if code == "agent_busy" && reason == "terminal_changed" {
+		switch occupant, _ := data["occupant"].(string); occupant {
+		case "agent":
+			if working, _ := data["working"].(bool); working {
+				return "rpc-errors.agent_busy_terminal_agent_working"
+			}
+			return "rpc-errors.agent_busy_terminal_agent"
+		case "command", "shell":
+			return "rpc-errors.agent_busy_terminal_" + occupant
+		}
+	}
 	return reasonKeys[code][reason]
 }
 
 // reasonArgs are the arguments a refusal's data gives its words: detail (the engine's or Orca's own words), engine (its
-// name), seconds, program and max.
+// name), seconds, program, max, and what a stopped Agent's terminal holds now: its title and folder.
 func reasonArgs(data map[string]any) i18n.Args {
 	args := i18n.Args{}
-	for _, k := range []string{"detail", "program"} {
+	for _, k := range []string{"detail", "program", "title", "folder"} {
 		if s, _ := data[k].(string); s != "" {
 			args[k] = s
 		}
@@ -893,6 +915,12 @@ func localizeFailure(body map[string]any, status int, err error, l i18n.Lang) {
 		return
 	}
 	code, _ := body["code"].(string)
+	if code == proto.MachineUnhealthy { // a start the node refused for a machine problem (#20496): its numbers, in l
+		if p, ok := machineProblemOf(body); ok {
+			body["error"] = MachineProblemText(l, p)
+			return
+		}
+	}
 	key := rpcFailureKeys[code]
 	args := i18n.Args{"reason": original}
 	for k, v := range reasonArgs(body) { // what a refusal's words name: the engine's words, the engine, a program (#17057)

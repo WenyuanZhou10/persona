@@ -381,7 +381,9 @@ class PersonaShellOverlayTest {
 
             rule.runOnIdle { width.value = 1000 }
             frames()
-            assertFalse(isTextDisplayed("Weekend plans"))
+            // The opened chat's own title reads "Weekend plans", so the folded column is told apart by its toggle.
+            assertFalse(hasDisplayedContentDescription("Hide sidebar"))
+            assertTrue(hasDisplayedContentDescription("Sidebar"))
             awaitSavedColumns(sidebar = false)
         }
     }

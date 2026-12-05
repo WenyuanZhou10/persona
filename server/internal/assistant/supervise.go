@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -576,6 +577,7 @@ func (s *Service) startSupervisionRound(ctx context.Context, id string) {
 		return
 	}
 	s.clearDriftCheck(id)
+	s.clearPlaceholderState(ctx, id, false)
 	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		changed := false
 		if v.State == reviewAccepted || v.State == reviewCancelled {
@@ -921,10 +923,10 @@ func taskHealth(t Todo, agents []proto.Session, now time.Time) (string, int) {
 		}
 	}
 	for _, c := range agents {
-		if c.State != proto.StateWorking || aliveBackgroundWork(c, now) {
+		if c.State != proto.StateWorking || taskprojection.AliveBackgroundWork(c, now) {
 			continue
 		}
-		moved := stalledSessionMoved(c)
+		moved := taskprojection.LastSessionProgress(c)
 		if still := now.Sub(moved); !moved.IsZero() && still >= stallAfter(v.ExpectMinutes) {
 			return "卡住 " + humanDuration(still), 2
 		}

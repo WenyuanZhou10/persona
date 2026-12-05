@@ -6,6 +6,14 @@ import { clientLocale } from '../core/ClientLocale';
 import { scopeKey } from '../core/Domain';
 import type { HubAccess } from '../core/HubAccess';
 import {
+  assistantWatchPausePath,
+  assistantWatchResumePath,
+  assistantWatchesPath,
+  parseAssistantWatchMutationResponse,
+  parseAssistantWatchesListResponse
+} from '../core/AssistantWatches';
+import type { HarmonyAssistantWatch } from '../core/AssistantWatches';
+import {
   XiaoYiInteraction,
   XiaoYiMachine,
   XiaoYiMuteRules,
@@ -13,18 +21,22 @@ import {
   XiaoYiSession,
   XiaoYiStatusSummary,
   XiaoYiTranscriptEntry,
+  XiaoYiWatchRule,
+  XiaoYiWatchesSummary,
   buildApprovalPayload,
   buildPushItem,
   enqueueOutboxItem,
   extractLatestAssistantAnswer,
   extractPublishedModules,
   formatStatusSummary,
+  formatWatchesSummary,
   isRecordingModuleAllowed,
   parseStoredHubModules,
   pruneOutboxItems,
   selectLiveSession,
   selectMachine,
   selectPendingApprovals,
+  selectWatchRule,
   serializeStoredHubModules,
   takeOutboxBatch
 } from '../core/XiaoYiActions';
@@ -33,6 +45,7 @@ import { loadAgentSetups, RecentAgentSetup } from '../models/AgentLaunchChoices'
 import { intakeAmount, intakeRoute } from '../models/HealthIntake';
 import { HubProfile, Wire } from '../models/Wire';
 import { CredentialVault } from '../platform/CredentialVault';
+import { Pairing } from '../platform/Pairing';
 import { EndpointConfig, HttpFailure, HubTransport } from '../platform/HubTransport';
 import { LocalStore } from '../platform/LocalStore';
 
@@ -142,6 +155,24 @@ export interface HeadlessDiagnosticReport {
   errorCode: string;
 }
 
+export interface HeadlessWatchesResult {
+  watches: XiaoYiWatchRule[];
+  summary: XiaoYiWatchesSummary;
+  profileId: string;
+  managerId: string;
+  deepLinkUri: string;
+}
+
+export interface HeadlessWatchToggleResult {
+  watchId: string;
+  title: string;
+  status: 'watching' | 'paused';
+  action: 'pause' | 'resume';
+  profileId: string;
+  managerId: string;
+  deepLinkUri: string;
+}
+
 type SshRouteMode = 'none' | 'fallback' | 'required';
 
 interface ActiveHubConnection {
@@ -243,6 +274,8 @@ function decodeInteractions(rows: Record<string, Object>[]): XiaoYiInteraction[]
     const data = Object.keys(nested).length > 0 ? nested : row;
     const fields = Wire.rows(data, 'fields');
     const hasRequiredFields = fields.some((f: Record<string, Object>): boolean => !Wire.bool(f, 'optional'));
+    const hasSenderOptions = Wire.rows(data, 'sender_options').length > 0;
+    const hasEditableText = Wire.has(data, 'editable_text') && typeof data['editable_text'] === 'string';
     return {
       id: Wire.text(data, 'id', Wire.text(row, 'id')),
       machineId: Wire.text(data, 'machine_id', Wire.text(row, 'machine_id')),
@@ -256,7 +289,9 @@ function decodeInteractions(rows: Record<string, Object>[]): XiaoYiInteraction[]
       muted: Wire.bool(data, 'muted') || Wire.bool(row, 'muted'),
       quiet: Wire.bool(data, 'quiet') || Wire.bool(row, 'quiet'),
       planThen: Wire.text(data, 'plan_then'),
-      hasRequiredFields: hasRequiredFields
+      hasRequiredFields: hasRequiredFields,
+      hasSenderOptions: hasSenderOptions,
+      hasEditableText: hasEditableText
     };
   });
 }
@@ -336,6 +371,7 @@ export class HeadlessHubService {
     const profiles = Wire.rows(saved, 'profiles').map((item: Record<string, Object>): HubProfile => {
       const profile = new HubProfile(Wire.text(item, 'id'), Wire.text(item, 'name'), Wire.text(item, 'baseUrl'));
       profile.addresses = Wire.strings(item, 'addresses');
+      profile.viaAddresses = Wire.strings(item, 'viaAddresses');
       profile.hubId = Wire.text(item, 'hubId');
       profile.pin = Wire.text(item, 'pin');
       profile.manager = Wire.text(item, 'manager');
@@ -473,15 +509,41 @@ export class HeadlessHubService {
       throw new HeadlessHubFailure('xiaoyi_auth_expired', host);
     }
     const manager = managerOverride !== undefined ? managerOverride : profile.manager;
+    const viaList = profile.viaAddresses || [];
+    let activeUrl = profile.baseUrl;
+    let activePin = profile.pin;
+    let activeIsVia = false;
+    if (viaList.length > 0 && typeof Pairing.reachableRoute === 'function') {
+      try {
+        const route = await Pairing.reachableRoute(
+          profile.baseUrl,
+          profile.addresses,
+          viaList,
+          profile.hubId || profile.id,
+          profile.pin,
+          (): boolean => true,
+          access,
+          true
+        );
+        activeUrl = route.url;
+        activePin = route.pin;
+        activeIsVia = route.isVia;
+      } catch (_) {
+        // Keep primary endpoint so requestJson maps offline / SSH fallback cleanly.
+      }
+    }
     const config = new EndpointConfig(
-      profile.baseUrl,
+      activeUrl,
       profile.hubId || profile.id,
       token,
-      profile.pin,
+      activePin,
       manager,
       profile.addresses,
       undefined,
-      access
+      access,
+      viaList,
+      activeUrl,
+      activeIsVia
     );
     return {
       profile: profile,
@@ -853,6 +915,53 @@ export class HeadlessHubService {
     }
   }
 
+  /**
+   * Send an explicitly confirmed share message directly to a target session or main assistant.
+   * Never invoked automatically; callers must gate on explicit user confirmation.
+   */
+  async sendShareMessage(
+    text: string,
+    requestedProfileId: string = '',
+    managerOverride?: string,
+    machineId: string = '',
+    sessionId: string = '',
+    clientMsgId: string = ''
+  ): Promise<HeadlessSendTaskResult> {
+    const cleanText = (text || '').trim();
+    if (!cleanText) throw new HeadlessHubFailure('xiaoyi_nothing_to_send');
+    const conn = await this.openConnection(requestedProfileId, managerOverride);
+    try {
+      let targetMachine = (machineId || '').trim();
+      let targetSession = (sessionId || '').trim();
+      if (!targetMachine || !targetSession) {
+        const resolved = await this.resolveMainConversation(conn);
+        targetMachine = resolved[0];
+        targetSession = resolved[1];
+      }
+      if (!targetMachine || !targetSession) {
+        throw new HeadlessHubFailure('xiaoyi_no_live_session', conn.host);
+      }
+      const opId = (clientMsgId || '').trim() || util.generateRandomUUID().toLowerCase();
+      await this.requestJson(
+        conn,
+        '/api/v1/sessions/' + segment(targetMachine) + '/' + segment(targetSession) + '/messages',
+        'POST',
+        Wire.payload(['text', 'client_msg_id'], [cleanText, opId]),
+        opId
+      );
+      return {
+        machineId: targetMachine,
+        machineName: targetMachine,
+        sessionId: targetSession,
+        sessionTitle: targetSession,
+        createdNew: false,
+        deepLinkUri: sessionRouteUri(conn.profile.id, conn.profile.manager, targetMachine, targetSession)
+      };
+    } finally {
+      conn.transport.close();
+    }
+  }
+
   /** Approve the oldest pending eligible permission/plan. Always fails closed when the screen is locked. */
   async approveFirstPending(overrideLocked?: boolean): Promise<HeadlessApproveResult> {
     const locked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
@@ -1191,6 +1300,105 @@ export class HeadlessHubService {
       const mapped = mapHttpError(error as Error, report.hubHost);
       report.errorCode = mapped.code;
       return report;
+    }
+  }
+
+  /** Query autonomous "Watching for you" monitors cleanly from the Hub. */
+  async queryWatches(
+    statusFilter: string = '',
+    requestedProfileId: string = '',
+    managerOverride?: string
+  ): Promise<HeadlessWatchesResult> {
+    const conn = await this.openConnection(requestedProfileId, managerOverride);
+    try {
+      const cleanFilter = statusFilter.trim().toLowerCase();
+      const path = cleanFilter ? assistantWatchesPath({ status: cleanFilter }) : assistantWatchesPath();
+      const raw = await this.requestJson(conn, path);
+      const snapshot = parseAssistantWatchesListResponse(raw);
+      const rules: XiaoYiWatchRule[] = snapshot.watches.map((w: HarmonyAssistantWatch): XiaoYiWatchRule => {
+        return {
+          id: w.id,
+          title: w.title || w.id,
+          status: w.status || 'active',
+          triggerCount: w.trigger_count,
+          sourceLabel: w.source_label || w.source
+        };
+      });
+      const summary = formatWatchesSummary(rules, this.effectiveLocale());
+      const route = createXiaoYiRoute('watches');
+      route.profile = conn.profile.id;
+      route.manager = conn.profile.manager;
+      return {
+        watches: rules,
+        summary: summary,
+        profileId: conn.profile.id,
+        managerId: conn.profile.manager,
+        deepLinkUri: buildXiaoYiRouteUri(route)
+      };
+    } finally {
+      conn.transport.close();
+    }
+  }
+
+  /** Pause or resume an explicit non-destructive watch rule with fail-closed lock-screen gating. */
+  async toggleWatch(
+    watchIdOrName: string,
+    action: string = 'toggle',
+    overrideLocked?: boolean,
+    requestedProfileId: string = '',
+    managerOverride?: string
+  ): Promise<HeadlessWatchToggleResult> {
+    const locked = overrideLocked !== undefined ? overrideLocked : await this.isDeviceLocked();
+    if (locked) {
+      throw new HeadlessHubFailure('xiaoyi_unlock_required');
+    }
+    const cleanTarget = (watchIdOrName || '').trim();
+    const cleanAction = (action || 'toggle').trim().toLowerCase();
+    if (cleanAction !== 'pause' && cleanAction !== 'resume' && cleanAction !== 'toggle') {
+      throw new HeadlessHubFailure('xy2_watch_invalid_action', '', cleanAction);
+    }
+    if (!cleanTarget) {
+      throw new HeadlessHubFailure('xy2_watch_not_found');
+    }
+    const conn = await this.openConnection(requestedProfileId, managerOverride);
+    try {
+      const rawList = await this.requestJson(conn, assistantWatchesPath());
+      const snapshot = parseAssistantWatchesListResponse(rawList);
+      const rules: XiaoYiWatchRule[] = snapshot.watches.map((w: HarmonyAssistantWatch): XiaoYiWatchRule => {
+        return {
+          id: w.id,
+          title: w.title || w.id,
+          status: w.status || 'active',
+          triggerCount: w.trigger_count,
+          sourceLabel: w.source_label || w.source
+        };
+      });
+      const picked = selectWatchRule(rules, cleanTarget, cleanAction);
+      if (!picked.ok || !picked.watch || !picked.targetAction) {
+        throw new HeadlessHubFailure(picked.errorCode || 'xy2_watch_not_found', conn.host, picked.target);
+      }
+      const opId = util.generateRandomUUID().toLowerCase();
+      const endpoint = picked.targetAction === 'pause'
+        ? assistantWatchPausePath(picked.watch.id)
+        : assistantWatchResumePath(picked.watch.id);
+      const mutatedRaw = await this.requestJson(conn, endpoint, 'POST', {}, opId);
+      const mutated = parseAssistantWatchMutationResponse(mutatedRaw);
+      const nextRawStatus = mutated ? mutated.status : (picked.targetAction === 'pause' ? 'paused' : 'active');
+      const nextStatus: 'watching' | 'paused' = nextRawStatus === 'paused' ? 'paused' : 'watching';
+      const route = createXiaoYiRoute('watches');
+      route.profile = conn.profile.id;
+      route.manager = conn.profile.manager;
+      return {
+        watchId: picked.watch.id,
+        title: (mutated && mutated.title) ? mutated.title : picked.watch.title,
+        status: nextStatus,
+        action: picked.targetAction,
+        profileId: conn.profile.id,
+        managerId: conn.profile.manager,
+        deepLinkUri: buildXiaoYiRouteUri(route)
+      };
+    } finally {
+      conn.transport.close();
     }
   }
 }

@@ -373,14 +373,16 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 	}
 	changed := len(next) != len(b.now)
 	for id, o := range next {
-		if prev, ok := b.now[id]; !ok || prev.Reason != o.Reason || o.Reason == orphanQueued && o.key != prev.key {
+		if prev, ok := b.now[id]; !ok || prev.Reason != o.Reason || !prev.Since.Equal(o.Since) || o.Reason == orphanQueued && o.key != prev.key {
 			changed = true
 		}
 	}
 	b.now, b.seen, b.progress = next, seen, progress
-	b.mu.Unlock()
 	if changed {
 		s.trevision.changed()
+	}
+	b.mu.Unlock()
+	if changed {
 		s.todosPushSoon()
 		s.boardChanged()
 	}

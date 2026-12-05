@@ -87,6 +87,7 @@ export struct BeautifulSendStatus {
   build() {
     Row({space:6}) {
       if (this.workHeader) this.runIcon()
+      else if (this.phase === 'queued') SymbolGlyph($r('sys.symbol.clock')).fontSize('13vp').fontColor([$r('sys.color.font_secondary')]).accessibilityLevel('no')
       else PhoneOutlineIcon({name:'beautifulSparkle',iconScale:13/24,color:Colors.ai})
       Text(tr('chat_feedback_'+this.phase)).feedbackType(this.workHeader, this.env.fontScale, this.env.isCompactSlab).fontColor($r('sys.color.font_secondary'))
         .onAreaChange((_old:Area,area:Area) => {

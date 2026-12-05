@@ -619,8 +619,17 @@ private fun SettingsPageContent(
                 // Installed for the current assistant, whose channels these are.
                 onMarketExtension = onNavigate?.let { navigate -> { market, id -> navigate(persona.core.navigation.ExtensionCatalogRoute(market, id, manager = owner)) } })
         "ready", "notify", "notification-background" -> {
-            val preferences = NotificationPreferences(deviceController, paired && services.deviceSettings != null,
-                desktops, onDesktops = { open(SettingsPage.Desktops) })
+            val preferences = NotificationPreferences(
+                controller = deviceController,
+                available = paired && services.deviceSettings != null,
+                desktops = desktops,
+                onDesktops = { open(SettingsPage.Desktops) },
+                pushGrading = rememberPushGradingApi(services),
+                assistantManagement = mine.assistantManagement.takeUnless { services.demo },
+                assistant = assistant,
+                assistantRepository = services.assistant,
+                onNavigate = onNavigate,
+            )
             ReadinessScreen(services.sessions, services.diagnostics,
                 backgroundOnly = true, titleOverride = stringResource(R.string.settings_notification_background_title),
                 readiness = null, onNavigate = onNavigate,

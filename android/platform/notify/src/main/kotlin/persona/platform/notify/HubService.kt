@@ -88,7 +88,15 @@ open class HubService : Service() {
             return START_NOT_STICKY
         }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            pairing.restore()
+            try {
+                pairing.restore()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                Log.w(TAG, "Pairing restore failed: ${failure.javaClass.simpleName}")
+                stopSelf(startId)
+                return@launch
+            }
             if (!pairing.isPaired.value) {
                 stopSelf(startId)
                 return@launch

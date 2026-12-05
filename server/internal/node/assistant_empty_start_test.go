@@ -134,10 +134,7 @@ func TestAssistantImageOnlyStartStillSends(t *testing.T) {
 
 func TestAssistantEmptyStartSurvivesNodeRestart(t *testing.T) {
 	f := cliTest(t)
-	cwd := filepath.Join(f.n.home, ".persona", "assistant")
-	if err := os.MkdirAll(cwd, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	cwd := ownAssistantDir(t, f.n)
 	raw, err := nodeCall(t, f.n, "assistant.send", map[string]any{
 		"cwd": cwd, "launcher": "claude", "text": "", "permission_mode": "default", "model_fingerprint": "fp",
 	})
@@ -172,7 +169,8 @@ func TestAssistantEmptyStartSurvivesNodeRestart(t *testing.T) {
 		t.Fatal("the first node's empty process did not stop")
 	}
 	next := codexTestNode(t)
-	next.home, next.dir = f.n.home, t.TempDir()
+	// The restarted node is the same computer's: the same home and state directory, so it still owns the assistant's.
+	next.home, next.dir = f.n.home, f.n.dir
 	withFakeHub(t, next)
 	next.state.merge(map[string]sessionState{id: restored})
 	t.Cleanup(func() {

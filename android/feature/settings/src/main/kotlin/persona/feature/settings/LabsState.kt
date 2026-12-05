@@ -103,6 +103,7 @@ internal data class LabsUiState(
     val loading: Boolean = false,
     val savingFlags: Set<AssistantLabFlag> = emptySet(),
     val config: AssistantConfig? = null,
+    val configAuthoritative: Boolean = config != null,
     val loadError: String? = null,
     val notice: LabsNotice? = null,
 ) {
@@ -121,7 +122,7 @@ internal class LabsController(
     private val onSynced: suspend (config: AssistantConfig, fromWrite: Boolean) -> Unit = { _, _ -> },
     initialConfig: AssistantConfig? = null,
 ) {
-    private val mutableState = MutableStateFlow(LabsUiState(config = initialConfig))
+    private val mutableState = MutableStateFlow(LabsUiState(config = initialConfig, configAuthoritative = false))
     val state: StateFlow<LabsUiState> = mutableState.asStateFlow()
     private var generation = 0L
 
@@ -139,7 +140,7 @@ internal class LabsController(
                 mutableState.update { it.copy(loading = false, loadError = "") }
                 return
             }
-            mutableState.update { it.copy(loading = false, config = loaded, loadError = null) }
+            mutableState.update { it.copy(loading = false, config = loaded, configAuthoritative = true, loadError = null) }
             syncBestEffort(loaded, fromWrite = false)
         } catch (e: CancellationException) {
             throw e
@@ -172,6 +173,7 @@ internal class LabsController(
             mutableState.update {
                 it.copy(
                     config = updated,
+                    configAuthoritative = true,
                     savingFlags = it.savingFlags - flag,
                     notice = LabsNotice(LabsNoticeKind.Info, R.string.settings_labs_saved),
                 )
@@ -202,6 +204,11 @@ internal class LabsController(
         mutableState.update { it.copy(notice = null) }
     }
 
+    fun syncAuthoritativeConfig(config: AssistantConfig) {
+        if (!ownerMatches(config)) return
+        mutableState.update { it.copy(config = config, configAuthoritative = true) }
+    }
+
     private suspend fun refreshAfterMismatchOrConflict(
         client: LabsAssistantApi,
         writeGen: Long,
@@ -219,6 +226,7 @@ internal class LabsController(
         mutableState.update {
             it.copy(
                 config = refreshed ?: it.config,
+                configAuthoritative = it.configAuthoritative || refreshed != null,
                 savingFlags = it.savingFlags - flag,
                 notice = LabsNotice(LabsNoticeKind.Error, messageRes),
             )

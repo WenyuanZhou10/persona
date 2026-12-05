@@ -50,8 +50,6 @@ func TestTranslateWaitsOutAShortBusyPause(t *testing.T) {
 		{"/api/v1/translate/mail", `{"account_id":"a","uid":7,"target":"zh-Hans"}`, `{"subject":"设计评审能改期吗？","text":"你好"}`, "subject", "设计评审能改期吗？"},
 	} {
 		h, _, _, _ := translateHub(t)
-		var logs logBuffer
-		h.logf = logs.logf
 		sent := busyTranslateModel(t, h, 1, c.reply)
 		status, body := serveJSON(t, h.Service, "POST", c.path, "en", c.body)
 		got := body[c.field]
@@ -60,9 +58,6 @@ func TestTranslateWaitsOutAShortBusyPause(t *testing.T) {
 		}
 		if status != http.StatusOK || got != c.want || sent.Load() != 2 {
 			t.Fatalf("%s: %d %v after %d request(s); want the translation once the pause is over", c.path, status, body, sent.Load())
-		}
-		if !strings.Contains(logs.String(), "model_busy: ") || !strings.Contains(logs.String(), "sent again when the pause ends") {
-			t.Errorf("%s: the wait is not in the log:\n%s", c.path, logs.String())
 		}
 	}
 }

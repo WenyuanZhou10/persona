@@ -659,7 +659,7 @@ Codex has no terminal hook that can answer on its behalf ("Research" below), so 
 
 Before answering, the node restores the TUI to an answerable state. If it cannot, it presses nothing and reports the reason to the answering user (same error codes as messaging: `input_draft` / `dialog_open` / `prompt_changed`).
 
-Codex 0.166's model/path/warning footer is not draft text, even without a blank separator or shortcuts row.
+Codex 0.166's model/path/warning footer is not draft text, even without a blank separator or shortcuts row. Codex 0.174 frames the composer between column-0 horizontal rules (`────`) above an indented or column-0 model/path status bar and optional footer hints; the screen parser treats the bottom rule as the draft boundary and reads active-turn queue hints from the recognized footer without matching conversation history or pickers.
 The blinking `[ . ]` / `[ ! ] Action Required | ` title prefix is also status, not part of the thread name. A named
 pane that cannot be identified uses neither a stale pane binding nor directory-based rollout guessing.
 The session id herdr reports for the pane stands under such a title while `session_index.jsonl` has no name for that
@@ -696,7 +696,7 @@ own receipt paths; Botmux has no readable terminal composer.
 
 ### Tests
 
-- Unit tests: `screen/codex_test.go` (recorded screens, 0.153.4 / 0.163.0, `screen/testdata/codex-*`), `transcript/codexask_test.go` (rollout recognition, both schemas,
+- Unit tests: `screen/codex_test.go` (recorded screens, 0.153.4 / 0.163.0 / 0.174.0, `screen/testdata/codex-*`), `transcript/codexask_test.go` (rollout recognition, both schemas,
   partial answers, direct typing, old desktop replies, TRAE CLI), `node/codexask_test.go` (keys and input for every UI state on fake herdr, no keys on refusal),
   `node/codex_submit_test.go` (terminal submission confirmation, uncertain outcomes, retry deduplication and matching-draft preservation),
   `hub/codexcards_test.go` (list additions / removals, restoring cards after failed answers, silent reconnect, push titles).

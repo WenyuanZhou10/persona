@@ -181,6 +181,47 @@ describe("ConversationTopicsBar", () => {
     expect(host.innerHTML).toBe("");
   });
 
+  it("renders nothing for a stale empty board whose only signal is a leftover last_error (#22454)", async () => {
+    mocks.fetchConversationTopics.mockResolvedValue(
+      makeRead({
+        logical_conversation_id: "chat-1",
+        goal: "",
+        version: 5,
+        freshness: "stale",
+        last_error: "model_error",
+        persistent: false,
+        updated_at: AT,
+        counts: { needs_action: 0, handed_off: 0, resolved: 0, total: 0 },
+        topics: [],
+      }),
+    );
+    await renderBar();
+    expect(host.innerHTML).toBe("");
+    expect(host.querySelector('[data-conversation-topics-bar="ready"]')).toBeNull();
+    expect(host.querySelector('[data-testid="topics-bar-freshness"]')).toBeNull();
+  });
+
+  it("still renders the error state for an empty failed board so the failure stays visible", async () => {
+    mocks.fetchConversationTopics.mockResolvedValue(
+      makeRead({
+        logical_conversation_id: "chat-1",
+        goal: "",
+        version: 6,
+        freshness: "error",
+        last_error: "model_error",
+        persistent: false,
+        updated_at: AT,
+        counts: { needs_action: 0, handed_off: 0, resolved: 0, total: 0 },
+        topics: [],
+      }),
+    );
+    await renderBar();
+    const section = host.querySelector<HTMLElement>('[data-conversation-topics-bar="ready"]');
+    expect(section).not.toBeNull();
+    expect(section?.getAttribute("data-topics-freshness")).toBe("error");
+    expect(host.querySelector('[data-testid="topics-bar-freshness"]')?.textContent).toContain("Last organization failed");
+  });
+
   it("shows explicit unavailable state without ever displaying 0 pending on capability unavailable or API failure", async () => {
     mocks.fetchConversationTopics.mockResolvedValue(makeRead(null, "unavailable"));
     await renderBar();
@@ -195,6 +236,7 @@ describe("ConversationTopicsBar", () => {
       host.querySelector<HTMLButtonElement>('[data-testid="topics-unavailable-retry"]')?.click();
     });
     await flush();
+    expect(mocks.fetchConversationTopics).toHaveBeenLastCalledWith("chat-1", { manager: undefined });
     expect(host.querySelector('[data-conversation-topics-bar="ready"]')).not.toBeNull();
   });
 
@@ -357,6 +399,7 @@ describe("ConversationTopicsBar", () => {
   it("refreshes in real time on WebSocket conversation_topics events with newer versions", async () => {
     mocks.fetchConversationTopics.mockResolvedValueOnce(makeRead(makeBoard({ version: 3, goal: "Initial goal" })));
     await renderBar();
+    expect(mocks.fetchConversationTopics).toHaveBeenLastCalledWith("chat-1", expect.objectContaining({ lane: "background" }));
     expect(host.querySelector('[data-testid="topics-bar-mainline"]')?.textContent).toBe("Initial goal");
 
     // Older/same version event is ignored (no redundant fetch)
@@ -369,6 +412,7 @@ describe("ConversationTopicsBar", () => {
     mocks.emitHub("conversation_topics", { type: "conversation_topics", conversation: "chat-1", version: 4 });
     await flush();
     expect(mocks.fetchConversationTopics).toHaveBeenCalledTimes(2);
+    expect(mocks.fetchConversationTopics).toHaveBeenLastCalledWith("chat-1", expect.objectContaining({ lane: "background" }));
     expect(host.querySelector('[data-testid="topics-bar-mainline"]')?.textContent).toBe("Updated via WebSocket");
   });
 

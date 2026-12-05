@@ -69,7 +69,7 @@ func TestOutsideClaudeListedLive(t *testing.T) {
 		t.Errorf("SDK claude listed live: %+v", s)
 	}
 	_ = os.Remove(filepath.Join(home, ".claude", "sessions", strconv.Itoa(os.Getpid())+".json"))
-	writeClaudeProc(t, home, 999999, map[string]any{"sessionId": sidA, "cwd": home, "kind": "interactive", "entrypoint": "cli", "status": "busy"})
+	writeClaudeProc(t, home, deadPID, map[string]any{"sessionId": sidA, "cwd": home, "kind": "interactive", "entrypoint": "cli", "status": "busy"})
 	if s, ok := byID(listSessions(t, n))[sidA]; ok && s.Status != proto.StatusOffline {
 		t.Errorf("exited claude listed live: %+v", s)
 	}

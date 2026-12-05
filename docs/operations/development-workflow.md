@@ -40,9 +40,9 @@ People and Agents follow the same steps, each with their own GitHub account. Tem
    without an update, comment `Take over:` with the reason. Renew your own claim with `Progress:`.
 5. **Work on your own branch / worktree** named with the issue number (`fix/123-xxx`). Bring it up to date by merging `origin/main`
    (preferred over a rebase; never force-push). Giving up: comment `Abandon:` with how far you got.
-6. **Open one PR per issue**, in English, with `Fixes #N` / `Closes #N` (or `Refs #N` to link without closing) in the body. Fill in
+6. **Open one PR per issue** with `Fixes #N` / `Closes #N` (or `Refs #N` to link without closing) in the body. Fill in
    `.github/pull_request_template.md`, including the principles self-check when the change touches UI, settings, defaults or counts.
-   `.github/workflows/pr-needs-issue.yml` closes PRs that link no issue and reopens them once the link is added.
+   `merge-pr.sh` refuses a PR that links no issue or whose title or body is not English (`scripts/hooks/pr_text_check.py`).
 7. **Merge after local verification passes**: run the checks in "Build and verify" for every affected area, including workflow lint for
    CI changes, and look at screenshots for UI changes. Opening or updating a PR does not run hosted CI. A scheduler dispatches full CI
    on `main`; its failures are fixed separately and do not replace the PR's local verification (`docs/operations/testing.md`, "Hosted CI").
@@ -73,7 +73,8 @@ People and Agents follow the same steps, each with their own GitHub account. Tem
   (a section name quoted after a doc path names a current heading) and `python3 scripts/test/test_doc_wire.py`
   (every WebSocket type, feature flag, extension point and manifest field has its row). Every change: `python3 scripts/privacy_check.py`.
 - Portable count ratchets (fixed sleeps, web font sizes, prompt language, hard-coded text, prompt sizes, the Android baselines) fail
-  only when a count rises, so a PR need not lower a baseline; `python3 scripts/ci/lower_baselines.py` is tidying anyone can run
+  only when a count rises, so a PR need not lower a baseline, and `merge-pr.sh` refuses one that raises any baseline
+  (`scripts/ci/changed_ratchets.py`); `python3 scripts/ci/lower_baselines.py` is tidying anyone can run
   (`docs/operations/testing.md`, "Count ratchets"). The Apple ratchets (`TokenRatchetTests`, the perf and isolation baselines) still
   fail on a fall.
 - Releases: `docs/operations/release.md`. After `scripts/release/release.sh` uploads, run `python3 scripts/release/asc_testflight.py wait 45 <build number>`:

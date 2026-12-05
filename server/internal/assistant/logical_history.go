@@ -128,10 +128,7 @@ func (s *Service) logicalHistoryCall(ctx context.Context, st logicalConversation
 				Text string `json:"text"`
 			}{it.Role, clip(text, 800)})
 		}
-		if len(h.Recent) > 12 {
-			h.Recent = h.Recent[len(h.Recent)-12:]
-		}
-		return json.Marshal(h)
+		return json.Marshal(boundLogicalHandoff(h))
 	}
 	if p.UserInputs {
 		return s.logicalUserInputs(ctx, st, c, p)
@@ -160,6 +157,9 @@ func (s *Service) logicalFullItem(ctx context.Context, c *db.LogicalConversation
 	st, ok := s.store().(logicalConversationStore)
 	if !ok {
 		return nil, logicalRefusal(ctx, "unavailable")
+	}
+	if seg.State == "retired" && seg.FrozenEnd != nil {
+		ctx = withFrozenSegmentRead(ctx, seg.SourceHistory, *seg.FrozenEnd)
 	}
 	check := func() error {
 		var tail historyPage

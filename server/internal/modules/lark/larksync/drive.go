@@ -3,10 +3,12 @@ package larksync
 import (
 	"context"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
 
@@ -34,6 +36,7 @@ type apiFile struct {
 	Name         string `json:"name"`
 	Type         string `json:"type"`
 	URL          string `json:"url"`
+	OwnerID      string `json:"owner_id"`
 	ModifiedTime string `json:"modified_time"` // seconds
 	ShortcutInfo struct {
 		TargetType  string `json:"target_type"`
@@ -43,8 +46,9 @@ type apiFile struct {
 
 // driveWalk is one Drive walk's progress.
 type driveWalk struct {
-	resource, entry string // where the documents are sighted (the owner's Drive, or a folder search found)
-	floor           int64  // older edits than this end a folder's listing (newest first)
+	resource, entry string   // where the documents are sighted (the owner's Drive, or a folder search found)
+	signals         []string // kbwire.Signal* for documents discovered by this walk
+	floor           int64    // older edits than this end a folder's listing (newest first)
 	newest          int64
 	files           int // documents read (fetched); documents the index already holds at their revision are free
 	capped          bool
@@ -59,7 +63,7 @@ func (r *run) readDrive(ctx context.Context) error {
 	const resource = larksyncwire.ResDrive
 	old := parseUnix(r.cursors[resource])
 	full := r.cursors[resource+fullSuffix] != ""
-	w := &driveWalk{resource: resource, entry: larksyncwire.EntryDrive}
+	w := &driveWalk{resource: resource, entry: larksyncwire.EntryDrive, signals: []string{kbwire.SignalAuthored}}
 	if full && old > 0 {
 		w.floor = old - int64(editOverlap/time.Second)
 	}
@@ -162,12 +166,17 @@ func (r *run) driveFile(ctx context.Context, w *driveWalk, f apiFile, mod int64)
 	if token == "" || !docType(typ) {
 		return nil
 	}
+	sigs := slices.Clone(w.signals)
+	if r.isOwner(f.OwnerID) {
+		sigs = append(sigs, kbwire.SignalAuthored)
+	}
 	return r.consider(ctx, w.resource, w.entry, docCandidate{
 		objToken: token,
 		objType:  typ,
 		title:    f.Name,
 		url:      f.URL,
 		edited:   mod,
+		signals:  kbwire.CanonicalSignals(sigs),
 	})
 }
 
@@ -318,7 +327,7 @@ func (r *run) walkNodes(ctx context.Context, w *wikiWalk, resource, parent strin
 			edited := parseUnix(n.ObjEditTime)
 			w.newest = max(w.newest, edited)
 			if n.NodeToken != "" && n.ObjToken != "" {
-				r.wikiNodes[n.NodeToken] = wikiNodeInfo{objToken: n.ObjToken, objType: strings.ToLower(n.ObjType), title: n.Title, edited: edited}
+				r.wikiNodes[n.NodeToken] = wikiNodeInfo{objToken: n.ObjToken, objType: strings.ToLower(n.ObjType), title: n.Title, personal: true, edited: edited}
 			}
 			if edited >= w.floor && n.ObjToken != "" {
 				var err error
@@ -333,6 +342,7 @@ func (r *run) walkNodes(ctx context.Context, w *wikiWalk, resource, parent strin
 						url:      r.wikiURL(n.NodeToken),
 						alias:    n.NodeToken,
 						edited:   edited,
+						signals:  []string{kbwire.SignalAuthored},
 					})
 					if r.reads > reads {
 						w.reads++

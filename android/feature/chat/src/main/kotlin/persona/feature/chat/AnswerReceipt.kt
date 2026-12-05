@@ -21,7 +21,15 @@ data class AnswerReceipt(val interaction: Interaction, val resolution: Resolutio
             "permission" -> {
                 val about = oneLine(interaction.permissionSummary().text.resolve(res)) ?: return null
                 when (resolution.allow) {
-                    true -> res.getString(if (resolution.always == true) R.string.chat_receipt_always_allowed else R.string.chat_receipt_allowed, about)
+                    true -> {
+                        val base = res.getString(when {
+                            resolution.always == true -> R.string.chat_receipt_always_allowed
+                            !resolution.editedText.isNullOrEmpty() -> R.string.chat_receipt_allowed_edited
+                            else -> R.string.chat_receipt_allowed
+                        }, about)
+                        val senderLabel = resolvedSenderLabel(interaction, resolution)
+                        if (senderLabel != null) res.getString(R.string.chat_receipt_allowed_sender, base, senderLabel) else base
+                    }
                     false -> res.getString(R.string.chat_receipt_denied, about)
                     null -> null
                 }

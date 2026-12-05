@@ -556,3 +556,128 @@ func TestAssistantConversationTopicsRealPostgresRestoreCap(t *testing.T) {
 		t.Fatalf("below-cap restore did not bring topic-04 back live: %+v", restoredRow)
 	}
 }
+
+func TestAssistantConversationTopicSummariesBatchHonestCoverage(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := context.Background()
+	for _, pair := range [][2]string{
+		{"m1", "chat-pending"},
+		{"m1", "chat-resolved"},
+		{"m1", "chat-no-board"},
+		{"m1", "chat-other-space"},
+		{"m1", "chat-deleted"},
+		{"m2", "chat-m2"},
+	} {
+		if err := d.AdoptConversation(ctx, pair[0], pair[1], "seg-"+pair[1], "claude", "hist-"+pair[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Empty inputs return nil without error.
+	if got, err := d.AssistantConversationTopicSummaries(ctx, nil, "", []string{"chat-pending"}); err != nil || len(got) != 0 {
+		t.Fatalf("empty machines: got=%+v err=%v", got, err)
+	}
+	if got, err := d.AssistantConversationTopicSummaries(ctx, []string{"m1"}, "", nil); err != nil || len(got) != 0 {
+		t.Fatalf("empty ids: got=%+v err=%v", got, err)
+	}
+
+	// chat-pending: 2 needs_action, 1 handed_off, 1 resolved + 1 tombstoned needs_action (must not be counted).
+	pendingKey := AssistantConversationTopicKey{MachineID: "m1", Space: "", LogicalConversationID: "chat-pending"}
+	snap, err := d.ApplyAssistantConversationTopicsAutomatic(ctx, pendingKey, 0,
+		AssistantConversationTopicBoardRow{LogicalConversationID: "chat-pending", MachineID: "m1", Space: "", Goal: "Ship release", Version: 1, CoveredThroughItemID: "i1", Freshness: "fresh", UpdatedAt: conversationTopicDBAt},
+		[]AssistantConversationTopicRow{
+			{LogicalConversationID: "chat-pending", ID: "t1", Title: "Pending A", Status: "needs_action", SourceItemID: "i1", UpdatedAt: conversationTopicDBAt},
+			{LogicalConversationID: "chat-pending", ID: "t2", Title: "Pending B", Status: "needs_action", SourceItemID: "i1", UpdatedAt: conversationTopicDBAt},
+			{LogicalConversationID: "chat-pending", ID: "t3", Title: "Handed off", Status: "handed_off", TodoID: "todo_1", SourceItemID: "i1", UpdatedAt: conversationTopicDBAt},
+			{LogicalConversationID: "chat-pending", ID: "t4", Title: "Resolved", Status: "resolved", Resolution: "Done", SourceItemID: "i1", UpdatedAt: conversationTopicDBAt},
+			{LogicalConversationID: "chat-pending", ID: "t5", Title: "To delete", Status: "needs_action", SourceItemID: "i1", UpdatedAt: conversationTopicDBAt},
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delAt := conversationTopicDBAt.Add(time.Second)
+	tombstone := snap.Topics[4]
+	tombstone.DeletedAt = &delAt
+	tombstone.UpdatedAt = delAt
+	if _, err := d.ApplyAssistantConversationTopicUserPatch(ctx, pendingKey, snap.Board.Version, tombstone); err != nil {
+		t.Fatal(err)
+	}
+
+	// chat-resolved: durable board with 0 needs_action and 1 resolved (stale freshness).
+	resolvedKey := AssistantConversationTopicKey{MachineID: "m1", Space: "", LogicalConversationID: "chat-resolved"}
+	if _, err := d.ApplyAssistantConversationTopicsAutomatic(ctx, resolvedKey, 0,
+		AssistantConversationTopicBoardRow{LogicalConversationID: "chat-resolved", MachineID: "m1", Space: "", Goal: "All done", Version: 1, CoveredThroughItemID: "i2", Freshness: "stale", UpdatedAt: conversationTopicDBAt},
+		[]AssistantConversationTopicRow{
+			{LogicalConversationID: "chat-resolved", ID: "r1", Title: "Settled", Status: "resolved", Resolution: "Agreed", SourceItemID: "i2", UpdatedAt: conversationTopicDBAt},
+		}); err != nil {
+		t.Fatal(err)
+	}
+
+	// chat-other-space: board in "health" space must not leak into "" space.
+	otherSpaceKey := AssistantConversationTopicKey{MachineID: "m1", Space: "health", LogicalConversationID: "chat-other-space"}
+	if _, err := d.ApplyAssistantConversationTopicsAutomatic(ctx, otherSpaceKey, 0,
+		AssistantConversationTopicBoardRow{LogicalConversationID: "chat-other-space", MachineID: "m1", Space: "health", Goal: "Health", Version: 1, CoveredThroughItemID: "i3", Freshness: "fresh", UpdatedAt: conversationTopicDBAt},
+		[]AssistantConversationTopicRow{
+			{LogicalConversationID: "chat-other-space", ID: "h1", Title: "Check lab", Status: "needs_action", SourceItemID: "i3", UpdatedAt: conversationTopicDBAt},
+		}); err != nil {
+		t.Fatal(err)
+	}
+
+	// chat-deleted: logical conversation marked deleted_at must not be returned.
+	deletedKey := AssistantConversationTopicKey{MachineID: "m1", Space: "", LogicalConversationID: "chat-deleted"}
+	if _, err := d.ApplyAssistantConversationTopicsAutomatic(ctx, deletedKey, 0,
+		AssistantConversationTopicBoardRow{LogicalConversationID: "chat-deleted", MachineID: "m1", Space: "", Goal: "Old", Version: 1, CoveredThroughItemID: "i4", Freshness: "fresh", UpdatedAt: conversationTopicDBAt},
+		[]AssistantConversationTopicRow{
+			{LogicalConversationID: "chat-deleted", ID: "d1", Title: "Old item", Status: "needs_action", SourceItemID: "i4", UpdatedAt: conversationTopicDBAt},
+		}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.pool.Exec(ctx, `UPDATE logical_conversations SET deleted_at = now() WHERE machine_id='m1' AND session_id='chat-deleted'`); err != nil {
+		t.Fatal(err)
+	}
+
+	// chat-m2: board on m2 must not match when querying only m1, and must match when m2 is requested.
+	m2Key := AssistantConversationTopicKey{MachineID: "m2", Space: "", LogicalConversationID: "chat-m2"}
+	if _, err := d.ApplyAssistantConversationTopicsAutomatic(ctx, m2Key, 0,
+		AssistantConversationTopicBoardRow{LogicalConversationID: "chat-m2", MachineID: "m2", Space: "", Goal: "Other box", Version: 1, CoveredThroughItemID: "i5", Freshness: "incomplete", UpdatedAt: conversationTopicDBAt},
+		[]AssistantConversationTopicRow{
+			{LogicalConversationID: "chat-m2", ID: "m2-1", Title: "Follow up", Status: "needs_action", SourceItemID: "i5", UpdatedAt: conversationTopicDBAt},
+		}); err != nil {
+		t.Fatal(err)
+	}
+
+	allIDs := []string{"chat-pending", "chat-resolved", "chat-no-board", "chat-other-space", "chat-deleted", "chat-m2"}
+	gotM1, err := d.AssistantConversationTopicSummaries(ctx, []string{"m1"}, "", allIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotM1) != 2 {
+		t.Fatalf("m1 default-space summaries = %+v, want 2 rows (chat-pending, chat-resolved)", gotM1)
+	}
+	if gotM1[0].LogicalConversationID != "chat-pending" || gotM1[0].Version != 2 || gotM1[0].Freshness != "fresh" ||
+		gotM1[0].NeedsAction != 2 || gotM1[0].HandedOff != 1 || gotM1[0].Resolved != 1 || gotM1[0].Total != 4 {
+		t.Fatalf("chat-pending summary = %+v", gotM1[0])
+	}
+	if gotM1[1].LogicalConversationID != "chat-resolved" || gotM1[1].Version != 1 || gotM1[1].Freshness != "stale" ||
+		gotM1[1].NeedsAction != 0 || gotM1[1].Resolved != 1 || gotM1[1].Total != 1 {
+		t.Fatalf("chat-resolved summary = %+v", gotM1[1])
+	}
+
+	// Space isolation: health space returns only chat-other-space.
+	gotHealth, err := d.AssistantConversationTopicSummaries(ctx, []string{"m1", "m2"}, "health", allIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotHealth) != 1 || gotHealth[0].LogicalConversationID != "chat-other-space" || gotHealth[0].NeedsAction != 1 {
+		t.Fatalf("health space summaries = %+v", gotHealth)
+	}
+
+	// Multi-machine batch returns both m1 and m2 rows in one query.
+	gotBoth, err := d.AssistantConversationTopicSummaries(ctx, []string{"m1", "m2"}, "", allIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotBoth) != 3 || gotBoth[0].LogicalConversationID != "chat-m2" || gotBoth[0].Freshness != "incomplete" || gotBoth[0].NeedsAction != 1 {
+		t.Fatalf("multi-machine summaries = %+v", gotBoth)
+	}
+}

@@ -159,6 +159,7 @@ object HubLinks {
                 else -> null
             }
             "agents", "a" -> if (p.size == 1) HubPage.Screen(AgentsRoute) else null
+            "compare" -> if (p.size == 2) HubPage.Screen(CompareRunsRoute(p[1])) else null
             "inbox" -> when (p.size) {
                 1 -> HubPage.Screen(InboxRoute)
                 2 -> HubPage.Screen(InboxItemRoute(p[1], manager = query.value("manager")))

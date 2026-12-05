@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -28,14 +30,16 @@ func TestReviewConflictRestartBeforeForwardResumesStoredItem(t *testing.T) {
 	}
 	f.followStagePRs(ctx, string(target.ID), []string{url})
 	turnInboxTodoForwardOn(t, f.Service)
+	// At the crash boundary only the row and head receipt survive. Source collection must not
+	// start either of the old service's background passes that can forward the row.
+	oldInbox := &f.inbox
+	oldInbox.handing.Lock()
+	defer oldInbox.handing.Unlock()
+	oldInbox.forwarding.Lock()
+	defer oldInbox.forwarding.Unlock()
 	f.collect(t, w.InboxSource{ID: "github", Extension: true})
 	status := TodoPRStatus{URL: url, State: "open", Own: true, Conflicts: true, HeadOID: "restart-head", BaseOID: "base", CheckedAt: time.Now()}
-	// Crash boundary: the row and head receipt commit, but the forwarding
-	// goroutine never starts. No process-local kick survives in the next Service.
-	f.inbox.forwarding.Lock()
-	err := f.publishReviewConflict(ctx, string(target.ID), status)
-	f.inbox.forwarding.Unlock()
-	if err != nil {
+	if err := f.publishReviewConflict(ctx, string(target.ID), status); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.sent(); len(got) != 0 {

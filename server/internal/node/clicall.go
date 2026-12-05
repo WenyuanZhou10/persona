@@ -361,7 +361,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			// worker can never spoof another pane or Codex thread via request parameters. Non-A2A agent
 			// callerTools (task_plan, todo_decisions, …) stay unrouted here so they hit the assistant
 			// refusal below (#12096) instead of borrowing a forged pane.
-			if assistantwire.IsA2ATool(req.Name) || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || strings.HasPrefix(req.Name, "resource_") {
+			if assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || strings.HasPrefix(req.Name, "resource_") {
 				session, assistant = n.a2aCaller(ctx, c, req, "")
 				if session == "" {
 					return proto.ErrorResult(proto.ToolErrorUnavailable, verifiedSessionRequiredMsg(req.Name), 0)
@@ -369,7 +369,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			}
 		} else {
 			session = n.cliAgentCaller(req)
-			if assistantwire.IsA2ATool(req.Name) || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || strings.HasPrefix(req.Name, "resource_") {
+			if assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || strings.HasPrefix(req.Name, "resource_") {
 				claimed := req.SessionID
 				if claimed == "" && req.CodexThreadID != "" {
 					claimed = session
@@ -399,6 +399,9 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			}
 			params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
 				"assistant": assistant, "guest": guestTools != nil}
+			if req.Name == assistantwire.ExpandEventTool {
+				params["verified_event_caller"] = true
+			}
 			n.putMCPCallerCwd(c, params, session)
 			n.putSourcePermission(c, params, session, req.Name, req.Args)
 			if origin := n.assistantOrigin(session); origin != "" {
@@ -471,7 +474,7 @@ func (n *Node) a2aCaller(ctx context.Context, c net.Conn, req sockRequest, claim
 		p := n.procs[id]
 		round := p != nil && p.toolSet == roundToolSet
 		n.mu.Unlock()
-		if round {
+		if round && req.Name != assistantwire.ExpandEventTool {
 			return "", false
 		}
 		return id, true

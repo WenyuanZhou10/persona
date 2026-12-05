@@ -403,7 +403,7 @@ func TestAgyPanePagesAndFullItems(t *testing.T) {
 	items, page = agyTestItems(t, n, agyTestRow, map[string]any{"before_seq": 4, "limit": 1})
 	if page["has_more"] != true || page["to_seq"] != 3 || len(items) != 4 ||
 		items[0].Kind != "thinking" || items[0].Text != "First find the file." || items[1].Text != "I will check." ||
-		items[2].ToolName != "Bash" || string(items[2].ToolInput) != `{"command":"ls","description":"List files"}` ||
+		items[2].ToolName != "Bash" || string(items[2].ToolInput) != `{"command":"ls","description":"List files","toolSummary":"List files"}` ||
 		items[3].ToolName != "Read" || string(items[3].ToolInput) != `{"file_path":"sample.txt"}` {
 		t.Fatalf("planner page: %+v", page)
 	}

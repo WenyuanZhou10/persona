@@ -37,7 +37,7 @@ func TestResumeRefusedWhileOpenElsewhere(t *testing.T) {
 	n, _, home := herdrNode(t)
 	const open, closed = "0bd545f1-681d-4d98-bf5a-eb7c1251a0f0", "2e2f25fd-6a4c-4ebb-8615-788af4aaa7e2"
 	writeClaudeSession(t, home, os.Getpid(), open, "claude-desktop") // this test's own pid: alive
-	writeClaudeSession(t, home, 999999, closed, "claude-desktop")    // no such process
+	writeClaudeSession(t, home, deadPID, closed, "claude-desktop")   // no such process
 
 	_, err := request(t, n, "session.start", map[string]any{"cwd": home, "resume_session_id": open})
 	if !isRefusal(err, openElsewhere) || !strings.Contains(err.Error(), "Claude 桌面版") {

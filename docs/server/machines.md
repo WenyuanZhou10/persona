@@ -9,7 +9,7 @@ Each computer's OS, current load and curves for the past 24 hours. The node coll
 | Manager storage, downsampling, cleanup, API (hub forwards `devicewire.MetricsRoutes`) | `server/internal/devices/metrics.go`, `server/internal/db/metrics.go`, migration `0051_machine_metrics.sql` |
 | Token usage: node metering, manager storage, API (see "Token usage" below) | `server/internal/tokenuse/`, `server/internal/node/usage.go`, `server/internal/node/usage_adapters.go`, `server/internal/devices/usage.go`, `server/internal/devices/usage_projects.go`, `server/internal/db/usage.go`, migration `manager/0421_machine_usage.sql` |
 | App | `apple/Persona/Views/Machines/` (`MachinesView`, `MachineDetailView`, `MetricCharts`, `OSBadge`), model `apple/Packages/PersonaWire/Sources/PersonaWire/MachineMetrics.swift` |
-| Inspect local samples / overhead | `personad sysmon [n]`: prints system info and n+1 samples (one every 10 seconds, n ≤ 8640, one day); final line gives actual sample count, collection duration and personad CPU (Ctrl-C stops immediately) |
+| Inspect local samples / overhead | `personad sysmon [n]`: prints system info and n+1 samples (one every 10 seconds, n ≤ 8640, one day); final line gives actual sample count, collection duration and personad CPU (Ctrl-C stops immediately); each sample also carries its machine problems ("Health problems" below), read every sample here, and a last line gives that read's own time |
 
 For node `session.send` and `codex.answer`, the devices manager supplies the optional `prompt_language` native
 language name from the owner locale. It replaces caller-provided variants and affects only generated Agent prompt
@@ -124,6 +124,7 @@ Computers belong to the manager, and so does everything they send: the hub's exi
 | Live Activity content (FleetState) and Dynamic Island counts | `fleet_live.go`; which agents and cards need the owner: `server/internal/assistant/fleetcount`, their rows: `server/internal/assistant/fleetcount/fleetcountadapt/render.go` |
 | Node MCP tools (`mcp.tools` / `mcp.call` dispatch) and `assistant.lark` | `fleet_tools.go` |
 | `lark.sent`: a write the node's gate proxy forwarded, kept in the sent-as-user ledger | `fleet_events.go` (`NodeRequest`), `extmgr/sent_ledger.go` |
+| `agents.owner_lines`: the user lines of the computer's Agent sessions (#22405), the manager's alone: refused, never forwarded, until the manager answers it (the next step of #22393) | `devices/machine.go` (`managerOnly`); the node's side `server/internal/node/ownerlines.go` |
 | Channel-followed chats (`session.follow`: node sends items and generating text to manager, delivered to channels with turn starts/ends in node order) | `fleet_follow.go`, `devices.Follow` |
 | Machine monitoring (samples, 24-hour history, downsampling, cleanup) and token usage | `devices/metrics.go` |
 
@@ -168,6 +169,7 @@ The first sample lacks CPU and network rates (need two readings); fields are omi
 | --- | --- | --- | --- |
 | Claude processes (`claude_procs`) | The node user's running claude command lines in the cached `/proc` walk (native binary and node/bun running a claude script, every config directory); omitted off Linux, so the hub skips its process cap rather than reading zero | Omitted | Omitted |
 | CPU | Difference of `/proc/stat` readings: busy = total − idle − iowait (I/O wait is idle, like top id + wa; guest is already in user, not counted again); same per-core calculation, latest sample only (not stored) | Resident `iostat -n 0 -w 10`, latest line's 100 − id (past 10-second average; first line is since-boot average, discarded) | Difference of `GetSystemTimes`: busy = kernel + user − idle (kernel includes idle, DPC and interrupts); per-core via `NtQuerySystemInformation(SystemProcessorPerformanceInformation)`, latest sample only; no per-core above 64 logical processors (processor groups) |
+| GPU (`gpus`) | Current utilization and video memory for each NVIDIA GPU reported by `nvidia-smi`. The node reads its background collector without waiting for a GPU query. Utilization is the driver's busy percentage over its sampling period. Used and total video memory are in bytes. Unavailable or stale readings are omitted. | Omitted | Omitted |
 | Load | First column of `/proc/loadavg` | `sysctl vm.loadavg` (binary struct loadavg) | None (Windows has no load average), omitted |
 | Memory | Used = MemTotal − MemAvailable (page cache available, like `free` available); old kernels without MemAvailable use free + buffers + cached. In a container (the v2 `memory.max` / v1 `memory.limit_in_bytes` under `/sys/fs/cgroup` has a limit below MemTotal) the total is that limit and used = usage − inactive_file (like `docker stats` and `kubectl top`): without lxcfs, `/proc/meminfo` in a container is the host's; the system info's memory uses the same limit | Resident `vm_stat 10`: used = anonymous pages − purgeable + wired + compressor size, matching Activity Monitor **Memory Used** (App Memory + Wired Memory + Compressed); file cache available | `GlobalMemoryStatusEx`: used = total − available (standby-list file cache is available, like Linux MemAvailable) |
 | Swap | SwapTotal − SwapFree | `sysctl vm.swapusage` | Page files: sum size and used amount from `NtQuerySystemInformation(SystemPageFileInformation)` |
@@ -232,9 +234,37 @@ Measured with `personad sysmon 30` (2026-10-30):
 Five minutes after node starts, it logs average duration once (`metrics: a sample takes …`). Startup transcript scanning can inflate it
 (4.7 ms observed on the same Linux machine where standalone `personad sysmon` takes 0.76 ms).
 
+## Health problems (#20496)
+
+The disk figure above adds every local disk together, so one full disk among large empty ones shows no alert: a Linux hub machine
+whose root filesystem filled up while its data disk stayed mostly empty failed without a word. Nothing counted processes or open
+files either, and a computer at either limit fails every Agent start with an error that says nothing useful. The node therefore
+reports **machine problems**: what keeps the computer from running Agents now.
+
+| Kind | What is read (no process started) | Warning | Critical |
+| --- | --- | --- | --- |
+| `disk` | `statfs` of the disk holding each of: Persona's runtime directory (`persona`), the directories of the latest 8 Agent starts (`workspace`), the home directory (`home`, the Agents' settings and transcripts), the temporary directory (`temp`) and, on Linux, `/` (`system`: services, containers' data, a hub's database). One problem per disk (by device), naming everything it holds and its mount point. Read-only filesystems never count | under 2 GiB free, or a tenth of a disk smaller than 20 GiB | under 512 MiB, or 1/40 of a small disk |
+| `processes` | Linux: the user's tasks (threads; `/proc/<pid>/stat`, a zombie is one) against `RLIMIT_NPROC`, and `pids.current` against `pids.max` of the node's cgroup and each above it (a systemd service's or user slice's `TasksMax`, a container's pids limit), the nearest to its limit. macOS: the user's processes (one `kern.proc.uid` sysctl) against the lower of `kern.maxprocperuid` and `RLIMIT_NPROC`. Root is exempt from the user limits. The parent holding the most ended, unreaped children is named (`culprit`) when it holds 50 or more | 90% of the limit | at the limit |
+| `open_files` | The node's own descriptors (`/proc/self/fd`, `/dev/fd`) against its `RLIMIT_NOFILE` (Go raises the soft limit to the hard one at start, so this means a leak) | 90% | 98% |
+
+- **When**: inside the sample loop (`node/metrics.go`), at most every 30 seconds; the samples in between carry the same list. Nothing else
+  polls. A Linux walk of `/proc` costs about what the metrics' own does; macOS reads one sysctl. Windows reports none (no per-user process
+  limit). The node logs a problem when it appears, changes severity or goes away (`machine health: …`).
+- **Wire**: `problems` in the `metrics` sample (`proto.MachineProblem`; [protocol.md](../protocol/protocol.md) "Data types"). It is not
+  stored: only the retained latest sample has it, so the apps see it through `latest` of `GET /api/v1/metrics` and the machine's metrics.
+  Older nodes send none, older managers and apps ignore it.
+- **Refused starts**: `session.start` reads the health again with the start's directory and refuses with `machine_unhealthy`
+  (`delivered: "none"`, the problem's numbers; the hub words it in the reader's language, `rpc-errors.machine_unhealthy_*`) when a critical
+  problem would break it: processes or open files at their limit, or a full disk holding Persona's data, the home directory or the start's
+  own directory. A full disk holding only another Agent's directory or the temporary directory does not refuse. The admission gate has
+  the same line ([launcher-health.md](launcher-health.md) "Execution-agent admission gate"), so a plan task waits or moves instead.
+- **Code**: thresholds and readers `server/internal/sysmon/health*.go`; the node's reading, refusal and log `server/internal/node/machine_health.go`;
+  the words `server/internal/apierr/machine_problem.go`.
+
 ## Storage and retention
 
 On receipt, the manager retains the latest sample in memory (Dashboard **Now**, not current if older than 30 seconds) and writes it to `machine_metrics` (raw `step = 10` row).
+Per-core and per-GPU readings are available in the latest sample only.
 The nodes sample on the same wall-clock tick, so one writer stores a tick's samples of every machine in one transaction (`db.InsertMetrics`: one commit and one WAL flush, not one a machine).
 It writes once every machine that sent in the last 30 seconds has sent this tick's, at most 2 seconds after the first (a single machine's sample is written at once); one machine's bad sample does not cost the others theirs.
 Samples wait in a queue of 1024; when Postgres is that far behind, a sample is dropped with a log line. A stopping manager still writes what it has, for at most 2 seconds.
@@ -478,13 +508,21 @@ removing the **Machine Monitoring** name and entry point.
 - **Machine detail** (`MachineDetailView`): everything on one page, common actions first. Same card at top (without metrics or the name, the title has it); when offline, next comes **Hub connects through SSH …** and **Reconnect**.
   Then **Agents**: Needs you first, Working next, first 5 shown, **Show all N** for the rest; tap to open chat. Next **Engine** (which engine's sessions this machine shows; tap to choose, `EngineSelectionView`). Then **Token Usage** (`MachineUsageSection`, see "Token usage charts" below). Then **Monitoring**: current CPU / memory / network / load (the raw value, load per core under it) / disk / swap,
   1 hour / 6 hours / 24 hours selector, four charts for CPU, memory, network (download + upload), load (dashed core-count line) with what load counts under them; Linux also has per-core bars.
+  On Web, Monitoring also lists the current utilization and video memory for each NVIDIA GPU with a reading. GPU readings use the same page refresh and are omitted when unavailable.
   Hold and drag any chart to inspect a time; all four share the selected timestamp, showing its value and time in the header. Then **What This Computer Can Do** (two rows when everything works:
   the summary and **Show All Checks**; the features show when something needs attention or after **Show All Checks**), the computer and browser sections, **System** (OS, kernel, architecture, model, processor,
   cores, memory, hostname, boot time and uptime, herdr / Claude Code / node versions), **Launchers**, and, when online, connection method and **Reconnect** last.
 - **Updates**: machine online state and Agents update live through hub pushes; numbers poll only while page is visible and App foreground: Machines every 10 seconds, detail's 1-hour range every 10 seconds, other ranges every minute;
   stops in background (`task(id: scenePhase)`). Pull to refresh (Mac ⌘R, `macRefreshes`) also reloads the machine list.
 - **Alerts** (`MetricAlert`): CPU ≥ 75% caution, ≥ 90% severe; memory ≥ 80% / 90%; disk ≥ 80% / 90%; load per core ≥ 1 / 2 (the load average over the core count, "What load counts" above). Cards get a status-colored border,
-  and tags use icon (status color) + text (body color), not color alone.
+  and tags use icon (status color) + text (body color), not color alone. Every client also shows the node's machine problems ("Health
+  problems" above) with the node's severity, worst first and processes and open files before the percentages: a disk problem takes the
+  place of the disk percentage ("Disk almost full · 1.2 GB free", still opening the usage map), and **Too many processes** and **Too many
+  open files** ("· 2,666 of 2,666") open a sheet with the count against its limit, the program holding ended processes, why, and what to
+  do. A kind or severity a client does not know is skipped; older hubs send none. Apple: `MachineProblem` and `MetricAlert` in PersonaWire,
+  the sheet `MachineLimitSheet.swift` (the chip's own button inside the card's link, and a VoiceOver action of the card); Android: the card's
+  alert lines, the two limits a button with a chevron, the sheet `MachineLimitSheet.kt`. The web's Redeploy and **Hand work to another
+  computer** stay in its sheet.
 - With old hubs lacking these endpoints (404), machine cards omit metrics (Agent counts remain), and detail monitoring says **Deploy newer hub and node versions to see this**; old nodes sending no samples show **—**.
 
 ### Charts
@@ -723,4 +761,8 @@ node → manager `metrics` event, `system` in `node.info` / `Machine`; hub forwa
   (Agents above charts, no **System & Monitoring** layer), switch to 24 hours, hold network chart, inspect system info, tap Agent into chat; offline detail (**Reconnect** on first screen).
   Ordering unit tests `MachineConcernTests`. **Show all** for 36 Agents in `MachinePagesTests.testMachineProjects`; **Redeploy** in `DeployButtonTests`.
 - Screenshots: `-tab dev -openMonitor all` (Machines), `-openMonitor <machine id> [-openMonitorRange 6h|24h] [-openMonitorScrub 0.55]` (detail, holding at 55% of range);
-  `-tab settings -openMachines YES [-openMachineDetail <machine id>]` enters through settings.
+  `-tab settings -openMachines YES [-openMachineDetail <machine id>]` enters through settings. Machine problems (#20496): the mock with
+  `MOCK_MACHINE_ALERTS=1 MOCK_MACHINE_PROBLEMS=1` gives Office Mini all three, and `-openMachineLimit processes|open_files` opens the first
+  computer's limit sheet of that kind on Machines. Tests: PersonaWire `MachineProblemTests` (decoding from any hub, mapping), PersonaTests
+  `MachineMetricsTests` and `MachineConcernTests`; Android `MachineProblemContractTest`, `MachineProblemAlertsTest` and the JVM captures
+  `MachineProblemsShotsTest`.

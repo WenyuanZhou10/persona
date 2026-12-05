@@ -310,7 +310,7 @@ export function RunningSpeed({ speedKey, turn, live, working, paused, offline, n
   const shown = (
     <>
       {time}
-      {speed && <span aria-hidden>·</span>}
+      {time && speed && <span aria-hidden>·</span>}
       {speed}
     </>
   );

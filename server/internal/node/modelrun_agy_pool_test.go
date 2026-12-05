@@ -125,12 +125,16 @@ func runFakeAgyHelper(args []string) int {
 		if model == "" {
 			model = "gemini-3.8-flash-low"
 		}
+		coldResp := "cold:" + userMsg.Message.Content
+		if userMsg.Message.Content == "TRIGGER_EMPTY_BOTH" {
+			coldResp = ""
+		}
 		respObj := map[string]any{
 			"event": "result",
 			"result": map[string]any{
 				"conversation_id": "cold-1",
 				"status":          "SUCCESS",
-				"response":        "cold:" + userMsg.Message.Content,
+				"response":        coldResp,
 				"num_turns":       1,
 				"usage": map[string]any{
 					"input_tokens":      11,
@@ -549,6 +553,48 @@ func runFakeAgyHelper(args []string) int {
 					},
 				})
 				send(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				continue
+
+			case strings.HasPrefix(promptText, "TRIGGER_CLI_ERROR:"):
+				errLine := strings.TrimPrefix(promptText, "TRIGGER_CLI_ERROR:")
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": errLine},
+						},
+					},
+				})
+				send(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				continue
+
+			case promptText == "TRIGGER_EMPTY_ZERO_USAGE" || promptText == "TRIGGER_EMPTY_BOTH":
+				send(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				continue
+
+			case promptText == "TRIGGER_EMPTY_WITH_USAGE":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"stopReason": "end_turn",
+						"usage":      map[string]any{"inputTokens": 30, "outputTokens": 5},
+					},
+				})
+				continue
+
+			case promptText == "TRIGGER_EMPTY_MAX_TOKENS_WITH_USAGE":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"stopReason": "max_tokens",
+						"usage":      map[string]any{"inputTokens": 30, "outputTokens": 256},
+					},
+				})
 				continue
 
 			case promptText == "TRIGGER_PERMISSION":
@@ -1790,23 +1836,24 @@ func TestModelRunAgyWarmInvalidationTTLRotationAndServeClose(t *testing.T) {
 	})
 }
 
-// Regression test (PR #16796 P2 #1 & ma-review): normal terminal ACP stopReasons (empty/omitted,
-// `max_tokens`, `max_turn_requests`, `refusal`) preserve aggregated partial text, usage, and the
-// warm worker (reused on the next turn), while `cancelled` and unknown stopReasons fail closed and
-// destroy the worker.
+// Regression test (PR #16796 P2 #1, #22224): normal terminal ACP stopReasons (empty/omitted,
+// `max_tokens`, `max_turn_requests`) preserve aggregated partial text, usage, and the warm worker
+// (with `max_tokens` propagating Truncated=true); `refusal` propagates Refused=true and evicts the
+// warm worker; `cancelled` and unknown stopReasons fail closed and destroy the worker.
 func TestModelRunAgyWarmStopReasons(t *testing.T) {
 	wantUsage := aiwire.Usage{InputTokens: 42, OutputTokens: 18, CacheReadInputTokens: 10}
 	for _, tc := range []struct {
-		name   string
-		reason string
+		name          string
+		reason        string
+		wantTruncated bool
 	}{
-		{"empty", ""},
-		{"omitted", "OMITTED"},
-		{"max_tokens", "max_tokens"},
-		{"max_turn_requests", "max_turn_requests"},
-		{"refusal", "refusal"},
+		{"empty", "", false},
+		{"omitted", "OMITTED", false},
+		{"max_tokens", "max_tokens", true},
+		{"max_turn_requests", "max_turn_requests", false},
 	} {
 		reason := tc.reason
+		wantTruncated := tc.wantTruncated
 		t.Run("normal_stop_"+tc.name, func(t *testing.T) {
 			fx := setupFakeAgyWarm(t, nil)
 			got, err := runModelWithNode(t, fx.node, proto.ModelRunParams{
@@ -1814,8 +1861,8 @@ func TestModelRunAgyWarmStopReasons(t *testing.T) {
 				Prompt:   "STOP_REASON:" + reason,
 			})
 			a, ok := got.(proto.ModelRunAnswer)
-			if err != nil || !ok || a.Text != "partial:"+reason || a.Usage != wantUsage {
-				t.Fatalf("stopReason=%q: got %#v %v", reason, got, err)
+			if err != nil || !ok || a.Text != "partial:"+reason || a.Usage != wantUsage || a.Truncated != wantTruncated || a.Refused {
+				t.Fatalf("stopReason=%q: got %#v %v (want truncated=%v refused=false)", reason, got, err, wantTruncated)
 			}
 			pool := fx.node.agyPool()
 			pool.mu.Lock()
@@ -1839,6 +1886,48 @@ func TestModelRunAgyWarmStopReasons(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("refusal_marks_refused_and_evicts_worker", func(t *testing.T) {
+		fx := setupFakeAgyWarm(t, nil)
+		if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "warmup"}); err != nil {
+			t.Fatal(err)
+		}
+		pool := fx.node.agyPool()
+		pool.mu.Lock()
+		pid1 := pool.soleWorkerLocked().pid
+		dir1 := pool.soleWorkerLocked().workerDir
+		pool.mu.Unlock()
+
+		got, err := runModelWithNode(t, fx.node, proto.ModelRunParams{
+			Launcher: "agy",
+			Prompt:   "STOP_REASON:refusal",
+		})
+		a, ok := got.(proto.ModelRunAnswer)
+		if err != nil || !ok || !a.Refused || a.Truncated || a.Usage != wantUsage {
+			t.Fatalf("stopReason=refusal: got %#v %v", got, err)
+		}
+		pool.mu.Lock()
+		w := pool.soleWorkerLocked()
+		pool.mu.Unlock()
+		if w != nil {
+			t.Fatalf("stopReason=refusal must evict warm worker, still kept pid %d", w.pid)
+		}
+		if _, statErr := os.Stat(dir1); !os.IsNotExist(statErr) {
+			t.Fatalf("stopReason=refusal leaked workerDir %s", dir1)
+		}
+
+		// Subsequent turn starts a fresh warm worker.
+		got2, err2 := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "after-refusal"})
+		if a2, ok2 := got2.(proto.ModelRunAnswer); err2 != nil || !ok2 || a2.Text != "warm(sys=):after-refusal" {
+			t.Fatalf("recover after refusal failed: %#v %v", got2, err2)
+		}
+		pool.mu.Lock()
+		pid2 := pool.soleWorkerLocked().pid
+		pool.mu.Unlock()
+		if pid2 == pid1 {
+			t.Fatalf("stopReason=refusal did not replace worker: stayed pid %d", pid1)
+		}
+	})
 
 	for _, tc := range []struct {
 		name   string
@@ -2517,4 +2606,108 @@ func TestModelRunAgyWarmDollarHomeWrapperFailsFastWithDiagnostic(t *testing.T) {
 			t.Fatalf("expected 1 warm invocation without cold fallback, got %d: %q", len(lines), lines)
 		}
 	})
+}
+
+func TestModelRunAgyWarmPoisonedEmptyAndCLIErrorsEvictWorker(t *testing.T) {
+	t.Run("empty_zero_usage_evicts_worker_and_falls_back_cold", func(t *testing.T) {
+		fx := setupFakeAgyWarm(t, nil)
+		if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "warmup"}); err != nil {
+			t.Fatal(err)
+		}
+		pool := fx.node.agyPool()
+		pool.mu.Lock()
+		pid1 := pool.soleWorkerLocked().pid
+		dir1 := pool.soleWorkerLocked().workerDir
+		pool.mu.Unlock()
+
+		got, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "TRIGGER_EMPTY_ZERO_USAGE"})
+		if err != nil {
+			t.Fatalf("expected clean cold fallback, got error: %v", err)
+		}
+		a, ok := got.(proto.ModelRunAnswer)
+		if !ok || a.Text != "cold:TRIGGER_EMPTY_ZERO_USAGE" {
+			t.Fatalf("expected cold fallback answer, got %#v", got)
+		}
+		pool.mu.Lock()
+		w := pool.soleWorkerLocked()
+		pool.mu.Unlock()
+		if w != nil {
+			t.Fatalf("poisoned warm worker was not evicted: still pid %d", w.pid)
+		}
+		if _, statErr := os.Stat(dir1); !os.IsNotExist(statErr) {
+			t.Fatalf("evicted warm worker leaked workerDir %s", dir1)
+		}
+
+		// Subsequent turn starts a fresh warm worker PID.
+		got2, err2 := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "fresh"})
+		if a2, ok2 := got2.(proto.ModelRunAnswer); err2 != nil || !ok2 || a2.Text != "warm(sys=):fresh" {
+			t.Fatalf("follow-up failed: %#v %v", got2, err2)
+		}
+		pool.mu.Lock()
+		pid2 := pool.soleWorkerLocked().pid
+		pool.mu.Unlock()
+		if pid2 == pid1 || pid2 == 0 {
+			t.Fatalf("expected new warm worker PID, got %d (was %d)", pid2, pid1)
+		}
+	})
+
+	t.Run("empty_zero_usage_and_empty_cold_returns_error", func(t *testing.T) {
+		fx := setupFakeAgyWarm(t, nil)
+		_, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "TRIGGER_EMPTY_BOTH"})
+		if err == nil || !strings.Contains(err.Error(), "empty response") {
+			t.Fatalf("expected empty response error when both warm and cold are empty, got %v", err)
+		}
+		if got := warmWorkerPID(t, fx); got != 0 {
+			t.Fatalf("expected warm worker evicted, still kept pid %d", got)
+		}
+	})
+
+	t.Run("empty_with_usage_non_truncated_evicts_and_errors", func(t *testing.T) {
+		fx := setupFakeAgyWarm(t, nil)
+		if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "warmup"}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "TRIGGER_EMPTY_WITH_USAGE"})
+		if err == nil || !strings.Contains(err.Error(), "empty response") {
+			t.Fatalf("expected empty response error, got %v", err)
+		}
+		if got := warmWorkerPID(t, fx); got != 0 {
+			t.Fatalf("expected warm worker evicted, still kept pid %d", got)
+		}
+	})
+
+	t.Run("empty_max_tokens_with_usage_propagates_truncated", func(t *testing.T) {
+		fx := setupFakeAgyWarm(t, nil)
+		got, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "TRIGGER_EMPTY_MAX_TOKENS_WITH_USAGE"})
+		a, ok := got.(proto.ModelRunAnswer)
+		if err != nil || !ok || !a.Truncated || a.Text != "" || a.Usage.OutputTokens != 256 {
+			t.Fatalf("expected truncated answer with usage, got %#v %v", got, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		line string
+	}{
+		{"internal_500", "⚠ INTERNAL (code 500): Backend unavailable"},
+		{"multiline_warning", "⚠ RESOURCE_EXHAUSTED (code 429): Quota hit.\nResets in 12h."},
+		{"codeless_warning", "⚠ UNAVAILABLE: Service temporarily overloaded"},
+		{"stream_interrupted", "API error: The stream was interrupted"},
+		{"exec_terminated", "Agent execution terminated due to error"},
+	} {
+		t.Run("cli_error_evicts_"+tc.name, func(t *testing.T) {
+			fx := setupFakeAgyWarm(t, nil)
+			if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "warmup"}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "TRIGGER_CLI_ERROR:" + tc.line})
+			a, ok := got.(proto.ModelRunAnswer)
+			if err != nil || !ok || a.Text != tc.line {
+				t.Fatalf("expected raw CLI error answer to pass through for manager classification, got %#v %v", got, err)
+			}
+			if pid := warmWorkerPID(t, fx); pid != 0 {
+				t.Fatalf("CLI error %q must evict warm worker, still kept pid %d", tc.line, pid)
+			}
+		})
+	}
 }

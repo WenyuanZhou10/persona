@@ -1,3 +1,4 @@
+import { normalizeDirectoryInput } from '../core/NewAgentStart';
 import { launcherModelLabel } from '../core/ModelLabel';
 import type { ClientModel } from './ClientModel';
 import type { HttpFailure } from '../platform/HubTransport';
@@ -6,7 +7,7 @@ import { Wire } from './Wire';
 const START_EFFORTS: string[] = ['low','medium','high','xhigh','max'];
 
 export function typedAgentDirectory(input:string,current:string):string {
-  const path = input.trim();
+  const path = normalizeDirectoryInput(input);
   if (!path || path.startsWith('/') || path === '~' || path.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')) return path;
   if (!current) return '~/' + path;
   if (current.includes('\\') && !current.includes('/')) return current.replace(/\\+$/,'') + '\\' + path;
@@ -28,13 +29,14 @@ export function providerStartModes(launcher: Record<string, Object>): boolean {
 
 export class LaunchChoice {
   aliases: string[] = [];
+  isDefault: boolean = false;
   id: string;
   title: string;
   detail: string;
   disabled: boolean;
   description: string;
-  constructor(id: string, title: string, detail: string = '', disabled: boolean = false, description: string = '') {
-    this.id = id; this.title = title; this.detail = detail; this.disabled = disabled; this.description = description;
+  constructor(id: string, title: string, detail: string = '', disabled: boolean = false, description: string = '', isDefault: boolean = false) {
+    this.id = id; this.title = title; this.detail = detail; this.disabled = disabled; this.description = description; this.isDefault = isDefault;
   }
 }
 export function builtinLauncherTitle(name: string, displayName: string = ''): string {
@@ -77,6 +79,73 @@ export function recentLaunchDirectories(value: Record<string,Object>): LaunchCho
       Wire.text(item,'path'),false,Wire.text(item,'last_used')));
 }
 
+export interface AgentSetupCoreHooks {
+  projectRecents?: (input: string) => string;
+}
+
+let agentSetupCoreHooks: AgentSetupCoreHooks = {};
+
+/** Binds optional native Rust projection hook (`coreProjectRecents`) into `AgentLaunchChoices`. */
+export function bindAgentSetupCoreHooks(hooks: AgentSetupCoreHooks): void {
+  const next: AgentSetupCoreHooks = {};
+  if (hooks.projectRecents) next.projectRecents = hooks.projectRecents;
+  agentSetupCoreHooks = next;
+}
+
+interface AgentSetupWireRecord {
+  machine: string;
+  cwd: string;
+  launcher: string;
+  model: string;
+  agent_type: string;
+  mode: string;
+  effort: string;
+  at: string;
+}
+
+interface AgentSetupRecordInput {
+  before: AgentSetupWireRecord[];
+  setup: AgentSetupWireRecord;
+}
+
+interface AgentSetupRecentsRequest {
+  domain: string;
+  operation: string;
+  input: AgentSetupRecordInput;
+}
+
+function unwrapAgentSetupRecents(raw: string): Record<string, Object> | undefined {
+  if (!raw) return undefined;
+  let parsed: Object;
+  try {
+    parsed = JSON.parse(raw) as Object;
+  } catch (_) {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const record = parsed as Record<string, Object>;
+  if (Wire.has(record, 'Err')) return undefined;
+  if (Wire.has(record, 'Ok')) {
+    const inner = record['Ok'];
+    if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return undefined;
+    return inner as Record<string, Object>;
+  }
+  return record;
+}
+
+function toCoreRecentSetupPayload(item: RecentAgentSetup): AgentSetupWireRecord {
+  return {
+    machine: item.machine,
+    cwd: item.cwd,
+    launcher: item.launcher,
+    model: item.model,
+    agent_type: '',
+    mode: item.tree,
+    effort: item.effort,
+    at: item.preset
+  };
+}
+
 export class RecentAgentSetup {
   machine: string = '';
   cwd: string = '';
@@ -96,6 +165,59 @@ export function loadAgentSetups(raw: string): RecentAgentSetup[] {
   }).filter((s:RecentAgentSetup) => !!s.machine);
 }
 export function rememberAgentSetup(previous: RecentAgentSetup[], item: RecentAgentSetup): RecentAgentSetup[] {
+  const hook = agentSetupCoreHooks.projectRecents;
+  if (hook) {
+    try {
+      const request: AgentSetupRecentsRequest = {
+        domain: 'recent_setups',
+        operation: 'record',
+        input: {
+          before: previous.map(toCoreRecentSetupPayload),
+          setup: toCoreRecentSetupPayload(item)
+        }
+      };
+      const payload = JSON.stringify(request);
+      const projected = unwrapAgentSetupRecents(hook(payload));
+      if (projected && Array.isArray(projected['after'])) {
+        const byKey = new Map<string, RecentAgentSetup>();
+        for (let i = 0; i < previous.length; i++) {
+          if (!byKey.has(previous[i].key)) byKey.set(previous[i].key, previous[i]);
+        }
+        const entries = projected['after'] as Object[];
+        const result: RecentAgentSetup[] = [];
+        for (let i = 0; i < entries.length && result.length < 8; i++) {
+          if (i === 0) {
+            result.push(item);
+            continue;
+          }
+          const rec = Wire.record(entries[i]);
+          const key = JSON.stringify([
+            Wire.text(rec, 'machine'),
+            Wire.text(rec, 'cwd'),
+            Wire.text(rec, 'mode'),
+            Wire.text(rec, 'launcher'),
+            Wire.text(rec, 'model'),
+            Wire.text(rec, 'effort')
+          ]);
+          const existing = byKey.get(key);
+          if (existing) {
+            result.push(existing);
+          } else {
+            const reconstructed = new RecentAgentSetup();
+            reconstructed.machine = Wire.text(rec, 'machine');
+            reconstructed.cwd = Wire.text(rec, 'cwd');
+            reconstructed.tree = Wire.text(rec, 'mode');
+            reconstructed.launcher = Wire.text(rec, 'launcher');
+            reconstructed.model = Wire.text(rec, 'model');
+            reconstructed.effort = Wire.text(rec, 'effort');
+            reconstructed.preset = Wire.text(rec, 'at');
+            result.push(reconstructed);
+          }
+        }
+        return result;
+      }
+    } catch (_) {}
+  }
   return [item].concat(previous.filter((v:RecentAgentSetup) => v.key !== item.key)).slice(0,8);
 }
 
@@ -185,14 +307,15 @@ export class AgentLaunchChoices {
       this.locked = Wire.text(value,'locked');
       this.acceptsTypedModel = !this.locked && ['claude','codex','pi','cursor','agy'].includes(Wire.text(value,'agent'));
       this.modelData = Wire.rows(value,'models').filter((v:Record<string,Object>) => !!Wire.text(v,'id'));
-      // The host default is already represented by the first, empty-ID choice in the phone form.
-      // Choosing the default keeps that semantic even after a launcher changes its default model.
-      this.models = this.modelData.filter((v:Record<string,Object>) => !Wire.bool(v,'default') && !Wire.bool(v,'is_default'))
+      // Follow Default ("") stays first in the picker, while concrete default models (id !== "default")
+      // remain individually pickable so users can pin a specific model across launcher default changes (#18912).
+      this.models = this.modelData.filter((v:Record<string,Object>) => Wire.text(v,'id') !== 'default')
         .map((v:Record<string,Object>) => {
           const id = Wire.text(v,'id'), title = launchModelName(id,launcherModelLabel(v)), resolved = Wire.text(v,'resolved');
+          const isDef = Wire.bool(v,'default') || Wire.bool(v,'is_default');
           const detail = [launcher, title !== id ? id : '', resolved && resolved !== id && resolved !== title ? '→ '+resolved : '']
             .filter((part:string) => !!part).join(' · ');
-          const choice = new LaunchChoice(id,title,detail,false,Wire.text(v,'description'));
+          const choice = new LaunchChoice(id,title,detail,false,Wire.text(v,'description'),isDef);
           choice.aliases = Wire.strings(v,'aliases');
           return choice;
         });
@@ -201,14 +324,13 @@ export class AgentLaunchChoices {
     finally { if (valid()) this.loading = false; }
   }
   selectedModelId(id:string): string {
-    const selected = this.modelData.find((m:Record<string,Object>) => Wire.text(m,'id') === id);
-    return selected && (Wire.bool(selected,'is_default') || Wire.bool(selected,'default')) ? '' : id;
+    return id === 'default' ? '' : id;
   }
   listsModel(id:string):boolean {
     return this.modelData.some((m:Record<string,Object>) => Wire.text(m,'id') === id || Wire.strings(m,'aliases').includes(id));
   }
   hasCatalogModel():boolean {
-    return this.modelData.some((m:Record<string,Object>) => !Wire.bool(m,'is_default') && !Wire.bool(m,'default') && !Wire.bool(m,'custom'));
+    return this.modelData.some((m:Record<string,Object>) => Wire.text(m,'id') !== 'default' && !Wire.bool(m,'custom'));
   }
   modelPresentation(picked: string, configured: string, launcher: Record<string,Object>, explicitlyChosen: boolean,
     word: (key:string) => string): LaunchChoice {

@@ -138,6 +138,25 @@ describe("deep links: pages and paths", () => {
       .toBe(`/settings?tab=extensions&extension=tools%40work&manager=work&filter=tools&set=${set}`);
   });
 
+  it.each(["persona://settings/extensions/tools", "persona://open/settings/extensions/tools"])("preserves the Settings payload and anchor from %s", (app) => {
+    const path = appPath(`${app}?manager=work&manager=home&filter=tools&set=100%25%20%2B%20a%2Fb&token=discarded#account`)!;
+    const url = new URL(path, "https://example.com");
+    expect([...url.searchParams]).toEqual([
+      ["tab", "extensions"], ["extension", "tools"], ["manager", "work"], ["manager", "home"],
+      ["filter", "tools"], ["set", "100% + a/b"],
+    ]);
+    expect(url.hash).toBe("#account");
+  });
+
+  it("keeps only Settings fields on a query-form app link and leaves standalone pages intact", () => {
+    expect(appPath("persona://open/settings?tab=sources&flow=rules&set=one&set=two&code=discard#inbox-todo-forward"))
+      .toBe("/settings?tab=sources&flow=rules#inbox-todo-forward");
+    expect(appPath("persona://settings/extensions/tools/ui/status?set=#account"))
+      .toBe("/settings?tab=extensions&extension=tools%2Fui%2Fstatus&set=#account");
+    expect(appPath("persona://open/extension/tools/status?state=100%25%2B%2F"))
+      .toBe("/extension/tools/status?state=100%25%2B%2F");
+  });
+
   it("leaves conflicting source owners visible to Settings when opening a path-style app link", () => {
     expect(appPath("persona://open/settings/sources@work/example?manager=assistant"))
       .toBe("/settings?tab=sources&state=example&manager=assistant&manager=work");

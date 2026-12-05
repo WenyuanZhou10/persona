@@ -205,6 +205,15 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 			}
 		}
 	}
+	var forgottenChats, forgottenPeople []string
+	defer func() {
+		for _, id := range forgottenChats {
+			e.Store.noteCommunicationStyle(KindChat, id, false)
+		}
+		for _, id := range forgottenPeople {
+			e.Store.noteCommunicationStyle(KindPerson, id, false)
+		}
+	}()
 	e.Store.metaMu.Lock()
 	defer e.Store.metaMu.Unlock()
 	for _, id := range out.Chats {
@@ -214,11 +223,14 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		if err := os.RemoveAll(e.Store.path(KindChat, id)); err != nil {
 			return out, err
 		}
+		e.Store.meta.drop(e.Store.path(KindChat, id, "meta.json"))
+		forgottenChats = append(forgottenChats, id)
 	}
 	for _, id := range out.People {
 		if err := os.RemoveAll(e.Store.path(KindPerson, id)); err != nil {
 			return out, err
 		}
+		forgottenPeople = append(forgottenPeople, id)
 	}
 	for kind, ids := range out.Items {
 		for _, id := range ids {

@@ -383,10 +383,18 @@ func (p *probeAnswer) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
-// A best-effort call (e.g. three-second tagging) timing out says little about launcher
-// capacity. Sample the remaining execution budget after any wait for a slot. Ten seconds
-// leaves room for setup on normal callers with deadlines of thirty seconds or more.
-const minRunTimeoutBudget = 10 * time.Second
+// MinNormalTimeoutBudget is the smallest remaining call deadline whose timeout counts as a
+// capacity or reliability failure rather than a best-effort fallback timeout (e.g.
+// three-second exit tagging). Ten seconds leaves room for setup on normal callers with
+// deadlines of thirty seconds or more.
+const MinNormalTimeoutBudget = 10 * time.Second
+
+// ShortTimeoutBudget reports whether ctx carries a remaining deadline shorter than
+// MinNormalTimeoutBudget, indicating a best-effort call with a tight fallback budget.
+func ShortTimeoutBudget(ctx context.Context) bool {
+	deadline, bounded := ctx.Deadline()
+	return bounded && time.Until(deadline) < MinNormalTimeoutBudget
+}
 
 func (g *gate) run(ctx context.Context, r Request, run func(context.Context, Request) (Reply, error)) (reply Reply, err error) {
 	if err := ctx.Err(); err != nil {
@@ -399,8 +407,7 @@ func (g *gate) run(ctx context.Context, r Request, run func(context.Context, Req
 		}
 		return Reply{}, err
 	}
-	deadline, bounded := ctx.Deadline()
-	normalBudget := !bounded || time.Until(deadline) >= minRunTimeoutBudget
+	normalBudget := !ShortTimeoutBudget(ctx)
 	err = errUnwound // also return the slot and release probe ownership if the callback panics
 	defer func() { err = g.doneRun(t, normalBudget, ctx.Err() == context.Canceled, err) }()
 	if err := ctx.Err(); err != nil {

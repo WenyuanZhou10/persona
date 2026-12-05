@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
@@ -13,6 +14,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+const codexAssistantClient = "persona"
+
+var errCodexAssistantThreadUnresolved = errors.New("cannot resolve the Codex assistant's raw thread ID")
+
 // start does the handshake and opens the thread: thread/start for a new conversation (Codex picks the id),
 // thread/resume for an existing one.
 func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, startupMode ...string) error {
@@ -20,7 +25,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	var init struct {
 		CodexHome string `json:"codexHome"`
 	}
-	clientName := "persona"
+	clientName := codexAssistantClient
 	if c.p.agent == traexAgent {
 		clientName = "traex-persona"
 	}
@@ -29,6 +34,14 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		"capabilities": map[string]any{"experimentalApi": true, "requestAttestation": false},
 	}, &init); err != nil {
 		return err
+	}
+	home := canonicalCodexHome(init.CodexHome, n.home)
+	if c.resumeSource.home != "" && home != c.resumeSource.home {
+		return errors.New("Codex did not attest the expected home")
+	}
+	if c.p.agent == "codex" && !resume && n.codices != nil &&
+		(home == "" || n.sessionScope != nil && !sameScopePath(home, n.sessionScope.codex)) {
+		return errors.New("Codex did not attest an eligible home")
 	}
 	if err := c.send(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
 		return err
@@ -54,9 +67,11 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		}
 	}
 	if c.p.origin == originAside || n.assistantOrigin(id) == originAside {
-		// A side chat (assistant_aside.go) runs commands, read-only: git log works, a write or the network fails, and no
+		// A side chat (assistant_aside.go) runs commands through the unified read-only capability mapping:
+		// file writes are kernel-denied, loopback reporting and read-only network access work, and no
 		// command asks the owner (an approval would be a card from a read-only chat).
-		params["approvalPolicy"], params["sandbox"] = codexAsideApproval, "read-only"
+		spec := codexCapabilitySpecFor(codexCapReadOnly)
+		params["approvalPolicy"], params["sandbox"] = spec.approval, spec.threadSandbox
 	} else if mode != "" {
 		approval, sandbox := codexPolicy(mode)
 		params["approvalPolicy"], params["sandbox"] = approval, sandbox
@@ -91,23 +106,54 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		} `json:"thread"`
 	}
 	method := "thread/start"
+	rawID := id
 	if resume {
 		method = "thread/resume"
-		params["threadId"] = id
+		if c.resumeSource.thread != "" {
+			if err := n.checkAssistantDir(c.p.cwd, n.assistantManagerID.Load()); err != nil {
+				return err
+			}
+			rawID = c.resumeSource.thread
+		} else if c.p.agent == "codex" && strings.HasPrefix(id, "c0de-") {
+			return errCodexAssistantThreadUnresolved
+		}
+		params["threadId"] = rawID
 		params["excludeTurns"] = true
 	}
 	if err := c.call(ctx, method, params, &res); err != nil {
-		return err
+		if resume && isCodexArchivedError(err) {
+			n.logger.Printf("assistant codex %s: thread is archived, unarchiving once and retrying resume", short(id))
+			if unarchiveErr := c.call(ctx, "thread/unarchive", map[string]any{"threadId": id}, nil); unarchiveErr != nil {
+				return fmt.Errorf("codex thread %s is archived and could not be unarchived: %w", short(id), unarchiveErr)
+			}
+			if retryErr := c.call(ctx, method, params, &res); retryErr != nil {
+				return retryErr
+			}
+		} else {
+			return err
+		}
 	}
 	if res.Thread.ID == "" {
 		return errors.New("no thread id")
 	}
-	if resume && res.Thread.ID != id {
+	sessionID := res.Thread.ID
+	if c.p.agent == "codex" && !resume && n.codices != nil {
+		sessionID = n.registerCodexAssistant(home, res.Thread.ID, res.Thread.Path)
+		if sessionID == "" {
+			return errCodexAssistantThreadUnresolved
+		}
+	} else if rawID != id {
+		sessionID = id
+	}
+	if resume && res.Thread.ID != rawID {
 		if c.p.agent == traexAgent {
 			return errors.New("TRAE CLI returned a different thread on resume")
 		}
 		if st, ok := n.state.get(id); ok && st.SegmentOperation != "" && st.AwaitingFirstMessage {
 			return missingSegmentGeneration(ctx)
+		}
+		if c.resumeSource.home != "" {
+			return errors.New("Codex returned a different thread on resume")
 		}
 	}
 	if c.p.agent == traexAgent {
@@ -125,23 +171,40 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	c.mu.Unlock()
 	n.mu.Lock()
 	c.p.mu.Lock()
-	c.p.id = res.Thread.ID
+	c.p.id = sessionID
 	c.p.mu.Unlock()
 	if res.Thread.Path != "" {
-		n.paths[res.Thread.ID] = res.Thread.Path // Codex said so (CODEX_HOME may not be ~/.codex)
+		n.paths[sessionID] = res.Thread.Path // Codex said so (CODEX_HOME may not be ~/.codex)
 		if n.pathsAt == nil {
 			n.pathsAt = map[string]time.Time{}
 		}
-		n.pathsAt[res.Thread.ID] = time.Now()
+		n.pathsAt[sessionID] = time.Now()
 	}
 	n.mu.Unlock()
 	if c.p.agent == "codex" {
 		c.loadSpeedModels(ctx)
 	}
 	if c.nameGates != nil { // larkCheck records what it confirmed under this id (p.id): the addresses stand for it from now on
-		c.nameGates(res.Thread.ID)
+		c.nameGates(sessionID)
 	}
 	return nil
+}
+
+// isCodexArchivedError reports whether err is a Codex app-server JSON-RPC error indicating that the target thread
+// is archived and must be unarchived before thread/resume can succeed.
+func isCodexArchivedError(err error) bool {
+	var ce *codexError
+	if !errors.As(err, &ce) {
+		return false
+	}
+	msg := strings.ToLower(ce.Message)
+	if !strings.Contains(msg, "archived") || strings.Contains(msg, "not archived") {
+		return false
+	}
+	return ce.Code == -32600 ||
+		strings.Contains(msg, "is archived") ||
+		strings.Contains(msg, "thread archived") ||
+		strings.Contains(msg, "session archived")
 }
 
 // codexPermissionMode returns only a mode selected for this conversation, including a manager default.
@@ -162,46 +225,28 @@ func (n *Node) codexPermissionMode(id string) string {
 	return ""
 }
 
-// codexPolicy maps the explicitly selected permission mode to the native thread and turn settings.
+// codexPolicy maps the explicitly selected permission mode or capability level to native thread and turn settings.
 // Full access disables command approvals; connector confirmations remain in their proxies and CLI wrappers.
 func codexPolicy(mode string) (approval, sandbox string) {
-	switch mode {
-	case "auto":
-		return "on-request", "workspace-write"
-	case "plan":
-		return "untrusted", "read-only"
-	case proto.ModeBypass:
-		return "never", "danger-full-access"
-	}
-	return "untrusted", "workspace-write"
+	spec := codexPolicySpec(mode)
+	return spec.approval, spec.threadSandbox
 }
 
 // codexAsideApproval is a side chat's approval policy: never ask, so a command the read-only sandbox refuses fails
 // back to the model instead of raising a card.
 const codexAsideApproval = "never"
 
-// codexAsideSandboxPolicy is a side chat's turn sandbox: the files read-only (the memory directory included), no
-// network. Commands still run, so the owner's read-only shell use (git log, a script that prints) works.
+// codexAsideSandboxPolicy is a side chat's turn sandbox: the unified read-only mapping (files read-only including the
+// memory directory, networkAccess enabled for loopback reporting and read-only web reads).
 func codexAsideSandboxPolicy() map[string]any {
-	return map[string]any{"type": "readOnly", "networkAccess": false}
+	return codexCapabilitySpecFor(codexCapReadOnly).sandboxPolicy("")
 }
 
-// codexSandboxPolicy is the turn's sandbox. The network is open in workspace-write where every command is asked
-// about anyway (the Lark extension's ol, ssh to the user's computers); in auto it stays closed, so going out (ol included)
-// is an escalation that comes to the node. The memory directory (outside the assistant's own) is writable.
+// codexSandboxPolicy is the turn's sandbox. Read-only uses readOnly with networkAccess enabled (for loopback reporting
+// and HTTPS reads while kernel-denying disk writes); workspace-write keeps network open under untrusted approvals and
+// closed under on-request/auto so network egress escalates; full access uses dangerFullAccess.
 func codexSandboxPolicy(mode, memDir string) map[string]any {
-	roots := []string{}
-	if memDir != "" {
-		roots = append(roots, memDir)
-	}
-	switch _, sandbox := codexPolicy(mode); sandbox {
-	case "read-only":
-		return map[string]any{"type": "readOnly", "networkAccess": false}
-	case "danger-full-access":
-		return map[string]any{"type": "dangerFullAccess"}
-	}
-	return map[string]any{"type": "workspaceWrite", "writableRoots": roots, "networkAccess": mode != "auto",
-		"excludeTmpdirEnvVar": false, "excludeSlashTmp": false}
+	return codexPolicySpec(mode).sandboxPolicy(memDir)
 }
 
 // deliver hands a user message to the thread: a new turn when idle, steered into the running turn otherwise. live is
@@ -294,6 +339,9 @@ func (c *codexConn) interrupt(ctx context.Context) error {
 	c.mu.Lock()
 	thread, turn := c.threadID, c.turnID
 	c.mu.Unlock()
+	if thread == "" {
+		return nil
+	}
 	if turn != "" {
 		if err := c.call(ctx, "turn/interrupt", map[string]any{"threadId": thread, "turnId": turn}, nil); err != nil {
 			return err
@@ -302,7 +350,9 @@ func (c *codexConn) interrupt(ctx context.Context) error {
 	return c.cleanBackgroundTerminals(ctx)
 }
 
-// cleanBackgroundTerminals asks Codex to stop PTY-hosted background terminals before the thread stops or restarts.
+// cleanBackgroundTerminals asks Codex to stop PTY-hosted background terminals. The response acknowledges that
+// Codex queued the operation. Discard lists from before or during the RPC and keep the previous inventory until
+// a subsequent list observes what is running.
 func (c *codexConn) cleanBackgroundTerminals(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -315,15 +365,20 @@ func (c *codexConn) cleanBackgroundTerminals(ctx context.Context) error {
 	if thread == "" {
 		return nil
 	}
-	if err := c.call(ctx, "thread/backgroundTerminals/clean", map[string]any{"threadId": thread}, nil); err != nil {
-		c.p.ownerOr(c.n).logger.Printf("assistant codex %s: clean background terminals: %v", short(thread), err)
-		c.p.invalidateUpdateTasks()
-		return err
+	p := c.p
+	p.mu.Lock()
+	p.tasksCleaning++
+	p.invalidateUpdateTasksLocked()
+	p.mu.Unlock()
+	err := c.call(ctx, "thread/backgroundTerminals/clean", map[string]any{"threadId": thread}, nil)
+	p.mu.Lock()
+	p.tasksCleaning--
+	p.invalidateUpdateTasksLocked()
+	p.mu.Unlock()
+	if err != nil {
+		p.ownerOr(c.n).logger.Printf("assistant codex %s: clean background terminals: %v", short(thread), err)
 	}
-	c.p.mu.Lock()
-	c.p.tasks = nil
-	c.p.mu.Unlock()
-	return nil
+	return err
 }
 
 // compact asks Codex to compact the thread (the user's compaction, assistant_compact.go); it reports the end with
@@ -359,7 +414,7 @@ func (c *codexConn) readBackgroundTasks(ctx context.Context) ([]string, error) {
 		return nil, errors.New("no Codex thread for background inventory")
 	}
 	var res struct {
-		Data *[]struct {
+		Data *[]*struct {
 			Command string `json:"command"`
 		} `json:"data"`
 	}
@@ -371,39 +426,27 @@ func (c *codexConn) readBackgroundTasks(ctx context.Context) ([]string, error) {
 	}
 	tasks := make([]string, 0, len(*res.Data))
 	for _, t := range *res.Data {
+		if t == nil {
+			return nil, errors.New("Codex background terminal entry is null")
+		}
 		tasks = append(tasks, "后台命令："+unwrapShell(t.Command))
 	}
 	return tasks, nil
 }
 
-// syncTasks records the thread's background terminals so they keep it resident and a restart can report lost work.
-func (c *codexConn) syncTasks(ctx context.Context) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	tasks, err := c.readBackgroundTasks(ctx)
-	if err != nil {
-		if !errors.Is(err, context.Canceled) {
-			c.p.ownerOr(c.n).logger.Printf("assistant codex %s: list background terminals: %v", short(c.p.id), err)
-		}
-		c.p.invalidateUpdateTasks()
-		return
-	}
-	c.p.mu.Lock()
-	c.p.tasks, c.p.tasksObserved = tasks, true
-	c.p.tasksRevision++
-	c.p.mu.Unlock()
-	c.p.ownerOr(c.n).rememberTasks(c.p.id, tasks)
-}
-
 // refreshIdleCodexTasks refreshes a live, idle Codex process's cached background terminals.
 // Codex app-server emits no push notification when a background terminal exits, so callers
-// refresh before letting stale tasks block a restart or segment retirement.
-func (p *assistantProc) refreshIdleCodexTasks(ctx context.Context) {
+// refresh before letting stale tasks block a restart.
+func (p *assistantProc) refreshIdleCodexTasks(ctx context.Context, requireObservation bool) {
 	p.mu.Lock()
-	refresh := p.cx != nil && !p.busy && !p.compacting && len(p.tasks) > 0
+	done := p.tasksSyncDone
+	refresh := p.cx != nil && !p.busy && !p.compacting && (done != nil || len(p.tasks) > 0 || requireObservation && !p.tasksObserved)
 	p.mu.Unlock()
 	if refresh && p.alive() {
-		p.cx.syncTasks(ctx)
+		if done != nil {
+			p.cx.waitTaskSync(ctx, done)
+		} else {
+			p.cx.syncTasks(ctx)
+		}
 	}
 }

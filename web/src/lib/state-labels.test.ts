@@ -3,7 +3,7 @@
 // state name again or brings back one of the old variants (Waiting for you / In progress / To review / Mark all as read…).
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../i18n";
 import { markAllSeenLabel, STATE_LABEL, stateCount, stateName, waitName, waitSummary, type StateName, type WaitReason, type LegacyWaitReason } from "./state-labels";
 
@@ -68,6 +68,17 @@ describe("state names", () => {
 
 describe("waitSummary natural copy across locales", () => {
   const NOW = new Date("2026-11-17T12:00:00Z").getTime();
+
+  // Dates format in the system's locale when it is in the interface language (formatLocale), and in the node
+  // environment Node's navigator reports the process locale: an en-AU or en-GB machine wrote "8 Dec", not "Dec 8".
+  // Pin a US English system so the expected words don't depend on the machine running the test. The local wall-clock
+  // inputs ("2026-12-08 00:06") print the same in every time zone.
+  beforeEach(() => {
+    vi.stubGlobal("navigator", { language: "en-US", languages: ["en-US"] });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
 
   it("renders natural, non-mechanical summaries across zh-Hans, en, and ja", async () => {
     try {

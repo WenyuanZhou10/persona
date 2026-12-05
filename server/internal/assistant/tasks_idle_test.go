@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -26,7 +28,7 @@ func TestIdleCloseable(t *testing.T) {
 		{"idle long enough", func(*proto.Session) {}, since, false, time.Time{}, true},
 		{"seen only just now (resumed)", func(*proto.Session) {}, now.Add(-time.Minute), false, time.Time{}, false},
 		{"active an hour ago", func(s *proto.Session) { s.UpdatedAt = now.Add(-time.Hour) }, since, false, time.Time{}, false},
-		{"scheduled wake", func(s *proto.Session) { s.Work = &proto.WorkState{Phase: proto.WorkDone, WakeAt: &wake} }, since, false, time.Time{}, false},
+		{"scheduled wake", func(s *proto.Session) { s.Work = &proto.WorkState{Phase: proto.WorkDone, WakeAt: wake} }, since, false, time.Time{}, false},
 		{"blocked on the user", func(s *proto.Session) { s.Work = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser} }, since, false, time.Time{}, false},
 		{"blocked on CI", func(s *proto.Session) { s.Work = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal} }, since, false, time.Time{}, false},
 		{"work done", func(s *proto.Session) { s.Work = &proto.WorkState{Phase: proto.WorkDone} }, since, false, time.Time{}, true},

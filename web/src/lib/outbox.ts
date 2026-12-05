@@ -723,6 +723,16 @@ export function startOutboxRechecks(): () => void {
   };
 }
 
+/** Shows an accepted Inbox turn until its manager confirms delivery. */
+export function notePendingHandoff(mid: string, sid: string, id: string, text: string, inboxItemId: string) {
+  const key = outboxKey(mid, sid);
+  write(key, [...list(key), { id, text, images: [], inboxItemId, at: Date.now(), state: "sending" }]);
+  return (sent: boolean) => {
+    if (sent) update(key, id, { state: "sent", acceptedAt: Date.now() });
+    else write(key, list(key).filter((entry) => entry.id !== id));
+  };
+}
+
 /** A message that already went in another way (the prompt that started a conversation): its bubble until the transcript has it. */
 export function noteSent(mid: string, sid: string, out: { text: string; images?: OutboxImage[]; inboxItemId?: string }) {
   const key = outboxKey(mid, sid);

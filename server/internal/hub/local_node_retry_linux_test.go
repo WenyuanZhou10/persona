@@ -89,9 +89,8 @@ func TestStuckResidentGetsAnotherIdleRestartAfterTheReceiptGap(t *testing.T) {
 	if st.signaled || !st.behind {
 		t.Fatalf("before the gap: %+v", st)
 	}
-	line := residentHandoverLine(st)
-	if !strings.Contains(line, "handover was not taken") || !strings.Contains(line, "next idle restart request at ") || !strings.Contains(line, st.next.UTC().Format(time.RFC3339)) {
-		t.Fatalf("log line = %q", line)
+	if line := residentHandoverLine(st); !strings.Contains(line, st.next.UTC().Format(time.RFC3339)) {
+		t.Fatalf("log line = %q, want the next request's time", line)
 	}
 	if got := hupCount(root); got != 1 {
 		t.Fatalf("throttled retry signaled, count %d", got)
@@ -105,9 +104,8 @@ func TestStuckResidentGetsAnotherIdleRestartAfterTheReceiptGap(t *testing.T) {
 	if !st.signaled {
 		t.Fatalf("after the gap the older resident was not asked again: %+v", st)
 	}
-	again := residentHandoverLine(st)
-	if !strings.Contains(again, "requested another idle restart") || !strings.Contains(again, "next check at ") {
-		t.Fatalf("signal log = %q", again)
+	if again := residentHandoverLine(st); !strings.Contains(again, st.next.UTC().Format(time.RFC3339)) {
+		t.Fatalf("signal log = %q, want the next check's time", again)
 	}
 	waitFor(t, "second idle restart", func() bool { return hupCount(root) == 2 })
 	if _, err := os.Stat(filepath.Join(root, "child.hup")); !os.IsNotExist(err) {

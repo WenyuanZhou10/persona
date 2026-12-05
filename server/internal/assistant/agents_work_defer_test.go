@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -12,18 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-type failingDeferredWorkStore struct {
-	workMemStore
-	fail bool
-}
-
-func (s *failingDeferredWorkStore) PutSessionWork(ctx context.Context, w db.SessionWork) error {
-	if s.fail {
-		return errors.New("database unavailable")
-	}
-	return s.workMemStore.PutSessionWork(ctx, w)
-}
-
 func deferredCardFixture(t *testing.T, store *failingDeferredWorkStore, options ...proto.QuestionOption) (*Service, *fakeHub, proto.Interaction) {
 	t.Helper()
 	f := newFakeHub()
@@ -34,18 +24,14 @@ func deferredCardFixture(t *testing.T, store *failingDeferredWorkStore, options 
 	if err := s.putTriageSwitches(context.Background(), TriageSwitches{Enabled: true, Decide: true}); err != nil {
 		t.Fatal(err)
 	}
-	f.triage = `{"phase":"blocked","on":"user","line":"Choose when to continue","questions":[{"question":"Continue now?","options":[{"label":"Continue"},{"label":"Later","action":"defer"}]}]}`
+	f.triage = `{"phase":"blocked","on":"user","line":"Choose when to continue"}`
+	later := proto.QuestionOption{Label: "Later", Action: proto.QuestionOptionDefer}
 	if len(options) > 0 {
-		out := triageOut{Phase: proto.WorkBlocked, On: proto.WaitUser, Line: "Choose when to continue",
-			Questions: []proto.Question{{Question: "Continue now?", Options: []proto.QuestionOption{{Label: "Continue"}, options[0]}}}}
-		encoded, err := json.Marshal(out)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.triage = string(encoded)
+		later = options[0]
 	}
-	triage(t, s, "s1")
-	return s, f, s.workCards()[0]
+	ix := ruleCard(t, s, "s1", "Choose when to continue",
+		proto.Question{Question: "Continue now?", Options: []proto.QuestionOption{{Label: "Continue"}, later}})
+	return s, f, ix
 }
 
 func TestWorkCardCancelAndDeferSurviveRestart(t *testing.T) {
@@ -84,7 +70,7 @@ func TestWorkCardCancelAndDeferSurviveRestart(t *testing.T) {
 			c := stopped("s1", "Continue now?")
 			c.UpdatedAt = time.Now().UTC()
 			f.setSessions("box", c)
-			triage(t, s, "s1")
+			ruleCard(t, s, "s1", "Choose when to continue", choice("Continue now?", "Continue", "Later"))
 			cards := s.workCards()
 			if len(cards) != 1 || cards[0].ID == ix.ID {
 				t.Fatalf("new question suppressed: %+v", cards)

@@ -147,11 +147,17 @@ func (s *Service) taskResultReport(ctx context.Context, t Todo) *taskResultRepor
 	loaded := s.turnsReadLocked(ctx)
 	e := b.doc.Turns[t.ID]
 	b.mu.Unlock()
+	if !loaded {
+		rejectTodoListCache(ctx)
+	}
 	if !loaded || !s.taskResultStillCurrent(t, e) || !s.supervisionAllowed(ctx, superviseSignal{Kind: sigReview}) ||
 		s.reporterStopped(ctx, t.Origin) {
 		return nil
 	}
-	if current, _ := s.taskResultRunCurrent(ctx, t.ID, e); !current {
+	if current, err := s.taskResultRunCurrent(ctx, t.ID, e); !current {
+		if err != nil {
+			rejectTodoListCache(ctx)
+		}
 		return nil
 	}
 	return s.resultReport(ctx, e)

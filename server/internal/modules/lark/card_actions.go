@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -453,9 +454,34 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 			return toast("warning", i18n.T(l, "assistant-feishu_cards.fill_in_app"))
 		}
 		if a.Str("allow") == "1" {
-			r.Allow, r.Always = &yes, a.Str("always") == "1"
+			if strings.TrimSpace(a.Form("deny_reason")) != "" {
+				return toast("warning", i18n.T(l, "assistant-feishu_cards.deny_reason_blocks_allow"))
+			}
+			always := a.Str("always") == "1"
+			if len(ix.SenderOptions) > 0 {
+				if always {
+					return toast("warning", i18n.T(l, "assistant-feishu_cards.sender_no_always"))
+				}
+				selected, toastResp := resolvePermissionSender(l, ix, a)
+				if toastResp != nil {
+					return toastResp
+				}
+				r.SelectedSender = selected
+			} else if strings.TrimSpace(a.Str("sender")) != "" {
+				return toast("error", i18n.T(l, "assistant-feishu_cards.sender_invalid"))
+			}
+			edited, toastResp := resolvePermissionEditedText(l, ix, a, always)
+			if toastResp != nil {
+				return toastResp
+			}
+			r.Allow, r.Always, r.EditedText = &yes, always, edited
+			if r.EditedText != "" && !r.PlainAllowWithEditedText() {
+				return toast("error", i18n.T(l, "assistant-feishu_cards.edited_text_invalid"))
+			}
 		} else {
+			// Deny never carries SelectedSender, EditedText, or Always.
 			r.Allow = &no
+			r.Message = strings.TrimSpace(a.Form("deny_reason"))
 		}
 	case ix.Kind == proto.IxScreen && a.Str("opt") != "":
 		r.Option = a.Str("opt")
@@ -497,7 +523,7 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 		switch {
 		case o.err != nil:
 			restore(ctx)
-			return toast("error", clip(oneLine(o.err.Error()), 80))
+			return toast("error", localizeCardResolveError(l, o.err, 120))
 		case !o.ok:
 			// Not taken: answered elsewhere while this press was out, as a late press can be. The card left the records
 			// above, so its interaction.ended finds nothing to close (#12499): put it back while it still waits, else
@@ -539,7 +565,7 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 			defer ncancel()
 			switch {
 			case o.err != nil:
-				s.botNote(nctx, msg, i18n.T(l, "assistant-feishu_cards.press_not_sent", i18n.Args{"error": clip(oneLine(o.err.Error()), 200)}))
+				s.botNote(nctx, msg, i18n.T(l, "assistant-feishu_cards.press_not_sent", i18n.Args{"error": localizeCardResolveError(l, o.err, 200)}))
 			case !back:
 				// Answered elsewhere while this press was out, and its own ended update found no card to close it:
 				// close it here as handled, as the typed answer does.
@@ -548,6 +574,102 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 		}()
 		return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
 	}
+}
+
+// resolvePermissionSender validates the sender choice on an Allow press for a permission card with SenderOptions.
+// Strictly enforces non-auto-promotion: an empty pick falls back to DefaultSender only when DefaultSender is set and
+// matches an enabled option; disabled or missing defaults require an explicit pick.
+func resolvePermissionSender(l i18n.Lang, ix proto.Interaction, a *botcard.CardAction) (proto.SenderKey, *botcard.CardResponse) {
+	avail := availableSenderOptions(ix)
+	if len(avail) == 0 {
+		return "", toast("warning", i18n.T(l, "assistant-feishu_cards.sender_none_available"))
+	}
+	picked := strings.TrimSpace(a.Str("sender"))
+	if picked == "" {
+		if defOpt, ok := defaultAvailableSender(ix); ok {
+			return defOpt.Key, nil
+		}
+		return "", toast("warning", i18n.T(l, "assistant-feishu_cards.sender_pick_first"))
+	}
+	for _, o := range ix.SenderOptions {
+		if string(o.Key) == picked {
+			if o.Disabled {
+				return "", toast("error", i18n.T(l, "assistant-feishu_cards.sender_invalid"))
+			}
+			return o.Key, nil
+		}
+	}
+	return "", toast("error", i18n.T(l, "assistant-feishu_cards.sender_invalid"))
+}
+
+func normalizeCardLineEndings(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+// resolvePermissionEditedText extracts and validates an optional edited_text form value on an Allow press.
+// Unchanged text yields "" so Resolution.EditedText is only populated when the user actually edited the draft.
+// When the rendered card carried an edited_text input ("edit_input":"1"), missing/null/blank values are rejected
+// as edited_text_empty instead of silently falling back to the original draft; cards that omitted the input
+// (e.g. > maxEditInputRunes or legacy non-edit cards) pass through untouched.
+func resolvePermissionEditedText(l i18n.Lang, ix proto.Interaction, a *botcard.CardAction, always bool) (string, *botcard.CardResponse) {
+	raw, hasEdit := a.Action.FormValue["edited_text"]
+	expectEditInput := a.Str("edit_input") == "1"
+	if ix.EditableText == "" {
+		if hasEdit && raw != nil && strings.TrimSpace(a.Form("edited_text")) != "" {
+			return "", toast("error", i18n.T(l, "assistant-feishu_cards.edited_text_invalid"))
+		}
+		return "", nil
+	}
+	if !expectEditInput && !hasEdit {
+		return "", nil
+	}
+	if !hasEdit || raw == nil {
+		return "", toast("warning", i18n.T(l, "assistant-feishu_cards.edited_text_empty"))
+	}
+	edited := a.Form("edited_text")
+	if !utf8.ValidString(edited) {
+		return "", toast("error", i18n.T(l, "assistant-feishu_cards.edited_text_invalid"))
+	}
+	if normalizeCardLineEndings(edited) == normalizeCardLineEndings(ix.EditableText) {
+		return "", nil
+	}
+	if strings.TrimSpace(edited) == "" {
+		return "", toast("warning", i18n.T(l, "assistant-feishu_cards.edited_text_empty"))
+	}
+	if always {
+		return "", toast("warning", i18n.T(l, "assistant-feishu_cards.edited_no_always"))
+	}
+	if ix.ToolName == "message_send" && len(edited) > maxCardOutboundMessageBytes {
+		return "", toast("warning", i18n.T(l, "assistant-feishu_cards.edited_text_too_long"))
+	}
+	return edited, nil
+}
+
+// localizeCardResolveError maps known raw backend permission/outbound Go error strings to friendly localized
+// Feishu toast messages instead of surfacing raw English Go errors to end users.
+func localizeCardResolveError(l i18n.Lang, err error, maxRunes int) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(i18n.Localize(err, l))
+	low := strings.ToLower(msg)
+	switch {
+	case strings.Contains(low, "selected_sender is invalid or unavailable"),
+		strings.Contains(low, "selected sender is unavailable"):
+		return i18n.T(l, "assistant-feishu_cards.sender_invalid")
+	case strings.Contains(low, "edited message text must not be blank"):
+		return i18n.T(l, "assistant-feishu_cards.edited_text_empty")
+	case strings.Contains(low, "edited message text exceeds the 16000"):
+		return i18n.T(l, "assistant-feishu_cards.edited_text_too_long")
+	case strings.Contains(low, "edited_text requires an editable permission card"),
+		strings.Contains(low, "edited message text must be valid utf-8"),
+		strings.Contains(low, "invalid mention in message_send"):
+		return i18n.T(l, "assistant-feishu_cards.edited_text_invalid")
+	case strings.Contains(low, "permission resolution requires allow"):
+		return i18n.T(l, "assistant-feishu_cards.unknown_action")
+	}
+	return clip(oneLine(msg), maxRunes)
 }
 
 // differentBotCardOccurrence distinguishes two occurrence-bearing cards under

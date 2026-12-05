@@ -9,6 +9,7 @@ import {
   DEFAULT_INPUT_RATE, DEFAULT_OUTPUT_RATE, runOpen, SPEECH_GATE_FEATURE,
   type VoiceFailure, type VoiceFrame, type VoiceLine, type VoiceLink, type VoiceReady, type VoiceRun, type VoiceStart, type VoiceTargetInfo,
 } from "./wire";
+import { ownedSub } from "../../lib/manager-choice";
 import type { Session } from "../../lib/types";
 import type { VoiceCue } from "./cues";
 
@@ -178,6 +179,7 @@ export class VoiceConversation {
   readonly mid: string;
   readonly sid: string;
   readonly extensionID: string;
+  readonly manager?: string;
   private snap: VoiceSnapshot = {
     phase: { kind: "connecting" }, link: "live", captions: [], runs: [], askingID: null, features: [], notice: null, tools: [],
     muted: false, dismissed: [], resendable: [], mustTapToInterrupt: false,
@@ -208,13 +210,14 @@ export class VoiceConversation {
   private epoch = 0;
   private timers = new Map<string, unknown>();
 
-  constructor(o: { mid: string; sid: string; extensionID: string; recent?: VoiceLine[]; deps: VoiceDeps }) {
+  constructor(o: { mid: string; sid: string; extensionID: string; manager?: string; recent?: VoiceLine[]; deps: VoiceDeps }) {
     this.mid = o.mid;
     this.sid = o.sid;
     this.extensionID = o.extensionID;
+    this.manager = o.manager;
     this.recent = o.recent ?? [];
     this.deps = o.deps;
-    this.format = formats.get(o.extensionID) ?? { inputRate: DEFAULT_INPUT_RATE, outputRate: DEFAULT_OUTPUT_RATE };
+    this.format = formats.get(ownedSub(o.extensionID, o.manager)) ?? { inputRate: DEFAULT_INPUT_RATE, outputRate: DEFAULT_OUTPUT_RATE };
     this.lastActivity = o.deps.now();
   }
 
@@ -540,7 +543,7 @@ export class VoiceConversation {
     this.cancel("ready");
     if (r.inputRate !== this.format.inputRate) this.audio?.setInputRate(r.inputRate);
     this.format = { inputRate: r.inputRate, outputRate: r.outputRate };
-    formats.set(this.extensionID, this.format);
+    formats.set(ownedSub(this.extensionID, this.manager), this.format);
     this.ready = true;
     this.everReady = true;
     this.attempt = 0;

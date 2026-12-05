@@ -205,9 +205,10 @@ func (ss *session) once(ctx context.Context, method, u string, payload []byte, t
 // classify is a's failure, or nil when a is a success (and then out holds its data).
 func classify(op string, a answer, raw bool, out any) *larksyncwire.Error {
 	var env struct {
-		Code int             `json:"code"`
-		Msg  string          `json:"msg"`
-		Data json.RawMessage `json:"data"`
+		Code  int             `json:"code"`
+		Msg   string          `json:"msg"`
+		Data  json.RawMessage `json:"data"`
+		Error json.RawMessage `json:"error"`
 	}
 	if raw && a.status == http.StatusOK {
 		return nil
@@ -218,6 +219,9 @@ func classify(op string, a answer, raw bool, out any) *larksyncwire.Error {
 		msg := env.Msg
 		if msg == "" {
 			msg = "HTTP " + strconv.Itoa(a.status)
+		}
+		if extra := errorEnvelopeDetail(env.Error); extra != "" && !strings.Contains(msg, extra) {
+			msg += " (" + extra + ")"
 		}
 		return &larksyncwire.Error{Kind: kind, Op: op, Code: env.Code, HTTPStatus: a.status, Msg: msg, RetryAfter: after}
 	}
@@ -244,6 +248,42 @@ func classify(op string, a answer, raw bool, out any) *larksyncwire.Error {
 		return &larksyncwire.Error{Kind: larksyncwire.ErrKindOther, Op: op, Msg: "decode: " + err.Error()}
 	}
 	return nil
+}
+
+// errorEnvelopeDetail extracts structured validation details (field_violations or error.message) from an open-platform
+// error object so field-specific rejections such as an invalid page_token stay visible in Error.Msg. Field values are
+// intentionally omitted.
+func errorEnvelopeDetail(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var detail struct {
+		Message         string `json:"message"`
+		FieldViolations []struct {
+			Field       string `json:"field"`
+			Description string `json:"description"`
+		} `json:"field_violations"`
+	}
+	if json.Unmarshal(raw, &detail) != nil {
+		return ""
+	}
+	var parts []string
+	for _, fv := range detail.FieldViolations {
+		field := strings.TrimSpace(fv.Field)
+		desc := strings.TrimSpace(fv.Description)
+		switch {
+		case field != "" && desc != "":
+			parts = append(parts, field+": "+desc)
+		case field != "":
+			parts = append(parts, field)
+		case desc != "":
+			parts = append(parts, desc)
+		}
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, "; ")
+	}
+	return strings.TrimSpace(detail.Message)
 }
 
 // retryWait is the wait a throttled answer names: Retry-After (seconds) or x-ogw-ratelimit-reset, the seconds until

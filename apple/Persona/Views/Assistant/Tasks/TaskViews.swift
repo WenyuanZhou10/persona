@@ -687,6 +687,7 @@ struct MessageCard: View {
     var itemID: String
     @State private var editing = false
     @State private var text = ""
+    @State private var senderState = OutboundSenderSelectionState()
     @Environment(\.chatPin) private var pin
     private var store: TasksStore { .shared }
     /// Edit turns the draft into a field in place: in the chat the card's top stays where it is (#3757).
@@ -696,6 +697,9 @@ struct MessageCard: View {
         let card = store.messageCard(item)
         let state = store.messageState(card, itemID: itemID)
         let filed = state == .filed || state == .dismissed
+        let inboxItem = store.inboxItem(for: itemID, conversation: card.conversation)
+        let eligibleSenders = state == .open && (inboxItem.map(OutboundSenderRules.isEligibleInboxItem) ?? OutboundSenderRules.isEligibleSenderSource(item.source))
+        let senderTaskKey = "\(card.id)|\(itemID)|\(eligibleSenders)|\(OutboundSendersCache.shared.revision)"
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             HStack(spacing: Theme.Space.s) {
                 ThemedIcon(item.source == "mail" ? Theme.Icon.mail : Theme.Icon.groupChat)
@@ -754,11 +758,16 @@ struct MessageCard: View {
                     .font(Theme.Font.caption).foregroundStyle(.secondary)
                     .accessibilityIdentifier("messageCard.filed")
             }
+            if eligibleSenders {
+                OutboundSenderPickerView(selection: senderState, style: .card, forApproval: false, busy: store.busyMessages.contains(card.id)) {
+                    senderState.select($0)
+                }
+            }
             if state == .open {
                 VStack(spacing: Theme.Space.s) {
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: Theme.Space.s) { sendButton(card); editButton(card) }
-                        VStack(spacing: Theme.Space.s) { sendButton(card); editButton(card) }
+                        HStack(spacing: Theme.Space.s) { sendButton(card, eligibleSenders: eligibleSenders); editButton(card) }
+                        VStack(spacing: Theme.Space.s) { sendButton(card, eligibleSenders: eligibleSenders); editButton(card) }
                     }
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: Theme.Space.s) { laterButton(card); dismissButton(card) }
@@ -772,18 +781,41 @@ struct MessageCard: View {
         .accessibilityElement(children: .contain)
         .animation(Theme.Motion.state, value: state)
         .chatPinned(pinKey)
+        .task(id: senderTaskKey) {
+            await loadSenders(card: card, enabled: eligibleSenders)
+        }
     }
 
-    private func sendButton(_ card: FeedItem) -> some View {
+    private func loadSenders(card: FeedItem, enabled: Bool) async {
+        let scope = "\(card.id)#\(itemID)"
+        guard enabled else {
+            senderState.update(scopeKey: scope, options: [], defaultSender: nil, loading: false)
+            return
+        }
+        let api = store.feedAPI(for: card.conversation)
+        if let hit = OutboundSenderLoader.cachedInbox(api: api, itemID: itemID) {
+            senderState.update(scopeKey: scope, options: hit.options, defaultSender: hit.defaultSender, loading: false)
+            return
+        }
+        let keep = senderState.scopeKey == scope
+        senderState.update(scopeKey: scope, options: keep ? senderState.options : [], defaultSender: keep ? senderState.defaultSender : nil, loading: true)
+        let response = await OutboundSenderLoader.fetchInbox(api: api, itemID: itemID)
+        guard !Task.isCancelled else { return }
+        senderState.update(scopeKey: scope, options: response.options, defaultSender: response.defaultSender, loading: false)
+    }
+
+    private func sendButton(_ card: FeedItem, eligibleSenders: Bool) -> some View {
         Button {
+            let selected = eligibleSenders ? senderState.effectiveSelected : nil
             Task {
-                await store.sendMessage(card, itemID: itemID, text: text.isEmpty ? (card.draft ?? "") : text)
+                await store.sendMessage(card, itemID: itemID, text: text.isEmpty ? (card.draft ?? "") : text, selectedSender: selected)
                 editing = false
             }
         } label: {
             Text("Send").lineLimit(1).fixedSize(horizontal: true, vertical: false).frame(maxWidth: .infinity)
         }
         .draftDecisionButton(prominent: true)
+        .disabled(eligibleSenders && !senderState.canSend)
         .accessibilityIdentifier("messageCard.send")
     }
 

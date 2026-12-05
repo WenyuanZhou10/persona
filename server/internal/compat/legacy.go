@@ -39,6 +39,9 @@ const (
 	DBName              = "jarvis"
 	DaemonBinary        = "jarvisd"
 	ConnectorBinary     = "jarvis-link"
+	// ProductName is the product's name before the cutover, as the prompts of the time wrote it into the
+	// conversations' own text. Only for reading such text back (prompts.ParseRelaySource); never product copy.
+	ProductName = "Jarvis"
 )
 
 // EnvNames preserves canonical precedence, including explicitly empty values.

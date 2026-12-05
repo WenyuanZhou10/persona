@@ -68,7 +68,7 @@
               },
               "tier": {
                 "type": "string",
-                "description": "an Agent preset (a tier of the model profile in use); explicit launcher, model, effort and speed override it"
+                "description": "a preset shortcut; explicit launcher, model, effort and speed override it"
               },
               "speed": {
                 "type": "string",

@@ -337,6 +337,10 @@ func TestAgyCompanionRowRefusedWhileATerminalHoldsIt(t *testing.T) {
 		if _, _, isHeld := n.agyOpenCall("session.items", acpRow); isHeld {
 			t.Error("a read was refused")
 		}
+		// Opening the chat marks it seen, which drives nothing (#22517).
+		if _, err := request(t, n, "session.seen", map[string]any{"session_id": acpRow}); err != nil {
+			t.Errorf("session.seen while a terminal holds the conversation: %v", err)
+		}
 		if _, _, isHeld := n.agyOpenCall("session.send", "agy-"+agyOtherTestID); isHeld {
 			t.Error("another conversation was refused")
 		}

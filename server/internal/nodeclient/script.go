@@ -8,11 +8,13 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // `personad ask`, `personad notify` and the direction write commands (internal/scriptcli) reach the manager through
 // the node's socket like the hook does (docs/integrations/script-cli.md). Ask and notify use the "ask" and "notify"
-// kinds; direction creation and progress use "direction.create" and "direction.progress".
+// kinds; direction creation, progress and session filing use "direction.create", "direction.progress" and "direction.file".
 
 // Ask results (AskReply.Status).
 const (
@@ -142,11 +144,12 @@ func NotifyNode(ctx context.Context, dial Dialer, nr NotifyRequest, pane string)
 	return rep, nil
 }
 
-// The node.sock kinds and statuses of the two direction writes. Neither write is resumable: a caller that did not get
-// a reply must not send it again automatically.
+// The node.sock kinds and statuses of the direction writes. None of these writes is resumable: a caller that did not
+// get a reply must not send it again automatically.
 const (
 	DirectionCreateKind   = "direction.create"
 	DirectionProgressKind = "direction.progress"
+	DirectionFileKind     = assistantwire.MethodDirectionFile
 
 	DirectionOK          = "ok"
 	DirectionInvalid     = "invalid"
@@ -190,6 +193,37 @@ func CreateDirectionNode(ctx context.Context, dial Dialer, req DirectionCreateRe
 // failure, because the manager may already have taken the first write.
 func WriteDirectionProgressNode(ctx context.Context, dial Dialer, req DirectionProgressRequest) (DirectionReply, error) {
 	return directionNode(ctx, dial, DirectionProgressKind, req)
+}
+
+// FileDirectionSessionNode makes one direction.file request. It never retries, including after a transport failure.
+func FileDirectionSessionNode(ctx context.Context, dial Dialer, req assistantwire.DirectionFileRequest) (assistantwire.DirectionFileReply, error) {
+	in, _ := json.Marshal(req)
+	line, err := dial(ctx, Request{Kind: DirectionFileKind, Input: in})
+	if err != nil {
+		return assistantwire.DirectionFileReply{}, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(line, &fields); err != nil || fields == nil {
+		return assistantwire.DirectionFileReply{}, fmt.Errorf("bad answer from the Persona node: %w", errors.New("expected JSON object"))
+	}
+	var rep assistantwire.DirectionFileReply
+	if err := json.Unmarshal(line, &rep); err != nil {
+		return assistantwire.DirectionFileReply{}, fmt.Errorf("bad answer from the Persona node: %w", err)
+	}
+	if rep.Status == "" && rep.Message != "" {
+		// An old node answers an unknown kind with only {"error":"unknown kind"}.
+		rep.Status = assistantwire.DirectionFileUnavailable
+	}
+	switch rep.Status {
+	case assistantwire.DirectionFileOK:
+		if _, ok := fields["changed"]; !ok {
+			return assistantwire.DirectionFileReply{}, errors.New("bad answer from the Persona node: an ok reply has no changed field")
+		}
+	case assistantwire.DirectionFileInvalid, assistantwire.DirectionFileFailed, assistantwire.DirectionFileUnavailable:
+	default:
+		return assistantwire.DirectionFileReply{}, fmt.Errorf("bad answer from the Persona node: unknown status %q", rep.Status)
+	}
+	return rep, nil
 }
 
 func directionNode(ctx context.Context, dial Dialer, kind string, input any) (DirectionReply, error) {

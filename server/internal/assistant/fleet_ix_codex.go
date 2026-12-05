@@ -70,6 +70,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		// Node-listed cards do not pass through waitInteractionPrepared, so apply
 		// the turn's privacy before either display or direct-chat routing reads it.
 		ix.Private = ix.Private || s.justMeNow(ix.MachineID, ix.SessionID)
+		ix = s.resolveInteractionSessionTitle(context.Background(), ix)
 		// Codex cards do not pass through waitInteractionPrepared. Restore the
 		// same pending occurrence's intent after a restart; only a new occurrence
 		// uses the current preference. Record it before history and publication.

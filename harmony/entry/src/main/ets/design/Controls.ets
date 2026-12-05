@@ -1,5 +1,9 @@
-import { Tokens, PersonaTypeRole } from './Tokens';
+import { Tokens } from './Tokens';
+import type { PersonaTypeRole } from './Tokens';
 import { Colors } from './Colors';
+import { Motion } from './Motion';
+import { MotionTokens } from '../core/MotionTokens';
+import { Haptics } from '../platform/Haptics';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 
 type PersonaButtonRole = 'primary' | 'secondary' | 'quiet' | 'chrome' | 'icon' | 'iconPrimary';
@@ -13,6 +17,7 @@ class PersonaButtonModifier implements AttributeModifier<ButtonAttribute> {
     this.compact = compact;
   }
   applyNormalAttribute(button: ButtonAttribute): void {
+    button.scale({ x: 1, y: 1 });
     if (this.role === 'icon' || this.role === 'iconPrimary') {
       const primary = this.role === 'iconPrimary';
       button.buttonStyle(primary ? ButtonStyleMode.EMPHASIZED : ButtonStyleMode.TEXTUAL)
@@ -34,14 +39,28 @@ class PersonaButtonModifier implements AttributeModifier<ButtonAttribute> {
       .maxFontScale(Tokens.typeMaxScale(typeRole))
       .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
       .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap });
-    if (this.role === 'primary') button.buttonStyle(ButtonStyleMode.EMPHASIZED).backgroundColor(Colors.action)
-      .fontColor(Colors.onAction).fontWeight(FontWeight.Medium).borderRadius(Tokens.capsule)
-      .shadow({ radius: 10, color: Colors.buttonPrimaryShadow, offsetY: 3 });
-    else if (this.role === 'secondary') button.buttonStyle(ButtonStyleMode.NORMAL).backgroundColor(Colors.control)
-      .fontColor(Colors.link).fontWeight(FontWeight.Medium).borderRadius(Tokens.capsule)
-      .border({ width: 0.5, color: Colors.divider, radius: Tokens.capsule });
-    else button.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).fontColor(Colors.link)
-      .padding({ left: Tokens.inset, right: Tokens.inset, top: Tokens.gap, bottom: Tokens.gap });
+    if (this.role === 'primary') {
+      const topRim = Colors.styleID === 'beautiful' || Colors.styleID === 'clay';
+      button.buttonStyle(ButtonStyleMode.EMPHASIZED).backgroundColor(Colors.action)
+        .fontColor(Colors.onAction).fontWeight(FontWeight.Medium).borderRadius(Tokens.capsule)
+        .border(topRim
+          ? { width: { top: 1 }, color: Colors.styleID === 'beautiful' ? Colors.beautifulCapsuleSpecular : Colors.clayRim, radius: Tokens.capsule }
+          : { width: 0, color: Color.Transparent, radius: Tokens.capsule })
+        .shadow(Colors.styleID === 'clay'
+          ? { radius: 8, color: Colors.styleShadow, offsetX: 3, offsetY: 5 }
+          : { radius: 10, color: Colors.buttonPrimaryShadow, offsetY: 3 });
+    } else if (this.role === 'secondary') {
+      const beautiful = Colors.styleID === 'beautiful';
+      button.buttonStyle(ButtonStyleMode.NORMAL).backgroundColor(Colors.control)
+        .fontColor(Colors.link).fontWeight(FontWeight.Medium).borderRadius(Tokens.capsule)
+        .border({ width: beautiful ? 1 : 0.5, color: beautiful ? Colors.beautifulRaisedRing : Colors.divider, radius: Tokens.capsule });
+    } else {
+      button.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).fontColor(Colors.link)
+        .padding({ left: Tokens.inset, right: Tokens.inset, top: Tokens.gap, bottom: Tokens.gap });
+    }
+  }
+  applyPressedAttribute(button: ButtonAttribute): void {
+    button.scale({ x: 0.96, y: 0.96 });
   }
 }
 
@@ -53,6 +72,18 @@ export class ButtonStyles {
   static barTouchRegion(height: number): Rectangle {
     const hit = Math.max(44, height), yOffset = (height - hit) / 2;
     return { x: 0, y: yOffset, width: '100%', height: hit };
+  }
+  static springScale(pressed: boolean): ScaleOptions {
+    const factor = pressed ? 0.96 : 1;
+    return { x: factor, y: factor };
+  }
+  static handlePressTouch(event: TouchEvent, onChange: (pressed: boolean) => void, haptic: boolean = true): void {
+    if (event.type === TouchType.Down) {
+      onChange(true);
+      if (haptic) Haptics.tick();
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      onChange(false);
+    }
   }
   static readonly icon: AttributeModifier<ButtonAttribute> = new PersonaButtonModifier('icon', false);
   static readonly iconPrimary: AttributeModifier<ButtonAttribute> = new PersonaButtonModifier('iconPrimary', false);
@@ -123,4 +154,18 @@ class FormScrollModifier implements AttributeModifier<ScrollAttribute> {
 
 export class ScrollStyles {
   static readonly form: AttributeModifier<ScrollAttribute> = new FormScrollModifier();
+}
+
+/** Universal spring press-scale (0.96) attribute modifier for interactive cards, pills, and surfaces. */
+class PersonaSpringPressModifier implements AttributeModifier<CommonAttribute> {
+  applyNormalAttribute(instance: CommonAttribute): void {
+    instance.scale({ x: 1, y: 1 }).animation(Motion.release(nativeEnvironment.reduceMotion));
+  }
+  applyPressedAttribute(instance: CommonAttribute): void {
+    instance.scale({ x: MotionTokens.pressScale, y: MotionTokens.pressScale }).animation(Motion.press(nativeEnvironment.reduceMotion));
+  }
+}
+
+export class PressStyles {
+  static readonly springCard: AttributeModifier<CommonAttribute> = new PersonaSpringPressModifier();
 }

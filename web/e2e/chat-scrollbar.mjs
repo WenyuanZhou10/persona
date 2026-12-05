@@ -128,13 +128,26 @@ async function run(theme, width, { touch = false, large = false, fallback = fals
       if (!touch) {
         const g = await geometry(page);
         const x = g.right - Math.max(g.gutter / 2, 2), y = g.top + g.height * 0.5;
+        // The pointer reaches the strip first, without any scrolling: actual edge movement reveals the thumb.
         await page.mouse.move(x, y);
         await page.waitForFunction(chat => document.querySelector(chat).dataset.scrollbarVisible === "true", CHAT);
-        await page.waitForTimeout(1300);
-        await check(`${name} scrollbar-only hover remains visible`, async () => {
-          assert.equal(await sc.getAttribute("data-scrollbar-visible"), "true");
+        // It then stops and never moves again. Resting on the strip is not activity, so the idle fade still runs.
+        await page.waitForFunction(chat => !document.querySelector(chat).dataset.scrollbarVisible, CHAT);
+        await page.screenshot({ path: join(output, `${name}-edge-rest.png`) });
+        results.screenshots.push(`${name}-edge-rest.png`);
+        await check(`${name} motionless pointer on the edge fades after idle`, async () => {
+          assert.equal(await sc.getAttribute("data-scrollbar-visible"), null);
           assert.equal(await page.locator("[data-nav-preview]").count(), 0);
-          return { native: true };
+          return { pinnedWhileResting: false };
+        });
+        // Wheel again while the pointer is still parked on the edge: fresh scroll activity re-shows it,
+        // and once the wheel stops it fades again with no intervening pointer movement.
+        await page.mouse.wheel(0, -400);
+        await page.waitForFunction(chat => document.querySelector(chat).dataset.scrollbarVisible === "true", CHAT);
+        await page.waitForFunction(chat => !document.querySelector(chat).dataset.scrollbarVisible, CHAT);
+        await check(`${name} wheel at the parked edge re-shows and resting re-fades`, async () => {
+          assert.equal(await sc.getAttribute("data-scrollbar-visible"), null);
+          return { reShownOnScroll: true };
         });
         // Scroll near the middle, then drag the real native thumb, not a DOM imitation.
         await sc.evaluate(el => el.scrollTop = (el.scrollHeight - el.clientHeight) / 2);

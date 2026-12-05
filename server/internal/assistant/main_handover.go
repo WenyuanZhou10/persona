@@ -27,15 +27,10 @@ func (s *Service) handOverMainTasks(ctx context.Context, from, to string) int {
 		return 0
 	}
 	moved := 0
-	for _, t := range s.todosOf(ctx, "*") {
-		if t.DoneAt != nil || t.Cancelled() {
-			continue
-		}
+	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool {
+		return taskOpen(*t) && (t.Origin == from || t.Supervision != nil && t.Supervision.Supervisor == from)
+	}) {
 		heldBy := func(v *Supervision) bool { return v.Supervisor == from || v.Supervisor == "" && t.Origin == from }
-		ledger := t.Supervision != nil && heldBy(t.Supervision)
-		if t.Origin != from && !ledger {
-			continue
-		}
 		if s.handOverTask(ctx, t, from, to, heldBy) {
 			moved++
 		}

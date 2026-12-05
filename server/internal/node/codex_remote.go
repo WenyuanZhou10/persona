@@ -916,6 +916,10 @@ func (n *Node) codexOwner(id string) (*codexRemote, remoteThread, error) {
 	if !known {
 		return nil, remoteThread{}, errCodexNoOwner
 	}
+	return n.codexSourceOwner(src)
+}
+
+func (n *Node) codexSourceOwner(src codexSource) (*codexRemote, remoteThread, error) {
 	n.codices.mu.Lock()
 	var remotes []*codexRemote
 	for _, c := range n.codices.remotes {
@@ -1349,6 +1353,8 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 			queueErr := c.wire.call(ctx, "thread/queue/add", queueParams, &ack)
 			if queueErr == nil && ack.QueuedSubmission.ID != "" {
 				markSendQueued(ctx)
+				n.appendCodexQueueText(t.id, text)
+				n.refreshCodexQueueFromWire(c, t.id)
 				n.notifyCodex()
 				return nil
 			}
@@ -1412,7 +1418,7 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 			}
 			params["collaborationMode"] = map[string]any{"mode": "default", "settings": settings}
 			st, _ := n.state.get(id)
-			leavingPlan = st.AppMode == "plan"
+			leavingPlan = codexModeIsReadOnly(st.AppMode)
 			if leavingPlan || decision.afterMode != "default" {
 				approval, _ := codexPolicy(decision.afterMode)
 				if leavingPlan && (decision.afterMode == "default" || decision.afterMode == "acceptEdits") {
@@ -1420,6 +1426,12 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 				}
 				params["approvalPolicy"], params["sandboxPolicy"] = approval, codexSandboxPolicy(decision.afterMode, "")
 			}
+		}
+	}
+	if method == "turn/start" && (!planDecision || decision.afterMode == "") && n.state != nil {
+		if st, ok := n.state.get(id); ok && codexModeIsReadOnly(st.AppMode) {
+			spec := codexPolicySpec(st.AppMode)
+			params["approvalPolicy"], params["sandboxPolicy"] = spec.approval, spec.sandboxPolicy("")
 		}
 	}
 	if method == "turn/start" {
@@ -1466,7 +1478,7 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 	}
 	if leavingPlan {
 		n.state.update(id, func(st *sessionState) bool {
-			if st.AppMode != "plan" {
+			if !codexModeIsReadOnly(st.AppMode) {
 				return false
 			}
 			st.AppMode = decision.afterMode
@@ -1671,7 +1683,10 @@ func (c *codexRemote) message(m codexMessage) {
 			t.title = *ev.ThreadName
 		}
 		refresh = true
-	case "thread/queue/changed", "turn/plan/updated":
+	case "thread/queue/changed":
+		refresh = true
+		c.n.refreshCodexQueueFromWire(c, ev.ThreadID) // project the queue for Web rows (#21867)
+	case "turn/plan/updated":
 		refresh = true
 	case "thread/reverted":
 		invalidateCodexPaginated(c.spec.Home)

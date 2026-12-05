@@ -82,6 +82,9 @@ func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, stri
 			user, _ := json.Marshal(map[string]any{"timestamp": now, "type": "event_msg", "payload": map[string]any{"type": "item_completed",
 				"item": map[string]any{"type": "UserMessage", "id": "u1", "content": []any{map[string]any{"type": "text", "text": prompt}}}}})
 			_ = os.WriteFile(filepath.Join(dir, "rollout-2026-11-02T10-00-00-"+startThread+".jsonl"), []byte(string(meta)+"\n"+string(user)+"\n"), 0o600)
+			// The start's first look at the home, before this file, is cached for rolloutScanInterval (5 s): as
+			// writeWaitRollout does, let its next look see the rollout instead of waiting the cache out.
+			clearRolloutCache(filepath.Join(home, ".codex"))
 		}()
 	})
 	return n, f, cwd, &cmds
@@ -284,8 +287,8 @@ func TestCodexStartPermissionModes(t *testing.T) {
 		{"managed bypass", "bypassPermissions", nil, []string{"--dangerously-bypass-approvals-and-sandbox"}, true},
 		{"managed existing bypass", "bypassPermissions", []string{"--dangerously-bypass-approvals-and-sandbox"}, nil, true},
 		{"managed existing yolo", "bypassPermissions", []string{"--yolo"}, nil, true},
-		{"plan", "plan", nil, []string{"--sandbox", "read-only", "--ask-for-approval", "never"}, false},
-		{"managed plan", "plan", nil, []string{"--sandbox", "read-only", "--ask-for-approval", "never"}, true},
+		{"plan", "plan", nil, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), false},
+		{"managed plan", "plan", nil, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), true},
 		{"default", "default", []string{"--model", "sample-model"}, []string{"--model", "sample-model"}, false},
 		{"unspecified", "", nil, nil, false},
 		{"other mode", "acceptEdits", []string{"--full-auto"}, []string{"--full-auto"}, false},

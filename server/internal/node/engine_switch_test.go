@@ -47,6 +47,7 @@ func writeThread(t *testing.T, home, id, cwd, first string) {
 	if err := os.WriteFile(filepath.Join(dir, "rollout-2026-11-12T10-00-00-"+id+".jsonl"), []byte(lines), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	clearRolloutCache(filepath.Join(home, ".codex")) // a look before the file is cached for 5 s (writeWaitRollout)
 }
 
 // codexComesUp plays Codex in pane: once codex-start is typed there, it keeps what the file held (the words, message

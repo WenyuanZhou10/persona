@@ -132,7 +132,8 @@ def profile(bid: str, name: str, cert: str, kind: str = "IOS_APP_STORE", check_o
             group: str | None = None):
     # Includes INVALID ones: changing the App ID's capabilities invalidates profiles, and a stale profile with the
     # same name blocks creating the new one. Recreating is cheap and keeps it in sync with the App ID.
-    existing = get_all("/v1/profiles", {"filter[name]": name})
+    existing = [p for p in get_all("/v1/profiles", {"filter[name]": name})
+                if p["attributes"].get("name") == name and p["attributes"].get("profileType") == kind]
     current = [p for p in existing if p["attributes"]["profileState"] == "ACTIVE"]
     if check_only:
         print("  profile", name, "ACTIVE" if current else "missing or invalid")

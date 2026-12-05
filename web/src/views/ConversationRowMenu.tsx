@@ -2,6 +2,8 @@
 import { lazy, Suspense, useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { COMPACT_FEATURE, NEW_MAIN_FEATURE } from "../lib/compaction";
 import { useCanDeleteConversation } from "../lib/conversation-delete";
+import { canFileSessionToDirection, useDirectionSessionsOn } from "../lib/direction-sessions-gate";
+import { useDirectionTree } from "../lib/direction-tree";
 import { CLEAR_MAIN_FEATURE, clearMainContext, useMainClearing } from "../lib/main-clear";
 import { navigate, routeAt, type Route } from "../lib/router";
 import { sameValue } from "../lib/stable-lines";
@@ -19,6 +21,7 @@ import type { NewMainDialogDeps } from "./assistant/NewMainDialog";
 
 const LazyDeleteConversationDialog = lazy(() => import("./DeleteConversationDialog").then((m) => ({ default: m.DeleteConversationDialog })));
 const LazyNewMainDialog = lazyDialog(() => import("./assistant/NewMainDialog").then((m) => m.NewMainDialog));
+const LazyMoveToDirectionDialog = lazyDialog(() => import("./MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog));
 
 export interface MainCapabilities {
   canCompact: boolean;
@@ -40,6 +43,7 @@ export interface ConversationRowMenuViewProps {
   items: MenuItem[];
   deleting: boolean;
   startingNewMain?: boolean;
+  movingToDirection?: boolean;
   onClose: () => void;
   onNewMainClose?: () => void;
   onNavigate?: () => void;
@@ -75,6 +79,8 @@ export interface ConversationRowMenuDeps {
   subscribeScopeKey?: (listener: () => void) => () => void;
   /** Controlled delete eligibility or reader (bypasses `useCanDeleteConversation` when supplied). */
   canDelete?: boolean | ((s: Session, options: { main: boolean; builtIn?: boolean }) => boolean);
+  /** Controlled direction-filing eligibility (bypasses `useDirectionSessionsOn` / `useDirectionTree` when supplied). */
+  canMoveToDirection?: boolean;
   /** Subscribe to delete eligibility updates when `canDelete` is a reader. */
   subscribeCanDelete?: (listener: () => void) => () => void;
   /** Controlled main-chat capabilities or reader (bypasses `useStore` when supplied). */
@@ -291,6 +297,7 @@ export function ConversationRowMenuView({
   items,
   deleting,
   startingNewMain,
+  movingToDirection,
   onClose,
   onNewMainClose,
   onNavigate,
@@ -334,6 +341,9 @@ export function ConversationRowMenuView({
       />
     );
   }
+  if (movingToDirection) {
+    return <LazyMoveToDirectionDialog key={menuKey} open session={s} onClose={onClose} />;
+  }
   if (renderMenu) {
     return <>{renderMenu({ anchor: at.anchor ?? null, point: at.point, onClose, items, menuKey })}</>;
   }
@@ -369,6 +379,20 @@ function DefaultMainCapabilitiesBridge({
   return <>{render({ canCompact, canClearMain, canNewMain, clearingMain })}</>;
 }
 
+function DefaultMoveDirectionBridge({
+  s,
+  render,
+}: {
+  s: Session;
+  render: (canMove: boolean) => ReactNode;
+}) {
+  const enabled = useDirectionSessionsOn();
+  const tree = useDirectionTree();
+  const assistant = useStore((st) => st.assistant);
+  const canMove = enabled && canFileSessionToDirection(s, { tree, assistant });
+  return <>{render(canMove)}</>;
+}
+
 interface ConversationRowMenuBodyProps {
   s: Session;
   main: boolean;
@@ -376,9 +400,11 @@ interface ConversationRowMenuBodyProps {
   builtIn?: boolean;
   at: MenuAt;
   canDelete: boolean;
+  canMoveToDirection: boolean;
   mainCaps: MainCapabilities;
   deleting: boolean;
   startingNewMain: boolean;
+  movingToDirection: boolean;
   hasCustomItems: boolean;
   controlledItems?: readonly MenuItem[];
   orderItems: MenuItem[];
@@ -400,6 +426,7 @@ interface ConversationRowMenuBodyProps {
   scopeToken: string;
   openDelete: () => void;
   openNewMain: () => void;
+  openMoveToDirection: () => void;
   canSubmitNewMain: () => boolean;
 }
 
@@ -410,9 +437,11 @@ function ConversationRowMenuBody({
   builtIn,
   at,
   canDelete,
+  canMoveToDirection,
   mainCaps,
   deleting,
   startingNewMain,
+  movingToDirection,
   hasCustomItems,
   controlledItems,
   orderItems,
@@ -434,6 +463,7 @@ function ConversationRowMenuBody({
   scopeToken,
   openDelete,
   openNewMain,
+  openMoveToDirection,
   canSubmitNewMain,
 }: ConversationRowMenuBodyProps) {
   useLayoutEffect(() => {
@@ -518,6 +548,7 @@ function ConversationRowMenuBody({
           builtIn,
           canDelete,
           onDelete: openDelete,
+          ...(canMoveToDirection ? { onMoveToDirection: openMoveToDirection } : {}),
           canCompact: mainCaps.canCompact,
           canClearMain: mainCaps.canClearMain,
           canNewMain: mainCaps.canNewMain,
@@ -563,6 +594,7 @@ function ConversationRowMenuBody({
     items,
     deleting,
     startingNewMain: startingNewMain && mainCaps.canNewMain,
+    movingToDirection,
     onClose: () => {
       if (isMenuCurrent()) onCloseRef.current();
     },
@@ -637,6 +669,12 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
   const startingNewMain = controlledNewMainMode
     ? Boolean(deps?.startingNewMain)
     : (localNewMainState.epoch === effectiveEpoch && localNewMainState.gen === newMainGen && localNewMainState.open);
+
+  const [localMoveDirection, setLocalMoveDirection] = useState<{ epoch: number; open: boolean }>(() => ({
+    epoch: effectiveEpoch,
+    open: false,
+  }));
+  const movingToDirection = localMoveDirection.epoch === effectiveEpoch && localMoveDirection.open;
 
   const canDeleteDep = deps?.canDelete;
   const readControlledCanDelete = useCallback((): boolean | undefined => {
@@ -763,11 +801,16 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
     depsRef.current?.onStartingNewMainChange?.(true);
   };
 
+  const openMoveToDirection = () => {
+    if (!isMenuCurrent() || mainRef.current || builtInRef.current || leader) return;
+    setLocalMoveDirection({ epoch: capturedEpoch, open: true });
+  };
+
   const p = at ?? { anchor };
   const hasCustomItems = deps?.items !== undefined;
   const orderItems = useOrderItems(s, order);
   const hasEditTagGroups = Boolean(onEditTagGroups);
-  const renderBody = (canDelete: boolean, mainCaps: MainCapabilities) => (
+  const renderBody = (canDelete: boolean, mainCaps: MainCapabilities, canMoveToDirection: boolean) => (
     <ConversationRowMenuBody
       s={s}
       main={main}
@@ -775,9 +818,11 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
       builtIn={builtIn}
       at={p}
       canDelete={canDelete}
+      canMoveToDirection={canMoveToDirection}
       mainCaps={mainCaps}
       deleting={deleting}
       startingNewMain={startingNewMain}
+      movingToDirection={movingToDirection}
       hasCustomItems={hasCustomItems}
       controlledItems={controlledItems}
       orderItems={orderItems}
@@ -799,15 +844,23 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
       scopeToken={trackedScope.token}
       openDelete={openDelete}
       openNewMain={openNewMain}
+      openMoveToDirection={openMoveToDirection}
       canSubmitNewMain={() => isMenuCurrent() && mainRef.current && liveCanNewMain()}
     />
   );
 
+  const withMoveDirection = (canDelete: boolean, mainCaps: MainCapabilities) => {
+    if (!main && !builtIn && !leader && !hasCustomItems && deps?.canMoveToDirection === undefined) {
+      return <DefaultMoveDirectionBridge s={s} render={(canMove) => renderBody(canDelete, mainCaps, canMove)} />;
+    }
+    return renderBody(canDelete, mainCaps, Boolean(deps?.canMoveToDirection));
+  };
+
   const withMainCaps = (canDelete: boolean) => {
     if (main && !builtIn && !hasCustomItems && mainCapsDep === undefined) {
-      return <DefaultMainCapabilitiesBridge s={s} render={(caps) => renderBody(canDelete, caps)} />;
+      return <DefaultMainCapabilitiesBridge s={s} render={(caps) => withMoveDirection(canDelete, caps)} />;
     }
-    return renderBody(canDelete, controlledMainCaps ?? NO_MAIN_CAPABILITIES);
+    return withMoveDirection(canDelete, controlledMainCaps ?? NO_MAIN_CAPABILITIES);
   };
 
   if (canDeleteDep === undefined && !hasCustomItems) {

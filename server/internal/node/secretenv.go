@@ -733,6 +733,9 @@ func (n *Node) capabilities() []string {
 	if n.external != nil {
 		capabilities = append(capabilities, nodeproto.ExternalLauncherInventory)
 	}
+	if n.repoAdapters.Available() {
+		capabilities = append(capabilities, nodeproto.RepoAdapters)
+	}
 	if n.resumeWindow > 0 { // a resident node's only (attach_resume.go)
 		capabilities = append(capabilities, nodeproto.NodeResume)
 	}

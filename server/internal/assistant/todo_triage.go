@@ -117,8 +117,9 @@ func triageUsageLimit(s proto.Session, now time.Time) bool {
 		return false
 	}
 	reset := s.TurnErrorResetsAt
-	if reset == nil && s.Work != nil {
-		reset = s.Work.ResetsAt
+	if reset == nil && s.Work != nil && !s.Work.ResetsAt.IsZero() {
+		workReset := s.Work.ResetsAt
+		reset = &workReset
 	}
 	return reset == nil || !now.After(reset.Add(triageLimitGrace))
 }

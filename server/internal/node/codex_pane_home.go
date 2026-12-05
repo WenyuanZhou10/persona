@@ -60,6 +60,8 @@ func (n *Node) codexPaneOwner(a host.Agent, reported, bound string) (home string
 type codexPaneQuery struct {
 	home, reported, bound, title, taken string
 	waiting, verified, moved            bool
+
+	hook string
 }
 
 type codexPaneMatch struct {
@@ -114,7 +116,11 @@ func (p *codexPaneReads) retain(panes []host.Agent) {
 // across nodes, supersede an expired pending read after a bounded cooldown, and never
 // reuse another pane identity's result after a timeout.
 func (n *Node) codexPaneIdentity(a host.Agent, bound string, waiting bool, taken map[string]host.Agent, deadline time.Time) (codexPaneMatch, bool) {
-	q := codexPaneQuery{reported: a.SessionID(), bound: bound, title: a.Title, waiting: waiting}
+	hook, reported := n.codexHookPane(a), a.SessionID()
+	if reported == "" && hook != "" {
+		bound = hook
+	}
+	q := codexPaneQuery{reported: reported, bound: bound, title: a.Title, waiting: waiting, hook: hook}
 	q.home, q.verified = n.codexPaneOwner(a, q.reported, bound)
 	if q.home == "" {
 		return codexPaneMatch{}, false
@@ -212,6 +218,11 @@ func (n *Node) codexPaneIdentity(a host.Agent, bound string, waiting bool, taken
 }
 
 func (n *Node) readCodexPane(q codexPaneQuery, a host.Agent, taken map[string]host.Agent) codexPaneMatch {
+	if q.hook != "" {
+		if titled := n.codexTitleThread(q.home, a); titled != "" && (titled != q.hook || q.reported == "") {
+			return codexPaneMatch{id: titled, titled: titled}
+		}
+	}
 	id := q.reported
 	var path string
 	if id != "" {
@@ -224,6 +235,8 @@ func (n *Node) readCodexPane(q codexPaneQuery, a host.Agent, taken map[string]ho
 		m := codexPaneMatch{titled: n.codexTitleThread(q.home, a)}
 		if id != "" {
 			m.named = n.codexPublicID(q.home, id)
+		} else if m.titled == "" {
+			m.named = q.hook
 		}
 		return m
 	}
@@ -232,13 +245,12 @@ func (n *Node) readCodexPane(q codexPaneQuery, a host.Agent, taken map[string]ho
 		id = q.bound
 	}
 	if named, claimed := n.codexByTitle(q.home, a, id, taken); named != "" {
-		if id != named {
-			path = ""
+		if id != named && (q.hook == "" || q.reported == "" || n.codexPublicID(q.home, named) != q.hook) {
+			id, path = named, ""
 		}
-		id = named
 	} else if claimed {
 		return codexPaneMatch{}
-	} else if _, match, ok := codexTitleName(a.Title); ok {
+	} else if _, match, ok := codexTitleName(a.Title); ok && (q.hook == "" || q.reported != "") {
 		if q.moved || (!sub && id != "" && threadTitle(q.home, id) != "" && !threadFormerlyNamed(q.home, id, match)) {
 			return codexPaneMatch{}
 		}

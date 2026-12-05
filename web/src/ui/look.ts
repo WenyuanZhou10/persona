@@ -3,7 +3,7 @@
 // no style element, so the page is what it was before these existed. An extension theme (ExtensionThemePicker) still
 // lays its colors over whichever theme color is chosen: its tokens are inline on <html>, above any stylesheet.
 import { useSyncExternalStore } from "react";
-import { SCHEME_ATTR } from "../lib/terminal-appearance";
+import { SCHEME_ATTR } from "../lib/terminal-scheme-attr";
 import { meetContrast, MIN_ROLE_CONTRAST, MIN_TEXT_CONTRAST } from "./extension-theme";
 import { TONES, type Tone } from "./tone";
 

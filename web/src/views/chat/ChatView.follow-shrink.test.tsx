@@ -42,6 +42,7 @@ vi.mock("./NavRail", async (importOriginal) => ({
 }));
 vi.mock("../../lib/panel", async (importOriginal) => ({ ...await importOriginal<typeof import("../../lib/panel")>(), usePanel: () => null }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
+vi.mock("./InboxBack", () => ({ InboxBack: () => null }));
 
 import { applyCompleteSessions, reset } from "../../lib/store";
 const { ChatView } = await import("./ChatView");
@@ -74,14 +75,18 @@ beforeEach(() => {
   root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
+afterEach(async () => {
+  await act(async () => {
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    root.unmount();
+  });
   host.remove();
   reset();
   vi.restoreAllMocks();
   vi.clearAllTimers();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  await Promise.resolve();
 });
 
 const row = { machine_id: "mac", session_id: "s1", title: "s1", cwd: "/code", status: "idle", state: "idle" } as Session;

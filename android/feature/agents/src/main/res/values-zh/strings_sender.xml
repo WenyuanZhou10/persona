@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="agents_request_sender_elsewhere">请打开此对话选择发送身份后再允许。</string>
+    <string name="agents_request_error_sender_invalid">所选发送身份已失效或不可用，请打开对话重新选择后再试。</string>
+    <string name="agents_request_error_edited_text_invalid">编辑后的正文未通过校验，请检查后重新允许。</string>
+</resources>

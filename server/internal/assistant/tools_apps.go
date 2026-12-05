@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -29,7 +30,7 @@ import (
 // ---- kb_* (prompts/mcp/kb) ----
 
 func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage) (string, error) {
-	e, err := s.kbGet(ctx)
+	e, err := s.knowledge.Get(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -48,13 +49,13 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		messages, limit := a.Messages == nil || *a.Messages, min(a.Limit, 200)
 		var skipPath func(rel string) bool
 		if isOutwardReader(ctx) {
-			skipPath = kbDocSkipPath(e, kbDocSensitive)
+			skipPath = knowledge.DocSkipPath(e, knowledge.DocSensitive)
 		}
 		var hits []kb.Hit
 		switch {
 		case a.Kind == "":
 			hits = e.SearchRankedFiltered(a.Query, messages, limit, skipPath, profileSkip(ctx)...)
-		case kbRPCKind(a.Kind):
+		case knowledge.RPCKind(a.Kind):
 			hits = e.SearchKindFiltered(a.Query, a.Kind, messages, limit, skipPath, profileSkip(ctx)...)
 		default:
 			return "", fmt.Errorf("kind %q: one of projects, chats, people, docs, meetings, events, recordings, topics", a.Kind)
@@ -85,7 +86,7 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		if a.Kind == kb.KindDoc && isOutwardReader(ctx) {
 			filtered := items[:0]
 			for _, it := range items {
-				if !kbDocSensitive(it.Sensitive, it.Category) {
+				if !knowledge.DocSensitive(it.Sensitive, it.Category) {
 					filtered = append(filtered, it)
 				}
 			}
@@ -127,7 +128,7 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 			}
 		}
 		if a.Kind == kb.KindDoc && isOutwardReader(ctx) {
-			if it, ok := e.Store.Item(kb.KindDoc, id); ok && kbDocSensitive(it.Sensitive, it.Category) {
+			if it, ok := e.Store.Item(kb.KindDoc, id); ok && knowledge.DocSensitive(it.Sensitive, it.Category) {
 				return "", fmt.Errorf("%s/%s: %w", a.Kind, a.ID, kb.ErrNotFound)
 			}
 		}
@@ -138,7 +139,7 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		// The public metadata, with a project's people folded to the first few (kb_get_fit.go).
 		meta, folded := []byte(d.Meta), ""
 		if a.Kind == kb.KindProject {
-			meta, folded = foldPeople(meta, d.Links, filepath.Join(d.Path, "meta.json"))
+			meta, folded = knowledge.FoldPeople(meta, d.Links, filepath.Join(d.Path, "meta.json"))
 		}
 		var indented bytes.Buffer
 		if json.Valid(meta) && json.Indent(&indented, bytes.TrimSpace(meta), "", "  ") == nil {
@@ -147,7 +148,7 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		var b strings.Builder
 		var review strings.Builder
 		writeProjectReview(&review, s.lang(ctx), d.ProjectMode, d.Freshness, d.Sources, false)
-		if review.Len() > 0 && estTokens(d.Summary)+estTokens(string(meta))+estTokens(review.String()) > kbGetMaxTokens/2 {
+		if review.Len() > 0 && knowledge.EstTokens(d.Summary)+knowledge.EstTokens(string(meta))+knowledge.EstTokens(review.String()) > knowledge.GetMaxTokens/2 {
 			b.WriteString(review.String())
 			b.WriteString("\n\n")
 			review.Reset()
@@ -155,7 +156,7 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		fmt.Fprintf(&b, "Path: %s\n\nmeta.json:\n%s%s\n", d.Path, meta, folded)
 		if a.Kind == kb.KindProject {
 			if t, ok := e.ProjectTreeOf(d.ID); ok {
-				b.WriteString(projectTreeText(t))
+				b.WriteString(knowledge.ProjectTreeText(t))
 			}
 		}
 		if d.Summary != "" {
@@ -216,7 +217,7 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		case d.Recent != "":
 			fmt.Fprintf(&b, "\nMessages, last 7 days:\n%s\n", d.Recent)
 		}
-		return fitKBGet(b.String(), d.Path), nil
+		return knowledge.FitKBGet(b.String(), d.Path), nil
 	case "kb_update":
 		if e.Store.ReadOnly() {
 			return "", kb.ErrReadOnly
@@ -226,7 +227,7 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 			ID   string `json:"id"`
 			kb.UserUpdate
 		}
-		if err := kbDecodeParams(name, args, &a); err != nil {
+		if err := knowledge.DecodeParams(name, args, &a); err != nil {
 			return "", err
 		}
 		if a.LockLists == nil { // a removal keeps out just that link; locking a whole list is the user's choice in the app
@@ -256,7 +257,7 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 			out += "\nNot saved: " + f.Field + " (" + f.Reason + ")."
 		}
 		if a.Kind == kb.KindProject && (a.Parent != nil || a.Milestones != nil || a.Milestone != nil) {
-			out += projectTreeSaved(e, id, undo)
+			out += knowledge.ProjectTreeSaved(e, id, undo)
 		}
 		return out, nil
 	}
@@ -370,6 +371,9 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 		return "", err
 	}
 	if ix, ok := s.pendingIx(strings.TrimSpace(a.InteractionID)); ok {
+		if in, watch := parkWatchReviewInput(ix); watch {
+			return s.answerParkWatchCard(ctx, self, ix, in, a.Machine, a.SessionID, a.Allow, a.Reason)
+		}
 		todo, routed := s.routedTo(ix.ID, self, s.isMain(ctx, self))
 		cfg := s.settings(ctx)
 		// The durable route is the reviewer's authority. activeInternalCard is the
@@ -481,6 +485,13 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 	}
 	if time.Now().After(ix.ExpiresAt) {
 		return "", fmt.Errorf("interaction %s expired", ix.ID)
+	}
+	if !approval && a.Allow != nil && !*a.Allow && s.chainDeclines(ctx, ix, self) { // M1: withdrawn by a rung, never answered
+		if err := s.resolveRemembered(ix.ID, proto.Resolution{Cancel: true, AnsweredBy: proto.AnsweredByAssistant, Reason: clip(oneLine(a.Reason), 120)}, false); err != nil {
+			return "", err
+		}
+		s.workEvent(ix.MachineID, ix.SessionID, "ask_owner_card_withdrawn", map[string]any{"by": self, "card": ix.ID, "kind": ix.Kind})
+		return "Withdrawn: the agent's question is closed unanswered, recorded as yours, not the user's.", nil
 	}
 	if approval {
 		out, err := s.answerApprovalCard(ctx, self, ix, a.Allow, a.Reason)
@@ -621,6 +632,9 @@ func interactionAnswerRaw(ix proto.Interaction, legacy, structured json.RawMessa
 // that is the user's alone (userApproval) is refused for ask_escalate.
 func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.Interaction, allow *bool, reason string) (string, error) {
 	todo, routed := s.routedTo(ix.ID, self, s.isMain(ctx, self))
+	if !routed && allow != nil && !*allow && s.chainDeclines(ctx, ix, self) {
+		routed = true // M1: any rung of its chain may deny the owner's own card; only the owner allows it
+	}
 	if !routed {
 		return "", fmt.Errorf("interaction %s is a %s (approval) that was not handed to you as its task's supervisor: only the user can answer it in the app", ix.ID, ix.Kind)
 	}
@@ -628,7 +642,18 @@ func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.
 		return "", errors.New("allow is required for a permission or plan card: true allows the tool (approves the plan), false denies it")
 	}
 	if *allow {
-		if why := userApproval(ix); why != "" && !(s.internalCard(ix) && s.inputCardSource(ix, false) == cardConfirmOutbound) {
+		// A watch command is checked by what it runs: the task's own words on its card (a reply it waits for) are not an
+		// action the command takes.
+		checked := ix
+		if _, ok := parkWatchReviewInput(ix); ok {
+			checked.Summary = ""
+		}
+		why := userApproval(checked)
+		if why == "" && s.ownersOwnCard(ctx, checked) {
+			why = "is the owner's own decision"
+		}
+		// An owner proposal is never allowed by a conversation, an outbound confirmation included (M1).
+		if why != "" && !(s.internalCard(ix) && s.inputCardSource(ix, false) == cardConfirmOutbound && !ix.OwnerProposal) {
 			if todo == "" {
 				return "", fmt.Errorf("interaction %s %s: only the user decides it; hand it to them with ask_escalate (interaction_id %s), with your recommendation", ix.ID, why, ix.ID)
 			}

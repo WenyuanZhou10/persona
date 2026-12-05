@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="agents_request_sender_elsewhere">Open this conversation to choose a sender before allowing.</string>
+    <string name="agents_request_error_sender_invalid">The selected sender is no longer available. Open the conversation to pick another sender.</string>
+    <string name="agents_request_error_edited_text_invalid">The edited text couldn\'t be accepted. Check the text and allow again.</string>
+</resources>

@@ -1204,44 +1204,69 @@ func agyToolInput(name string, raw json.RawMessage, truncated bool) (string, jso
 		preview, _ := agyNormalizeArgValue(args, true, false)
 		args = preview.(map[string]any)
 	}
-	first := func(keys ...string) any {
+	// Keep the arguments outside the alias mapping, including the model-authored toolSummary.
+	// The canonical keys and legacy description keep their existing precedence for older clients.
+	take := func(keys ...string) any {
+		var value any
 		for _, key := range keys {
-			if v := args[key]; v != nil {
-				return v
+			if value == nil {
+				value = args[key]
 			}
+			delete(args, key)
 		}
-		return ""
+		if value == nil {
+			return ""
+		}
+		return value
 	}
 	switch name {
 	case "run_command":
-		args = map[string]any{"command": first("CommandLine", "command"), "description": first("toolSummary", "Cwd")}
+		args["command"] = take("CommandLine", "command")
+		legacyDescription := args["Cwd"]
+		if args["Cwd"] != nil || args["cwd"] != nil {
+			args["cwd"] = take("Cwd", "cwd")
+		}
+		if summary := args["toolSummary"]; summary != nil {
+			args["description"] = summary
+		} else if legacyDescription != nil {
+			args["description"] = legacyDescription
+		} else if args["description"] == nil {
+			args["description"] = ""
+		}
 	case "view_file", "read_file":
-		args = map[string]any{"file_path": first("AbsolutePath", "Path", "file_path")}
+		args["file_path"] = take("AbsolutePath", "Path", "file_path")
 	case "write_to_file", "write_file":
-		args = map[string]any{"file_path": first("TargetFile", "Path", "file_path"), "content": first("CodeContent", "Content", "content")}
+		args["file_path"] = take("TargetFile", "Path", "file_path")
+		args["content"] = take("CodeContent", "Content", "content")
 	case "replace_file_content", "edit_file":
-		args = map[string]any{"file_path": first("TargetFile", "Path", "file_path"), "old_string": first("TargetContent", "Target", "old_string"),
-			"new_string": first("ReplacementContent", "Replacement", "new_string")}
+		args["file_path"] = take("TargetFile", "Path", "file_path")
+		args["old_string"] = take("TargetContent", "Target", "old_string")
+		args["new_string"] = take("ReplacementContent", "Replacement", "new_string")
 	case "grep_search":
-		args = map[string]any{"pattern": first("Query", "Pattern", "pattern"), "path": first("SearchPath", "Path", "path")}
+		args["pattern"] = take("Query", "Pattern", "pattern")
+		args["path"] = take("SearchPath", "Path", "path")
 	case "find_by_name":
-		args = map[string]any{"pattern": first("Pattern", "pattern"), "path": first("SearchDirectory", "Path", "path")}
+		args["pattern"] = take("Pattern", "pattern")
+		args["path"] = take("SearchDirectory", "Path", "path")
 	case "search_web":
-		args = map[string]any{"query": first("query", "Query")}
+		args["query"] = take("query", "Query")
 	case "read_url_content":
-		args = map[string]any{"url": first("Url", "url")}
+		args["url"] = take("Url", "url")
 	case "invoke_subagent":
 		description := args["toolSummary"]
+		if description == nil {
+			description = args["description"]
+		}
 		if description == nil {
 			description = "subagent"
 		}
 		// An absent Subagents field renders as an empty prompt. The companion JSON-encodes its empty fallback.
-		prompt := first("Subagents")
+		prompt := take("Subagents", "Prompt", "prompt")
 		if _, ok := prompt.(string); !ok {
 			encoded, _ := json.Marshal(prompt)
 			prompt = string(encoded)
 		}
-		args = map[string]any{"description": description, "prompt": prompt}
+		args["description"], args["prompt"] = description, prompt
 	}
 	encoded, _ := json.Marshal(args)
 	return appName, transcript.ClipToolInput(encoded)

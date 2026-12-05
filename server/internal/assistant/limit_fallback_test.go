@@ -311,7 +311,7 @@ func TestGatewayFallbackContinuesOnBackup(t *testing.T) {
 				r.s.workTurnSettled(ctx, "server", id)
 			}
 			stopped, ok := r.s.workEntry(key)
-			if !ok || stopped.WakeAt != nil || stopped.Work.WakeAt != nil {
+			if !ok || stopped.WakeAt != nil || !stopped.Work.WakeAt.IsZero() {
 				t.Fatalf("fallback left an automatic retry pending: %+v", stopped)
 			}
 			fallbacks, _ := limitFallbackBatches(limitFallbackState(t, r.s))

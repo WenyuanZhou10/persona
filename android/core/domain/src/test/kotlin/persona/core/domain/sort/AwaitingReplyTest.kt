@@ -48,7 +48,7 @@ class AwaitingReplyTest {
 
     @Test fun byStateListsAwaitingReplyInDone() {
         val list = buildAgentList(all, machines, mutes = mutes, settings = AgentListSettings(grouping = AgentGrouping.State))
-        assertEquals(listOf("needs", "working", "done", "idle").map { "state/$it" }, list.groups.map { it.id })
+        assertEquals(listOf("needs", "done", "working", "idle").map { "state/$it" }, list.groups.map { it.id })
         val done = list.groups.single { it.id == "state/done" }
         assertEquals("已完成", done.title.zh())
         assertEquals(listOf("m/unread", "m/awaiting"), done.visibleRows.map { it.id })

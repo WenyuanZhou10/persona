@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -31,7 +33,7 @@ func snapshotFollowingTestItem(id, state string, checkAt *time.Time) *InboxItem 
 }
 
 func snapshotFollowingTestService(items ...*InboxItem) *Service {
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	s.inbox.init()
 	s.inbox.loaded.Store(true)
 	for _, it := range items {
@@ -277,7 +279,7 @@ func TestSnapshotCutNamesOnlyRegisteredTools(t *testing.T) {
 		declared[name] = true
 	}
 	offered := map[string]bool{}
-	for _, tool := range (&Service{}).Tools(context.Background()) {
+	for _, tool := range withKnowledge(&Service{}).Tools(context.Background()) {
 		offered[tool.Name] = true
 	}
 	for _, name := range names {

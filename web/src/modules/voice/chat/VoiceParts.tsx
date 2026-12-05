@@ -77,12 +77,13 @@ export function useVoiceEntry(o: VoiceOwner & { session: Session | undefined; it
   );
   const mode = entryMode(availability);
   const extensionID = availability.kind === "available" ? availability.extensionID : "";
+  const manager = availability.kind === "available" ? availability.manager : undefined;
   const { mid, sid, owner, label } = o;
   const offer = useMemo<VoiceOffer | undefined>(() => {
     if (!mode) return undefined;
     if (mode === "start") {
       // inside the click: the call makes its audio before anything is awaited; it is on once its parts are in too
-      const start = () => void voiceCalls.start({ mid, sid, owner, extensionID, label, recent: recentLines(items.current()), ui: preloadCall });
+      const start = () => void voiceCalls.start({ mid, sid, owner, extensionID, ...(manager ? { manager } : {}), label, recent: recentLines(items.current()), ui: preloadCall });
       return {
         mode,
         label: t("voice.call_hint"),
@@ -102,11 +103,11 @@ export function useVoiceEntry(o: VoiceOwner & { session: Session | undefined; it
       label: t("voice.voice_unavailable_hint"),
       onClick: () => setWhy({ availability, https: httpsAddress(helloAddresses(), location, BASE) }),
     };
-  }, [mode, extensionID, mid, sid, owner, label, availability]);
+  }, [mode, extensionID, manager, mid, sid, owner, label, availability]);
   // a call asked for from outside this page (an urgent call answered, a missed one called back: lib/voice-request.ts)
   // starts once the page can call; the click that asked was the gesture
   const startHere = useRef<(() => void) | null>(null);
-  startHere.current = mode === "start" ? () => void voiceCalls.start({ mid, sid, owner, extensionID, label, recent: recentLines(items.current()), ui: preloadCall }) : null;
+  startHere.current = mode === "start" ? () => void voiceCalls.start({ mid, sid, owner, extensionID, ...(manager ? { manager } : {}), label, recent: recentLines(items.current()), ui: preloadCall }) : null;
   useEffect(() => {
     const take = () => {
       if (startHere.current && takeVoiceCall(mid, sid)) startHere.current();

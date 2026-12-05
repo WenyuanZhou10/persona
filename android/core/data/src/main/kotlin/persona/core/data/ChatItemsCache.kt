@@ -17,6 +17,7 @@ data class CachedChat(
 interface ChatItemsCache {
     suspend fun retain(session: SessionKey) {}
     suspend fun release(session: SessionKey) {}
+    suspend fun clear(session: SessionKey) {}
     suspend fun load(session: SessionKey): CachedChat
     suspend fun save(session: SessionKey, snapshot: CachedChat)
 }

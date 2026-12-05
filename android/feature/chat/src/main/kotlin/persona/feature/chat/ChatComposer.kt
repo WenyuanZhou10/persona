@@ -515,7 +515,11 @@ fun ChatComposer(
     // Expand once on focus, not when the first character arrives. ComposerFrame keeps the field in the same row across
     // this change, so moving the controls cannot dispose the field and cancel the tap or the IME.
     val expanded = state.focused || hasContent
-    val composerPlaceholder = if (homeAssistant) stringResource(R.string.chat_composer_ask_persona, LocalPersonaName.current) else placeholder
+    val composerPlaceholder = if (homeAssistant && enabled && LocalAssistantChatPlaceholder.current.isNullOrBlank()) {
+        stringResource(R.string.chat_composer_ask_persona, LocalPersonaName.current)
+    } else {
+        placeholder
+    }
 
     // The composer's own width, for how much of the model pill fits (the web measures its composer card the same way).
     val density = androidx.compose.ui.platform.LocalDensity.current

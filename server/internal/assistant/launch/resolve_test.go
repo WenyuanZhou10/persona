@@ -1,0 +1,580 @@
+package launch_test
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/agentref"
+	"github.com/nwverse/persona/server/internal/assistant/launch"
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchtest"
+	"github.com/nwverse/persona/server/internal/domainkit/domaintest"
+	"github.com/nwverse/persona/server/internal/domainkit/opt"
+	"github.com/nwverse/persona/server/internal/domainkit/outcome"
+)
+
+func mustMachine(t *testing.T, raw string) agentref.MachineID {
+	t.Helper()
+	return domaintest.Ok(t, agentref.ParseMachineID(raw))
+}
+
+func mustProtocol(t *testing.T, raw string) launch.Protocol {
+	t.Helper()
+	return domaintest.Ok(t, launch.ParseProtocol(raw))
+}
+
+func mustAlias(t *testing.T, raw string) launch.LauncherAlias {
+	t.Helper()
+	return domaintest.Ok(t, launch.ParseLauncherAlias(raw))
+}
+
+func mustPresetName(t *testing.T, raw string) launch.PresetName {
+	t.Helper()
+	return domaintest.Ok(t, launch.ParsePresetName(raw))
+}
+
+func mustPool(t *testing.T, raw string) launch.PoolName {
+	t.Helper()
+	return domaintest.Ok(t, launch.ParsePoolName(raw))
+}
+
+func mustLabel(t *testing.T, raw string) launch.LabelText {
+	t.Helper()
+	return domaintest.Ok(t, launch.ParseLabelText(raw))
+}
+
+func mustWorkdir(t *testing.T, raw string) launch.WorkdirPath {
+	t.Helper()
+	return domaintest.Ok(t, launch.ParseWorkdirPath(raw))
+}
+
+func syntheticFacts(t *testing.T, callerCeiling launch.Capability, promptRO launch.PromptReadonly) launch.LaunchFacts {
+	t.Helper()
+
+	pAnthropic := mustProtocol(t, "anthropic_messages")
+	pOpenAI := mustProtocol(t, "openai_responses")
+	pGemini := mustProtocol(t, "gemini_native")
+
+	rtClaude := domaintest.Ok(t, launch.NewRuntimeDeclBuilder(mustRuntime(t, "claude")).
+		WithProtocols(launch.NewProtocolList([]launch.Protocol{pAnthropic}), launch.ManagedYes()).
+		WithEfforts(launch.EffortWireCLIFlag(), launch.NewEffortList([]launch.Effort{
+			launch.EffortLow(), launch.EffortMedium(), launch.EffortHigh(), launch.EffortMax(),
+		})).
+		WithCapabilities(
+			launch.NewModelFamilyList([]launch.ModelFamily{launch.ModelFamilyClaude()}),
+			launch.FastSpeedSupported(),
+			launch.ReadonlyEnforced(),
+		).Build())
+
+	rtCodex := domaintest.Ok(t, launch.NewRuntimeDeclBuilder(mustRuntime(t, "codex")).
+		WithProtocols(launch.NewProtocolList([]launch.Protocol{pOpenAI}), launch.ManagedYes()).
+		WithEfforts(launch.EffortWireCLIFlag(), launch.NewEffortList([]launch.Effort{
+			launch.EffortLow(), launch.EffortMedium(), launch.EffortHigh(), launch.EffortXHigh(),
+		})).
+		WithCapabilities(
+			launch.NewModelFamilyList([]launch.ModelFamily{launch.ModelFamilyGPT()}),
+			launch.FastSpeedUnsupported(),
+			launch.ReadonlyEnforced(),
+		).Build())
+
+	rtAgy := domaintest.Ok(t, launch.NewRuntimeDeclBuilder(mustRuntime(t, "agy")).
+		WithProtocols(launch.NewProtocolList([]launch.Protocol{pGemini}), launch.ManagedYes()).
+		WithEfforts(launch.EffortWireACPConfig(), launch.NewEffortList([]launch.Effort{
+			launch.EffortLow(), launch.EffortMedium(), launch.EffortHigh(),
+		})).
+		WithCapabilities(
+			launch.NewModelFamilyList([]launch.ModelFamily{launch.ModelFamilyGemini()}),
+			launch.FastSpeedUnsupported(),
+			launch.ReadonlyPromptOnly(),
+		).Build())
+
+	efforts3 := []launch.Effort{launch.EffortLow(), launch.EffortMedium(), launch.EffortHigh()}
+
+	chGateway := domaintest.Ok(t, launch.NewChannelDeclBuilder(
+		mustChannel(t, "gw-alpha"),
+		launch.ChannelKindManaged(),
+		launch.ModelPolicyFixed(),
+	).
+		WithDisplayName(mustLabel(t, "Gateway Alpha")).
+		WithEndpoints(launch.NewProtocolList([]launch.Protocol{pAnthropic, pOpenAI, pGemini})).
+		WithOffers(launch.NewModelOfferList([]launch.ModelOffer{
+			mustOffer(t, "claude-opus-5-5", efforts3, launch.ModelDefaultYes()),
+			mustOffer(t, "gpt-6.2-sol", efforts3, launch.ModelDefaultNo()),
+			mustOffer(t, "gpt-6.2-astra", efforts3, launch.ModelDefaultNo()),
+			domaintest.Ok(t, launch.NewModelOfferBuilder(mustModelID(t, "gemini-4-neon")).
+				WithEfforts(launch.NewEffortList(efforts3), opt.Some(launch.EffortHigh())).
+				WithWire(launch.EdgeTierBridgedStable(), opt.None[launch.ModelID](), launch.EffortWireModelSuffix()).
+				WithFlags(launch.ModelDefaultNo(), launch.ModelRecommendedYes()).Build()),
+		}), opt.Some(mustModelID(t, "claude-opus-5-5")), opt.Some(launch.EffortMedium())).Build())
+
+	chNativeCodex := domaintest.Ok(t, launch.NewChannelDeclBuilder(
+		mustChannel(t, "native:codex"),
+		launch.ChannelKindNative(),
+		launch.ModelPolicyFixed(),
+	).
+		WithRuntime(mustRuntime(t, "codex")).
+		WithOffers(launch.NewModelOfferList([]launch.ModelOffer{
+			mustOffer(t, "gpt-6.2-sol", efforts3, launch.ModelDefaultYes()),
+			mustOffer(t, "gpt-6.1-sol", efforts3, launch.ModelDefaultNo()),
+		}), opt.Some(mustModelID(t, "gpt-6.2-sol")), opt.Some(launch.EffortHigh())).Build())
+
+	chNativeAgy := domaintest.Ok(t, launch.NewChannelDeclBuilder(
+		mustChannel(t, "native:agy"),
+		launch.ChannelKindNative(),
+		launch.ModelPolicyFixed(),
+	).
+		WithRuntime(mustRuntime(t, "agy")).
+		WithOffers(launch.NewModelOfferList([]launch.ModelOffer{
+			mustOffer(t, "gemini-4-neon", efforts3, launch.ModelDefaultYes()),
+		}), opt.Some(mustModelID(t, "gemini-4-neon")), opt.None[launch.Effort]()).Build())
+
+	launchers := launch.NewLauncherBindingList([]launch.LauncherBinding{
+		domaintest.Ok(t, launch.NewLauncherBinding(
+			mustAlias(t, "gw-claude"),
+			mustRuntime(t, "claude"),
+			mustChannel(t, "gw-alpha"),
+			opt.Some(mustQuery(t, "claude-opus-5-5")),
+		)),
+		domaintest.Ok(t, launch.NewLauncherBinding(
+			mustAlias(t, "gw-codex"),
+			mustRuntime(t, "codex"),
+			mustChannel(t, "gw-alpha"),
+			opt.Some(mustQuery(t, "gpt-6.2-sol")),
+		)),
+	})
+
+	// alpha: online, has claude + codex + agy, gw-alpha + native:codex + native:agy
+	mAlpha := domaintest.Ok(t, launch.NewMachineFactBuilder(
+		mustMachine(t, "alpha"),
+		launch.MachineStatusOnline(),
+		launch.ReadinessKnown(),
+	).
+		WithDisplayName(mustLabel(t, "Machine Alpha")).
+		WithInventory(
+			launch.NewRuntimeNameList([]launch.RuntimeName{
+				mustRuntime(t, "claude"), mustRuntime(t, "codex"), mustRuntime(t, "agy"),
+			}),
+			launch.NewChannelNameList([]launch.ChannelName{
+				mustChannel(t, "gw-alpha"), mustChannel(t, "native:codex"), mustChannel(t, "native:agy"),
+			}),
+			launch.NewChannelNameList(nil),
+		).
+		WithPools(launch.NewPoolNameList([]launch.PoolName{mustPool(t, "build-pool")})).
+		Build())
+
+	// beta: online, has claude + codex (NO agy), gw-alpha ready, native:codex is not_logged_in,
+	// and beta's gw-alpha codex pair only lists gpt-6.1-sol (not gpt-6.2-sol).
+	mBeta := domaintest.Ok(t, launch.NewMachineFactBuilder(
+		mustMachine(t, "beta"),
+		launch.MachineStatusOnline(),
+		launch.ReadinessKnown(),
+	).
+		WithDisplayName(mustLabel(t, "Machine Beta")).
+		WithInventory(
+			launch.NewRuntimeNameList([]launch.RuntimeName{
+				mustRuntime(t, "claude"), mustRuntime(t, "codex"),
+			}),
+			launch.NewChannelNameList([]launch.ChannelName{mustChannel(t, "gw-alpha")}),
+			launch.NewChannelNameList([]launch.ChannelName{mustChannel(t, "native:codex")}),
+		).
+		WithPools(launch.NewPoolNameList([]launch.PoolName{mustPool(t, "build-pool")})).
+		WithPairOffers(launch.NewMachinePairOfferList([]launch.MachinePairOffer{
+			domaintest.Ok(t, launch.NewMachinePairOffer(
+				mustRuntime(t, "codex"),
+				mustChannel(t, "gw-alpha"),
+				launch.CatalogStateKnown(),
+				launch.NewModelOfferList([]launch.ModelOffer{
+					mustOffer(t, "gpt-6.1-sol", efforts3, launch.ModelDefaultYes()),
+				}),
+			)),
+		})).
+		Build())
+
+	// gamma: offline
+	mGamma := domaintest.Ok(t, launch.NewMachineFactBuilder(
+		mustMachine(t, "gamma"),
+		launch.MachineStatusOffline(),
+		launch.ReadinessKnown(),
+	).Build())
+
+	presetCore := domaintest.Ok(t, launch.NewPresetDeclBuilder(mustPresetName(t, "core")).
+		WithExecution(
+			opt.Some(mustRuntime(t, "claude")),
+			opt.Some(mustChannel(t, "gw-alpha")),
+			opt.Some(mustQuery(t, "claude-opus-5-5")),
+			opt.Some(launch.EffortHigh()),
+		).
+		WithOptions(
+			opt.Some(launch.SpeedFast()),
+			opt.Some(launch.CapabilityFull()),
+			opt.Some(launch.HostEngine()),
+			opt.Some(mustLabel(t, "Primary engineering preset")),
+		).Build())
+
+	presetFast := domaintest.Ok(t, launch.NewPresetDeclBuilder(mustPresetName(t, "fast")).
+		WithExecution(
+			opt.Some(mustRuntime(t, "codex")),
+			opt.Some(mustChannel(t, "gw-alpha")),
+			opt.Some(mustQuery(t, "gpt-6.2-sol")),
+			opt.Some(launch.EffortMedium()),
+		).Build())
+
+	spaceDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha")), opt.Some(mustWorkdir(t, "/work/space-a"))).
+		WithExecution(
+			opt.None[launch.RuntimeName](),
+			opt.None[launch.ChannelName](),
+			opt.None[launch.ModelQuery](),
+			opt.Some(launch.EffortLow()),
+		).Build())
+
+	modelDefaults := domaintest.Ok(t, launch.NewDefaultsLayerBuilder().
+		WithExecution(
+			opt.Some(mustRuntime(t, "claude")),
+			opt.Some(mustChannel(t, "gw-alpha")),
+			opt.Some(mustQuery(t, "claude-opus-5-5")),
+			opt.Some(launch.EffortMedium()),
+		).Build())
+
+	parent := domaintest.Ok(t, agentref.ParseRef("alpha", "session-parent"))
+	caller := domaintest.Ok(t, launch.NewCallerAuthority(
+		callerCeiling,
+		opt.Some(parent),
+		launch.OutboundAllowed(),
+		promptRO,
+	))
+
+	return domaintest.Ok(t, launch.NewLaunchFactsBuilder().
+		WithDeclarations(
+			launch.NewRuntimeDeclList([]launch.RuntimeDecl{rtClaude, rtCodex, rtAgy}),
+			launch.NewChannelDeclList([]launch.ChannelDecl{chGateway, chNativeCodex, chNativeAgy}),
+			launchers,
+		).
+		WithMachines(launch.NewMachineFactList([]launch.MachineFact{mAlpha, mBeta, mGamma})).
+		WithPresets(launch.NewPresetDeclList([]launch.PresetDecl{presetCore, presetFast})).
+		WithDefaults(spaceDefaults, modelDefaults).
+		WithCaller(caller).
+		Build())
+}
+
+func TestResolvePresetExpansionWithExplicitOverrides(t *testing.T) {
+	facts := syntheticFacts(t, launch.CapabilityFull(), launch.PromptReadonlyDenied())
+
+	// Preset "core" provides claude / gw-alpha / claude-opus-5-5 / high / fast / full.
+	// Caller explicitly overrides runtime=codex and model=gpt6.2sol -> explicit fields win,
+	// channel (gw-alpha) and effort (high) come from preset, and preset's fast speed downgrades on codex with notice.
+	exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+		WithRuntime(mustRuntime(t, "codex")).
+		WithModel(mustQuery(t, "gpt6.2sol")).
+		Build())
+	draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		WithPreset(mustPresetName(t, "core")).
+		WithExecution(exec).
+		Build())
+
+	resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
+	got := launchtest.ReadResolved(resolved)
+	if got.Machine != "alpha" || got.Runtime != "codex" || got.Channel != "gw-alpha" || got.Model != "gpt-6.2-sol" || got.Effort != "high" {
+		t.Fatalf("unexpected resolved spec: %+v", got)
+	}
+	if got.RuntimeSource != "explicit" || got.ModelSource != "explicit" || got.ChannelSource != "preset" || got.EffortSource != "preset" {
+		t.Fatalf("unexpected sources: %+v", got)
+	}
+	if got.Speed != "standard" || got.LegacyLauncher != "gw-codex" || got.LegacyMode != "bypassPermissions" {
+		t.Fatalf("unexpected speed/legacy: %+v", got)
+	}
+	if len(got.Notices) != 1 || got.Notices[0].Kind != "default_speed_downgraded" {
+		t.Fatalf("notices = %+v, want [default_speed_downgraded]", got.Notices)
+	}
+}
+
+func TestResolveExplicitModelNeverSilentlyReplaced(t *testing.T) {
+	facts := syntheticFacts(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied())
+
+	// On machine beta, codex + gw-alpha only has gpt-6.1-sol; explicit gpt-6.2-sol MUST fail, never silently degrade!
+	exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+		WithRuntime(mustRuntime(t, "codex")).
+		WithChannel(mustChannel(t, "gw-alpha")).
+		WithModel(mustQuery(t, "gpt-6.2-sol")).
+		Build())
+	draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "beta"))).
+		WithExecution(exec).
+		Build())
+
+	res := launch.Resolve(draft, facts)
+	if code := domaintest.Fails(t, res); code != "missing launch.model.not_found" {
+		t.Fatalf("got %q, want missing launch.model.not_found", code)
+	}
+	_, errFail := outcome.Unpack(res)
+	detail := launchtest.ReadFailure(errFail)
+	if detail.Kind != "model_not_found" || detail.Query != "gpt-6.2-sol" || !slices.Equal(detail.RefusalModels, []string{"gpt-6.1-sol"}) {
+		t.Fatalf("unexpected failure detail: %+v", detail)
+	}
+}
+
+func TestResolvePresetDefaultModelFallbackWithNotice(t *testing.T) {
+	facts := syntheticFacts(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied())
+
+	// Preset "fast" specifies gpt-6.2-sol on codex/gw-alpha, which is not on beta.
+	// Because the model came from a preset (not explicit), Resolve falls back to beta's default (gpt-6.1-sol) WITH notice.
+	draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "beta"))).
+		WithPreset(mustPresetName(t, "fast")).
+		Build())
+
+	resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
+	got := launchtest.ReadResolved(resolved)
+	if got.Model != "gpt-6.1-sol" || got.ModelSource != "launcher_default" {
+		t.Fatalf("got model=%q source=%q, want gpt-6.1-sol launcher_default", got.Model, got.ModelSource)
+	}
+	if len(got.Notices) != 1 || got.Notices[0].Kind != "default_model_replaced" ||
+		got.Notices[0].Original != "gpt-6.2-sol" || got.Notices[0].Replacement != "gpt-6.1-sol" {
+		t.Fatalf("notices = %+v, want default_model_replaced gpt-6.2-sol -> gpt-6.1-sol", got.Notices)
+	}
+}
+
+func TestResolveCrossMachineCapabilityAndChannelErrors(t *testing.T) {
+	facts := syntheticFacts(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied())
+
+	t.Run("runtime not installed on target machine", func(t *testing.T) {
+		exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+			WithRuntime(mustRuntime(t, "agy")).
+			Build())
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "beta"))).
+			WithExecution(exec).
+			Build())
+		res := launch.Resolve(draft, facts)
+		if code := domaintest.Fails(t, res); code != "refused launch.runtime.not_installed" {
+			t.Fatalf("got %q, want refused launch.runtime.not_installed", code)
+		}
+		_, errFail := outcome.Unpack(res)
+		detail := launchtest.ReadFailure(errFail)
+		if detail.RuntimeReason != "not_installed" || detail.Runtime != "agy" || detail.Machine != "beta" || len(detail.Alternatives) == 0 {
+			t.Fatalf("unexpected detail: %+v", detail)
+		}
+	})
+
+	t.Run("channel not logged in on target machine", func(t *testing.T) {
+		exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+			WithRuntime(mustRuntime(t, "codex")).
+			WithChannel(mustChannel(t, "native:codex")).
+			Build())
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "beta"))).
+			WithExecution(exec).
+			Build())
+		res := launch.Resolve(draft, facts)
+		if code := domaintest.Fails(t, res); code != "refused launch.channel.not_logged_in" {
+			t.Fatalf("got %q, want refused launch.channel.not_logged_in", code)
+		}
+		_, errFail := outcome.Unpack(res)
+		detail := launchtest.ReadFailure(errFail)
+		if detail.ChannelReason != "not_logged_in" || detail.Channel != "native:codex" || len(detail.Alternatives) == 0 {
+			t.Fatalf("unexpected detail: %+v", detail)
+		}
+	})
+
+	t.Run("offline machine refused", func(t *testing.T) {
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "gamma"))).
+			Build())
+		res := launch.Resolve(draft, facts)
+		if code := domaintest.Fails(t, res); code != "refused launch.machine.offline" {
+			t.Fatalf("got %q, want refused launch.machine.offline", code)
+		}
+	})
+
+	t.Run("pool placement selects the online machine that satisfies the explicit model", func(t *testing.T) {
+		exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+			WithRuntime(mustRuntime(t, "codex")).
+			WithModel(mustQuery(t, "gpt-6.2-sol")).
+			Build())
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementPool(mustPool(t, "build-pool"))).
+			WithExecution(exec).
+			Build())
+		resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
+		got := launchtest.ReadResolved(resolved)
+		if got.Machine != "alpha" || got.Model != "gpt-6.2-sol" {
+			t.Fatalf("pool picked %+v, want alpha with gpt-6.2-sol", got)
+		}
+	})
+}
+
+func TestResolveEffortSuffixWireFoldingAndEffortValidation(t *testing.T) {
+	facts := syntheticFacts(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied())
+
+	// gemini-4-neon on gw-alpha uses EffortWireModelSuffix -> wireModel gets "-high", wireEffort cleared, folded=true.
+	exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+		WithRuntime(mustRuntime(t, "agy")).
+		WithChannel(mustChannel(t, "gw-alpha")).
+		WithModel(mustQuery(t, "gemini-4-neon")).
+		WithEffort(launch.EffortHigh()).
+		Build())
+	draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		WithExecution(exec).
+		Build())
+
+	resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
+	got := launchtest.ReadResolved(resolved)
+	if got.Model != "gemini-4-neon" || got.WireModel != "gemini-4-neon-high" || got.WireEffort != "" || !got.Folded {
+		t.Fatalf("suffix fold got %+v", got)
+	}
+
+	// Explicit unsupported effort fails.
+	badExec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+		WithRuntime(mustRuntime(t, "agy")).
+		WithChannel(mustChannel(t, "gw-alpha")).
+		WithModel(mustQuery(t, "gemini-4-neon")).
+		WithEffort(launch.EffortUltra()).
+		Build())
+	badDraft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		WithExecution(badExec).
+		Build())
+	if code := domaintest.Fails(t, launch.Resolve(badDraft, facts)); code != "refused launch.effort.unsupported" {
+		t.Fatalf("unsupported explicit effort = %q", code)
+	}
+}
+
+func TestResolveCapabilityCeilingInheritanceAndReadonlyEnforcement(t *testing.T) {
+	facts := syntheticFacts(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied())
+
+	t.Run("no capability specified inherits caller ceiling instead of forcing plan", func(t *testing.T) {
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+			Build())
+		resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
+		got := launchtest.ReadResolved(resolved)
+		if got.Capability != "workspace" || got.LegacyMode != "default" || got.Outbound != "allowed" {
+			t.Fatalf("inherited capability got %+v", got)
+		}
+	})
+
+	t.Run("explicit capability exceeding caller ceiling fails", func(t *testing.T) {
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+			WithCapability(launch.NewCapabilityDraft(opt.Some(launch.CapabilityFull()), opt.None[launch.Outbound](), opt.None[launch.Capability]())).
+			Build())
+		if code := domaintest.Fails(t, launch.Resolve(draft, facts)); code != "refused launch.capability.exceeds_ceiling" {
+			t.Fatalf("exceeding ceiling = %q", code)
+		}
+	})
+
+	t.Run("preset capability exceeding ceiling is clamped with notice", func(t *testing.T) {
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+			WithPreset(mustPresetName(t, "core")). // core preset asks for CapabilityFull
+			Build())
+		resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
+		got := launchtest.ReadResolved(resolved)
+		if got.Capability != "workspace" {
+			t.Fatalf("clamped cap = %q, want workspace", got.Capability)
+		}
+		if len(got.Notices) != 1 || got.Notices[0].Kind != "capability_clamped" {
+			t.Fatalf("notices = %+v, want [capability_clamped]", got.Notices)
+		}
+	})
+
+	t.Run("planThen is clamped to caller ceiling", func(t *testing.T) {
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+			WithCapability(launch.NewCapabilityDraft(
+				opt.Some(launch.CapabilityReadonly()),
+				opt.None[launch.Outbound](),
+				opt.Some(launch.CapabilityFull()),
+			)).Build())
+		resolved := domaintest.Ok(t, launch.Resolve(draft, facts))
+		got := launchtest.ReadResolved(resolved)
+		if got.Capability != "readonly" || got.PlanThen != "workspace" || got.Outbound != "denied" {
+			t.Fatalf("planThen clamp got %+v", got)
+		}
+	})
+
+	t.Run("prompt-only readonly runtime refused when policy denies, allowed when policy permits", func(t *testing.T) {
+		exec := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+			WithRuntime(mustRuntime(t, "agy")).
+			WithChannel(mustChannel(t, "native:agy")).
+			Build())
+		draft := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+			WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+			WithExecution(exec).
+			WithCapability(launch.NewCapabilityDraft(opt.Some(launch.CapabilityReadonly()), opt.None[launch.Outbound](), opt.None[launch.Capability]())).
+			Build())
+
+		resDenied := launch.Resolve(draft, facts)
+		if code := domaintest.Fails(t, resDenied); code != "refused launch.runtime.readonly_unsupported" {
+			t.Fatalf("prompt-only denied = %q", code)
+		}
+
+		factsAllowed := syntheticFacts(t, launch.CapabilityWorkspace(), launch.PromptReadonlyAllowed())
+		resolved := domaintest.Ok(t, launch.Resolve(draft, factsAllowed))
+		if got := launchtest.ReadResolved(resolved); got.Runtime != "agy" || got.Capability != "readonly" {
+			t.Fatalf("prompt-only allowed got %+v", got)
+		}
+	})
+}
+
+func TestResolveLegacyLauncherAliasAndSameExplicitChoices(t *testing.T) {
+	facts := syntheticFacts(t, launch.CapabilityWorkspace(), launch.PromptReadonlyDenied())
+
+	exec1 := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+		WithLauncher(mustAlias(t, "gw-codex")).
+		Build())
+	draft1 := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		WithExecution(exec1).
+		Build())
+	r1 := domaintest.Ok(t, launch.Resolve(draft1, facts))
+	got1 := launchtest.ReadResolved(r1)
+	if got1.Runtime != "codex" || got1.Channel != "gw-alpha" || got1.Model != "gpt-6.2-sol" {
+		t.Fatalf("legacy launcher translation got %+v", got1)
+	}
+
+	// Explicit model alongside legacy launcher overrides the launcher's default model.
+	execOverride := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+		WithLauncher(mustAlias(t, "gw-codex")).
+		WithModel(mustQuery(t, "gpt-6.2-astra")).
+		Build())
+	draftOverride := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		WithExecution(execOverride).
+		Build())
+	rOverride := domaintest.Ok(t, launch.Resolve(draftOverride, facts))
+	if gotO := launchtest.ReadResolved(rOverride); gotO.Runtime != "codex" || gotO.Model != "gpt-6.2-astra" || gotO.ModelSource != "explicit" {
+		t.Fatalf("launcher + explicit model got %+v", gotO)
+	}
+
+	// Unknown explicit launcher fails cleanly.
+	execBad := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+		WithLauncher(mustAlias(t, "no-such-launcher")).
+		Build())
+	draftBad := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		WithExecution(execBad).
+		Build())
+	if code := domaintest.Fails(t, launch.Resolve(draftBad, facts)); code != "missing launch.launcher.unknown" {
+		t.Fatalf("unknown launcher = %q", code)
+	}
+
+	// Same explicit dimensions agree even if default model drifts.
+	exec2 := domaintest.Ok(t, launch.NewExecutionDraftBuilder().
+		WithRuntime(mustRuntime(t, "codex")).
+		WithChannel(mustChannel(t, "gw-alpha")).
+		WithModel(mustQuery(t, "gpt-6.2-astra")).
+		Build())
+	draft2 := domaintest.Ok(t, launch.NewLaunchDraftBuilder().
+		WithPlacement(launch.NewPlacementMachine(mustMachine(t, "alpha"))).
+		WithExecution(exec2).
+		Build())
+	r2 := domaintest.Ok(t, launch.Resolve(draft2, facts))
+	if r1.SameExplicitChoices(r2) {
+		t.Fatalf("expected SameExplicitChoices=false when explicit model differs")
+	}
+	if !r2.SameExplicitChoices(r2) {
+		t.Fatalf("expected SameExplicitChoices=true for identical resolved launch")
+	}
+}

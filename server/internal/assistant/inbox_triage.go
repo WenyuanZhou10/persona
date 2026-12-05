@@ -512,15 +512,23 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	d := prompts.InboxDraft{Owner: hello.Owner, Notes: s.notes(ctx), Language: answerLanguage(hello.Locale), Context: extContext}
 	draftIn := prompts.InboxDraftInput{Language: language, Item: item, Instruction: strings.TrimSpace(instruction)}
 	memoryQuery := prompts.RenderInboxDraftInput(draftIn)
-	// Always re-read fresh Visibility config right before extracting style samples
+	// Always re-read fresh Visibility config right before extracting style samples / cold-start profile
 	// (avoiding TOCTOU across earlier reply-policy classification LLM calls).
-	styleSamples := s.ownerStyleSamplesForTarget(ctx, styleTarget, nil, false)
+	style := s.ownerStyleGuidanceForTarget(ctx, styleTarget, nil, false)
 	input := memoryQuery
-	if len(styleSamples) > 0 {
-		styleTag := newOwnerStyleTag(styleSamples)
-		d.OwnerStyleTag = styleTag
-		draftIn.OwnerStyleSamples = styleSamples
-		draftIn.OwnerStyleTag = styleTag
+	if !style.empty() {
+		if len(style.Samples) > 0 {
+			styleTag := newOwnerStyleTag(style.Samples, style.Profile)
+			d.OwnerStyleTag = styleTag
+			draftIn.OwnerStyleSamples = style.Samples
+			draftIn.OwnerStyleTag = styleTag
+		}
+		if style.Profile != "" {
+			profileTag := newOwnerStyleProfileTag(d.OwnerStyleTag, style.Samples, style.Profile)
+			d.OwnerStyleProfileTag = profileTag
+			draftIn.OwnerStyleProfile = style.Profile
+			draftIn.OwnerStyleProfileTag = profileTag
+		}
 		input = prompts.RenderInboxDraftInput(draftIn)
 	}
 	d.Context = append(d.Context, s.inboxMemoryContext(ctx, memoryQuery)...) // memory_extension_source.go

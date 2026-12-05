@@ -107,17 +107,18 @@ func TestDigests(t *testing.T) {
 		t.Fatalf("knowledge detail %q", got)
 	}
 
-	// Prepared again: only today is read again.
+	// Prepared again: only today is read again — six reads with every switch on: what the owner wrote, what they told
+	// their Agents, those Agents' turns, the chats, and the knowledge base's project lines and meetings.
 	reads := port.reads
 	prepared(t, s, now)
-	if port.reads-reads != 5 || len(port.asked("digest")) != 3 {
+	if port.reads-reads != 6 || len(port.asked("digest")) != 3 {
 		t.Fatalf("again: %d reads, %d digests", port.reads-reads, len(port.asked("digest")))
 	}
 	// A switch changed: every day is read again with the new switches, and chats are not read.
 	port.setting = json.RawMessage(`{"enabled":false,"weekday":5,"time":"17:00","sources":{"todos":true,"assistant":true,"conversations":true,"agents":true,"chats":false,"knowledge":true}}`)
 	reads = port.reads
 	r = prepared(t, s, now)
-	if port.reads-reads != 7*4 || len(port.asked("digest")) != 6 {
+	if port.reads-reads != 7*5 || len(port.asked("digest")) != 6 {
 		t.Fatalf("switched: %d reads, %d digests", port.reads-reads, len(port.asked("digest")))
 	}
 	if last := port.asked("digest")[5]; strings.Contains(last.user, "mockups") {

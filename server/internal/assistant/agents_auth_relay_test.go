@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -82,13 +84,12 @@ func TestAuthRelayDone(t *testing.T) {
 	}
 }
 
-// Not one the extension completes: the card as before, saying why.
+// Not one the extension completes: no card either. The link was read off the reply (workByModel), which still shows
+// it to the user; only a structured ask puts a card up (#22121).
 func TestAuthRelayManual(t *testing.T) {
 	s, f, _ := relayService(t, wire.AuthRelayResult{Status: "manual", Reason: "new_permissions"}, printedBy("Bash", "Open "+relayLink+" to sign in"))
 	triage(t, s, "s1")
-	cards := s.workCards()
-	if len(cards) != 1 || !strings.Contains(cards[0].Questions[0].Question, "device/verify") ||
-		!strings.Contains(cards[0].Questions[0].Question, "新的权限") || cards[0].Questions[0].Options[0].Label != answerLabel("zh-Hans", answerAuthed) {
+	if cards := s.workCards(); len(cards) != 0 {
 		t.Fatalf("cards %+v", cards)
 	}
 	if got := f.sentToAgents(); len(got) != 0 {
@@ -109,13 +110,13 @@ func TestAuthRelayOnlyItsOwnCommand(t *testing.T) {
 		s, f, e := relayService(t, wire.AuthRelayResult{Status: "done"}, items)
 		triage(t, s, "s1")
 		cards := s.workCards()
-		if len(e.tries()) != 0 || len(f.sentToAgents()) != 0 || len(cards) != 1 || !strings.Contains(cards[0].Questions[0].Question, "不是它自己的命令") {
+		if len(e.tries()) != 0 || len(f.sentToAgents()) != 0 || len(cards) != 0 {
 			t.Errorf("%s: tries %v cards %+v", name, e.tries(), cards)
 		}
 	}
 }
 
-// No extension completes it (none installed, or none takes it): the card exactly as before.
+// No extension completes it (none installed, or none takes it): no card.
 func TestAuthRelayOff(t *testing.T) {
 	for _, ext := range []bool{false, true} {
 		s, f := workService(t)
@@ -126,8 +127,7 @@ func TestAuthRelayOff(t *testing.T) {
 		f.setSessions("box", stopped("s1", "请打开链接授权"))
 		f.setItems(printedBy("Bash", relayLink)...)
 		triage(t, s, "s1")
-		cards := s.workCards()
-		if len(cards) != 1 || strings.Contains(cards[0].Questions[0].Question, "\n") {
+		if cards := s.workCards(); len(cards) != 0 {
 			t.Fatalf("ext %v: cards %+v", ext, cards)
 		}
 	}
@@ -178,7 +178,7 @@ func TestAuthRelayNotAMembersComputer(t *testing.T) {
 	f.mu.Unlock()
 	triage(t, s, "s1")
 	cards := s.workCards()
-	if len(e.tries()) != 0 || len(f.sentToAgents()) != 0 || len(cards) != 1 || strings.Contains(cards[0].Questions[0].Question, "\n") {
+	if len(e.tries()) != 0 || len(f.sentToAgents()) != 0 || len(cards) != 0 {
 		t.Fatalf("tries %v cards %+v", e.tries(), cards)
 	}
 }

@@ -194,6 +194,9 @@ type KBSettings struct {
 	// LarkMinutes is kb.lark_minutes, importing the owner's Lark minutes and document titles through lark-cli (nil or
 	// not enabled: off). Like History it is read afresh every round, so a change never reopens the knowledge base.
 	LarkMinutes *KBLarkMinutes `json:"lark_minutes,omitempty"`
+	// ProjectsExistingOnly enables top-down project governance: automatic compression only classifies into existing
+	// projects and never auto-creates new standalone top-level projects; explicit user creation still works.
+	ProjectsExistingOnly bool `json:"projects_existing_only,omitempty"`
 }
 
 // KBSourceChatID identifies a chat in its connector account, before filing in the knowledge base.
@@ -327,4 +330,40 @@ type KBAgentTurn struct {
 // KBItems is connectors.items' answer.
 type KBItems struct {
 	Items []kbwire.Item `json:"items"`
+}
+
+// KBChatInboxItem is an Inbox item as a knowledge base chat's page lists it (GET /api/v1/kb/chats/{id}, "inbox"):
+// what its row draws, and messages, the rows of the page's recent messages (detail.recent) it holds, each with its day
+// and its lines as written there.
+type KBChatInboxItem struct {
+	ID        KBChatInboxItemID `json:"id"`
+	Title     string            `json:"title"`
+	Tier      string            `json:"tier,omitempty"`
+	Status    KBChatInboxStatus `json:"status,omitempty"`
+	Summary   string            `json:"summary,omitempty"`
+	Preview   string            `json:"preview,omitempty"`
+	UpdatedAt time.Time         `json:"updated_at"`
+	DoneAt    time.Time         `json:"done_at,omitzero"` // zero (left out) while the item is open
+	Messages  []KBChatInboxLine `json:"messages,omitempty"`
+}
+
+// KBChatInboxItemID is an Inbox item's id as a knowledge base chat's page lists it.
+type KBChatInboxItemID string
+
+// KBChatInboxStatus is the Inbox section an open item is listed in; empty for a done item.
+type KBChatInboxStatus string
+
+// The sections an open item is listed in (the Inbox's item statuses).
+const (
+	KBChatInboxAction  KBChatInboxStatus = "action"
+	KBChatInboxWorking KBChatInboxStatus = "working"
+	KBChatInboxFYI     KBChatInboxStatus = "fyi"
+	KBChatInboxNoise   KBChatInboxStatus = "noise"
+)
+
+// KBChatInboxLine is one row of a chat's recent messages: its day ("2006-01-02") and its lines, "- 15:04 name: text"
+// and any indented ones after it, joined by "\n" as the text has them.
+type KBChatInboxLine struct {
+	Day  string `json:"day"`
+	Line string `json:"line"`
 }

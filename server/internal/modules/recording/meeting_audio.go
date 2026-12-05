@@ -103,6 +103,10 @@ func (s *Recordings) audioSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer aw.Close()
 	rid, _ := recordingwire.RecordingID(id)
+	if _, rec, err := writersOf(e).MeetingRead(rid); err == nil && rec.Stopped() {
+		p.fail(codeRecordingStopped) // the hub ended it (meeting_stop.go)
+		return
+	}
 	run := s.hubRunFor(e, rid)
 	if run == nil {
 		p.fail(codeTranscriptionFinal) // its live pass is over
@@ -501,7 +505,8 @@ func (s *Recordings) audioPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if _, _, ok := meetingRecording(w, e, id); !ok {
+	_, rec, ok := meetingRecording(w, e, id)
+	if !ok {
 		return
 	}
 	at, ok := audioAt(r.URL.Query().Get("at"))
@@ -512,6 +517,14 @@ func (s *Recordings) audioPut(w http.ResponseWriter, r *http.Request) {
 	if !s.meetingWritable(r.Context(), e) {
 		apierr.WriteCode(w, http.StatusForbidden, assistantwire.CodeKBReadOnly, i18n.Err("assistant-kb_routes.read_only"))
 		return
+	}
+	if rec.Stopped() { // the hub ended it (meeting_stop.go): audio past its end is kept out, the final pass would bill it
+		most := int(max(0, math.Floor((rec.Duration-at)*recordingwire.AudioRate))) * 2
+		if most == 0 {
+			apierr.WriteCode(w, http.StatusConflict, codeRecordingStopped, i18n.Err("assistant-meeting.recording_stopped"))
+			return
+		}
+		raw = raw[:min(len(raw), most)]
 	}
 	gaps, err := writersOf(e).AudioPut(id, at, raw)
 	if gaps == nil {

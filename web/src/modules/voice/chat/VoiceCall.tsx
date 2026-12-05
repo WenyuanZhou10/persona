@@ -108,7 +108,7 @@ export function VoiceEnded({ owner }: { owner: VoiceOwner }) {
   const snap = useVoiceSnapshot(call);
   const [details, setDetails] = useState(false);
   if (!call || !snap || snap.phase.kind !== "ended") return null;
-  const note = endNote(snap.phase.end, call.extensionID);
+  const note = endNote(snap.phase.end, call.extensionID, call.manager);
   if (!note) return null;
   return (
     <div role="status" data-testid="voice-ended" className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-[12px] bg-inset px-3 py-2 text-[12.5px] shadow-hairline" style={{ animation: "fade-up 200ms ease-out both" }}>

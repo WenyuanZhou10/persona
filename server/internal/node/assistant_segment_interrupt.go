@@ -101,7 +101,7 @@ func (n *Node) segmentTurn(id string) (*codexConn, segmentTurnState) {
 		if p.agent == "codex" && p.cx != nil {
 			c := p.cx
 			c.mu.Lock()
-			if c.threadID == id && !c.closed {
+			if p.id == id && c.threadID != "" && !c.closed {
 				conn, state.TurnID = c, c.turnID
 				switch {
 				case len(c.asks) > 0:
@@ -260,6 +260,9 @@ func (n *Node) assistantSegmentTurn(ctx context.Context, method string, raw json
 	if err := validate(state, conn); err != nil {
 		return nil, err
 	}
+	if err := n.checkLiveAssistantDir(conn.p); err != nil {
+		return nil, err
+	}
 	if tasks, err := conn.readBackgroundTasks(ctx); err != nil || len(tasks) > 0 {
 		_, current := n.segmentTurn(id)
 		return nil, current.refusal(ctx, segmentBackground())
@@ -271,7 +274,10 @@ func (n *Node) assistantSegmentTurn(ctx context.Context, method string, raw json
 			Status remoteThreadStatus
 		}
 	}
-	if err := conn.call(ctx, "thread/read", map[string]any{"threadId": id, "includeTurns": false}, &native); err != nil || native.Thread.ID != id || native.Thread.Status.Type == "" {
+	conn.mu.Lock()
+	rawThreadID := conn.threadID
+	conn.mu.Unlock()
+	if err := conn.call(ctx, "thread/read", map[string]any{"threadId": rawThreadID, "includeTurns": false}, &native); err != nil || native.Thread.ID != rawThreadID || native.Thread.Status.Type == "" {
 		_, current := n.segmentTurn(id)
 		return nil, current.refusal(ctx, segmentTurnUnverified())
 	}
@@ -285,7 +291,10 @@ func (n *Node) assistantSegmentTurn(ctx context.Context, method string, raw json
 	if latest != conn || native.Thread.Status.sessionStatus() != proto.StatusWorking {
 		return nil, current.refusal(ctx, segmentTurnChanged())
 	}
-	if err := conn.call(ctx, "turn/interrupt", map[string]string{"threadId": id, "turnId": req.ExpectedTurnID}, nil); err != nil {
+	if err := n.checkLiveAssistantDir(conn.p); err != nil {
+		return nil, err
+	}
+	if err := conn.call(ctx, "turn/interrupt", map[string]string{"threadId": rawThreadID, "turnId": req.ExpectedTurnID}, nil); err != nil {
 		_, current := n.segmentTurn(id)
 		return nil, current.refusal(ctx, segmentInterruptUnknown())
 	}

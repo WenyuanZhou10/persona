@@ -12,6 +12,8 @@
   "rpc_unsupported_os": "macOS {current} は ego lite の必要バージョン（{required}）未満のため起動できません",
   "rpc_unknown": "ego-browserが利用できるかまだ不明です",
   "rpc_probe": "ego-browserが正常に動作しませんでした：{detail}",
+  "rpc_ego_touch_id": "ego liteを起動できません：このMacのTouch IDシステムサービス（biometrickitd）が応答しておらず、ego liteは起動時にその応答を待っています。このMacを再起動して（またはターミナルでsudo killall biometrickitdを実行して）から、もう一度お試しください",
+  "rpc_ego_not_answering": "ego liteが応答しません：起動していますが、ブラウザサービスが立ち上がっていません。このMacでego liteを終了して（応答しない場合は強制終了して）もう一度お試しください。それでも解決しない場合は、このMacを再起動してください",
   "rpc_applications_step": "アプリケーションにインストール中",
   "rpc_applications": "アプリケーションにインストールできませんでした：{detail}",
   "rpc_download_step": "ego liteをダウンロード中",

@@ -7,10 +7,16 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proxyproto"
 )
+
+// edgeHeaderTimeout bounds reading the edge's own PROXY v2 header over the local Unix socket, so callers
+// that inspect RemoteAddr() before setting a deadline (such as proxyproto.Listener.Accept) can never block
+// forever (#22224).
+const edgeHeaderTimeout = 2 * time.Second
 
 // SlotListener is a slot's end of one of the edge's ports: a Unix socket only the edge connects to. Every connection
 // starts with the edge's PROXY v2 header naming the client and the address it connected to; Accept's connections
@@ -59,18 +65,43 @@ func (l *SlotListener) Addr() net.Addr { return l.addr }
 // Accept never waits on it.
 type relayed struct {
 	net.Conn
+	headerTimeout time.Duration // zero uses edgeHeaderTimeout (tests shrink it)
 	once          sync.Once
 	br            *bufio.Reader
 	remote, local net.Addr
 	err           error
+
+	dlMu           sync.Mutex
+	parsing        bool
+	headerDeadline time.Time
+	readDeadline   time.Time
 }
 
 func (c *relayed) header() error {
 	c.once.Do(func() {
-		// The edge writes the header before anything it relays, so the caller's own deadlines (the HTTP server's
-		// header timeout) bound this read too; none of its own would survive them.
+		timeout := c.headerTimeout
+		if timeout <= 0 {
+			timeout = edgeHeaderTimeout
+		}
+		limit := time.Now().Add(timeout)
+		c.dlMu.Lock()
+		c.parsing = true
+		c.headerDeadline = limit
+		effective := limit
+		if !c.readDeadline.IsZero() && c.readDeadline.Before(effective) {
+			effective = c.readDeadline
+		}
+		_ = c.Conn.SetReadDeadline(effective)
+		c.dlMu.Unlock()
+
 		c.br = bufio.NewReaderSize(c.Conn, 512)
 		h, err := proxyproto.Read(c.br)
+
+		c.dlMu.Lock()
+		c.parsing = false
+		_ = c.Conn.SetReadDeadline(c.readDeadline)
+		c.dlMu.Unlock()
+
 		switch {
 		case err != nil:
 			c.err = err
@@ -85,6 +116,23 @@ func (c *relayed) header() error {
 		}
 	})
 	return c.err
+}
+
+func (c *relayed) SetDeadline(t time.Time) error {
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *relayed) SetReadDeadline(t time.Time) error {
+	c.dlMu.Lock()
+	defer c.dlMu.Unlock()
+	c.readDeadline = t
+	if c.parsing && (t.IsZero() || c.headerDeadline.Before(t)) {
+		t = c.headerDeadline
+	}
+	return c.Conn.SetReadDeadline(t)
 }
 
 func tcpAddr(ap netip.AddrPort) *net.TCPAddr {

@@ -144,13 +144,18 @@ export struct NativeImageInspectorSheet {
   private copyExtracted(): void {
     if (!this.extractedText) return;
     try {
-      pasteboard.getSystemPasteboard().setDataSync(
-        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.extractedText)
-      );
-      Haptics.success();
-      toastCenter.show(tr('copied'));
+      const board = pasteboard.getSystemPasteboard();
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.extractedText);
+      void board.setData(data).then(() => {
+        if (!this.mounted) return;
+        Haptics.success();
+        toastCenter.show(tr('copied'));
+      }, () => {
+        if (!this.mounted) return;
+        toastCenter.error(tr('failed'));
+      });
     } catch (_) {
-      toastCenter.error(tr('failed'));
+      if (this.mounted) toastCenter.error(tr('failed'));
     }
   }
 

@@ -1028,3 +1028,431 @@ func TestDocsStandardBackfillsExternalKBDocWikiAndMinuteLinks(t *testing.T) {
 func hasSourceChannel(refs []kbwire.SourceRef, channel string) bool {
 	return slices.ContainsFunc(refs, func(r kbwire.SourceRef) bool { return r.Channel == channel })
 }
+
+// A persisted minutes_search page_token rejected as expired or invalid (in either the first-pass backfill or a
+// resumed incremental pass) is discarded and pagination restarts from page 1 of the current window and phase.
+// Already-indexed minutes are skipped without re-fetching or duplicating writes, and the cursor advances cleanly.
+func TestMinuteSearchRecoversFromExpiredPageToken(t *testing.T) {
+	item := func(tok string) map[string]any {
+		return map[string]any{"token": tok, "meta_data": map[string]any{"app_link": "https://tenant.feishu.cn/minutes/" + tok}}
+	}
+	t.Run("first_pass", func(t *testing.T) {
+		clk := &fakeClock{t: testNow}
+		f := newFakeOpen(t, clk)
+		emptyDocs(f)
+		w0Start := testNow.Add(-minuteSearchWindow).UTC().Format(time.RFC3339)
+		var phase0Pages []string
+		f.handle(minuteSearchPath, func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			filter, _ := body["filter"].(map[string]any)
+			ct, _ := filter["create_time"].(map[string]any)
+			if ct == nil || ct["start_time"] != w0Start || filter["owner_ids"] != nil || filter["participant_ids"] != nil {
+				writeData(w, map[string]any{"items": []any{}})
+				return
+			}
+			tok := r.URL.Query().Get("page_token")
+			phase0Pages = append(phase0Pages, tok)
+			switch tok {
+			case "stale_tok":
+				writeCode(w, http.StatusBadRequest, 2091002, "page_token is invalid or expired, please start a new search")
+			case "":
+				writeData(w, map[string]any{"has_more": true, "page_token": "fresh_2", "items": []any{item("obcnOld")}})
+			case "fresh_2":
+				writeData(w, map[string]any{"items": []any{item("obcnNew")}})
+			default:
+				t.Errorf("unexpected page_token %q", tok)
+				writeData(w, map[string]any{"items": []any{}})
+			}
+		})
+		created := testNow.Add(-2 * time.Hour)
+		for _, tok := range []string{"obcnOld", "obcnNew"} {
+			f.data("/open-apis/minutes/v1/minutes/"+tok, map[string]any{"minute": map[string]any{"title": "Meeting " + tok, "create_time": msgTime(created), "url": "https://tenant.feishu.cn/minutes/" + tok}})
+			f.handle("/open-apis/minutes/v1/minutes/"+tok+"/transcript", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("Speaker: " + tok + "\n"))
+			})
+		}
+
+		s := newTestSyncer(t, clk)
+		b := binding(f, "primary~a1", larksyncwire.TierDocs)
+		idx := newMemIndex()
+		idx.recs[larksyncwire.KeyMinute+"obcnOld"] = larksyncwire.IndexRecord{
+			Key:      larksyncwire.KeyMinute + "obcnOld",
+			Kind:     recMinute,
+			Revision: created.Unix(),
+			BodyHash: hashOf("Speaker: obcnOld"),
+			Sources:  []larksyncwire.SourceRef{{Channel: larksyncwire.ConnectorID, Binding: b.Key, Account: b.AccountID, Entry: larksyncwire.EntryMinuteSearch, SeenAt: testNow.Add(-time.Hour)}},
+		}
+		staleCursor, _ := json.Marshal(minuteSearchProgress{
+			Version:    searchProgressV2,
+			WindowEnd:  testNow.Unix(),
+			Floor:      testNow.Add(-minuteSearchLookback).Unix(),
+			Phase:      0,
+			Page:       "stale_tok",
+			WindowHits: 1,
+			Started:    testNow.Unix(),
+			PassHits:   1,
+		})
+		cursors := map[string]string{
+			larksyncwire.ResDrive:              secs(testNow),
+			larksyncwire.ResDrive + fullSuffix: "1",
+			larksyncwire.ResDocSearch:          fmt.Sprintf(`{"v":2,"done":true,"since":%d}`, testNow.Unix()),
+			larksyncwire.ResMinuteSearch:       string(staleCursor),
+		}
+
+		res, err := s.Run(t.Context(), b, staticToken("tok"), cursors, idx)
+		if err != nil || len(res.Errors) != 0 || res.Partial {
+			t.Fatalf("run: err=%v errors=%+v partial=%v", err, res.Errors, res.Partial)
+		}
+		if want := []string{"stale_tok", "", "fresh_2"}; !slices.Equal(phase0Pages, want) {
+			t.Errorf("phase 0 page_tokens = %v, want %v", phase0Pages, want)
+		}
+		if c := f.count("/open-apis/minutes/v1/minutes/obcnOld"); c != 0 {
+			t.Errorf("already-indexed obcnOld fetched %d times, want 0", c)
+		}
+		if _, dup := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnOld"); dup {
+			t.Error("already-indexed obcnOld was handed over again")
+		}
+		if m, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnNew"); !ok || m.Body != "Speaker: obcnNew" {
+			t.Fatalf("obcnNew = %+v (ok=%v), want delivered after restart", m, ok)
+		}
+		var prog minuteSearchProgress
+		if err := json.Unmarshal([]byte(res.Cursors[larksyncwire.ResMinuteSearch]), &prog); err != nil || !prog.Done || prog.Page != "" {
+			t.Fatalf("cursor = %+v err=%v, want done with empty page", prog, err)
+		}
+	})
+
+	t.Run("incremental_pass", func(t *testing.T) {
+		clk := &fakeClock{t: testNow}
+		f := newFakeOpen(t, clk)
+		emptyDocs(f)
+		prevSince := testNow.Add(-2 * time.Hour)
+		resumedEnd := testNow.Add(-time.Hour)
+		var phase0Pages []string
+		f.handle(minuteSearchPath, func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			filter, _ := body["filter"].(map[string]any)
+			if filter["owner_ids"] != nil || filter["participant_ids"] != nil {
+				writeData(w, map[string]any{"items": []any{}})
+				return
+			}
+			tok := r.URL.Query().Get("page_token")
+			phase0Pages = append(phase0Pages, tok)
+			switch tok {
+			case "inc_stale":
+				writeCode(w, http.StatusBadRequest, 2091002, "page_token is invalid or expired, please start a new search")
+			case "":
+				writeData(w, map[string]any{"has_more": true, "page_token": "inc_fresh", "items": []any{item("obcnInc1")}})
+			case "inc_fresh":
+				writeData(w, map[string]any{"items": []any{item("obcnInc2")}})
+			default:
+				t.Errorf("unexpected incremental page_token %q", tok)
+				writeData(w, map[string]any{"items": []any{}})
+			}
+		})
+		created := testNow.Add(-90 * time.Minute)
+		for _, tok := range []string{"obcnInc1", "obcnInc2"} {
+			f.data("/open-apis/minutes/v1/minutes/"+tok, map[string]any{"minute": map[string]any{"title": "Meeting " + tok, "create_time": msgTime(created), "url": "https://tenant.feishu.cn/minutes/" + tok}})
+			f.handle("/open-apis/minutes/v1/minutes/"+tok+"/transcript", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("Speaker: " + tok + "\n"))
+			})
+		}
+
+		s := newTestSyncer(t, clk)
+		b := binding(f, "primary~a1", larksyncwire.TierDocs)
+		idx := newMemIndex()
+		idx.recs[larksyncwire.KeyMinute+"obcnInc1"] = larksyncwire.IndexRecord{
+			Key:      larksyncwire.KeyMinute + "obcnInc1",
+			Kind:     recMinute,
+			Revision: created.Unix(),
+			BodyHash: hashOf("Speaker: obcnInc1"),
+			Sources:  []larksyncwire.SourceRef{{Channel: larksyncwire.ConnectorID, Binding: b.Key, Account: b.AccountID, Entry: larksyncwire.EntryMinuteSearch, SeenAt: resumedEnd}},
+		}
+		staleCursor, _ := json.Marshal(minuteSearchProgress{
+			Version: searchProgressV2,
+			Done:    true,
+			Since:   prevSince.Unix(),
+			Started: resumedEnd.Unix(),
+			Phase:   0,
+			Page:    "inc_stale",
+		})
+		cursors := map[string]string{
+			larksyncwire.ResDrive:              secs(testNow),
+			larksyncwire.ResDrive + fullSuffix: "1",
+			larksyncwire.ResDocSearch:          fmt.Sprintf(`{"v":2,"done":true,"since":%d}`, testNow.Unix()),
+			larksyncwire.ResMinuteSearch:       string(staleCursor),
+		}
+
+		res, err := s.Run(t.Context(), b, staticToken("tok"), cursors, idx)
+		if err != nil || len(res.Errors) != 0 || res.Partial {
+			t.Fatalf("incremental run: err=%v errors=%+v partial=%v", err, res.Errors, res.Partial)
+		}
+		if want := []string{"inc_stale", "", "inc_fresh"}; !slices.Equal(phase0Pages, want) {
+			t.Errorf("incremental phase 0 page_tokens = %v, want %v", phase0Pages, want)
+		}
+		if c := f.count("/open-apis/minutes/v1/minutes/obcnInc1"); c != 0 {
+			t.Errorf("already-indexed obcnInc1 fetched %d times, want 0", c)
+		}
+		if m, ok := docByKey(res.Docs, larksyncwire.KeyMinute+"obcnInc2"); !ok || m.Body != "Speaker: obcnInc2" {
+			t.Fatalf("obcnInc2 = %+v (ok=%v), want delivered", m, ok)
+		}
+		var prog minuteSearchProgress
+		if err := json.Unmarshal([]byte(res.Cursors[larksyncwire.ResMinuteSearch]), &prog); err != nil || !prog.Done || prog.Page != "" || prog.Started != 0 || prog.Since != resumedEnd.Unix() {
+			t.Fatalf("incremental cursor = %+v err=%v", prog, err)
+		}
+	})
+}
+
+// A persisted docs_search page_token rejected as expired/invalid (including via OpenAPI v2 error.field_violations)
+// is discarded and pagination restarts from page 1 of the current window and phase without duplicating indexed docs.
+// If budget expires right after clearing the stale token, the cleared cursor is still saved as partial.
+func TestDocSearchRecoversFromExpiredPageToken(t *testing.T) {
+	t.Run("field_violations_restart", func(t *testing.T) {
+		clk := &fakeClock{t: testNow}
+		f := newFakeOpen(t, clk)
+		emptyDocs(f)
+		w0Start := testNow.Add(-docSearchWindow).Unix()
+		var openPages []string
+		f.handle(docSearchPath, func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			ws, _, mode := docSearchRange(t, body)
+			if mode != "open_time" || ws != w0Start {
+				writeData(w, map[string]any{"res_units": []any{}})
+				return
+			}
+			page, _ := body["page_token"].(string)
+			openPages = append(openPages, page)
+			switch page {
+			case "stale_doc_tok":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 99992402,
+					"msg":  "field validation failed",
+					"error": map[string]any{
+						"field_violations": []any{
+							map[string]any{"field": "page_token", "description": "page_token is expired", "value": "secret_should_not_appear"},
+						},
+					},
+				})
+			case "":
+				writeData(w, map[string]any{"has_more": true, "page_token": "fresh_doc_2", "res_units": []any{
+					searchUnitOf("DOC", "doxHeld", "DOCX", "https://tenant.feishu.cn/docx/doxHeld", searchEdited),
+				}})
+			case "fresh_doc_2":
+				writeData(w, map[string]any{"res_units": []any{
+					searchUnitOf("DOC", "doxFresh", "DOCX", "https://tenant.feishu.cn/docx/doxFresh", searchEdited),
+				}})
+			default:
+				t.Errorf("unexpected docs page_token %q", page)
+				writeData(w, map[string]any{"res_units": []any{}})
+			}
+		})
+		docxDoc(f, "doxHeld", 2, "held body")
+		docxDoc(f, "doxFresh", 1, "fresh body")
+
+		s := newTestSyncer(t, clk)
+		b := binding(f, "primary~a1", larksyncwire.TierDocs)
+		idx := newMemIndex()
+		idx.recs[larksyncwire.KeyDoc+"doxHeld"] = larksyncwire.IndexRecord{
+			Key:      larksyncwire.KeyDoc + "doxHeld",
+			Kind:     recDoc,
+			Revision: 2,
+			BodyHash: hashOf("held body"),
+			Sources:  []larksyncwire.SourceRef{{Channel: larksyncwire.ConnectorID, Binding: b.Key, Account: b.AccountID, Entry: larksyncwire.EntryDocSearch, SeenAt: testNow.Add(-time.Hour)}},
+		}
+		staleCursor, _ := json.Marshal(docSearchProgress{
+			Version:    searchProgressV2,
+			WindowEnd:  testNow.Unix(),
+			Floor:      testNow.Add(-docSearchMaxLookback).Unix(),
+			Phase:      0,
+			Page:       "stale_doc_tok",
+			WindowHits: 1,
+			Started:    testNow.Unix(),
+			PassHits:   1,
+		})
+		cursors := map[string]string{
+			larksyncwire.ResDrive:              secs(testNow),
+			larksyncwire.ResDrive + fullSuffix: "1",
+			larksyncwire.ResDocSearch:          string(staleCursor),
+			larksyncwire.ResMinuteSearch:       fmt.Sprintf(`{"v":2,"done":true,"since":%d}`, testNow.Unix()),
+		}
+
+		res, err := s.Run(t.Context(), b, staticToken("tok"), cursors, idx)
+		if err != nil || len(res.Errors) != 0 || res.Partial {
+			t.Fatalf("run: err=%v errors=%+v partial=%v", err, res.Errors, res.Partial)
+		}
+		if want := []string{"stale_doc_tok", "", "fresh_doc_2"}; !slices.Equal(openPages, want) {
+			t.Errorf("doc_search page_tokens = %v, want %v", openPages, want)
+		}
+		if c := f.count("/open-apis/docx/v1/documents/doxHeld/blocks"); c != 0 {
+			t.Errorf("already-indexed doxHeld blocks read %d times, want 0", c)
+		}
+		if _, dup := docByKey(res.Docs, larksyncwire.KeyDoc+"doxHeld"); dup {
+			t.Error("already-indexed doxHeld was handed over again")
+		}
+		if d, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxFresh"); !ok || d.Body != "fresh body" {
+			t.Fatalf("doxFresh = %+v (ok=%v), want delivered", d, ok)
+		}
+		if prog := searchCursor(t, res.Cursors[larksyncwire.ResDocSearch]); !prog.Done || prog.Page != "" {
+			t.Fatalf("cursor = %+v, want done with empty page", prog)
+		}
+	})
+
+	t.Run("budget_exhausted_after_clearing_stale_token", func(t *testing.T) {
+		clk := &fakeClock{t: testNow}
+		f := newFakeOpen(t, clk)
+		emptyDocs(f)
+		f.handle(docSearchPath, func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if page, _ := body["page_token"].(string); page == "stale_doc_tok" {
+				clk.advance(2 * time.Minute)
+				writeCode(w, http.StatusBadRequest, 10003, "page_token is invalid or expired, please start a new search")
+				return
+			}
+			t.Errorf("unexpected retry after budget expired: %v", body)
+			writeData(w, map[string]any{"res_units": []any{}})
+		})
+
+		s := newTestSyncer(t, clk)
+		b := binding(f, "primary~a1", larksyncwire.TierDocs)
+		b.Budget = time.Minute
+		staleCursor, _ := json.Marshal(docSearchProgress{
+			Version:   searchProgressV2,
+			WindowEnd: testNow.Unix(),
+			Floor:     testNow.Add(-docSearchMaxLookback).Unix(),
+			Phase:     0,
+			Page:      "stale_doc_tok",
+			Started:   testNow.Unix(),
+		})
+		cursors := map[string]string{
+			larksyncwire.ResDrive:              secs(testNow),
+			larksyncwire.ResDrive + fullSuffix: "1",
+			larksyncwire.ResDocSearch:          string(staleCursor),
+			larksyncwire.ResMinuteSearch:       fmt.Sprintf(`{"v":2,"done":true,"since":%d}`, testNow.Unix()),
+		}
+
+		res, err := s.Run(t.Context(), b, staticToken("tok"), cursors, newMemIndex())
+		if err != nil || len(res.Errors) != 0 || !res.Partial {
+			t.Fatalf("run: err=%v errors=%+v partial=%v", err, res.Errors, res.Partial)
+		}
+		prog := searchCursor(t, res.Cursors[larksyncwire.ResDocSearch])
+		if prog.Done || prog.Page != "" || prog.WindowEnd != testNow.Unix() {
+			t.Fatalf("cursor = %+v, want page cleared while keeping current window", prog)
+		}
+	})
+}
+
+// If the platform keeps rejecting fresh page_tokens within the same window/phase, both minutes_search and docs_search
+// restart at most once and then fail cleanly instead of looping indefinitely.
+func TestSearchStalePageTokenRestartsAtMostOncePerPhase(t *testing.T) {
+	t.Run("minutes_search", func(t *testing.T) {
+		clk := &fakeClock{t: testNow}
+		f := newFakeOpen(t, clk)
+		emptyDocs(f)
+		var seenPages []string
+		f.handle(minuteSearchPath, func(w http.ResponseWriter, r *http.Request) {
+			tok := r.URL.Query().Get("page_token")
+			seenPages = append(seenPages, tok)
+			if tok != "" {
+				writeCode(w, http.StatusBadRequest, 2091002, "page_token is invalid or expired, please start a new search")
+				return
+			}
+			writeData(w, map[string]any{"has_more": true, "page_token": "always_bad", "items": []any{}})
+		})
+
+		s := newTestSyncer(t, clk)
+		b := binding(f, "primary~a1", larksyncwire.TierDocs)
+		staleCursor, _ := json.Marshal(minuteSearchProgress{
+			Version:   searchProgressV2,
+			WindowEnd: testNow.Unix(),
+			Floor:     testNow.Add(-minuteSearchLookback).Unix(),
+			Phase:     0,
+			Page:      "stale_tok",
+			Started:   testNow.Unix(),
+		})
+		cursors := map[string]string{
+			larksyncwire.ResDrive:              secs(testNow),
+			larksyncwire.ResDrive + fullSuffix: "1",
+			larksyncwire.ResDocSearch:          fmt.Sprintf(`{"v":2,"done":true,"since":%d}`, testNow.Unix()),
+			larksyncwire.ResMinuteSearch:       string(staleCursor),
+		}
+
+		res, err := s.Run(t.Context(), b, staticToken("tok"), cursors, newMemIndex())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"stale_tok", "", "always_bad"}; !slices.Equal(seenPages, want) {
+			t.Errorf("minutes page_tokens = %v, want %v", seenPages, want)
+		}
+		if len(res.Errors) != 1 || res.Errors[0].Resource != larksyncwire.ResMinuteSearch || res.Errors[0].Kind != larksyncwire.ErrKindOther {
+			t.Fatalf("errors = %+v, want single minutes_search other error", res.Errors)
+		}
+	})
+
+	t.Run("docs_search_incremental", func(t *testing.T) {
+		clk := &fakeClock{t: testNow}
+		f := newFakeOpen(t, clk)
+		emptyDocs(f)
+		var seenPages []string
+		f.handle(docSearchPath, func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			page, _ := body["page_token"].(string)
+			seenPages = append(seenPages, page)
+			if page != "" {
+				writeCode(w, http.StatusBadRequest, 10003, "invalid page_token")
+				return
+			}
+			writeData(w, map[string]any{"has_more": true, "page_token": "always_bad", "res_units": []any{}})
+		})
+
+		s := newTestSyncer(t, clk)
+		b := binding(f, "primary~a1", larksyncwire.TierDocs)
+		cursors := map[string]string{
+			larksyncwire.ResDrive:              secs(testNow),
+			larksyncwire.ResDrive + fullSuffix: "1",
+			larksyncwire.ResDocSearch:          fmt.Sprintf(`{"v":2,"done":true,"since":%d}`, testNow.Add(-time.Hour).Unix()),
+			larksyncwire.ResMinuteSearch:       fmt.Sprintf(`{"v":2,"done":true,"since":%d}`, testNow.Unix()),
+		}
+
+		res, err := s.Run(t.Context(), b, staticToken("tok"), cursors, newMemIndex())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"", "always_bad", "", "always_bad"}; !slices.Equal(seenPages, want) {
+			t.Errorf("docs incremental page_tokens = %v, want %v", seenPages, want)
+		}
+		if len(res.Errors) != 1 || res.Errors[0].Resource != larksyncwire.ResDocSearch || res.Errors[0].Kind != larksyncwire.ErrKindOther {
+			t.Fatalf("errors = %+v, want single docs_search other error", res.Errors)
+		}
+	})
+}
+
+func TestIsStalePageTokenError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"minutes_expired_msg", &larksyncwire.Error{Kind: larksyncwire.ErrKindOther, Msg: "page_token is invalid or expired, please start a new search"}, true},
+		{"field_violation_msg", &larksyncwire.Error{Kind: larksyncwire.ErrKindOther, Msg: "field validation failed (page_token: page_token is expired)"}, true},
+		{"space_page_token", &larksyncwire.Error{Kind: larksyncwire.ErrKindOther, Msg: "invalid page token"}, true},
+		{"auth_kind_ignored", &larksyncwire.Error{Kind: larksyncwire.ErrKindAuth, Msg: "page_token expired"}, false},
+		{"scope_kind_ignored", &larksyncwire.Error{Kind: larksyncwire.ErrKindScope, Msg: "page_token invalid"}, false},
+		{"rate_limit_ignored", &larksyncwire.Error{Kind: larksyncwire.ErrKindRateLimited, Msg: "page_token expired"}, false},
+		{"unrelated_other", &larksyncwire.Error{Kind: larksyncwire.ErrKindOther, Msg: "invalid filter parameter"}, false},
+		{"nil_error", nil, false},
+	}
+	for _, tc := range cases {
+		if got := isStalePageTokenError(tc.err); got != tc.want {
+			t.Errorf("%s: isStalePageTokenError(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
+	}
+	if got := errorEnvelopeDetail(json.RawMessage(`{"field_violations":[{"field":"page_token","description":"invalid","value":"tok_secret"}]}`)); got != "page_token: invalid" {
+		t.Errorf("errorEnvelopeDetail = %q, want %q", got, "page_token: invalid")
+	}
+}

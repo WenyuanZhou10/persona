@@ -150,6 +150,33 @@ The hub updates a Windows node the way it updates any other ([node-update.md](no
 
 The first update needs a supervisor that passes `--supervised`: install once with a persona-link and personad from this change on. The hub sends the `personad-windows-<arch>.exe` it finds among its node builds (`~/.persona/bin/nodes`, "Node packages" in [node-update.md](node-update.md)), or the same program's `.exe.gz` from the immutable versioned release manifest. A Windows node's downloaded filename keeps `.exe`, including in the manager's cache.
 
+### Hot handover and safe supervisor replacement
+
+Windows nodes use the same `persona.handover/v2` state machine (`server/internal/sessionhost/handover`) as Unix nodes, with a Spawn adapter in place of `syscall.Exec`:
+
+- **Job Object breakaway prerequisite**: session hosts start with `CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NO_WINDOW` (`server/internal/osproc/runner_windows.go`) and fail closed when the enclosing Job Object lacks `JOB_OBJECT_LIMIT_BREAKAWAY_OK` (`osproc.CheckRunnerBreakaway`, `osproc.StartRunnerCommand`). The scheduled-task supervisor (`server/cmd/persona-link/supervise_windows.go`) sets and verifies `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK` (`0x2800`), so normal children still exit with the supervisor while detached session hosts survive node updates and supervisor restarts.
+- **Exit code 75 Spawn handover**: before exiting on Windows (`server/internal/nodeupdate/os_windows.go`, `server/internal/nodecmd/handover_spawn.go`, `server/internal/nodecmd/handover_windows.go`), the outgoing node checks Job breakaway capability, writes the `node-restarting` marker, records its active runtime named pipe under `run/handover/runtime-pipe.json`, cleanly closes its runtime pipe listener and attach transport/lock (which `os.Exit` skips in `defer`), sweeps stale AF_UNIX socket files, and exits with `nodeproto.RestartExitCode` (`75`). The supervisor restarts the replacement process immediately (typically 1–4 s, inside the 15 s MCP retry window) instead of waiting the 10 s non-75 delay. On startup, the replacement validates the pending generation in `run/handover`, reclaims the runtime pipe, rebuilds `node.sock`, and resumes or rolls back via exit `75` so the restored binary can take sessions back from the same snapshot.
+- **Safe `persona-link-service.exe` replacement and rollback**: older Windows installs whose `persona-link-service.exe` predates `JOB_OBJECT_LIMIT_BREAKAWAY_OK` (`LimitFlags=0x2000`) must upgrade the supervisor before enabling Windows hot handover. Use `scripts/operations/windows_link_service_upgrade.py`:
+
+  ```powershell
+  # 1. Rehearse backup, health check, breakaway check, reconnect check, and rollback in an isolated temp folder
+  python scripts/operations/windows_link_service_upgrade.py --drill --work-dir D:\temp\persona-drill
+
+  # 2. Validate candidate PE architecture and subsystem without stopping the live service
+  python scripts/operations/windows_link_service_upgrade.py --dry-run `
+    --target "$env:USERPROFILE\.persona\bin\persona-link-service.exe" `
+    --candidate D:\staging\persona-link.exe --convert-gui `
+    --backup-dir D:\backups\persona-link
+
+  # 3. Execute guarded live replacement (backs up first, verifies health + reconnect, rolls back automatically on failure)
+  python scripts/operations/windows_link_service_upgrade.py --confirm-live `
+    --target "$env:USERPROFILE\.persona\bin\persona-link-service.exe" `
+    --candidate D:\staging\persona-link.exe --convert-gui `
+    --backup-dir D:\backups\persona-link
+  ```
+
+  The script enforces four operational safety invariants in code: it backs up and SHA-256-verifies the existing `persona-link-service.exe` before stopping the scheduled task; it automatically restores the verified backup and confirms old-service recovery and node reconnection if startup, Job breakaway verification, or reconnection fails (manual rollback is also available via `--rollback --journal <path>`); it keeps backups and staging off `C:\` by default (refusing large writes to `C:\`); and it blocks any reboot (`shutdown`, `Restart-Computer`), WSL shutdown/termination (`wsl --shutdown`, `wsl -t`), or credential file read.
+
 ## Tray
 
 The tray icon is the Windows counterpart of the Mac menu bar App ([link.md](link.md), "Tray and menu bar App"): it shows the link's state and does what the App's menu does, item for item.
@@ -225,7 +252,7 @@ herdr has a native Windows build since 0.9.5 (ConPTY panes, [official notes](htt
   the config directory is `%APPDATA%\herdr` (or `herdr` under `$XDG_CONFIG_HOME` if that's set). `socket_windows.go` in `internal/herdr` dials by this rule, matching herdr's own
   `config_dir` / interprocess `GenericNamespaced`; `$HERDR_SOCKET_PATH` still takes precedence. The path itself isn't a file, so `SocketUp` checks whether the pipe exists.
 - **Shell in the pane**: herdr opens PowerShell by default on Windows, and the start commands the node types are POSIX shell syntax (`'…'` quoting, `A=1 cmd`). There are two ways to run Agents:
-  - **Git Bash as the pane shell**, the setup this page has always described. Set it in herdr's `%APPDATA%\herdr\config.toml`; the node then types its command directly:
+  - **Git Bash as the pane shell**. Set it in herdr's `%APPDATA%\herdr\config.toml`. In a new pane the node sends a short line that sources a self-deleting start file in the same shell.
 
     ```toml
     [terminal]
@@ -235,8 +262,8 @@ herdr has a native Windows build since 0.9.5 (ConPTY panes, [official notes](htt
   - **herdr's default PowerShell** (Windows PowerShell 5.1 or PowerShell 7), through a handoff to Git Bash (#8107); it needs the full Git for Windows. The node writes the Agent's POSIX command, with its `PERSONA_HOME` / `unset` prefix, to the same self-deleting 0600 start file as on macOS / Linux, and types one short PowerShell line that uses `&` to run Git Bash with `-ic` and source that file (`-ic` is how the node already reads launchers, so aliases, functions and `PATH` from `~/.bashrc` work). Only the Git Bash path and the file's path cross PowerShell, single-quoted with every single-quote character PowerShell knows doubled. When Git Bash cannot be found through `CLAUDE_CODE_GIT_BASH_PATH`, `git` or the standard install directories, the start fails with that reason before anything is typed; it never falls back to WSL's `bash`.
     **The handoff has not been confirmed on a real Windows machine yet**: its quoting and the choice of line are covered by tests on other systems and the Windows build compiles, nothing more. If a start fails in a PowerShell pane, set Git Bash as above and report what the pane showed in #8107.
 
-  Which of the two a start uses depends on the shell that will read the typed line. A host that says its new pane runs PowerShell or pwsh gets the handoff; a host that names any other shell is taken at its word. A new pane of classic herdr, which does not say, is asked once for its foreground program; when that is no known shell, `[terminal] default_shell` decides (found the way herdr finds its config: `HERDR_CONFIG_PATH`, `XDG_CONFIG_HOME`, `%APPDATA%\herdr`), and without either it is PowerShell. Git Bash or another POSIX shell gets the command typed directly, with no start file. `cmd.exe` is refused before anything is written or typed, with a message asking for PowerShell or Git Bash.
-  A pane a start adopts (Run Agent Here, a stopped session resumed in the terminal it left, a launcher or engine switch) is read from the programs in front of it, innermost last. When the innermost one is PowerShell or pwsh (`powershell.exe`, `pwsh.exe`, any case), the start takes the same handoff (#9854); Git Bash, including Git Bash started from PowerShell, gets the command it got before. This has not been confirmed on a real Windows machine either. The check that the pane is at a shell prompt, which comes first, is unchanged: it knows `pwsh` but not `powershell` or a name ending in `.exe`, so a pane whose front program herdr reports that way is refused as not at a shell prompt, with nothing typed (which names herdr reports on Windows has not been checked).
+  A host that reports PowerShell or pwsh for its new pane gets the handoff. When classic herdr leaves the shell unnamed, the node checks the foreground program, then `[terminal] default_shell` (`HERDR_CONFIG_PATH`, `XDG_CONFIG_HOME`, `%APPDATA%\herdr`), then defaults to PowerShell. Bash and sh source the start file in the pane. Other POSIX shells selected this way get the command typed directly. `cmd.exe` is refused before anything is written or typed.
+  For an adopted pane (Run Agent Here, a stopped session's terminal, a launcher or engine switch), the node reads the foreground programs, innermost last. An innermost PowerShell or pwsh selects the handoff (#9854) when the pane passes the shell-prompt check. The shared check recognizes executable names such as `bash.exe` and `pwsh.exe`. Adopted Git Bash panes keep their existing command handling.
   Launcher sync's `"shell": "bash"` and `"rc_file": "~/.bashrc"` describe the Git Bash that reads launcher definitions, not the shell in herdr's pane.
   **Not covered by the handoff**: a pane of Orca, Tern or herdr-core that names no shell (Orca opens Git Bash itself when it can, #9810); and classic herdr's own restore after it restarts, whose `resume_argv` is still a POSIX `eval` command that PowerShell cannot run. After a herdr restart, use the app's ordinary Resume, which opens a new pane.
 - **herdr has to stay resident in the user's desktop session**: a `herdr server` started from an ssh session exits with that session. Run `herdr.exe server` from a scheduled task that starts at logon (current user,
@@ -247,19 +274,24 @@ herdr has a native Windows build since 0.9.5 (ConPTY panes, [official notes](htt
   `claude` manually once on that computer to finish onboarding, or set `"hasCompletedOnboarding": true` in `%USERPROFILE%\.claude.json`.
 ## Local sockets
 
-The node's `node.sock`, `runtime.sock` and `node-attach.sock` are still AF_UNIX socket files on Windows (available since Windows 10 1803), under `%USERPROFILE%\.persona\`.
-They weren't switched to named pipes: Go's `net` supports them directly, so the hooks, persona-link and `--stdio` forwarding code didn't change a line. Listening, connecting, half-close (`CloseWrite`) and replacing a leftover socket file were verified on a real Windows 11 machine.
-Limits: the path can't exceed 108 bytes (a very deep `%USERPROFILE%` gives `bind: invalid argument`); permission bits like `0600` mean nothing on Windows, so it relies on the user directory's own ACL.
+The node's `runtime.sock` and `node-attach.sock` live under `%USERPROFILE%\.persona\`, and on Windows `node.sock` lives inside the DACL-isolated subdirectory `%USERPROFILE%\.persona\run\sock\node.sock` (`server/internal/nodeclient/socket_windows.go`, `server/internal/node/socket_windows.go`).
+All three remain AF_UNIX socket files (available since Windows 10 1803): Go's `net` supports them directly, and listening, connecting, half-close (`CloseWrite`), and replacing leftover socket files work natively.
+Because Windows ignores POSIX mode bits such as `0600` and top-level user directories can carry inherited group ACEs (such as sandbox user groups), the node creates `%USERPROFILE%\.persona\run\sock` and `%USERPROFILE%\.persona\run\handover` before calling `bind()` and locks each directory to a protected DACL granting full inheritable access exclusively to the current user and `NT AUTHORITY\SYSTEM` (`D:P(A;OICI;FA;;;<user>)(A;OICI;FA;;;SY)`). Every socket file bound inside `run\sock` inherits only those two ACEs with no bind-to-DACL race window, and both `Node.listenOnce` (`server/internal/node/hooks.go`) and standby (`server/internal/node/spool_standby.go`) fail closed if any other SID is present.
+`launch.key` and `node-restarting` remain directly under `%USERPROFILE%\.persona\`, and `nodeclient.Dial` falls back to `%USERPROFILE%\.persona\node.sock` during N/N-1 rolling upgrades if the isolated socket is not yet listening.
+Limits: the socket path still cannot exceed 108 bytes (a very deep `%USERPROFILE%` gives `bind: invalid argument`).
 
 **Runtimes on Node.js use a named pipe.** Node.js on Windows treats every `net.connect` path as a named pipe and cannot
 reach an AF_UNIX socket (`connect EACCES`), so the built-in Antigravity, opencode and Paseo companions never connected to
 `runtime.sock`: agy stayed the plain CLI launcher, which can start Agents but not the main chat. The node therefore also
 listens on `\\.\pipe\persona-runtime-<random>` and passes that path to the companions it starts (`--socket` and
-`PERSONA_RUNTIME_SOCKET`; `server/internal/node/runtimepipe_windows.go`). The name is new on every start and handed only
-to processes the node starts, after the node owns the pipe, so nobody can create it first. Its DACL allows only the
-node's account, remote clients are refused, and its handles are not inheritable. As on the socket, the node does not know
-the connecting process. If the pipe cannot be created, the node logs `runtime pipe:` and passes `runtime.sock` as before.
-A runtime started by hand on Windows still defaults to `runtime.sock` and cannot connect.
+`PERSONA_RUNTIME_SOCKET`; `server/internal/node/runtimepipe_windows.go`). The name is random on every fresh start and handed only
+to processes the node starts, after the node owns the pipe, so nobody can create it first. Across a Windows Spawn handover, the
+outgoing node saves its active pipe name inside the protected `run\handover` directory and waits for its pipe listener to close
+before exiting with code `75`; the replacement node reclaims that exact pipe exclusively (`FILE_FLAG_FIRST_PIPE_INSTANCE`, retrying
+briefly while the old kernel handle releases) so surviving companion processes reconnect without interruption, falling back to a fresh
+random pipe name if reclaim fails. Its DACL allows only the node's account, remote clients are refused, and its handles are not
+inheritable. As on the socket, the node does not know the connecting process. If the pipe cannot be created, the node logs
+`runtime pipe:` and passes `runtime.sock` as before. A runtime started by hand on Windows still defaults to `runtime.sock` and cannot connect.
 
 ## Orca
 

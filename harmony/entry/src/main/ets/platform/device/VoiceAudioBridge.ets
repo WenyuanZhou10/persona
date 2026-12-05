@@ -3,19 +3,52 @@ import { audio } from '@kit.AudioKit';
 const PLAYBACK_BUFFER_SECONDS: number = 3;
 const DEFAULT_OUTPUT_RATE: number = 24000;
 
-/** Foreground-only PCM16 mono capture and playback for the voice extension. */
+/** PCM16 mono capture and playback for the voice extension with live input/output level metering. */
 export class VoiceAudioBridge {
   private capturer: audio.AudioCapturer | undefined;
   private renderer: audio.AudioRenderer | undefined;
   private readListener: ((data: ArrayBuffer) => void) | undefined;
   private writeListener: audio.AudioRendererWriteDataCallback | undefined;
   private sender: ((payload: ArrayBuffer) => void) | undefined;
+  private levelListener: ((inputLevel: number, outputLevel: number) => void) | undefined;
+  private inputLevel: number = 0;
+  private outputLevel: number = 0;
+  private lastLevelAt: number = 0;
   private muted: boolean = false;
   private generation: number = 0;
   private playback: Uint8Array[] = [];
   private playbackOffset: number = 0;
   private playbackBytes: number = 0;
   private maxPlaybackBytes: number = DEFAULT_OUTPUT_RATE * 2 * PLAYBACK_BUFFER_SECONDS;
+
+  setLevelListener(listener: ((inputLevel: number, outputLevel: number) => void) | undefined): void {
+    this.levelListener = listener;
+  }
+
+  private sampleRms(pcm: Uint8Array): number {
+    const samples = Math.floor(pcm.length / 2);
+    if (samples <= 0) return 0;
+    let sumSq = 0;
+    const step = Math.max(1, Math.floor(samples / 120));
+    let count = 0;
+    for (let i = 0; i < samples; i += step) {
+      let val = (pcm[i * 2 + 1] << 8) | pcm[i * 2];
+      if (val >= 0x8000) val -= 0x10000;
+      const n = val / 32768;
+      sumSq += n * n;
+      count++;
+    }
+    return count > 0 ? Math.max(0, Math.min(1, Math.sqrt(sumSq / count) * 3.2)) : 0;
+  }
+
+  private emitLevels(): void {
+    const listener = this.levelListener;
+    if (!listener) return;
+    const now = Date.now();
+    if (now - this.lastLevelAt < 90) return;
+    this.lastLevelAt = now;
+    listener(this.muted ? 0 : this.inputLevel, this.outputLevel);
+  }
 
   /** Bounds the short window in which the extension may speak before the renderer has finished starting. */
   setPlaybackRate(outputRate: number): void {
@@ -72,7 +105,13 @@ export class VoiceAudioBridge {
         const captured = new Uint8Array(audioData);
         captured.set(source);
         if (captured.length % 2 !== 0) return;
-        if (this.muted) captured.fill(0);
+        if (this.muted) {
+          captured.fill(0);
+          this.inputLevel = 0;
+        } else {
+          this.inputLevel = this.sampleRms(captured);
+        }
+        this.emitLevels();
         this.sender(audioData);
       };
       this.readListener = read;
@@ -101,6 +140,8 @@ export class VoiceAudioBridge {
     this.playback = [];
     this.playbackOffset = 0;
     this.playbackBytes = 0;
+    this.outputLevel = 0;
+    this.emitLevels();
     this.renderer?.flush().catch(() => undefined);
   }
 
@@ -111,6 +152,8 @@ export class VoiceAudioBridge {
 
   private async releaseAudio(): Promise<void> {
     this.sender = undefined;
+    this.inputLevel = 0;
+    this.outputLevel = 0;
     this.playback = [];
     this.playbackOffset = 0;
     this.playbackBytes = 0;
@@ -172,6 +215,8 @@ export class VoiceAudioBridge {
         this.playbackOffset = 0;
       }
     }
+    this.outputLevel = written > 0 ? this.sampleRms(output.subarray(0, written)) : 0;
+    this.emitLevels();
     return audio.AudioDataCallbackResult.VALID;
   }
 }

@@ -33,6 +33,29 @@ internal class PinnedInboxRepository(val base: InboxRepository, val pins: Manage
     override suspend fun personaContext(itemId: String) = withContext(pins) { base.personaContext(itemId) }
     override suspend fun draftReply(itemId: String, instruction: String) = withContext(pins) { base.draftReply(itemId, instruction) }
     override suspend fun actOnSuggestion(request: SuggestionRequest) = withContext(pins) { base.actOnSuggestion(request) }
+    override fun peekInboxSenders(itemId: String, version: Long?, manager: String?) =
+        base.peekInboxSenders(itemId, version, manager ?: pins.manager(listOf("inbox", InboxItemKey.hubId(itemId), "senders")))
+    override suspend fun inboxSenders(itemId: String, version: Long?, force: Boolean) =
+        withContext(pins) { base.inboxSenders(itemId, version, force) }
+    override fun invalidateInboxSenders(itemId: String) = base.invalidateInboxSenders(itemId)
+    override fun peekMessagingSenders(
+        source: String,
+        conversationId: String,
+        account: String?,
+        replyTo: String?,
+        thread: Boolean,
+        manager: String?,
+    ) = base.peekMessagingSenders(
+        source,
+        conversationId,
+        account,
+        replyTo,
+        thread,
+        manager ?: pins.manager(listOf("messaging", source, "conversations", conversationId, "senders")),
+    )
+    override suspend fun messagingSenders(source: String, conversationId: String, account: String?, replyTo: String?, thread: Boolean, force: Boolean) =
+        withContext(pins) { base.messagingSenders(source, conversationId, account, replyTo, thread, force) }
+    override fun invalidateMessagingSenders(source: String, conversationId: String) = base.invalidateMessagingSenders(source, conversationId)
     override suspend fun handOff(request: InboxHandOffRequest) = withContext(pins) { base.handOff(request) }
     override suspend fun replyStatus(target: ReplyTarget, clientId: String) = withContext(pins) { base.replyStatus(target, clientId) }
     override suspend fun verifyReply(target: ReplyTarget, clientId: String) = withContext(pins) { base.verifyReply(target, clientId) }

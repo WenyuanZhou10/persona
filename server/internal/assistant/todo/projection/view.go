@@ -52,17 +52,21 @@ func View(f Facts, now time.Time) assistantwire.TodoSummary {
 
 // place is f's placement at now, next_change_at included.
 func place(f *Facts, now time.Time) placement {
-	r := read(f, now)
-	if f.Canonical != nil {
-		return r.canonicalPlace()
+	p := read(f, now).place()
+	if f.Canonical == nil {
+		p.NextChangeAt = nextChange(f, now, p.TodoSummary)
 	}
-	p := r.legacyPlace()
-	p.NextChangeAt = nextChange(f, now, p.TodoSummary)
 	return p
 }
 
 // place is used when rendering a related row without its next change.
 func (r *reading) place() placement {
+	if wait := r.f.StartWait; wait != nil && !r.f.closed() {
+		p := r.at(assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked)
+		p.wait, p.Since, p.boardSection = copyWait(*wait), wait.Since, "waiting"
+		p.Line = line(assistantwire.TodoLineKeyParked, assistantwire.TodoLineArgReason, wait.Reason)
+		return p
+	}
 	if r.f.Canonical != nil {
 		return r.canonicalPlace()
 	}
@@ -819,8 +823,8 @@ func (r *reading) waiting() (placement, bool) {
 		p := r.at(assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonSomeoneElse)
 		p.Line, p.Since = line(assistantwire.TodoLineKeyRunWaits, "run", rn.title(), "on", waitsOn(*rn.s)), utc(rn.since())
 		// When the hub looks next ranks it; that moment passing changes nothing by itself, as a park's end does not.
-		if w := rn.s.Work.WakeAt; w != nil {
-			p.wake = *w
+		if w := rn.s.Work.WakeAt; !w.IsZero() {
+			p.wake = w
 		}
 		p.wait = buildRunWaitsWait(rn)
 		return p, true
@@ -1033,6 +1037,22 @@ func nextChange(f *Facts, now time.Time, v assistantwire.TodoSummary) time.Time 
 	return time.Time{}
 }
 
+// NextReadBoundary also includes time changes that affect wait details without changing the summary.
+func NextReadBoundary(facts *Facts, now time.Time) time.Time {
+	var next time.Time
+	if supervision := facts.Supervision; supervision != nil {
+		if parked := supervision.Parked; parked != nil && parked.FollowUpAt.After(now) {
+			next = parked.FollowUpAt
+		}
+	}
+	for _, at := range moments(facts, now) {
+		if next.IsZero() || at.Before(next) {
+			next = at
+		}
+	}
+	return next
+}
+
 // moments are the ends after now of every window the rules read for f and its steps: a failed start's 48 hours,
 // closed or seen work's 24 hours, a PR's freshness, a usage limit's reset and grace, a scheduled retry's wake and
 // grace, Someday's return, and the 48 hours to the Inactive mark or the end of a due day.
@@ -1067,7 +1087,7 @@ func moments(f *Facts, now time.Time) []time.Time {
 		if reset := usageLimitReset(s); reset != nil {
 			add(reset.Add(usageLimitGrace))
 		}
-		if w := s.Work; w != nil && w.On == proto.WaitTransient && w.WakeAt != nil {
+		if w := s.Work; w != nil && w.On == proto.WaitTransient && !w.WakeAt.IsZero() {
 			add(w.WakeAt.Add(retryGrace))
 		}
 	}

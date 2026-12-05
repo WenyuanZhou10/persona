@@ -7,9 +7,9 @@ import SwiftUI
 // while the conversation has tasks that finished in the last 24 hours (#10922). The split is
 // `AssistantEntries`, a port of the web's `assistantEntries` (web/src/lib/assistant-entries.ts, Android's
 // AssistantEntries.kt, #3387) replaying the shared fixture spec/fixtures/entries/cases.json. Each entry opens a tray above
-// the bar, one at a time; the entries are drawn as the old dock's capsules (`DockCapsule`), so the bar is as low. In the
-// main conversation, Notifications (AssistantNotificationsPage.swift) replaces the legacy Held Pushes entry so silent
-// and unhandled notifications are always reachable without duplicate entries (#21610).
+// the bar, one at a time; the entries are drawn as the old dock's capsules (`DockCapsule`), so the bar is as low. What
+// Persona told you (silent and held notifications included) is the Inbox's History tab (#22964), not an entry here: the
+// bar holds only what needs you or is under way.
 
 /// One of the bar's entries, and the tray it opens. Finished is there only while it lists something, or its tray is open.
 nonisolated enum ActionTray: String, CaseIterable, Identifiable, Sendable {
@@ -594,6 +594,7 @@ struct AssistantActionBar: View {
         let content = Self.content(conversation, key: key)
         let row = entryRow
         let inMain = conversation == AppModel.shared.assistantMain?.sessionID && AppModel.shared.api != nil
+        let dockIDs = dock != nil ? QuestionDock.cards(own: dockOwn, conversation: conversation).map(\.id) : []
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             if let open {
                 tray(open, content)
@@ -606,20 +607,17 @@ struct AssistantActionBar: View {
             // sideways instead of running off its edge, as on the web and Android (#10922); while they fit nothing moves.
             ScrollView(.horizontal, showsIndicators: false) {
                 row {
-                    if let dock {
-                        let ids = QuestionDock.cards(own: dockOwn, conversation: conversation).map(\.id)
-                        if !ids.isEmpty {
-                            QuestionDockEntry(count: ids.count, arrived: QuestionDockLogic.arrived(ids, seen: dock.seen),
-                                              open: dock.showing(ids)) {
-                                Haptics.tap()
-                                withAnimation(Theme.Motion.state) {
-                                    if dock.showing(ids) {
-                                        dock.fold(ids)
-                                    } else {
-                                        open = nil
-                                        wrapUpOpen = false
-                                        dock.show()
-                                    }
+                    if let dock, !dockIDs.isEmpty {
+                        QuestionDockEntry(count: dockIDs.count, arrived: QuestionDockLogic.arrived(dockIDs, seen: dock.seen),
+                                          open: dock.showing(dockIDs)) {
+                            Haptics.tap()
+                            withAnimation(Theme.Motion.state) {
+                                if dock.showing(dockIDs) {
+                                    dock.fold(dockIDs)
+                                } else {
+                                    open = nil
+                                    wrapUpOpen = false
+                                    dock.show()
                                 }
                             }
                         }
@@ -633,11 +631,6 @@ struct AssistantActionBar: View {
                             }
                         }
                     }
-                    #if os(iOS)
-                    if inMain {
-                        AssistantNotificationsActionBarEntry()
-                    }
-                    #endif
                     // A Mac the model operates (the screen-share module's pill), as the entries.
                     ForEach(Modules.registry.views(at: .chatFooter).filter { $0.shows(.init(activity: computer)) }) {
                         $0.view(.init(activity: computer)).background(Theme.pageBackground, in: .capsule)
@@ -655,6 +648,8 @@ struct AssistantActionBar: View {
         .onChange(of: open) { if open == nil { expanded = []; drawn = []; planChoices = [:] } else { wrapUpOpen = false } }
         // The pager steps aside while a tray is open (#12831).
         .onChange(of: open != nil || wrapUpOpen, initial: true) { _, tray in dock?.trayOpen = tray }
+        // Keeps QuestionDockState synchronized for scroll-collapse and non-occlusion without making ChatView observe TasksStore (#22140).
+        .onChange(of: dockIDs, initial: true) { _, ids in dock?.syncCards(ids) }
         .onChange(of: inMain) { _, inMain in if !inMain { wrapUpOpen = false } }
         #if DEBUG
         .onAppear {

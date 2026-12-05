@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -69,6 +70,11 @@ func (n *Node) codexResumableIn(ctx context.Context, id string, pass *codexListP
 	}
 	if n.codexRemoteConnecting(src.home) { // its app-server may own the thread once it is back
 		return false
+	}
+	if _, err := resolveCodexRolloutPath(src.path, pass); errors.Is(err, os.ErrNotExist) {
+		if moved := rolloutPathIn(src.home, src.thread, pass); moved != "" {
+			src.path = moved
+		}
 	}
 	o := readCodexOriginIn(src.path, pass)
 	if o.exec || o.sub || o.parent != "" || o.guardian {
@@ -206,8 +212,8 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 	previousMode := st.AppMode
 	if mode != "" {
 		st.AppMode = "" // An explicit non-plan choice restores the launcher's own permission behavior.
-		if mode == "plan" {
-			st.AppMode = mode
+		if codexModeIsReadOnly(mode) {
+			st.AppMode = proto.ModePlan
 		}
 	}
 	complete := mine && st.Launcher != "" && st.Cwd != ""
@@ -229,11 +235,15 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 	}
 	if !complete {
 		src, ok := n.codexSource(id)
-		if !ok || src.path == "" {
+		path := ""
+		if ok {
+			path = firstNonEmpty(n.codexPath(id), src.path)
+		}
+		if !ok || path == "" {
 			return refusal(codexResumeRefused, "Codex 会话请在电脑上恢复（codex resume）：找不到它的会话记录。", nil)
 		}
 		st.Launcher = n.codexResumeLauncher(ctx, launcher)
-		st.Cwd = metaOf(src.home, src.path).cwd
+		st.Cwd = metaOf(src.home, path).cwd
 	}
 	err := n.resumeOtherWith(ctx, id, st, text, images)
 	if err != nil && encryptedCodexFailure(err.Error()) {
@@ -269,7 +279,7 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 func (n *Node) resumeCodexSession(ctx context.Context, id, launcher, prompt, mode string) (*proto.Session, error) {
 	defer n.typing.lock(id)() // not while a message to it is resuming it too
 	if a, ok := n.agent(id); ok {
-		if mode == "plan" {
+		if codexModeIsReadOnly(mode) {
 			return nil, readonlyStartUnsupported() // A concurrent start cannot receive new CLI permission flags.
 		}
 		return n.sessionFor(id, a), nil
@@ -283,7 +293,7 @@ func (n *Node) resumeCodexSession(ctx context.Context, id, launcher, prompt, mod
 	}
 	a, ok := n.agent(id)
 	if !ok {
-		return nil, fmt.Errorf("Codex 没有接上会话 %s", id)
+		return nil, refusal(codexResumeRefused, fmt.Sprintf("Codex 没有接上会话 %s", id), nil)
 	}
 	return n.sessionFor(id, a), nil
 }

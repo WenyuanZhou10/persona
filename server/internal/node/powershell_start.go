@@ -7,10 +7,12 @@ import (
 
 // windowsPowerShellPane identifies a pane that reads PowerShell while its Agent start file is read by Git Bash.
 // windowsCmdPane identifies cmd.exe, which cannot read either the POSIX line or the PowerShell handoff.
+// windowsGitBashShell identifies Git Bash in a new classic Herdr pane.
 // The Windows platform files produce these values; other platforms never produce them.
 const (
 	windowsPowerShellPane = "windows-powershell"
 	windowsCmdPane        = "windows-cmd"
+	windowsGitBashShell   = "windows-git-bash"
 )
 
 // windowsShellName normalizes a Windows shell program without depending on the test machine's path semantics.
@@ -26,22 +28,21 @@ func windowsPowerShellProgram(shell string) bool {
 	return shell == "powershell" || shell == "pwsh"
 }
 
-// windowsShellProgram recognizes a shell only for a new classic-herdr pane's decision. The shared shellProgram and
-// takesAssign retain main's behavior; case, slashes and .exe are normalized only here.
+// windowsShellProgram includes cmd and Windows PowerShell for the classic pane's dispatch decision.
 func windowsShellProgram(shell string) bool {
 	name := windowsShellName(shell)
-	return name == "cmd" || windowsPowerShellProgram(shell) || shells[name]
+	return name == "cmd" || name == "powershell" || shells[name]
 }
 
-// windowsClassicShellKind maps only the two failing classic-pane cases to new behavior. A POSIX or unknown shell gets
-// main's unnamed-shell value, so its directly typed command and environment stay byte-for-byte unchanged.
+// windowsClassicShellKind selects the dispatch mode for the shells classic Herdr uses on Windows.
 func windowsClassicShellKind(shell string) string {
-	name := windowsShellName(shell)
-	switch {
-	case name == "powershell" || name == "pwsh":
+	switch windowsShellName(shell) {
+	case "powershell", "pwsh":
 		return windowsPowerShellPane
-	case name == "cmd":
+	case "cmd":
 		return windowsCmdPane
+	case "bash", "sh":
+		return windowsGitBashShell
 	default:
 		return ""
 	}
@@ -99,6 +100,10 @@ func windowsAdoptedPaneShells(names []string) []string {
 // A shell's name never selects the handoff by itself.
 func powerShellPane(shells ...string) bool {
 	return len(shells) == 1 && shells[0] == windowsPowerShellPane
+}
+
+func windowsGitBashPane(shells ...string) bool {
+	return len(shells) == 1 && shells[0] == windowsGitBashShell
 }
 
 // startCommandShells are the shells that read the command inside a start file. A Windows PowerShell pane only reads

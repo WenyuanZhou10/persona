@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -518,7 +519,7 @@ func TestAssistantAppModeWinsOverTranscript(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
 	var saved []sessionState
 	n.state.persist = func(_ string, v sessionState) { saved = append(saved, v) }
-	n.state.put(id, sessionState{Launcher: "claude", Cwd: "/home/u/.persona/assistant"})
+	n.state.put(id, sessionState{Launcher: "claude", Cwd: identity.AssistantDir(n.home)})
 
 	if err := n.setModes(context.Background(), id, "acceptEdits", "high"); err != nil {
 		t.Fatal(err)

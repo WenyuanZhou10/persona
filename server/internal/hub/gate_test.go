@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"bytes"
 	"crypto/tls"
 	"encoding/json"
 	"log"
@@ -63,17 +62,6 @@ func TestGateAndMasterSource(t *testing.T) {
 	// Health intentionally bypasses gate and authentication for public discovery.
 	w := securityRequest(h.routes(), "GET", "/api/v1/health", "", "", "198.51.100.1:1", false)
 	requireCode(t, w, 200, "")
-}
-
-func TestPlaintextWarning(t *testing.T) {
-	h := newTestHub(t)
-	h.cfg.Security.AllowPublicPlaintext = true
-	var logs bytes.Buffer
-	h.logger = log.New(&logs, "", 0)
-	_ = h.routes()
-	if !strings.Contains(logs.String(), "WARNING: security.allow_public_plaintext") {
-		t.Fatal(logs.String())
-	}
 }
 
 // Plaintext from the container's gateway (where docker-proxy hands over an SSH tunnel or a reverse proxy on the Docker

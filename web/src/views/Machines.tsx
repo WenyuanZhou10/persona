@@ -47,7 +47,7 @@ export { Spark } from "./machines/MachineMetricsSummary";
 import { useScopedMachines, useScopedTodos } from "../lib/current-assistant";
 import { t } from "../i18n";
 import { ResourcesSummary, type ResourcesSection } from "./machines/ResourcesSummary";
-import { prefersReducedMotion } from "../ui/stream/motion";
+import { scrollBehavior } from "../ui/stream/motion";
 
 const MachineDetail = lazyPage(() => import("./machines/MachineDetail").then(m => m.MachineDetail));
 const ResourcesPanel = lazyPage(() => import("./machines/ResourcesPanel").then((m) => m.ResourcesPanel));
@@ -57,7 +57,7 @@ const UsagePanel = lazy(() => import("./UsagePopover").then((m) => ({ default: m
 
 /** Brings a section of the page into view (a card's title, or a link from elsewhere with `resourcesSection`). */
 function showSection(s: ResourcesSection) {
-  document.getElementById(`resources-${s}`)?.scrollIntoView?.({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+  document.getElementById(`resources-${s}`)?.scrollIntoView?.({ block: "start", behavior: scrollBehavior() });
 }
 
 // The cloud servers no computer is linked to (docs/design/machine-cloud-ops.md "The web"): its own chunk, loaded only

@@ -70,6 +70,7 @@ func startPrelude(launch host.Launcher, shells ...string) string {
 // word of a no-op: the file's path does not hold it, and the shell's not-found lines for the file's command start with
 // that path (shellMisses skips the lines that hold the anchor).
 func startLine(path, anchor string, shells ...string) string {
+	path = startFileShellPath(path, shells...)
 	line := ". " + shellQuote(path)
 	for _, s := range shells {
 		if strings.TrimPrefix(filepath.Base(s), "-") == "fish" {
@@ -80,6 +81,14 @@ func startLine(path, anchor string, shells ...string) string {
 		line += " && true " + shellQuote(anchor)
 	}
 	return line
+}
+
+// startFileShellPath uses the spelling Git Bash accepts without escaping each Windows path separator.
+func startFileShellPath(path string, shells ...string) string {
+	if windowsGitBashPane(shells...) {
+		return strings.ReplaceAll(path, `\`, "/")
+	}
+	return path
 }
 
 // startLineChoice is the line typed for cmd: cmd itself when the pane cannot use a start file, the POSIX source line
@@ -104,7 +113,7 @@ func writeStartScript(dir, cmd, prelude string) (string, error) {
 
 // writeStartScriptContent is writeStartScript that also returns the exact bytes written, so a failed start can
 // preserve the script after its first line and done() delete it (#21297).
-func writeStartScriptContent(dir, cmd, prelude string) (string, []byte, error) {
+func writeStartScriptContent(dir, cmd, prelude string, shells ...string) (string, []byte, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", nil, err
 	}
@@ -112,7 +121,8 @@ func writeStartScriptContent(dir, cmd, prelude string) (string, []byte, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	content := []byte(startScript(f.Name(), cmd, prelude))
+	path := startFileShellPath(f.Name(), shells...)
+	content := []byte(startScript(path, cmd, prelude))
 	_, err = f.Write(content)
 	if cerr := f.Close(); err == nil {
 		err = cerr
@@ -121,7 +131,7 @@ func writeStartScriptContent(dir, cmd, prelude string) (string, []byte, error) {
 		_ = os.Remove(f.Name())
 		return "", nil, err
 	}
-	return f.Name(), content, nil
+	return path, content, nil
 }
 
 // runAgentCommand types cmd, built with agentCommand for shells, into the new pane created (typeStart). The returned
@@ -172,6 +182,9 @@ func (t *typedStart) preserveScript() (name string, content []byte) {
 // again types the same line once more, for a shell that did not take it (startLineRejected): its start file is still
 // there, so nothing of it ran. A file the shell has read (and removed) is not typed again.
 func (t *typedStart) again(ctx context.Context) error {
+	if herdrCoreProgramIn(ctx) != nil {
+		return errors.New("a native terminal start cannot be replayed")
+	}
 	if t.path != "" {
 		if _, err := os.Stat(t.path); err != nil {
 			return fmt.Errorf("the start file is gone (the shell ran it): %w", err)
@@ -184,7 +197,7 @@ func (t *typedStart) again(ctx context.Context) error {
 }
 
 // typeStart types cmd, built with agentCommand for shells, into the new pane created: through a start file in the
-// node's directory, for a herdr, herdr-core or Orca pane whose shells source one (takesAssign), with anchor on the typed
+// node's directory, for a pane whose shell can source it (typesStartFile), with anchor on the typed
 // line (startLine); else as it is. When the pane does not take it, the tab is closed (closeNewTab) and
 // pane_send_failed comes back as terminalNotReady.
 func (n *Node) typeStart(ctx context.Context, launch host.Launcher, created *host.Created, ws, anchor, cmd string, shells ...string) (*typedStart, error) {
@@ -194,6 +207,10 @@ func (n *Node) typeStart(ctx context.Context, launch host.Launcher, created *hos
 // typeStartMode is typeStart with closeOnError controlling only its own failure cleanup. Work agents keep the terminal
 // on every error because launch.Run cannot prove an accepted command did not run; other starts retain closeNewTab.
 func (n *Node) typeStartMode(ctx context.Context, launch host.Launcher, created *host.Created, ws, anchor, cmd string, closeOnError bool, shells ...string) (*typedStart, error) {
+	if herdrCoreProgramIn(ctx) != nil {
+		// terminal.run already started this program. No shell, start file, or input.
+		return &typedStart{launch: launch, created: created}, nil
+	}
 	if err := windowsPaneShellError(shells...); err != nil {
 		if closeOnError {
 			n.closeNewTab(ctx, launch, created, ws)
@@ -220,7 +237,7 @@ func (n *Node) typeStartMode(ctx context.Context, launch host.Launcher, created 
 	if useStartFile {
 		// The Agent's own systemd scope, where the computer has one to give (agentscope.go, #18675).
 		prelude := startPrelude(launch, shells...) + agentScopeLines(agentScopeUnit(anchor, strconv.FormatInt(time.Now().UnixNano(), 36)), shells...)
-		path, content, err := writeStartScriptContent(n.dir, cmd, prelude)
+		path, content, err := writeStartScriptContent(n.dir, cmd, prelude, shells...)
 		if err != nil {
 			if closeOnError {
 				n.closeNewTab(ctx, launch, created, ws)
@@ -243,7 +260,7 @@ func (n *Node) typeStartMode(ctx context.Context, launch host.Launcher, created 
 	if err := launch.Run(ctx, created.Pane, t.line); err != nil {
 		t.done()
 		if closeOnError {
-			n.closeNewTab(ctx, launch, created, ws)
+			n.closeFailedStartTab(ctx, launch, created, ws, anchor)
 			return nil, startRunError(err)
 		}
 		return t, startRunError(err)
@@ -254,7 +271,8 @@ func (n *Node) typeStartMode(ctx context.Context, launch host.Launcher, created 
 // typesStartFile: runAgentCommand types `. <file>` into a POSIX pane, or a PowerShell line that has Git Bash read
 // the file on Windows, rather than typing the command itself.
 func (n *Node) typesStartFile(launch host.Launcher, shells ...string) bool {
-	return n.dir != "" && (powerShellPane(shells...) || startsFromFile(launch) && takesAssign(shells...))
+	return n.dir != "" && (powerShellPane(shells...) ||
+		startsFromFile(launch) && (windowsGitBashPane(shells...) || takesAssign(shells...)))
 }
 
 // startsFromFile: the launcher's panes get a start file (herdr, herdr-core, Orca) rather than the command typed out.

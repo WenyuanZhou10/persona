@@ -5,6 +5,7 @@ import persona.core.contracts.*
 import persona.core.contracts.api.*
 import persona.core.data.ContinuityAdapter.Input
 import persona.core.data.ContinuityAdapter.Batch
+import persona.core.domain.ContinuityReducer.Gap
 import persona.core.domain.ContinuitySync.Action
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -14,6 +15,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.*
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.logging.Level
+import java.util.logging.Logger
 
 /**
  * Owns continuity for one pairing. Message bodies synchronize only for observed chats, chats closed within
@@ -42,6 +45,8 @@ class HubChatRepository(
     /** How many of its newest items a chat nobody observes keeps; the hub's catch-up page holds as many. */
     private val unobservedItems: Int = UNOBSERVED_ITEMS,
     private val continuityFactory: (String, (ContinuityAdapter.Applied) -> Unit) -> ContinuityAdapter = ContinuityAdapters::create,
+    /** Bounded backoff delays (ms) for retryable `/items` tail-load failures (#22336); injectable for deterministic tests. */
+    private val itemsAutoRetryDelaysMillis: LongArray = ITEMS_AUTO_RETRY_DELAYS_MS,
 ) : ChatRepository, StructuralChatRepository {
     private class Entry(val key: SessionKey, val scope: CoroutineScope) {
         lateinit var continuity: ContinuityAdapter
@@ -112,7 +117,28 @@ class HubChatRepository(
         /** Detached pure-rewind branches from the latest page or items push (#18238). Guarded by [lock]. */
         var tailBranches: List<TailBranch> = emptyList()
         var tailBranchesHistory: String? = null
+        /** True only after an authoritative (non-fallback) latest page or catch-up committed. Guarded by [lock]. */
+        var anchored = false
+        /** True when displayed items came from a degraded `fallback: true` page. Guarded by [lock]. */
+        var partial = false
+        /** Tail `/items` load failure shown when empty or unanchored (#22336). Guarded by [lock]. */
+        var pageError: String? = null
+        var pageErrorKind: ItemsErrorKind? = null
+        var retrying = false
+        var autoRetryPending = false
+        var autoRetryDeferred = false
+        var autoRetryAttempts = 0
+        var autoRetryJob: Job? = null
+        /** Tracks async page/backlog metadata until `consumeAsync` applies the operation. */
+        val pendingPageMeta = mutableMapOf<Long, PendingPageMeta>()
+        val pendingBacklogFallbacks = mutableMapOf<Long, Boolean>()
     }
+
+    private data class PendingPageMeta(
+        val fallback: Boolean,
+        val moreAfter: Boolean = false,
+        val reloadOrLatest: Boolean = false,
+    )
 
     private val entries = LinkedHashMap<SessionKey, Entry>(64, 0.75f, true)
     private val images = ImageBytesCache()
@@ -134,13 +160,78 @@ class HubChatRepository(
                                 if (changed && entry.continuity.asynchronous) publish(entry)
                             }
                         }
-                        val input = Input.Push(Batch(event.items, event.history,
-                            event.fromSeq, event.toSeq, event.backlog, event.hasMore, event.moreAfter))
-                        val actions = if (entry.continuity.asynchronous) acceptAsync(entry, input)?.requests.orEmpty()
-                        else pushSynchronous(entry, input)
-                        dispatch(entry, actions)
-                        if (!entry.continuity.asynchronous && entry.persistPending.compareAndSet(false, true))
-                            entry.scope.launch { persist(entry) }
+                        val pushPlan = entry.lock.withLock {
+                            val unanchoredIncremental = !event.backlog && event.hasMore == null && !entry.anchored
+                            when {
+                                event.backlog && event.fallback -> {
+                                    val effectiveHasMore = entry.reducer.hasMore != false || event.hasMore == true
+                                    PushPlan.Fallback(Input.Older(event.items, hasMore = effectiveHasMore))
+                                }
+                                unanchoredIncremental -> {
+                                    // Non-authoritative incremental WS push while unanchored (regardless of pageError
+                                    // or fromSeq) must NEVER advance covered, clear pageError, or abort auto-retry.
+                                    if (event.items.isEmpty()) {
+                                        PushPlan.Ignore
+                                    } else if (entry.reducer.covered == 0 && !entry.reducer.loadedOnce) {
+                                        val maxSeq = event.items.maxOf { it.seq }.coerceAtLeast(1)
+                                        PushPlan.UnanchoredIncremental(
+                                            Input.Push(Batch(event.items, history = null, fromSeq = 1, toSeq = maxSeq,
+                                                backlog = false, hasMore = null, moreAfter = false)),
+                                        )
+                                    } else {
+                                        val preservedHasMore = entry.reducer.hasMore != false
+                                        PushPlan.UnanchoredIncremental(Input.Older(event.items, hasMore = preservedHasMore))
+                                    }
+                                }
+                                else -> PushPlan.Normal(
+                                    Input.Push(Batch(event.items, event.history, event.fromSeq, event.toSeq,
+                                        event.backlog, event.hasMore, event.moreAfter)),
+                                    backlogFallback = if (event.backlog) event.fallback else null,
+                                )
+                            }
+                        }
+                        when (pushPlan) {
+                            PushPlan.Ignore -> Unit
+                            is PushPlan.Fallback -> {
+                                if (entry.continuity.asynchronous) {
+                                    acceptAsync(entry, pushPlan.input, backlogFallback = true)
+                                    entry.lock.withLock {
+                                        entry.partial = true
+                                        firstPageIn(entry)
+                                        if (entry.pageErrorKind != ItemsErrorKind.Unavailable) scheduleAutoRetryLocked(entry)
+                                        publish(entry, verified = false)
+                                    }
+                                } else {
+                                    entry.lock.withLock {
+                                        entry.continuity.accept(pushPlan.input)
+                                        entry.partial = true
+                                        firstPageIn(entry)
+                                        if (entry.pageErrorKind != ItemsErrorKind.Unavailable) scheduleAutoRetryLocked(entry)
+                                        publish(entry, verified = false)
+                                    }
+                                }
+                            }
+                            is PushPlan.UnanchoredIncremental -> {
+                                if (entry.continuity.asynchronous) {
+                                    acceptAsync(entry, pushPlan.input)
+                                } else {
+                                    entry.lock.withLock {
+                                        entry.continuity.accept(pushPlan.input)
+                                        firstPageIn(entry)
+                                        publish(entry, verified = false)
+                                    }
+                                }
+                            }
+                            is PushPlan.Normal -> {
+                                val actions = if (entry.continuity.asynchronous) {
+                                    acceptAsync(entry, pushPlan.input, backlogFallback = pushPlan.backlogFallback)?.requests.orEmpty()
+                                } else pushSynchronous(entry, pushPlan.input, fallback = event.fallback)
+                                dispatch(entry, actions)
+                                if (!entry.continuity.asynchronous && !event.fallback && entry.lock.withLock { entry.anchored } &&
+                                    entry.persistPending.compareAndSet(false, true)
+                                ) entry.scope.launch { persist(entry) }
+                            }
+                        }
                     }
                     is DeltaEvent -> existing(SessionKey(event.machineId, event.sessionId))?.let { entry ->
                         entry.ready.await()
@@ -214,12 +305,14 @@ class HubChatRepository(
                             entry.continuity.accept(Input.Reconnect)!!.requests
                         })
                         catchUp(entry)
+                        entry.lock.withLock { if (foreground.value) resumeAutoRetryLocked(entry) }
                     } }
                 } else retainedEntries().forEach { entry ->
                     synchronized(entries) { entry.subscribed = false; entry.subscriptionReady = CompletableDeferred() }
                     entry.lock.withLock {
                         entry.currentSessions = null
                         entry.machineOnline = null
+                        pauseAutoRetryLocked(entry)
                         publish(entry, verified = false)
                     }
                 }
@@ -239,9 +332,29 @@ class HubChatRepository(
             }
         }
         scope.launch {
-            foreground.collect { if (it && connection.state.value == ConnectionState.Online) {
-                retainedEntries().forEach { requestSync(it.key) }
-            } }
+            foreground.collect { isForeground ->
+                if (isForeground) {
+                    if (connection.state.value == ConnectionState.Online) {
+                        retainedEntries().forEach { entry ->
+                            requestSync(entry.key)
+                            entry.scope.launch {
+                                entry.ready.await()
+                                entry.lock.withLock { resumeAutoRetryLocked(entry) }
+                            }
+                        }
+                    }
+                } else {
+                    retainedEntries().forEach { entry ->
+                        entry.scope.launch {
+                            entry.ready.await()
+                            entry.lock.withLock {
+                                pauseAutoRetryLocked(entry)
+                                publish(entry)
+                            }
+                        }
+                    }
+                }
+            }
         }
         scope.launch {
             awaitingTranscript.distinctUntilChanged().collect { keys ->
@@ -367,7 +480,16 @@ class HubChatRepository(
     }
 
     override fun observeStructure(session: SessionKey): Flow<ChatSnapshot> = flow {
-        cache.retain(session)
+        var retained = false
+        try {
+            cache.retain(session)
+            retained = true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            logger.log(Level.WARNING, "Chat cache retain failed; continuing without cache", failure)
+            clearCacheQuietly(session)
+        }
         try {
             val entry = synchronized(entries) {
                 val entry = entry(session)
@@ -405,7 +527,18 @@ class HubChatRepository(
                     }
                 }
             }
-        } finally { withContext(NonCancellable) { cache.release(session) } }
+        } finally {
+            if (retained) withContext(NonCancellable) {
+                try {
+                    cache.release(session)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    logger.log(Level.WARNING, "Chat cache release failed; clearing session cache", failure)
+                    clearCacheQuietly(session)
+                }
+            }
+        }
     }
 
     /** Latest arrival, independent of the merged UI publish window. */
@@ -445,6 +578,33 @@ class HubChatRepository(
             if (missingHistory(error) != null) null else throw error
         }
 
+
+    override suspend fun retryLatest(session: SessionKey) {
+        val entry = existing(session) ?: return
+        entry.ready.await()
+        val started = entry.lock.withLock {
+            if (entry.retrying) return@withLock false
+            entry.autoRetryJob?.cancel()
+            entry.autoRetryJob = null
+            entry.autoRetryPending = false
+            entry.autoRetryDeferred = false
+            entry.autoRetryAttempts = 0
+            entry.retrying = true
+            publish(entry)
+            true
+        }
+        if (!started) return
+        try {
+            latest(entry, initial = !entry.anchored, allowWatchOnNotLoaded = false)
+        } finally {
+            withContext(NonCancellable) {
+                entry.lock.withLock {
+                    entry.retrying = false
+                    publish(entry)
+                }
+            }
+        }
+    }
 
     override suspend fun loadOlder(session: SessionKey) {
         val entry = existing(session) ?: return
@@ -666,7 +826,11 @@ class HubChatRepository(
                         publish(entry, verified = false)
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { /* The latest page can recover an unavailable disk cache. */ }
+                catch (failure: Throwable) {
+                    // The latest page can recover an unavailable or corrupt disk cache.
+                    logger.log(Level.WARNING, "Chat cache restore failed; clearing session cache", failure)
+                    clearCacheQuietly(key)
+                }
                 finally { entry.ready.complete(Unit) }
             } }
         }
@@ -683,6 +847,10 @@ class HubChatRepository(
         entry.opening?.cancel()
         entry.timer?.cancel()
         entry.notLoadedWait?.cancel() // the next open reads again, and waits again if it has to
+        entry.autoRetryJob?.cancel()
+        entry.autoRetryJob = null
+        entry.autoRetryPending = false
+        entry.autoRetryDeferred = false
         entry.subscribed = false
         connection.send(envelope("unsubscribe", entry.key))
         entry.scope.launch { entry.lock.withLock { if (trimUnobserved(entry)) publish(entry) } }
@@ -750,29 +918,74 @@ class HubChatRepository(
         }
     }
 
-    private suspend fun pushSynchronous(entry: Entry, input: Input.Push): List<Action> = entry.lock.withLock {
+    private suspend fun pushSynchronous(entry: Entry, input: Input.Push, fallback: Boolean = false): List<Action> = entry.lock.withLock {
         val result = entry.continuity.accept(input)!!
-        entry.eventError = null
+        val isAuthoritativeBacklog = input.batch.backlog && !fallback
+        if (isAuthoritativeBacklog) {
+            markAnchoredLocked(entry)
+            entry.eventError = null
+        } else if (input.batch.backlog && fallback) {
+            entry.partial = true
+        } else if (entry.anchored && entry.pageError == null) {
+            entry.eventError = null
+        }
         firstPageIn(entry)
-        publish(entry, verified = result.verified && (input.batch.backlog || entry.state.value.verified))
+        publish(entry, verified = !fallback && result.verified && (isAuthoritativeBacklog || entry.state.value.verified))
         result.requests
     }
 
     private suspend fun consumeAsync(entry: Entry) {
         for (result in entry.patches) {
             if (result.diagnosticOnly) continue
+            var persistable = true
             val continueFill = entry.lock.withLock {
                 entry.appliedContinuity = result.state
-                if (result.contentApplied) {
-                    if (result.operations.any { it.content && it.id > entry.errorAfterOperation }) entry.eventError = null
-                    firstPageIn(entry)
+                var hasAuthoritativeBacklog = false
+                var hasAuthoritativeReload = false
+                var hasNonFallbackAfter = false
+                var hasMoreAfterPage = false
+                var hasFallbackPage = false
+                synchronized(entry.operations) {
+                    result.operations.forEach { op ->
+                        entry.pendingPageMeta.remove(op.id)?.let { meta ->
+                            if (meta.fallback) {
+                                hasFallbackPage = true
+                            } else {
+                                if (meta.moreAfter) hasMoreAfterPage = true
+                                if (meta.reloadOrLatest) hasAuthoritativeReload = true
+                                else hasNonFallbackAfter = true
+                            }
+                        }
+                        entry.pendingBacklogFallbacks.remove(op.id)?.let { fb ->
+                            if (fb) hasFallbackPage = true else hasAuthoritativeBacklog = true
+                        }
+                    }
                 }
-                if (result.stateChanged || result.contentApplied)
-                    publish(entry, verified = result.verified && entry.eventError == null)
+                // Lazy: an ordinary Ack settles nothing and must not walk the whole transcript (ContinuityWorkBudgetTest).
+                val overtaken by lazy(LazyThreadSafetyMode.NONE) { result.state.items.any { it.seq > result.state.covered } }
+                val hasFill = result.requests.any { it is Action.FetchAfter || it is Action.FetchLatest }
+                val authoritativeAfter = (result.afterApplied || hasNonFallbackAfter) &&
+                    !hasFallbackPage && !hasMoreAfterPage && !hasFill && !overtaken &&
+                    result.gap == Gap.None && result.verified
+                val authoritativeReload = hasAuthoritativeReload && !hasFallbackPage && !hasFill && !overtaken
+                val hasAuthoritativePage = hasAuthoritativeBacklog || authoritativeAfter || authoritativeReload
+                if (hasAuthoritativePage) {
+                    markAnchoredLocked(entry)
+                    if (result.operations.any { it.content && it.id > entry.errorAfterOperation }) entry.eventError = null
+                } else if (hasFallbackPage) {
+                    entry.partial = true
+                    persistable = false
+                } else if (!entry.anchored) {
+                    // Unanchored incremental pushes or intermediate multi-page catchUp pages never clear errors or persist.
+                    persistable = false
+                } else if (result.contentApplied && entry.pageError == null) {
+                    if (result.operations.any { it.content && it.id > entry.errorAfterOperation }) entry.eventError = null
+                }
+                if (result.contentApplied || hasAuthoritativePage || hasFallbackPage) firstPageIn(entry)
+                if (result.stateChanged || result.contentApplied || hasAuthoritativePage || hasFallbackPage)
+                    publish(entry, verified = entry.anchored && !entry.partial && result.verified && entry.eventError == null && entry.pageError == null)
                 val settled = result.afterApplied || result.reloadApplied
                 if (!settled) return@withLock false
-                val overtaken = result.state.items.any { it.seq > result.state.covered }
-                val hasFill = result.requests.any { it is Action.FetchAfter || it is Action.FetchLatest }
                 val follow = !hasFill && (overtaken || entry.continuity.behind) &&
                     entry.followupPages < 8 && (entry.followupCoverage == null || result.state.covered > entry.followupCoverage!!)
                 if (follow) { entry.followupPages++; entry.followupCoverage = result.state.covered }
@@ -792,7 +1005,7 @@ class HubChatRepository(
             // their awaitActionsAsync operations, never by generic catch-up dispatch.
             dispatch(entry, result.requests.filterNot { it is Action.FetchRange || it is Action.FetchOlder })
             if (continueFill) dispatch(entry, acceptAsync(entry, Input.ContinueFill)?.requests.orEmpty())
-            if (result.stateChanged && entry.persistPending.compareAndSet(false, true)) entry.scope.launch { persist(entry) }
+            if (persistable && result.stateChanged && entry.persistPending.compareAndSet(false, true)) entry.scope.launch { persist(entry) }
         }
     }
 
@@ -817,13 +1030,35 @@ class HubChatRepository(
         } }
     }
 
-    private suspend fun acceptAsync(entry: Entry, input: Input, operation: Long? = null) =
-        entry.inputs.withLock { acceptAsyncLocked(entry, input, operation) }
+    private suspend fun acceptAsync(
+        entry: Entry,
+        input: Input,
+        operation: Long? = null,
+        pageMeta: PendingPageMeta? = null,
+        backlogFallback: Boolean? = null,
+    ) = entry.inputs.withLock { acceptAsyncLocked(entry, input, operation, pageMeta = pageMeta, backlogFallback = backlogFallback) }
 
     /** Holding inputs. Commit metadata only after queue success. */
-    private suspend fun acceptAsyncLocked(entry: Entry, input: Input, operation: Long?, onAccepted: () -> Unit = {}): ContinuityAdapter.Applied? {
+    private suspend fun acceptAsyncLocked(
+        entry: Entry,
+        input: Input,
+        operation: Long?,
+        onAccepted: () -> Unit = {},
+        pageMeta: PendingPageMeta? = null,
+        backlogFallback: Boolean? = null,
+    ): ContinuityAdapter.Applied? {
         val id = operation ?: synchronized(entry.operations) { ++entry.nextOperation }
+        synchronized(entry.operations) {
+            if (pageMeta != null) entry.pendingPageMeta[id] = pageMeta
+            if (backlogFallback != null) entry.pendingBacklogFallbacks[id] = backlogFallback
+        }
         val result = entry.continuity.accept(input, id)
+        if (result != null) {
+            synchronized(entry.operations) {
+                entry.pendingPageMeta.remove(id)
+                entry.pendingBacklogFallbacks.remove(id)
+            }
+        }
         onAccepted()
         val history = when (input) {
             is Input.Restore -> input.state.history
@@ -888,61 +1123,99 @@ class HubChatRepository(
         FillStamp(entry.submittedHistory, entry.historyGeneration)
     }
 
-    private suspend fun queuePageAsync(entry: Entry, stamp: FillStamp, page: ItemsResponse, input: Input,
-        handedOff: () -> Unit): PageApplication = entry.inputs.withLock {
+    private suspend fun queuePageAsync(
+        entry: Entry,
+        stamp: FillStamp,
+        page: ItemsResponse,
+        input: Input,
+        reloadOrLatest: Boolean,
+        handedOff: () -> Unit,
+    ): PageApplication = entry.inputs.withLock {
         val history = entry.submittedHistory
         if ((stamp.generation != entry.historyGeneration || stamp.history != history) && page.history != history)
             return@withLock PageApplication(false, null)
-        val result = acceptAsyncLocked(entry, input, null, handedOff)
+        val meta = PendingPageMeta(fallback = page.fallback, moreAfter = page.moreAfter, reloadOrLatest = reloadOrLatest)
+        val result = acceptAsyncLocked(entry, input, null, handedOff, pageMeta = meta)
         PageApplication(true, result?.requests)
     }
 
-    private suspend fun latest(entry: Entry, initial: Boolean = false) {
-        if (entry.continuity.asynchronous) { latestAsync(entry, initial); return }
+    private suspend fun latest(entry: Entry, initial: Boolean = false, allowWatchOnNotLoaded: Boolean = initial) {
+        if (entry.continuity.asynchronous) { latestAsync(entry, initial, allowWatchOnNotLoaded); return }
         entry.requests.withLock {
             try {
                 val history = entry.lock.withLock { entry.reducer.history }
                 val page = transport.items(entry.key, ItemsQuery())
+                var shouldPersist = false
                 entry.lock.withLock {
                     if (history != entry.reducer.history && page.history != entry.reducer.history) {
                         dispatch(entry, listOf(Action.FetchLatest()))
                         return@withLock
                     }
-                    val result = if (initial) entry.continuity.accept(Input.Latest(Batch(page.items, page.history,
-                        toSeq = page.toSeq, hasMore = page.hasMore)))!!
-                    else entry.continuity.accept(Input.Reload(page.items, page.history, page.toSeq, page.hasMore))!!
-                    val overtaken = result.state.items.any { it.seq > result.state.covered }
                     entry.tailBranches = page.tailBranches
                     entry.tailBranchesHistory = page.history
-                    entry.eventError = null
                     firstPageIn(entry)
-                    publish(entry, verified = !overtaken)
-                    if (overtaken || entry.continuity.behind) dispatch(entry, entry.continuity.accept(Input.HubChanged)!!.requests)
+                    if (page.fallback) {
+                        // Degraded fallback page merges display items via Input.Older so covered & loadedOnce never
+                        // advance, hasMore stays true whenever history start is unproven, pageError stays intact,
+                        // cache is never persisted, and bounded auto-retry continues within its 3-attempt budget.
+                        val effectiveHasMore = entry.reducer.hasMore != false || page.hasMore
+                        entry.continuity.accept(Input.Older(page.items, hasMore = effectiveHasMore))
+                        entry.partial = true
+                        if (entry.pageErrorKind != ItemsErrorKind.Unavailable) {
+                            scheduleAutoRetryLocked(entry)
+                        }
+                        publish(entry, verified = false)
+                    } else {
+                        val result = if (initial) entry.continuity.accept(Input.Latest(Batch(page.items, page.history,
+                            toSeq = page.toSeq, hasMore = page.hasMore)))!!
+                        else entry.continuity.accept(Input.Reload(page.items, page.history, page.toSeq, page.hasMore))!!
+                        val overtaken = result.state.items.any { it.seq > result.state.covered }
+                        if (!overtaken && !entry.continuity.behind) {
+                            markAnchoredLocked(entry)
+                        }
+                        entry.eventError = null
+                        shouldPersist = true
+                        publish(entry, verified = !overtaken)
+                        if (overtaken || entry.continuity.behind) dispatch(entry, entry.continuity.accept(Input.HubChanged)!!.requests)
+                    }
                 }
-                persist(entry)
+                if (shouldPersist) persist(entry)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { entry.lock.withLock {
-                if (initial && notLoaded(error)) awaitWatch(entry)
+                if (allowWatchOnNotLoaded && notLoaded(error)) awaitWatch(entry)
                 else {
                     firstPageIn(entry)
-                    val missing = missingHistory(error)
-                    entry.eventError = missing
-                    entry.state.update { it.copy(loading = false, error = missing ?: DataText.of(Key.ChatSyncFailed), verified = false) }
+                    recordTailFailureLocked(entry, error)
                 }
             } }
             finally { withContext(NonCancellable) { entry.lock.withLock { entry.continuity.accept(Input.FillFailed) } } }
         }
     }
 
-    private suspend fun latestAsync(entry: Entry, initial: Boolean = false) = entry.requests.withLock {
+    private suspend fun latestAsync(entry: Entry, initial: Boolean = false, allowWatchOnNotLoaded: Boolean = initial) = entry.requests.withLock {
         var ownsTransfer = true
         try {
             val stamp = fillStampAsync(entry)
             val page = transport.items(entry.key, ItemsQuery())
             currentCoroutineContext().ensureActive()
+            if (page.fallback) {
+                val effectiveHasMore = entry.lock.withLock { entry.reducer.hasMore != false || page.hasMore }
+                acceptAsync(entry, Input.Older(page.items, hasMore = effectiveHasMore), pageMeta = PendingPageMeta(fallback = true))
+                entry.lock.withLock {
+                    entry.tailBranches = page.tailBranches
+                    entry.tailBranchesHistory = page.history
+                    entry.partial = true
+                    firstPageIn(entry)
+                    if (entry.pageErrorKind != ItemsErrorKind.Unavailable) {
+                        scheduleAutoRetryLocked(entry)
+                    }
+                    publish(entry, verified = false)
+                }
+                return@withLock
+            }
             val input = if (initial) Input.Latest(Batch(page.items, page.history, toSeq = page.toSeq, hasMore = page.hasMore))
                 else Input.Reload(page.items, page.history, page.toSeq, page.hasMore)
-            val result = queuePageAsync(entry, stamp, page, input) { ownsTransfer = false }
+            val result = queuePageAsync(entry, stamp, page, input, reloadOrLatest = true) { ownsTransfer = false }
             if (!result.accepted) {
                 dispatch(entry, listOf(Action.FetchLatest()))
                 ownsTransfer = false // Ownership moved to the replacement transfer.
@@ -960,11 +1233,10 @@ class HubChatRepository(
             }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { entry.lock.withLock {
-            if (initial && notLoaded(error)) awaitWatch(entry)
+            if (allowWatchOnNotLoaded && notLoaded(error)) awaitWatch(entry)
             else {
                 firstPageIn(entry)
-                recordAsyncError(entry, missingHistory(error) ?: DataText.of(Key.ChatSyncFailed))
-                entry.state.update { it.copy(loading = false, error = entry.eventError, verified = false) }
+                recordTailFailureLocked(entry, error, async = true)
             }
         } } finally { withContext(NonCancellable) {
             if (ownsTransfer) acceptAsync(entry, Input.FillFailed)
@@ -1011,6 +1283,142 @@ class HubChatRepository(
         return (coded as? Throwable)?.message?.takeIf { it.isNotBlank() } ?: DataText.of(Key.ChatSyncFailed)
     }
 
+    /** Holding [Entry.lock]: clears tail failure state and cancels any armed auto-retry once an authoritative page commits. */
+    private fun markAnchoredLocked(entry: Entry) {
+        entry.anchored = true
+        entry.partial = false
+        entry.pageError = null
+        entry.pageErrorKind = null
+        entry.autoRetryJob?.cancel()
+        entry.autoRetryJob = null
+        entry.autoRetryPending = false
+        entry.autoRetryDeferred = false
+        entry.autoRetryAttempts = 0
+    }
+
+    /** Holding [Entry.lock]: records a `/items` tail-load failure and arms bounded short-backoff auto-retry if retryable. */
+    private fun recordTailFailureLocked(entry: Entry, error: Throwable, async: Boolean = false) {
+        val classification = classifyItemsError(error)
+        val missing = missingHistory(error)
+        val legacyError = missing ?: DataText.of(Key.ChatSyncFailed)
+        if (async) recordAsyncError(entry, legacyError) else entry.eventError = missing
+        if (entry.reducer.items.isEmpty() || !entry.anchored) {
+            entry.pageError = classification.message
+            entry.pageErrorKind = classification.kind
+            if (classification.retryable) {
+                scheduleAutoRetryLocked(entry)
+            } else {
+                entry.autoRetryJob?.cancel()
+                entry.autoRetryJob = null
+                entry.autoRetryPending = false
+                entry.autoRetryDeferred = false
+            }
+        }
+        publish(entry, verified = false)
+        // Preserve legacy `error` string for existing callers when `eventError` is null on non-404 errors.
+        if (entry.state.value.error == null) {
+            entry.state.update { it.copy(loading = false, error = legacyError, verified = false) }
+        }
+    }
+
+    /** Holding [Entry.lock]: true when the session still needs bounded recovery retries. */
+    private fun needsAutoRetryLocked(entry: Entry): Boolean =
+        !entry.anchored && (entry.pageError != null || entry.partial) && entry.pageErrorKind != ItemsErrorKind.Unavailable
+
+    /** Holding [Entry.lock]: arms the next bounded backoff timer (`2s -> 5s -> 10s`, max 3 attempts) when visible & online. */
+    private fun scheduleAutoRetryLocked(entry: Entry) {
+        if (entry.autoRetryAttempts >= itemsAutoRetryDelaysMillis.size) {
+            entry.autoRetryJob?.cancel()
+            entry.autoRetryJob = null
+            entry.autoRetryPending = false
+            entry.autoRetryDeferred = false
+            return
+        }
+        val active = synchronized(entries) { entry.references > 0 }
+        if (!active || !needsAutoRetryLocked(entry)) {
+            entry.autoRetryJob?.cancel()
+            entry.autoRetryJob = null
+            entry.autoRetryPending = false
+            entry.autoRetryDeferred = false
+            return
+        }
+        if (!foreground.value || connection.state.value != ConnectionState.Online) {
+            entry.autoRetryJob?.cancel()
+            entry.autoRetryJob = null
+            entry.autoRetryPending = false
+            entry.autoRetryDeferred = true
+            return
+        }
+        if (entry.autoRetryJob?.isActive == true) return
+        val delayMs = itemsAutoRetryDelaysMillis[entry.autoRetryAttempts]
+        entry.autoRetryDeferred = false
+        entry.autoRetryPending = true
+        entry.autoRetryJob = entry.scope.launch {
+            delay(delayMs)
+            runAutoRetry(entry)
+        }
+    }
+
+    /** Holding [Entry.lock]: pauses an armed retry timer while offline or backgrounded. */
+    private fun pauseAutoRetryLocked(entry: Entry) {
+        if (entry.autoRetryJob?.isActive == true || entry.autoRetryPending) {
+            entry.autoRetryJob?.cancel()
+            entry.autoRetryJob = null
+            entry.autoRetryPending = false
+            if (needsAutoRetryLocked(entry)) {
+                entry.autoRetryDeferred = true
+            }
+        }
+    }
+
+    /** Holding [Entry.lock]: resumes a deferred auto-retry once back online and in the foreground. */
+    private fun resumeAutoRetryLocked(entry: Entry) {
+        if (!entry.autoRetryDeferred) return
+        if (needsAutoRetryLocked(entry)) {
+            scheduleAutoRetryLocked(entry)
+            publish(entry)
+        } else {
+            entry.autoRetryDeferred = false
+        }
+    }
+
+    private suspend fun runAutoRetry(entry: Entry) {
+        val shouldRun = entry.lock.withLock {
+            entry.autoRetryJob = null
+            val active = synchronized(entries) { entry.references > 0 }
+            if (!active || !needsAutoRetryLocked(entry) || entry.retrying ||
+                entry.autoRetryAttempts >= itemsAutoRetryDelaysMillis.size
+            ) {
+                entry.autoRetryPending = false
+                entry.autoRetryDeferred = false
+                publish(entry)
+                return@withLock false
+            }
+            if (!foreground.value || connection.state.value != ConnectionState.Online) {
+                entry.autoRetryPending = false
+                entry.autoRetryDeferred = true
+                publish(entry)
+                return@withLock false
+            }
+            entry.autoRetryAttempts++
+            entry.autoRetryPending = false
+            entry.retrying = true
+            publish(entry)
+            true
+        }
+        if (!shouldRun) return
+        try {
+            latest(entry, initial = !entry.anchored, allowWatchOnNotLoaded = false)
+        } finally {
+            withContext(NonCancellable) {
+                entry.lock.withLock {
+                    entry.retrying = false
+                    publish(entry)
+                }
+            }
+        }
+    }
+
     /** [first]: a read the continuity already issued; without it, [ContinuityAdapter.Input.ContinueFill] opens one. */
     private suspend fun catchUp(entry: Entry, first: List<Action>? = null) {
         if (entry.continuity.asynchronous) { catchUpAsync(entry, first); return }
@@ -1026,17 +1434,30 @@ class HubChatRepository(
                                 if (history != entry.reducer.history && page.history != entry.reducer.history) {
                                     return@withLock listOf(Action.FetchLatest())
                                 }
-                                val result = entry.continuity.accept(Input.After(Batch(page.items, page.history,
-                                    page.fromSeq, page.toSeq, moreAfter = page.moreAfter)))!!
-                                val overtaken = result.state.items.any { it.seq > result.state.covered }
                                 if (page.tailBranches.isNotEmpty() || (page.history != null && page.history != entry.tailBranchesHistory)) {
                                     entry.tailBranches = page.tailBranches
                                     entry.tailBranchesHistory = page.history
                                 }
-                                entry.eventError = null
                                 firstPageIn(entry)
-                                publish(entry, verified = result.verified && !overtaken)
-                                if (result.requests.isEmpty() && overtaken) entry.continuity.accept(Input.ContinueFill)!!.requests else result.requests
+                                if (page.fallback) {
+                                    val effectiveHasMore = entry.reducer.hasMore != false || page.hasMore
+                                    entry.continuity.accept(Input.Older(page.items, hasMore = effectiveHasMore))
+                                    entry.partial = true
+                                    if (entry.pageErrorKind != ItemsErrorKind.Unavailable) scheduleAutoRetryLocked(entry)
+                                    publish(entry, verified = false)
+                                    emptyList()
+                                } else {
+                                    val result = entry.continuity.accept(Input.After(Batch(page.items, page.history,
+                                        page.fromSeq, page.toSeq, moreAfter = page.moreAfter)))!!
+                                    val overtaken = result.state.items.any { it.seq > result.state.covered }
+                                    val caughtUp = !page.moreAfter && result.gap == Gap.None && !overtaken && result.requests.isEmpty()
+                                    if (caughtUp) {
+                                        markAnchoredLocked(entry)
+                                        entry.eventError = null
+                                    }
+                                    publish(entry, verified = caughtUp && result.verified)
+                                    if (result.requests.isEmpty() && overtaken) entry.continuity.accept(Input.ContinueFill)!!.requests else result.requests
+                                }
                             }
                         }
                         is Action.FetchLatest -> {
@@ -1046,27 +1467,38 @@ class HubChatRepository(
                                 if (history != entry.reducer.history && page.history != entry.reducer.history) {
                                     return@withLock listOf(Action.FetchLatest())
                                 }
-                                val result = entry.continuity.accept(Input.Reload(page.items, page.history, page.toSeq, page.hasMore))!!
-                                val overtaken = result.state.items.any { it.seq > result.state.covered }
                                 entry.tailBranches = page.tailBranches
                                 entry.tailBranchesHistory = page.history
-                                entry.eventError = null
                                 firstPageIn(entry)
-                                publish(entry, verified = !overtaken)
-                                if (overtaken || entry.continuity.behind) entry.continuity.accept(Input.ContinueFill)!!.requests else emptyList()
+                                if (page.fallback) {
+                                    val effectiveHasMore = entry.reducer.hasMore != false || page.hasMore
+                                    entry.continuity.accept(Input.Older(page.items, hasMore = effectiveHasMore))
+                                    entry.partial = true
+                                    if (entry.pageErrorKind != ItemsErrorKind.Unavailable) scheduleAutoRetryLocked(entry)
+                                    publish(entry, verified = false)
+                                    emptyList()
+                                } else {
+                                    val result = entry.continuity.accept(Input.Reload(page.items, page.history, page.toSeq, page.hasMore))!!
+                                    val overtaken = result.state.items.any { it.seq > result.state.covered }
+                                    val settledTail = !overtaken && !entry.continuity.behind
+                                    if (settledTail) {
+                                        markAnchoredLocked(entry)
+                                        entry.eventError = null
+                                    }
+                                    publish(entry, verified = settledTail)
+                                    if (overtaken || entry.continuity.behind) entry.continuity.accept(Input.ContinueFill)!!.requests else emptyList()
+                                }
                             }
                         }
                         else -> error("Unexpected catch-up action: $action")
                     }
                 }
-                persist(entry)
+                if (entry.lock.withLock { entry.anchored && !entry.partial }) persist(entry)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { entry.lock.withLock {
                 // While the open waits for the watch (awaitWatch), a catch-up its runtime refuses alike says nothing new.
                 if (entry.notLoadedWait?.isActive != true || !notLoaded(error)) {
-                    val missing = missingHistory(error)
-                    entry.eventError = missing
-                    entry.state.update { it.copy(error = missing ?: DataText.of(Key.ChatSyncFailed), verified = false) }
+                    recordTailFailureLocked(entry, error)
                 }
             } }
             finally { withContext(NonCancellable) { entry.lock.withLock { entry.continuity.accept(Input.FillFailed) } } }
@@ -1087,11 +1519,26 @@ class HubChatRepository(
                     else -> error("Unexpected catch-up action: $action")
                 }
                 currentCoroutineContext().ensureActive()
+                if (page.fallback) {
+                    val effectiveHasMore = entry.lock.withLock { entry.reducer.hasMore != false || page.hasMore }
+                    acceptAsync(entry, Input.Older(page.items, hasMore = effectiveHasMore), pageMeta = PendingPageMeta(fallback = true))
+                    entry.lock.withLock {
+                        if (action is Action.FetchLatest || page.tailBranches.isNotEmpty() || (page.history != null && page.history != entry.tailBranchesHistory)) {
+                            entry.tailBranches = page.tailBranches
+                            entry.tailBranchesHistory = page.history
+                        }
+                        entry.partial = true
+                        firstPageIn(entry)
+                        if (entry.pageErrorKind != ItemsErrorKind.Unavailable) scheduleAutoRetryLocked(entry)
+                        publish(entry, verified = false)
+                    }
+                    break
+                }
                 val input = when (action) {
                     is Action.FetchAfter -> Input.After(Batch(page.items, page.history, page.fromSeq, page.toSeq, moreAfter = page.moreAfter))
                     else -> Input.Reload(page.items, page.history, page.toSeq, page.hasMore)
                 }
-                val result = queuePageAsync(entry, stamp, page, input) { ownsTransfer = false }
+                val result = queuePageAsync(entry, stamp, page, input, reloadOrLatest = action is Action.FetchLatest) { ownsTransfer = false }
                 if (!result.accepted) { actions = listOf(Action.FetchLatest()); continue }
                 if (action is Action.FetchLatest || page.tailBranches.isNotEmpty() || (page.history != null && page.history != entry.tailBranchesHistory)) {
                     entry.lock.withLock {
@@ -1107,8 +1554,7 @@ class HubChatRepository(
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { entry.lock.withLock {
             if (entry.notLoadedWait?.isActive != true || !notLoaded(error)) {
-                recordAsyncError(entry, missingHistory(error) ?: DataText.of(Key.ChatSyncFailed))
-                entry.state.update { it.copy(error = entry.eventError, verified = false) }
+                recordTailFailureLocked(entry, error, async = true)
             }
         } } finally { withContext(NonCancellable) {
             if (ownsTransfer) acceptAsync(entry, Input.FillFailed)
@@ -1118,14 +1564,28 @@ class HubChatRepository(
     private suspend fun persist(entry: Entry) = entry.saving.withLock {
         // From here an event's change may be missing from the snapshot below, so the next event starts another save.
         entry.persistPending.set(false)
-        quietly {
-            val snapshot = entry.lock.withLock {
-                // Every page, catch-up and push of a chat saves through here: one nobody observes stops growing.
-                if (trimUnobserved(entry)) publish(entry)
-                val state = entry.reducer
-                CachedChat(state.items, state.history, state.covered, state.hasMore)
-            }
+        val snapshot = entry.lock.withLock {
+            // Every page, catch-up and push of a chat saves through here: one nobody observes stops growing.
+            if (trimUnobserved(entry)) publish(entry)
+            val state = entry.reducer
+            CachedChat(state.items, state.history, state.covered, state.hasMore)
+        }
+        try {
             cache.save(entry.key, snapshot)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            logger.log(Level.WARNING, "Chat cache save failed", failure)
+        }
+    }
+
+    private suspend fun clearCacheQuietly(session: SessionKey) = withContext(NonCancellable) {
+        try {
+            cache.clear(session)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            // Best-effort cleanup; the hub remains authoritative.
         }
     }
 
@@ -1207,7 +1667,13 @@ class HubChatRepository(
             ended = runtime.ended || (it.ended && !relisted), replaced = runtime.replaced || (it.replaced && !relisted),
             stopping = runtime.stopping, turnDurationSeconds = runtime.turnDurationSeconds,
             recordedTurnDurations = entry.durationSeconds,
-            tailBranches = entry.tailBranches) }
+            tailBranches = entry.tailBranches,
+            pageError = entry.pageError,
+            pageErrorKind = entry.pageErrorKind,
+            anchored = entry.anchored,
+            partial = entry.partial,
+            retrying = entry.retrying,
+            autoRetryPending = entry.autoRetryPending) }
         // However the items came (an event, a page, a catch-up), a message sent from here that is in them is shown.
         val observed = recorded
         if (transcript != null && observed.isNotEmpty() && observed != entry.observedTranscript) {
@@ -1225,6 +1691,13 @@ class HubChatRepository(
     }
     private fun part(item: Item) = item.id.substringAfterLast('#').toIntOrNull() ?: 0
 
+    private sealed interface PushPlan {
+        data object Ignore : PushPlan
+        data class Fallback(val input: Input.Older) : PushPlan
+        data class UnanchoredIncremental(val input: Input) : PushPlan
+        data class Normal(val input: Input.Push, val backlogFallback: Boolean?) : PushPlan
+    }
+
     companion object {
         /** The code of a read that would start the agent: one its engine let go, read only while watched (#8132). */
         private const val NOT_LOADED = "not_loaded"
@@ -1237,5 +1710,63 @@ class HubChatRepository(
         internal const val NOT_LOADED_WAIT_MILLIS = 45_000L
         /** The items an unobserved chat keeps: as many as the hub's catch-up page (`server/internal/node/node.go`, `f.After`). */
         internal const val UNOBSERVED_ITEMS = 500
+        /** Bounded short-backoff retry delays (`2s -> 5s -> 10s`, max 3 attempts) matching web `useTranscript.ts` (#22336). */
+        internal val ITEMS_AUTO_RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L)
+        private val logger: Logger = Logger.getLogger(HubChatRepository::class.java.name)
+
+        private val NON_RETRYABLE_ITEM_CODES = setOf(
+            "assistant_offline",
+            "agent_stopped",
+            "conversation_deleted",
+            "not_found",
+            "not_loaded",
+            "session_not_found",
+            "forbidden",
+            "unauthorized",
+            "pairing_expired",
+            "incompatible",
+            "tls_required",
+        )
+
+        private val NON_RETRYABLE_HUB_MESSAGES = setOf(
+            "PairingExpired",
+            "CertificateMismatch",
+            "Incompatible",
+            "HubMismatch",
+            "TlsRequired",
+        )
+
+        internal data class ItemsErrorClassification(
+            val kind: ItemsErrorKind,
+            val retryable: Boolean,
+            val message: String,
+        )
+
+        /** Classifies `/items` tail-load failures into Timeout / Failed (retryable) vs Unavailable (non-retryable). */
+        internal fun classifyItemsError(error: Throwable): ItemsErrorClassification {
+            val coded = hubCodedFailure(error)
+            val status = coded?.status
+            val code = coded?.code
+            val causes = generateSequence(error) { it.cause }.take(16).toList()
+            val codedMessage = (coded as? Throwable)?.message
+            val isTimeout = status == 408 || status == 504 ||
+                code in setOf("timeout", "request_timeout", "gateway_timeout") ||
+                causes.any { it is java.net.SocketTimeoutException || it is TimeoutCancellationException } ||
+                causes.any { it is java.io.InterruptedIOException && it.message?.contains("timeout", ignoreCase = true) == true } ||
+                (coded != null && status == null && (error.message == "Timeout" || codedMessage == "Timeout"))
+            if (isTimeout) {
+                return ItemsErrorClassification(ItemsErrorKind.Timeout, retryable = true, message = DataText.of(Key.ApiTimeout))
+            }
+            val isNonRetryable = (code != null && code in NON_RETRYABLE_ITEM_CODES) ||
+                (status != null && status in 400..499 && status != 408 && status != 429) ||
+                causes.any { it is java.security.cert.CertificateException || it is javax.net.ssl.SSLPeerUnverifiedException } ||
+                (coded != null && status == null && codedMessage in NON_RETRYABLE_HUB_MESSAGES)
+            if (isNonRetryable) {
+                val msg = codedMessage?.takeIf { it.isNotBlank() && !it.startsWith("HTTP ") && it !in NON_RETRYABLE_HUB_MESSAGES }
+                    ?: DataText.of(Key.ChatSyncFailed)
+                return ItemsErrorClassification(ItemsErrorKind.Unavailable, retryable = false, message = msg)
+            }
+            return ItemsErrorClassification(ItemsErrorKind.Failed, retryable = true, message = DataText.of(Key.ChatSyncFailed))
+        }
     }
 }

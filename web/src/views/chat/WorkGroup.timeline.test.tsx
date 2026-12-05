@@ -136,7 +136,7 @@ describe.each(["agents", "assistant"] as const)("%s: the timeline", (style) => {
   it("live: the last run is Working… with its own clock, earlier runs are done; nothing opens by itself", async () => {
     draw(seg(running), true, style);
     expect(groupsShown()).toHaveLength(1);
-    expect(title(outer())).toContain(style === "agents" ? "正在运行 echo 13" : "正在工作…");
+    expect(title(outer())).toContain("正在运行命令");
     expect(head(outer()).querySelector("[data-work-elapsed]")).not.toBeNull();
     expect(head(outer()).getAttribute("aria-expanded")).toBe("false");
     expect(host.querySelector("[data-latest-text]")?.textContent).toContain("Checking once more.");

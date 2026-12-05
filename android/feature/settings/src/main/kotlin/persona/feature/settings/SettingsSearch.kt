@@ -9,8 +9,12 @@ internal fun settingsFormerEntryAliases(resources: Resources, page: SettingsPage
     val names = when (page) {
         SettingsPage.ModelConfig -> listOf(R.string.settings_providers_title, R.string.settings_row_models, R.string.settings_src_model_title)
         SettingsPage.AgentSettings -> listOf(R.string.settings_row_claude, R.string.settings_row_codex, R.string.settings_row_agy, R.string.settings_triage_title)
-        SettingsPage.NotificationBackground -> listOf(R.string.settings_ready_notifications, R.string.settings_capsule_title,
-            R.string.settings_row_background, R.string.settings_desktops_banner, R.string.settings_desktops_mute)
+        SettingsPage.NotificationBackground -> listOf(
+            R.string.settings_ready_notifications, R.string.settings_capsule_title,
+            R.string.settings_row_background, R.string.settings_desktops_banner, R.string.settings_desktops_mute,
+            R.string.settings_notify_low_distraction, R.string.settings_push_grading_held_entry,
+            R.string.settings_push_grading_attention_title, R.string.settings_push_grading_urgent_computers,
+        )
         SettingsPage.About -> listOf(R.string.settings_section_about, R.string.settings_about_persona, R.string.settings_update_check,
             R.string.settings_developing_title, R.string.settings_developing_export)
         SettingsPage.Diagnostics -> listOf(R.string.settings_diag_title, R.string.settings_hub_address, R.string.settings_row_pairing)
@@ -29,6 +33,8 @@ internal fun settingsFormerEntryAliases(resources: Resources, page: SettingsPage
             R.string.settings_labs_todos_v2_title,
             R.string.settings_labs_timeline_highlights_title,
             R.string.settings_labs_agents_highlights_title,
+            R.string.settings_push_grading_task_prefs_title,
+            R.string.settings_push_grading_digest_label,
         )
         else -> emptyList()
     }

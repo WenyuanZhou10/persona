@@ -258,8 +258,13 @@ test("real Vitest forks respect the cap and supervised parent death reaps only t
           assert.notEqual(pgid, control.pid, "the real Vitest fixture must not share the control's group");
           groups.add(pgid);
           owned.add(pgid);
-          const forks = liveGroup(pgid).filter((row) => row.args.includes("forks.js")).length;
-          peakForks = Math.max(peakForks, forks);
+          // Count forks only until the release (or abort) is triggered. Afterwards the held workers exit while Vitest
+          // starts the remaining files, so exiting and new forks briefly overlap in the group and would read as a
+          // broken cap even though no more than `cap` fixtures were ever active.
+          if (!triggered) {
+            const forks = liveGroup(pgid).filter((row) => row.args.includes("forks.js")).length;
+            peakForks = Math.max(peakForks, forks);
+          }
         }
         if (current.length !== previousActive) {
           previousActive = current.length;

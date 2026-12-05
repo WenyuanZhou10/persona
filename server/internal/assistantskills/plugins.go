@@ -272,6 +272,15 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
+// writeFileMode writes data to path and applies mode explicitly so a restrictive process umask (for example 0077)
+// does not strip requested permissions from staged skill files and executables.
+func writeFileMode(path string, data []byte, mode os.FileMode) error {
+	if err := os.WriteFile(path, data, mode); err != nil {
+		return err
+	}
+	return os.Chmod(path, mode)
+}
+
 func validatePluginSkillFiles(s PluginSkill) (map[string][]byte, error) {
 	type entry struct {
 		spelling string
@@ -328,11 +337,11 @@ func stagePluginSkill(dir string, s PluginSkill, files map[string][]byte) error 
 		if strings.HasSuffix(name, ".sh") || strings.HasPrefix(name, "scripts/") || strings.HasPrefix(name, "bin/") {
 			mode = 0o755
 		}
-		if err := os.WriteFile(out, b, mode); err != nil {
+		if err := writeFileMode(out, b, mode); err != nil {
 			return err
 		}
 	}
-	if err := os.WriteFile(filepath.Join(tmp, pluginStamp), []byte(s.Plugin+" "+s.Digest+"\n"), 0o644); err != nil {
+	if err := writeFileMode(filepath.Join(tmp, pluginStamp), []byte(s.Plugin+" "+s.Digest+"\n"), 0o644); err != nil {
 		return err
 	}
 	_ = os.RemoveAll(at)
@@ -587,7 +596,7 @@ func copyDir(from, to string) error {
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(out, b, info.Mode().Perm())
+		return writeFileMode(out, b, info.Mode().Perm())
 	})
 	if err != nil {
 		return err

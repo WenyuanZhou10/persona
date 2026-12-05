@@ -337,7 +337,9 @@ func (d *Devices) lookupSoon(k packageKey) {
 
 // nodeTarget is the build the node with info should run: the version of the build its platform resolves to once
 // that is known (the hub's own, or the fallback's), the hub's version until then and when there is none. Never
-// blocks: an unknown platform is looked up in the background.
+// blocks: an unknown platform is looked up in the background. When the resolved build is a fallback older than what
+// the node already runs (or the node already runs the hub's build), keep the node's current build so it is not
+// flagged for a downgrade.
 func (d *Devices) nodeTarget(info proto.NodeInfo) string {
 	hub := d.hubVersion()
 	if info.OS == "" || info.Arch == "" {
@@ -351,7 +353,81 @@ func (d *Devices) nodeTarget(info proto.NodeInfo) string {
 	if !ok || r.err != nil {
 		return hub
 	}
+	if fallbackWouldDowngrade(hub, info, r.pkg) {
+		return info.Version
+	}
 	return r.pkg.Version
+}
+
+// buildTimestampOf extracts a trailing 12-digit UTC build timestamp (YYYYMMDDHHMM) from a version string, if present.
+func buildTimestampOf(version string) (int64, bool) {
+	if i := strings.LastIndexByte(version, '-'); i >= 0 && len(version)-i-1 == 12 {
+		if n, err := update.ParseNumber(version[i+1:]); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// fallbackWouldDowngrade reports whether deploying a fallback package would downgrade a node that already runs
+// the hub's own build or a strictly newer build than pkg.
+func fallbackWouldDowngrade(hub string, info proto.NodeInfo, pkg nodePackage) bool {
+	if !pkg.Fallback || info.Version == "" || info.Version == "dev" || info.Version == pkg.Version {
+		return false
+	}
+	if hub != "" && hub != "dev" && info.Version == hub {
+		return true
+	}
+	if update.NewerVersion(info.Version, pkg.Version) {
+		return true
+	}
+	if nodeBuild, ok := buildTimestampOf(info.Version); ok {
+		pkgBuild := pkg.build
+		if pkgBuild <= 0 {
+			pkgBuild, _ = buildTimestampOf(pkg.Version)
+		}
+		if pkgBuild > 0 && nodeBuild > pkgBuild {
+			return true
+		}
+	}
+	return false
+}
+
+func fallbackDowngradeErr(info proto.NodeInfo, pkg nodePackage) error {
+	return fmt.Errorf("node already runs %s; refusing to downgrade to fallback build %s", info.Version, pkg.Version)
+}
+
+// publishedPackageManifestVersion reads the version recorded by PublishPackages (package-manifest.json) or a
+// symlinked release publisher directory (manifest.json) in dir. Returns "" when no valid manifest is present.
+func publishedPackageManifestVersion(dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, update.PackageIndex))
+	if errors.Is(err, os.ErrNotExist) {
+		if info, statErr := os.Lstat(dir); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			b, err = os.ReadFile(filepath.Join(dir, "manifest.json"))
+		}
+	}
+	if err != nil {
+		return ""
+	}
+	var m struct {
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(b, &m) != nil {
+		return ""
+	}
+	return strings.TrimSpace(m.Version)
+}
+
+// hostPersonadPath returns the hub's own <dataDir>/bin/personad path when k targets same-platform ProgramPersonad.
+func hostPersonadPath(k packageKey) string {
+	if k.program != nodeproto.ProgramPersonad || k.goos != runtime.GOOS || k.arch != runtime.GOARCH {
+		return ""
+	}
+	name := nodeproto.ProgramPersonad
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	return filepath.Join(identity.HomeDir(), "bin", name)
 }
 
 // resolvedTargetKnown is nodeTarget once the lookup is done (it may fetch manifests), and whether it is known: false
@@ -392,7 +468,12 @@ func (d *Devices) packageBlocked(info proto.NodeInfo) error {
 		return nil
 	}
 	if r, _, ok := d.rememberedPackage(d.infoKey(info), false); ok {
-		return r.err // the last lookup's, also while a newer one runs (nodeTarget starts it)
+		if r.err != nil {
+			return r.err // the last lookup's, also while a newer one runs (nodeTarget starts it)
+		}
+		if fallbackWouldDowngrade(d.hubVersion(), info, r.pkg) {
+			return fallbackDowngradeErr(info, r.pkg)
+		}
 	}
 	return nil
 }
@@ -417,12 +498,13 @@ func (d *Devices) lookupPackage(ctx context.Context, k packageKey) (nodePackage,
 	bundledDir := identity.NodeBundledDir()
 	for _, dir := range localNodeDirs() {
 		bundled := bundledDir != "" && dir == bundledDir
+		manifestVersion := publishedPackageManifestVersion(dir)
 		for _, local := range localNodeNames(k.program, plat) {
 			path := update.PackagePath(dir, local)
 			if path == "" {
 				continue
 			}
-			version, inferred := k.hub, false
+			version, inferred, fallback := k.hub, false, false
 			b, err := os.ReadFile(path + ".version")
 			if k.program == nodeproto.ProgramPersonaNode {
 				// A dedicated node in the mutable node binary dir requires a matching sidecar so a build left by an
@@ -441,6 +523,16 @@ func (d *Devices) lookupPackage(ctx context.Context, k packageKey) (nodePackage,
 					continue
 				}
 			} else if stamped := strings.TrimSpace(string(b)); err == nil && stamped != "" {
+				if k.hub != "" && stamped != k.hub {
+					// A sidecar matching a stale hub-published package-manifest.json is an unrefreshed build left
+					// behind by an earlier hub release, not an intentional air-gapped pin: skip it so lookup falls
+					// through to the hub's own same-platform binary or release lookup instead of downgrading nodes.
+					if manifestVersion != "" && manifestVersion == stamped {
+						d.logf("node package for %s: ignore stale published local %s (version %s, hub %s)", plat, local, stamped, k.hub)
+						continue
+					}
+					fallback = true
+				}
 				version = stamped // a packaged personad can be of another build (docs/operations/docker.md "Node builds")
 			} else {
 				inferred = true
@@ -462,7 +554,22 @@ func (d *Devices) lookupPackage(ctx context.Context, k packageKey) (nodePackage,
 					continue
 				}
 			}
-			return nodePackage{Version: version, Program: k.program, goos: k.goos, arch: k.arch, path: path}, nil
+			return nodePackage{Version: version, Program: k.program, Fallback: fallback, goos: k.goos, arch: k.arch, path: path}, nil
+		}
+	}
+	// For same-platform personad nodes, fall back to the hub's own <dataDir>/bin/personad when bin/nodes has no build
+	// for k.hub (for example after a local hub upgrade that did not refresh bin/nodes).
+	if hostPath := hostPersonadPath(k); hostPath != "" && k.hub != "" && k.hub != "dev" {
+		if st, err := os.Stat(hostPath); err == nil && st.Mode().IsRegular() {
+			if err := checkPackagePlatform(hostPath, k.goos, k.arch, k.program); err != nil {
+				d.logf("node package for %s: ignore hub binary %s: %v", plat, hostPath, err)
+			} else if err := checkPackageEdition(hostPath, k.edition); err != nil {
+				d.logf("node package for %s: ignore hub binary %s: %v", plat, hostPath, err)
+			} else if carries, err := d.packages.carriesVersion(hostPath, k.hub); err != nil || !carries {
+				d.logf("node package for %s: ignore hub binary %s: it is not build %s (%v)", plat, hostPath, k.hub, err)
+			} else {
+				return nodePackage{Version: k.hub, Program: k.program, goos: k.goos, arch: k.arch, path: hostPath}, nil
+			}
 		}
 	}
 	if k.edition != d.edition() {
@@ -580,23 +687,34 @@ func localBuildMtimeRecent(now, mod time.Time) bool {
 	return age >= -localBuildRecent && age < localBuildRecent
 }
 
-// localStamp is what the local builds k may be taken from look like now: each candidate and its version file, with
-// size and modification time ("" when there are none). recent says at least one file is inside localBuildRecent.
+// localStamp is what the local builds k may be taken from look like now: each candidate, its version file, any
+// package manifest in the dir, and the same-platform hub binary fallback, with size and modification time ("" when
+// there are none). recent says at least one file is inside localBuildRecent.
 func (p *nodePackages) localStamp(k packageKey) (stamp string, recent bool) {
 	if k.goos == "" || k.arch == "" {
 		return "", false
 	}
 	var b strings.Builder
 	now := p.clock()
+	addFile := func(path string) {
+		if st, err := os.Stat(path); err == nil {
+			fmt.Fprintf(&b, "%s|%d|%d\n", path, st.Size(), st.ModTime().UnixNano())
+			recent = recent || localBuildMtimeRecent(now, st.ModTime())
+		}
+	}
 	for _, dir := range localNodeDirs() {
+		addFile(filepath.Join(dir, update.PackageIndex))
+		if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			addFile(filepath.Join(dir, "manifest.json"))
+		}
 		for _, name := range localNodeNames(k.program, k.goos+"-"+k.arch) {
 			for _, f := range []string{name, name + ".version"} {
-				if st, err := os.Stat(filepath.Join(dir, f)); err == nil {
-					fmt.Fprintf(&b, "%s|%d|%d\n", filepath.Join(dir, f), st.Size(), st.ModTime().UnixNano())
-					recent = recent || localBuildMtimeRecent(now, st.ModTime())
-				}
+				addFile(filepath.Join(dir, f))
 			}
 		}
+	}
+	if hostPath := hostPersonadPath(k); hostPath != "" {
+		addFile(hostPath)
 	}
 	return b.String(), recent
 }

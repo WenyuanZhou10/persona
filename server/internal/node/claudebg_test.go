@@ -101,7 +101,7 @@ func TestClaudeBackgroundSessionListedLive(t *testing.T) {
 			"status": status, "name": "deploy ⑂ try it"})
 	}
 	bg("busy")
-	writeClaudeProc(t, home, 999999, map[string]any{"sessionId": dead, "cwd": cwd, "kind": "bg", "status": "busy"}) // no such process
+	writeClaudeProc(t, home, deadPID, map[string]any{"sessionId": dead, "cwd": cwd, "kind": "bg", "status": "busy"}) // no such process
 	f.reply("session.snapshot", snapshot(nil, nil, []any{
 		claudeAgent(sidA, proto.StatusWorking, "w1:p1", "w1:t1", "w1", cwd, "deploy ⑂ try it")}, nil))
 
@@ -154,6 +154,31 @@ func TestClaudeBackgroundSessionSendRefused(t *testing.T) {
 		if strings.Contains(c, "workspace") || strings.Contains(c, "tab.create") || strings.Contains(c, "pane.") {
 			t.Fatalf("herdr was asked to start something: %v", f.trace())
 		}
+	}
+}
+
+func TestSessionSendReusesRouteWithModelSource(t *testing.T) {
+	send := func(withSource bool) int64 {
+		t.Helper()
+		n, _, home := herdrNode(t)
+		n.state.put(sidB, sessionState{})
+		writeClaudeProc(t, home, os.Getpid(), map[string]any{"sessionId": sidB, "cwd": home, "kind": "bg", "entrypoint": "cli", "status": "idle"})
+		params := map[string]any{"session_id": sidB, "text": "still there?"}
+		if withSource {
+			params["model_source"] = map[string]string{"role": "leader"}
+		}
+		before := n.projectGlobs.Load()
+		if _, err := request(t, n, "session.send", params); !isRefusal(err, openElsewhere) {
+			t.Fatalf("send to a background session with model source %t: %v", withSource, err)
+		}
+		if st, _ := n.state.get(sidB); withSource && st.ModelSource.Role != "leader" {
+			t.Fatalf("model source was not recorded: %+v", st.ModelSource)
+		}
+		return n.projectGlobs.Load() - before
+	}
+	withoutSource, withSource := send(false), send(true)
+	if withoutSource == 0 || withSource != withoutSource {
+		t.Fatalf("project lookups with model source = %d, without = %d", withSource, withoutSource)
 	}
 }
 

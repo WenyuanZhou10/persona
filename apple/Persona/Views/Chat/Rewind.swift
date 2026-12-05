@@ -130,11 +130,13 @@ nonisolated enum Rewind {
             if let agent = s.agent, agent != "claude" { return String(localized: "Claude only") }
             if s.capabilities?.rewind == false { return nil }
         }
-        if s.state == .offline || s.starting == true { return StateName.notRunning.text }
-        if s.switching == true || s.compaction?.state == .running { return RewindEditBlockReason.switching.localizedLabel }
+        // An idle assistant conversation is listed offline while its headless process is released and still rewinds;
+        // one that is starting is Working (#22457, the same order as `RewindEditEligibility.evaluate`).
+        if !s.assistant && (s.state == .offline || s.starting == true) { return StateName.notRunning.text }
+        if s.switching == true { return RewindEditBlockReason.switching.localizedLabel }
         if s.state == .needsYou || s.pendingInteractions > 0 { return StateName.needsYou.text }
-        if s.state == .working { return StateName.working.text }
-        if s.ownQueuedCount > 0 || s.pendingInput == true || !(s.undelivered ?? []).isEmpty { return RewindEditBlockReason.queued.localizedLabel }
+        if s.state == .working || (s.assistant && s.starting == true) || s.compaction?.state == .running { return StateName.working.text }
+        if s.ownQueuedCount > 0 || s.pendingInput == true || s.hasWaitingUndelivered { return RewindEditBlockReason.queued.localizedLabel }
         return ""
     }
 

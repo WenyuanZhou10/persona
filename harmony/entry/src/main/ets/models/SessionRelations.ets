@@ -90,7 +90,7 @@ export class SessionRelations {
   private byId = new Map<string,ResourceRow>();
   private roots = new Map<string,ResourceRow>();
   private members = new Map<string,ResourceRow[]>();
-  constructor(rows: ResourceRow[], unavailable: string[] = [], previous?: SessionRelations) {
+  constructor(rows: ResourceRow[], unavailable: string[] = [], previous?: SessionRelations, sideFoldGroups: ReadonlySet<string> = new Set<string>()) {
     const offline = new Set(unavailable);
     const effective = (row: ResourceRow): ResourceRow => {
       if (!offline.size || row.state === 'offline') return row;
@@ -118,6 +118,10 @@ export class SessionRelations {
     // including paths encountered after the cycle itself has already been visited.
     const resolved = new Map<string, ResourceRow | null>();
     for (const row of this.byId.values()) {
+      const rowData = row.data();
+      if (sideFoldGroups.has(row.group) && (Wire.text(rowData, 'folded_as') === 'side' || !!Wire.text(rowData, 'folded_side'))) {
+        continue;
+      }
       const visited = new Set<string>();
       let node: ResourceRow | null = row;
       while (node) {
@@ -163,10 +167,15 @@ export class SessionRelations {
 
 interface DirectorySnapshot { availability: string; graph: SessionRelations }
 const directories = new WeakMap<ResourceRow[], DirectorySnapshot>();
-export function sessionRelations(rows: ResourceRow[], unavailable: string[] = [], previous?: SessionRelations): SessionRelations {
-  const availability = JSON.stringify(unavailable), snapshot = directories.get(rows);
+export function sessionRelations(
+  rows: ResourceRow[],
+  unavailable: string[] = [],
+  previous?: SessionRelations,
+  sideFoldGroups: ReadonlySet<string> = new Set<string>()
+): SessionRelations {
+  const availability = JSON.stringify([unavailable, Array.from(sideFoldGroups).sort()]), snapshot = directories.get(rows);
   if (snapshot && snapshot.availability === availability) return snapshot.graph;
-  const graph = new SessionRelations(rows, unavailable, previous);
+  const graph = new SessionRelations(rows, unavailable, previous, sideFoldGroups);
   directories.set(rows, {availability, graph});
   return graph;
 }

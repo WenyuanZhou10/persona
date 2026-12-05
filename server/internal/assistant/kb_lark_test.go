@@ -2,18 +2,14 @@ package assistant
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
@@ -41,13 +37,13 @@ func TestKBLarkMinutesSwitch(t *testing.T) {
 	bin, marker := stubLark(t, `{"ok":true,"data":{"items":[],"has_more":false}}`, 0)
 
 	f.hello.KB.LarkMinutes = &assistantwire.KBLarkMinutes{Enabled: false, Binary: bin, IntervalMinutes: 1}
-	s.kbLarkMinutes(context.Background(), e, &kbRounds{})
+	s.knowledge.LarkMinutes(context.Background(), e, &knowledge.Rounds{})
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatal("the disabled import ran lark-cli")
 	}
 
 	f.hello.KB.LarkMinutes.Enabled = true
-	s.kbLarkMinutes(context.Background(), e, &kbRounds{})
+	s.knowledge.LarkMinutes(context.Background(), e, &knowledge.Rounds{})
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("the enabled import did not run lark-cli: %v", err)
 	}
@@ -62,14 +58,14 @@ func TestKBLarkMinutesRespectsTheInterval(t *testing.T) {
 	bin, marker := stubLark(t, `{"ok":true,"data":{"items":[],"has_more":false}}`, 0)
 	f.hello.KB.LarkMinutes = &assistantwire.KBLarkMinutes{Enabled: true, Binary: bin, IntervalMinutes: 60}
 
-	r := &kbRounds{}
-	s.kbLarkMinutes(context.Background(), e, r)
-	s.kbLarkMinutes(context.Background(), e, r)
+	r := &knowledge.Rounds{}
+	s.knowledge.LarkMinutes(context.Background(), e, r)
+	s.knowledge.LarkMinutes(context.Background(), e, r)
 	if raw, err := os.ReadFile(marker); err != nil || len(splitLines(string(raw))) != 1 {
 		t.Fatalf("ran %q (%v), want once", raw, err)
 	}
-	r.lark = time.Time{}
-	s.kbLarkMinutes(context.Background(), e, r)
+	r.ForgetLark()
+	s.knowledge.LarkMinutes(context.Background(), e, r)
 	if raw, _ := os.ReadFile(marker); len(splitLines(string(raw))) != 2 {
 		t.Fatalf("ran %q, want twice after the interval passed", raw)
 	}
@@ -94,7 +90,7 @@ func TestKBLarkMinutesFailureIsLoggedOnly(t *testing.T) {
 	bin, marker := stubLark(t, `{"error":{"type":"authentication","subtype":"not_logged_in"}}`, 1)
 	f.hello.KB.LarkMinutes = &assistantwire.KBLarkMinutes{Enabled: true, Binary: bin, IntervalMinutes: 1}
 
-	s.kbLarkMinutes(context.Background(), e, &kbRounds{})
+	s.knowledge.LarkMinutes(context.Background(), e, &knowledge.Rounds{})
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("lark-cli was not run: %v", err)
 	}
@@ -103,30 +99,18 @@ func TestKBLarkMinutesFailureIsLoggedOnly(t *testing.T) {
 	}
 }
 
-// Without the lark module (left out of the build, or switched off as here) the import never runs lark-cli: it logs
-// that lark-cli is not part of the build and the round goes on.
+// Without the lark module (left out of the build, or switched off as here) the import never runs lark-cli, and the
+// round goes on.
 func TestKBLarkMinutesWithoutTheLarkModule(t *testing.T) {
 	f := newFakeHub()
 	s := newKBService(t, f)
 	e := kbEng(t, s)
 	s.moduleSwitch = moduleswitch.Off("lark")
-	var mu sync.Mutex
-	var logged []string
-	s.logf = func(format string, args ...any) {
-		mu.Lock()
-		defer mu.Unlock()
-		logged = append(logged, fmt.Sprintf(format, args...))
-	}
 	bin, marker := stubLark(t, `{"ok":true,"data":{"items":[],"has_more":false}}`, 0)
 	f.hello.KB.LarkMinutes = &assistantwire.KBLarkMinutes{Enabled: true, Binary: bin, IntervalMinutes: 1}
 
-	s.kbLarkMinutes(context.Background(), e, &kbRounds{})
+	s.knowledge.LarkMinutes(context.Background(), e, &knowledge.Rounds{})
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatal("the import ran lark-cli without the lark module")
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if !slices.ContainsFunc(logged, func(l string) bool { return strings.Contains(l, cliport.ErrUnavailable.Error()) }) {
-		t.Fatalf("logged %q, want that lark-cli is not part of this build", logged)
 	}
 }

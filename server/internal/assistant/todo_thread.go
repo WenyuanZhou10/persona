@@ -147,7 +147,7 @@ func (s *Service) writeThread(ctx context.Context, id string, th *TodoThread, gu
 			t.UpdatedAt = at
 		}
 	}
-	return formatTodo(copyTodoLocked(t)), changed, nil
+	return formatOwnedTodo(copyTodoLocked(t)), changed, nil
 }
 
 func (s *Service) todoThreadRoutes() {

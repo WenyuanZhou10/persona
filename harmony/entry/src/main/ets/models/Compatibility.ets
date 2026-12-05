@@ -1,4 +1,5 @@
 import { Wire } from './Wire';
+import type { EngineSwitchContext } from '../core/EngineSwitch';
 
 export const legacyProduct: string = 'jarvis';
 export const legacyContextTag: string = 'jarvis-context';
@@ -85,15 +86,39 @@ export function withSourceContext(text: string, context: string, features: strin
 export class MessageDisplay {
   text: string = '';
   sources: string = '';
+  engineSwitch?: EngineSwitchContext;
 }
+
+function unescapeAttr(raw: string): string {
+  return raw.replace(/&quot;/g, '"').replace(/&apos;/g, '\'').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+}
+
+function attrOf(attrs: string, name: string): string {
+  const m = new RegExp('\\b' + name + '="([^"]*)"').exec(attrs);
+  return m ? unescapeAttr(m[1]).trim() : '';
+}
+
 export function messageDisplay(input: string): MessageDisplay {
   const result = new MessageDisplay(); result.text = input;
   const titles: string[] = []; let remaining = input;
+  const engines = ['claude', 'codex', 'agy'];
   for (let index = 0; index < 32; index++) {
-    const match = remaining.match(/^<(persona-context|jarvis-context)\b([^>]*)>[\s\S]*?<\/(persona-context|jarvis-context)>\s*/);
-    if (!match || match[1] !== match[3]) break;
-    const title = match[2].match(/\btitle="([^"]*)"/);
-    if (title) titles.push(title[1].replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+    const match = remaining.match(/^<(persona-context|jarvis-context)\b([^>]*)>([\s\S]*?)<\/(persona-context|jarvis-context)>\s*/);
+    if (!match || match[1] !== match[4]) break;
+    const tag = match[1], attrs = match[2], body = match[3];
+    const kind = attrOf(attrs, 'kind');
+    if (tag === 'persona-context' && kind === 'engine-switch') {
+      const from = attrOf(attrs, 'from').toLowerCase(), to = attrOf(attrs, 'to').toLowerCase();
+      if (from && to && from !== to && engines.includes(from) && engines.includes(to)) {
+        if (!result.engineSwitch) {
+          result.engineSwitch = { from, to, model: attrOf(attrs, 'model'), resumed: attrOf(attrs, 'resumed') === '1', text: body.trim() };
+        }
+        remaining = remaining.slice(match[0].length);
+        continue;
+      }
+    }
+    const title = attrs.match(/\btitle="([^"]*)"/);
+    if (title) titles.push(unescapeAttr(title[1]));
     remaining = remaining.slice(match[0].length);
   }
   if (remaining !== input) { result.text = remaining; result.sources = titles.join(' · '); }

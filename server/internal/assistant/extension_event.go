@@ -164,10 +164,24 @@ func (s *Service) extensionEvent(ctx context.Context, req assistantwire.Extensio
 		name = req.Extension
 	}
 	name = cutRunes(name, extEventNameMost)
+	budget := eventExternalBytes
+	switch ev.Severity {
+	case assistantwire.EventSeverityInfo:
+		budget = eventFYIBytes
+	case assistantwire.EventSeverityCritical:
+		budget = eventActionBytes
+	}
+	body, err := s.budgetSystemEvent(ctx, machine, to, systemEvent{
+		budget: budget, key: ev.Key, title: ev.Title, source: req.Extension,
+		status: firstNonEmpty(string(ev.State), ev.Severity), payload: ev.Body,
+	})
+	if err != nil {
+		return assistantwire.AssistantEventResult{}, err
+	}
 	msg := relayMsg{
 		From: req.Extension, FromTitle: name, Tool: extensionEventTool, Key: ev.Key, Title: ev.Title, State: ev.Severity, At: time.Now().UTC(),
 		Text: prompts.RenderExtensionEvent(prompts.ExtensionEvent{ID: req.Extension, Severity: ev.Severity, Name: name, Key: ev.Key,
-			Title: ev.Title, Body: ev.Body, ActionHint: ev.ActionHint, State: string(ev.State)}),
+			Title: ev.Title, Body: body, ActionHint: ev.ActionHint, State: string(ev.State)}),
 	}
 	idle := ok && c.Status != proto.StatusWorking && !c.Starting
 	directFailed, directErr := false, error(nil)
@@ -266,7 +280,7 @@ func (s *Service) queueExtensionEvent(machine, to string, targeted bool, msg rel
 
 	if directFailed {
 		q := b.st.Queue[to]
-		if !b.draining[to] && len(q) > 0 && q[0] == queuedCopy {
+		if !b.draining[to] && len(q) > 0 && sameRelayValue(q[0], queuedCopy) {
 			wait := relayRetryGap
 			if relayInDoubt(directErr) {
 				wait = relayLookGap

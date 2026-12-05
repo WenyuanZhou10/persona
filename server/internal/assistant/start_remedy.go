@@ -465,23 +465,23 @@ func (s *Service) remedyStarted(ctx context.Context, planID, conversation string
 
 // giveUpStart fails task todo's start that was being remedied for good, as a start that could not be remedied fails:
 // its start_error, the failed receipt, the bot's report. told: the user heard of it in the main conversation; else
-// the hub tells them itself there and pushes it (failedStartNotice).
-func (s *Service) giveUpStart(ctx context.Context, id, by string, told bool) {
+// the hub tells them itself there and pushes it (failedStartNotice). It returns the plan whose edit was attempted.
+func (s *Service) giveUpStart(ctx context.Context, id, by string, told bool) string {
 	todo, p, i, err := s.remedyOf(ctx, id)
 	if err != nil {
-		return
+		return ""
 	}
 	pt := p.Tasks[i]
 	if pt.Start == nil || pt.Start.State != remedying {
-		return
+		return ""
 	}
 	if s.taskStartOnWay(id) || pt.Queue != nil {
-		return
+		return ""
 	}
 	reason := cmp.Or(pt.Start.Reason, pt.Error)
 	if err := s.failTodo(ctx, id, reason, pt.run); err != nil {
 		s.logf("task %s: fail: %v", id, err)
-		return
+		return ""
 	}
 	if err := s.patchPlanTask(ctx, p.ID, i, func(t *PlanTask) {
 		if t.Start != nil {
@@ -489,7 +489,7 @@ func (s *Service) giveUpStart(ctx context.Context, id, by string, told bool) {
 		}
 	}); err != nil {
 		s.logf("task %s: give up its start: %v", id, err)
-		return
+		return p.ID
 	}
 	s.tasks.mu.Lock()
 	s.tasks.receipted[id] = time.Now()
@@ -504,6 +504,7 @@ func (s *Service) giveUpStart(ctx context.Context, id, by string, told bool) {
 	if !told {
 		s.failedStartNotice(ctx, p.Conversation, todo, pt.Machine, reason)
 	}
+	return p.ID
 }
 
 // failedStartNotice tells the user in conversation that task t did not start, and why, and pushes it when no
@@ -521,18 +522,19 @@ func (s *Service) failedStartNotice(ctx context.Context, conversation string, t 
 
 // remedyWatch fails for good the starts being remedied whose tab is no longer kept and that are not starting again:
 // on the supervisor's tick, so a hub restarted meanwhile catches up. history is the sweep's one read of the plans
-// (planHistoryOnce): it only picks the starts to give up, and giveUpStart reads the one it gives up again.
-func (s *Service) remedyWatch(ctx context.Context, t Todo, now time.Time, history func(context.Context) ([]*TaskPlan, error)) {
+// (planHistoryOnce): it only picks the starts to give up, and giveUpStart rechecks the binding before writing.
+func (s *Service) remedyWatch(ctx context.Context, t Todo, now time.Time, history func(context.Context) ([]*TaskPlan, error)) string {
 	if len(t.Agents) > 0 || t.DoneAt != nil {
-		return
+		return ""
 	}
 	p, i, err := s.currentPlanAssignmentIn(ctx, t, history)
 	if err != nil {
-		return
+		return ""
 	}
 	if r := p.Tasks[i].Start; r != nil && r.State == remedying && p.Tasks[i].Queue == nil && !r.Until.IsZero() && now.After(r.Until) {
-		s.giveUpStart(ctx, t.ID, "hub", false)
+		return s.giveUpStart(ctx, t.ID, "hub", false)
 	}
+	return ""
 }
 
 // failSeen is a failed start a supervision message carried: when it was put into the message, and the conversation
@@ -575,7 +577,11 @@ func (s *Service) remedyGoesTo(to string, list []superviseSignal) {
 // again fails for good; a failure the turn did not tell the user about gets the hub's notice.
 func (s *Service) remedyTurnEnded(ctx context.Context, id string) supervisionEnd {
 	end := s.endSupervisionTurn(ctx, id, time.Now(), false)
-	s.remedyFinishedStarts(ctx, end)
+	if s.endedSupervisionMatches(ctx, id, end) {
+		s.remedyFinishedStarts(ctx, end)
+	} else {
+		end.hold = supervisionHold{}
+	}
 	return end
 }
 

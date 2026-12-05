@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -72,7 +74,7 @@ func TestTodosRoutesEmitTypedWait(t *testing.T) {
 				On:     proto.WaitAgent,
 				Wait:   "Waiting for backend auth PR to merge",
 				Then:   "Rebase and run login tests",
-				WakeAt: &wakeAt,
+				WakeAt: wakeAt,
 				Agent:  &proto.WorkAgent{MachineID: "server", SessionID: "s_auth", Label: "Auth API Worker"},
 			},
 		})

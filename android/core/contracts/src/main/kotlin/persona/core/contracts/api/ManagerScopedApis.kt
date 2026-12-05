@@ -48,6 +48,7 @@ private class ManagerKnowledgeSelection(
     override suspend fun <T> withPinnedConnection(block: suspend KnowledgeSelection.() -> T): T =
         withContext(owner) { upstream.withPinnedConnection(block) }
     override suspend fun candidates(source: String) = withContext(owner) { upstream.candidates(source) }
+    override suspend fun sources() = withContext(owner) { upstream.sources() }
     override suspend fun documents() = withContext(owner) { upstream.documents() }
     override suspend fun document(id: String) = withContext(owner) { upstream.document(id) }
 }

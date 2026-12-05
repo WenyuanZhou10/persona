@@ -42,9 +42,12 @@ func scanOpenRollouts(processes []codexProcess) (map[int][]string, bool) {
 			}
 			for _, e := range entries {
 				path, err := os.Readlink("/proc/" + pid + "/fd/" + e.Name())
+				path = strings.TrimSuffix(path, " (deleted)")
 				if err == nil && rolloutIDRe.MatchString(path) {
 					id, _ := strconv.Atoi(pid)
 					out[id] = append(out[id], path)
+				} else if err != nil && !os.IsNotExist(err) {
+					ok = false
 				}
 			}
 		}
@@ -68,5 +71,5 @@ func scanOpenRollouts(processes []codexProcess) (map[int][]string, bool) {
 			}
 		}
 	}
-	return out, true
+	return out, err == nil
 }

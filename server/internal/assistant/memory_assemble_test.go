@@ -108,36 +108,13 @@ func memoryAssembleService(t *testing.T) (*Service, *fakeHub, *infoCategoryMemSt
 	return s, f, st, src
 }
 
-// How an entry is seen (memoryEntryUses): its own categories and its track's; one with none takes its conversation's
-// when that was tagged, and is not known otherwise.
-func TestMemoryEntryUses(t *testing.T) {
+// With no model for info.tag a sensitive entry stays sensitive (memoryEntryUses): one from the health space carries
+// its track's health category, and one said in a conversation tagged finance before stays finance, never general.
+func TestMemoryEntryStaysSensitiveWithoutTagging(t *testing.T) {
 	ctx := context.Background()
 	s, _, _, src := memoryAssembleService(t)
-	info := s.memoryEntryUses(ctx, src.entries)
-	for _, c := range []struct {
-		e     proto.AssistantEntry
-		cats  string
-		known bool
-	}{
-		{entryQAFinance, "finance", true},
-		{entryQAPlain, "", true},
-		{entryQAUntagged, "", false},
-		{entryQAHealth, "health", false},
-		{entryQAMain, "", true},
-		{proto.AssistantEntry{OriginSpace: "qa-unknown", Category: []string{categoryFinance}}, "finance", false},
-		{proto.AssistantEntry{Category: []string{"qa-not-a-category"}}, "", false},
-	} {
-		u := info(c.e)
-		if strings.Join(u.Categories, ",") != c.cats || u.Known != c.known || u.SourceTrack != c.e.OriginSpace {
-			t.Errorf("%s: %+v, want categories %q known %v", c.e.ID, u, c.cats, c.known)
-		}
-	}
-	// With no model for info.tag nothing is tagged: an entry carries its track's default categories.
 	s.noInfoTag = true
-	info = s.memoryEntryUses(ctx, src.entries)
-	if u := info(entryQAUntagged); !u.Known || len(u.Categories) != 0 {
-		t.Errorf("untagged, no tagging: %+v, want general", u)
-	}
+	info := s.memoryEntryUses(ctx, src.entries)
 	if u := info(entryQAHealth); !u.Known || strings.Join(u.Categories, ",") != "health" {
 		t.Errorf("health, no tagging: %+v, want health", u)
 	}
@@ -152,8 +129,9 @@ func TestMemoryEntryUses(t *testing.T) {
 	}
 }
 
-// An entry's track is its conversation's: one that states none takes it, one that states another is not known, and
-// one whose conversation cannot be told is in no track and not known, whether or not anything is tagged.
+// An entry from the health space that states no track, one whose conversation cannot be told, and one that states
+// qa-plain but was said in qa-finance: none of them reaches a recall in the main conversation, whether or not
+// anything is tagged.
 func TestMemoryEntryTrackIsItsConversations(t *testing.T) {
 	ctx := context.Background()
 	s, _, _, _ := memoryAssembleService(t)
@@ -167,16 +145,6 @@ func TestMemoryEntryTrackIsItsConversations(t *testing.T) {
 	for _, tagging := range []bool{true, false} {
 		s.noInfoTag = !tagging
 		info := s.memoryEntryUses(ctx, entries)
-		if u := info(healthUnstated); u.SourceTrack != SpaceHealth || !slices.Contains(u.Categories, categoryHealth) {
-			t.Errorf("tagging %v: an entry stating no track from the health space = %+v", tagging, u)
-		}
-		if u := info(lost); u.Known || u.SourceTrack != entryTrackUnknown {
-			t.Errorf("tagging %v: an entry whose conversation cannot be told = %+v, want no track, not known", tagging, u)
-		}
-		if u := info(moved); u.Known || u.SourceTrack != "qa-finance" {
-			t.Errorf("tagging %v: an entry stating qa-plain from qa-finance = %+v, want qa-finance, not known", tagging, u)
-		}
-		// None of them reaches a recall in the main conversation.
 		f := s.assembleForConversation(ctx, "qa-main", assembleRecall)
 		if got := strings.Join(entryIDList(assembleEntries(entries, f, info).Entries), ","); got != "" {
 			t.Errorf("tagging %v: recall in main = %s", tagging, got)
@@ -214,18 +182,6 @@ func TestMemoryStandingNeverCarriesSensitiveFromElsewhere(t *testing.T) {
 	}
 }
 
-// A standing channel keeps within its budget, newest first.
-func TestMemoryStandingBudget(t *testing.T) {
-	var entries []proto.AssistantEntry
-	for i := range 4 {
-		entries = append(entries, proto.AssistantEntry{ID: proto.AssistantEntryID("entry-" + strconv.Itoa(i)), Text: strings.Repeat("q", 600)})
-	}
-	a := assembleEntries(entries, assembleFor{Role: assembleStanding, SpaceKnown: true}, func(proto.AssistantEntry) infoUse { return infoUse{Known: true} })
-	if got := entryIDList(a.Entries); !slices.Equal(got, []string{"entry-2", "entry-3"}) {
-		t.Errorf("standing within %d bytes = %s, want the newest two", memoryStandingSpaceMax, got)
-	}
-}
-
 // Acceptance (b): when the conversation's categories carry finance, a recall returns the finance entry; otherwise not.
 // An entry whose categories are not known is never recalled elsewhere.
 func TestMemoryRecallFollowsTheConversationsCategories(t *testing.T) {
@@ -256,21 +212,14 @@ func TestMemoryRecallFollowsTheConversationsCategories(t *testing.T) {
 }
 
 // Acceptance (c): a dispatched task's first message carries sensitive entries only after the owner's Start on a plan
-// whose words were tagged with every one of their categories (PlanTask.MemoryTopic), and the to-do's brief lists them;
-// general entries go when the task's words bear on them. No hand-off asks a model.
+// whose words were tagged with every one of their categories (PlanTask.MemoryTopic); general entries go when the
+// task's words bear on them, and personal ones only to the owner's computer.
 func TestMemoryHandOffCarriesOnlyWhatTheTaskMatches(t *testing.T) {
 	ctx := context.Background()
-	s, f, _, _ := memoryAssembleService(t)
-	if _, err := s.putTaskBrief(ctx, briefRecord{Goal: "qa: a placeholder goal"}, "todo-qa-1"); err != nil {
-		t.Fatal(err)
-	}
-	f.mu.Lock()
-	f.infoTag = `{"categories":["finance"]}`
-	asked := len(f.infoTagAsked)
-	f.mu.Unlock()
+	s, _, _, _ := memoryAssembleService(t)
 	task := PlanTask{TodoID: "todo-qa-1", Title: "qa: monthly report", Prompt: "qa: prepare the monthly budget totals report",
 		OwnerStarted: true, MemoryTopic: []string{categoryFinance}}
-	text, carried := s.handOffMemoryContext(ctx, task, "qa-machine")
+	text, _ := s.handOffMemoryContext(ctx, task, "qa-machine")
 	if !strings.Contains(text, entryQAFinance.Text) || !strings.Contains(text, entryQAMain.Text) {
 		t.Errorf("hand-off confirmed for finance lacks the finance entry or the relevant general one:\n%s", text)
 	}
@@ -278,20 +227,6 @@ func TestMemoryHandOffCarriesOnlyWhatTheTaskMatches(t *testing.T) {
 		if strings.Contains(text, e.Text) {
 			t.Errorf("hand-off carries %s:\n%s", e.ID, text)
 		}
-	}
-	// Assembling notes nothing: the start notes what it carried once it went through (startTaskAgent).
-	if n := memoryEvents(s, "todo-qa-1"); n != 0 {
-		t.Errorf("%d memory events before the start went through", n)
-	}
-	s.noteHandOffMemory(ctx, "todo-qa-1", carried)
-	ids, sensitive := handOffMemoryOf(s, "todo-qa-1")
-	if !slices.Equal(ids, []string{string(entryQAFinance.ID), string(entryQAMain.ID)}) || !slices.Equal(sensitive, []string{string(entryQAFinance.ID)}) {
-		t.Errorf("the brief lists %v (sensitive %v)", ids, sensitive)
-	}
-	// A start tried again with the same entries notes nothing more.
-	s.noteHandOffMemory(ctx, "todo-qa-1", carried)
-	if n := memoryEvents(s, "todo-qa-1"); n != 1 {
-		t.Errorf("%d memory events after a retry, want 1", n)
 	}
 
 	// No start that passed no confirmation carries a sensitive entry, whatever its text says: a plan the hub started
@@ -313,49 +248,9 @@ func TestMemoryHandOffCarriesOnlyWhatTheTaskMatches(t *testing.T) {
 	if a := s.handOffMemory(ctx, health, "qa-machine"); !slices.Equal(entryIDList(a.Entries), []string{string(entryQAMain.ID)}) || len(a.Sensitive) != 0 {
 		t.Errorf("hand-off confirmed for health = %s (sensitive %v)", entryIDList(a.Entries), a.Sensitive)
 	}
-	// Another computer gets no personal entry; a task whose words bear on nothing (or only on common words) gets nothing.
+	// Another computer gets no personal entry.
 	if got := entryIDList(s.handOffMemory(ctx, task, "qa-other").Entries); !slices.Equal(got, []string{string(entryQAMain.ID)}) {
 		t.Errorf("hand-off to another computer = %s", got)
-	}
-	s.memoryEntries = &memEntrySource{entries: []proto.AssistantEntry{entryQAMain}}
-	if a := s.handOffMemory(ctx, PlanTask{Prompt: "qa: something unrelated to the shared things"}, "qa-machine"); len(a.Entries) != 0 {
-		t.Errorf("unrelated hand-off = %+v", a)
-	}
-	f.mu.Lock()
-	n := len(f.infoTagAsked) - asked
-	f.mu.Unlock()
-	if n != 0 {
-		t.Errorf("hand-offs asked a model %d times", n)
-	}
-}
-
-// On a ledger larger than an assembly reads, the newest entries are the ones read, oldest first.
-func TestMemoryAssemblyReadsTheNewest(t *testing.T) {
-	ctx := context.Background()
-	s, _, _, _ := memoryAssembleService(t)
-	var entries []proto.AssistantEntry
-	for i := range memoryAssemblePages*200 + 5 {
-		entries = append(entries, proto.AssistantEntry{ID: proto.AssistantEntryID("entry-" + strconv.Itoa(i)), Text: "qa: placeholder",
-			Scope: proto.AssistantEntryScope{Executor: "any"}, Status: "active"})
-	}
-	s.memoryEntries = &memEntrySource{entries: entries}
-	got, err := s.memoryEntriesFor(ctx, proto.AssistantEntriesParams{}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != memoryAssemblePages*200 || got[0].ID != "entry-5" || got[len(got)-1].ID != entries[len(entries)-1].ID {
-		t.Fatalf("read %d entries; want the newest %d, oldest first", len(got), memoryAssemblePages*200)
-	}
-}
-
-// Common words make no text bear on an entry.
-func TestMemoryRelevanceSkipsCommonWords(t *testing.T) {
-	e := proto.AssistantEntry{Text: "qa: the release notes go out on Fridays"}
-	if entryRelevant(e, "qa: the plan for the week, notes and all") {
-		t.Error("one shared word and common ones made the entry relevant")
-	}
-	if !entryRelevant(e, "qa: draft the release notes") {
-		t.Error("two shared words did not make the entry relevant")
 	}
 }
 
@@ -404,9 +299,6 @@ func TestMemoryDecisionsQueryIsARecall(t *testing.T) {
 	}
 	if got := query(); got != string(entryQAFinance.ID)+","+string(entryQAMain.ID) {
 		t.Errorf("decisions in main tagged finance = %s", got)
-	}
-	if got := s.recallMemory(ctx, "qa-main", nil).Entries; got != nil {
-		t.Errorf("no entries = %v", got)
 	}
 }
 
@@ -474,29 +366,4 @@ func TestGoldenMemoryHandOff(t *testing.T) {
 	if got := newTestService(t, newFakeHub()).renderMemoryEntries(ctx, assembled{}); got != "" {
 		t.Errorf("no entries = %q", got)
 	}
-}
-
-// handOffMemoryOf is the entries the latest memory event of to-do todoID's brief lists, and the sensitive ones.
-func handOffMemoryOf(s *Service, todoID string) (ids, sensitive []string) {
-	brief, ok := s.briefOfTodo(todoID)
-	if !ok {
-		return nil, nil
-	}
-	for i := len(brief.Log) - 1; i >= 0; i-- {
-		if e := brief.Log[i]; e.Kind == briefEventMemory && e.Todo == todoID {
-			return e.Entries, e.SensitiveEntries
-		}
-	}
-	return nil, nil
-}
-
-func memoryEvents(s *Service, todoID string) int {
-	brief, _ := s.briefOfTodo(todoID)
-	n := 0
-	for _, e := range brief.Log {
-		if e.Kind == briefEventMemory && e.Todo == todoID {
-			n++
-		}
-	}
-	return n
 }

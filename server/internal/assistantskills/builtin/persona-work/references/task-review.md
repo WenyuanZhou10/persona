@@ -44,6 +44,8 @@
 
 ## `parked`
 
+- For queryable external status (config, releases, CI, PRs, approvals), prefer read-only `evidence.watch` (`kind: watch`); use a short timer-only wait only when status cannot be queried. Example: `watch: {machine: "computer", command: "gh run view 42 --json status", trigger: "changed"}`.
+
 - `reason` is required: the cause of the wait plus the PR link. `waiting_on` is required: `someone_else`, `external_event` or `date`; owner decisions use `needs_user`.
 - `until`: a duration (`3d`, `36h`, `90m`) or RFC 3339, 1 minute to 30 days; default 24 hours. `date` requires RFC 3339.
 - `evidence` is required; inspect the source first. `recorded_by` is output only; missing legacy evidence is unverified.

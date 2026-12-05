@@ -48,6 +48,13 @@ type agentNameRecord struct {
 	Failures        int       `json:"failures,omitempty"`
 	LastFailure     string    `json:"last_failure,omitempty"`
 	NextAttempt     time.Time `json:"next_attempt,omitempty"`
+	// ReplacesManualTitle says RawTitle was a manual title when the rename in the app succeeded.
+	ReplacesManualTitle bool `json:"replaces_manual_title,omitempty"`
+	// NoDialogue* record the session activity observed when naming found no dialogue yet, so background naming
+	// waits for new transcript activity instead of burning permanent Failures or repeating logs (#22224).
+	NoDialogueRev       int64     `json:"no_dialogue_rev,omitempty"`
+	NoDialogueUpdatedAt time.Time `json:"no_dialogue_updated_at,omitempty"`
+	NoDialogueOutput    int       `json:"no_dialogue_output,omitempty"`
 	// Requested: the user asked for this automatic name (agent_naming_request.go). It also covers a custom title
 	// and a title of unknown provenance, until the native title changes or the user names the session by hand.
 	Requested bool `json:"requested,omitempty"`
@@ -171,9 +178,22 @@ func knownAgentTitle(c proto.Session) bool {
 	return c.TitleSource.String() == "auto" || c.TitleSource.String() == "prompt" || c.TitleSource.String() == "runtime"
 }
 
+func agentNamingHasActivitySinceNoDialogue(r agentNameRecord, c proto.Session) bool {
+	if c.Rev != r.NoDialogueRev {
+		return true
+	}
+	if !c.UpdatedAt.Equal(r.NoDialogueUpdatedAt) {
+		return true
+	}
+	return int(c.OutputTokensValue()) > r.NoDialogueOutput
+}
+
 func agentNameDue(v Settings, r agentNameRecord, c proto.Session, now time.Time, tab ...string) bool {
-	if !quietOn(v.AgentAutoNaming) || c.Assistant || c.Archived || c.SessionID == "" ||
+	if !quietOn(v.AgentAutoNaming) || c.Assistant || c.Archived || c.IsAgentIntroduced() || c.SessionID == "" ||
 		r.Changes >= agentNamingLimit(v) || r.Failures >= agentNamingFailureLimit || now.Before(r.NextAttempt) {
+		return false
+	}
+	if r.LastFailure == "no_dialogue" && !agentNamingHasActivitySinceNoDialogue(r, c) {
 		return false
 	}
 	if len(tab) > 0 && tab[0] != "" {
@@ -308,7 +328,7 @@ func (s *Service) agentNamesChanged(d DeviceSessions) {
 				if preferTab {
 					tab = c.HerdrTabName()
 				}
-				if c.Assistant || c.Archived || !knownAgentTitle(c) && tab == "" {
+				if c.Assistant || c.Archived || c.IsAgentIntroduced() || !knownAgentTitle(c) && tab == "" {
 					continue
 				}
 				if s.tryAgentName(ctx, mid, c, time.Now(), tab) {
@@ -385,7 +405,7 @@ func (s *Service) tryAgentName(ctx context.Context, machine string, c proto.Sess
 		b.mu.Unlock()
 		return false
 	}
-	if tab == "" && quietOn(prefs.AgentAutoNaming) && !c.Assistant && !c.Archived && knownAgentTitle(c) && !r.Manual && r.NamedAt.IsZero() && agentNamingInterval(prefs) > 0 && !badAgentSessionName(c) {
+	if tab == "" && quietOn(prefs.AgentAutoNaming) && !c.Assistant && !c.Archived && !c.IsAgentIntroduced() && knownAgentTitle(c) && !r.Manual && r.NamedAt.IsZero() && agentNamingInterval(prefs) > 0 && !badAgentSessionName(c) {
 		r.Machine, r.Session = machine, c.SessionID
 		r.NamedAt = now
 		r.NamedOutput = int(c.OutputTokensValue())
@@ -397,6 +417,7 @@ func (s *Service) tryAgentName(ctx context.Context, machine string, c proto.Sess
 		b.mu.Unlock()
 		return false
 	}
+	prevLastFailure := r.LastFailure
 	r.Machine, r.Session = machine, c.SessionID
 	// Lease before dispatch: a redeploy during the request cannot trigger a call storm.
 	r.NextAttempt = now.Add(10 * time.Minute)
@@ -409,7 +430,7 @@ func (s *Service) tryAgentName(ctx context.Context, machine string, c proto.Sess
 	callCtx, cancel := context.WithTimeout(ctx, agentNamingTimeout)
 	defer cancel()
 	title, failureReason := s.agentNameFromModel(callCtx, machine, c.SessionID)
-	if s.agentNamingSay(failureReason) {
+	if (failureReason != "no_dialogue" || prevLastFailure != "no_dialogue") && s.agentNamingSay(failureReason) {
 		s.logf("agent naming: session=%q/%q reason=%s", machine, c.SessionID, failureReason)
 	}
 	// Observe the raw node row, not our decorated title; a native /rename wins immediately.
@@ -443,6 +464,19 @@ func (s *Service) tryAgentName(ctx context.Context, machine string, c proto.Sess
 			s.logf("agent naming: session=%q/%q reason=%s: %v", machine, c.SessionID, failureReason, err)
 		}
 	}
+	if failureReason == "no_dialogue" {
+		// No dialogue yet is not a permanent naming failure: record observed activity so we wait for new
+		// transcript activity instead of burning Failures or spamming logs (#22224).
+		r.LastFailure = failureReason
+		r.NoDialogueRev = current.Rev
+		r.NoDialogueUpdatedAt = current.UpdatedAt
+		r.NoDialogueOutput = int(current.OutputTokensValue())
+		r.NextAttempt = time.Time{}
+		if saveErr := s.putAgentNameLocked(ctx, key, r); saveErr != nil {
+			s.logf("agent naming: session=%q/%q reason=failure_record_write_failed", machine, c.SessionID)
+		}
+		return true
+	}
 	if failureReason != "" {
 		r.Failures++
 		r.LastFailure = failureReason
@@ -473,6 +507,9 @@ func (s *Service) tryAgentName(ctx context.Context, machine string, c proto.Sess
 	}
 	r.Failures = 0
 	r.LastFailure = ""
+	r.NoDialogueRev = 0
+	r.NoDialogueUpdatedAt = time.Time{}
+	r.NoDialogueOutput = 0
 	r.NamedAt = now
 	r.NamedOutput = int(c.OutputTokensValue())
 	r.NextAttempt = time.Time{}
@@ -517,18 +554,23 @@ func (s *Service) agentNamingSay(reason string) bool {
 // the app; the caller logs it, even if a later native-title recheck discards the result.
 func (s *Service) agentNameFromModel(ctx context.Context, machine, id string) (title, reason string) {
 	first, recent, err := s.agentNameDialogue(ctx, machine, id)
-	reason = "dialogue_unavailable"
-	var reply ai.Reply
-	if err == nil && first == "" && recent == "" {
-		err = errors.New("no dialogue")
-		reason = "no_dialogue"
+	if err != nil {
+		return "", agentNamingCtxReason(ctx, "dialogue_unavailable")
 	}
-	if err == nil {
-		reason = "model_call_failed"
-		reply, err = s.purposeModel("inbox.triage").Chat(ctx, ai.Request{System: prompts.RenderAgentSessionName(), Messages: []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderAgentSessionNameInput(prompts.AgentSessionNameInput{First: first, Recent: recent})}}, MaxTokens: 256, BoundOutput: true})
-		if ai.IsNotConfigured(err) {
-			reason = "model_not_configured"
-		}
+	return s.agentNameFromDialogue(ctx, first, recent)
+}
+
+// agentNameFromDialogue asks the naming model for a session's name from its first user message and recent dialogue:
+// agentNameFromModel's call and check once the dialogue is read, and a desktop start's from what the start asked
+// (desktop_start_naming.go). reason is as agentNameFromModel's.
+func (s *Service) agentNameFromDialogue(ctx context.Context, first, recent string) (title, reason string) {
+	if first == "" && recent == "" {
+		return "", agentNamingCtxReason(ctx, "no_dialogue")
+	}
+	reason = "model_call_failed"
+	reply, err := s.purposeModel("inbox.triage").Chat(ctx, ai.Request{System: prompts.RenderAgentSessionName(), Messages: []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderAgentSessionNameInput(prompts.AgentSessionNameInput{First: first, Recent: recent})}}, MaxTokens: 256, BoundOutput: true})
+	if ai.IsNotConfigured(err) {
+		reason = "model_not_configured"
 	}
 	title = strings.TrimSpace(strings.Trim(strings.TrimSpace(reply.Text), "\"“”『』")) // i18n-ignore: punctuation normalization
 	if err == nil && (reply.Truncated || !validAgentName(title)) {
@@ -541,12 +583,17 @@ func (s *Service) agentNameFromModel(ctx context.Context, machine, id string) (t
 	if err == nil {
 		return title, ""
 	}
+	return "", agentNamingCtxReason(ctx, reason)
+}
+
+// agentNamingCtxReason is a naming call's failure reason: a timeout or cancellation of ctx over the reason it failed with.
+func agentNamingCtxReason(ctx context.Context, reason string) string {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		reason = "naming_timeout"
+		return "naming_timeout"
 	} else if errors.Is(ctx.Err(), context.Canceled) {
-		reason = "naming_canceled"
+		return "naming_canceled"
 	}
-	return "", reason
+	return reason
 }
 
 func (s *Service) rawAgentForNaming(ctx context.Context, machine, id string) (proto.Session, bool) {
@@ -604,35 +651,39 @@ func (s *Service) agentDisplayName(machine string, c proto.Session) string {
 	return title
 }
 
-// agentDisplay is the manager's name for the row ("" for none) and whether the user asked for it as an automatic
-// name: that one stands over a custom title too, so the row's provenance is then the manager's to state.
-func (s *Service) agentDisplay(machine string, c proto.Session) (title string, requested bool) {
+// agentDisplay is the manager's name for the row and its provenance when it comes from an explicit user action.
+func (s *Service) agentDisplay(machine string, c proto.Session) (string, proto.TitleSource) {
 	if c.Assistant {
-		return "", false
+		return "", proto.TitleSourceUnknown
 	}
 	b := &s.agentNames
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.agentNamesLocked(context.Background()) {
-		return "", false
+		return "", proto.TitleSourceUnknown
 	}
 	r := b.display[[2]string{machine, c.SessionID}]
 	if r.Requested && !r.Manual {
 		if !sameAgentNamingTitle(r.RawTitle, c) {
-			return "", false // the native title changed since: it wins
+			return "", proto.TitleSourceUnknown // the native title changed since: it wins
 		}
-		return r.Title, r.Title != ""
+		return r.Title, proto.TitleSourceAuto
 	}
-	if c.TitleManual || c.TitleSource.String() == "manual" {
-		return "", false
+	// Use the successful app rename while the node still reports the manual title it replaced.
+	if (c.TitleManual || c.TitleSource == proto.TitleSourceManual) &&
+		(!r.Manual || !r.ReplacesManualTitle || r.RawTitle != c.Title) {
+		return "", proto.TitleSourceUnknown
 	}
 	if r.Title == "" && r.InitialTitle != "" {
-		return r.InitialTitle, false
+		return r.InitialTitle, proto.TitleSourceUnknown
 	}
 	if !r.Manual && (!knownAgentTitle(c) || !sameAgentNamingTitle(r.RawTitle, c)) {
-		return "", false
+		return "", proto.TitleSourceUnknown
 	}
-	return r.Title, false
+	if r.Manual {
+		return r.Title, proto.TitleSourceManual
+	}
+	return r.Title, proto.TitleSourceUnknown
 }
 
 func (s *Service) putInitialAgentTitle(ctx context.Context, machine, id, title string) error {
@@ -652,14 +703,27 @@ func (s *Service) putInitialAgentTitle(ctx context.Context, machine, id, title s
 // nameAgentRow puts the manager's name on a row the apps get. A name the user asked for is an automatic one whatever
 // the native title's provenance was.
 func (s *Service) nameAgentRow(machine string, c *proto.Session) {
-	title, requested := s.agentDisplay(machine, *c)
+	title, source := s.agentDisplay(machine, *c)
 	if title == "" {
 		return
 	}
 	c.Title = title
-	if requested {
-		c.TitleSource, c.TitleManual = proto.TitleSourceAuto, false
+	if source != proto.TitleSourceUnknown {
+		c.TitleSource, c.TitleManual = source, source == proto.TitleSourceManual
 	}
+}
+
+// agentManualTitle reads the user-set name from the same projection the apps see.
+func (s *Service) agentManualTitle(ctx context.Context, p assistantwire.SessionRef) string {
+	row, ok := s.rawAgentForNaming(ctx, p.MachineID, p.SessionID)
+	if !ok || row.Assistant {
+		return ""
+	}
+	s.nameAgentRow(p.MachineID, &row)
+	if row.TitleManual || row.TitleSource == proto.TitleSourceManual {
+		return row.Title
+	}
+	return ""
 }
 
 // Manual intent is recorded before contacting the node. A refused/uncertain rename
@@ -669,6 +733,13 @@ func (s *Service) renameAgent(ctx context.Context, p RenameParams, c proto.Sessi
 	tab, _ := p.Params["tab_name"].(string)
 	manualTitle := strings.TrimSpace(title) != ""
 	manualTab := strings.TrimSpace(tab) != "" && c.HerdrTabName() != ""
+	raw := c
+	if manualTitle && s.fleetOn() {
+		// The app's row can already show an earlier ledger rename while the node still reports the old title.
+		if row, ok := s.rawAgentForNaming(ctx, p.MachineID, p.SessionID); ok {
+			raw = row
+		}
+	}
 	key := agentNameKey(p.MachineID, p.SessionID)
 	b := &s.agentNames
 	if manualTitle || manualTab {
@@ -701,7 +772,8 @@ func (s *Service) renameAgent(ctx context.Context, p RenameParams, c proto.Sessi
 		b.mu.Lock()
 		r := b.records[key]
 		r.Title = title
-		r.RawTitle = c.Title
+		r.RawTitle = raw.Title
+		r.ReplacesManualTitle = raw.TitleManual || raw.TitleSource == proto.TitleSourceManual
 		r.Manual, r.Requested = true, false // also when a requested name landed while the node was renaming
 		err := s.putAgentNameLocked(ctx, key, r)
 		b.mu.Unlock()

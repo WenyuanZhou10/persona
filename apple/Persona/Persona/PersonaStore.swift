@@ -208,6 +208,7 @@ final class PersonaStore {
         self.defaults = defaults
         _ = NativeStateMigration.defaults(defaults)
         frameCache.countLimit = 6
+        imageCache.countLimit = 32 // avatars: a few personas, each at a few sizes
         if let data = try? Data(contentsOf: indexURL), let list = try? JSONDecoder().decode([PersonaInfo].self, from: data) {
             offered = Persona.builtins + list.filter(Self.supportedPackage).map(Persona.init(info:))
         }

@@ -180,6 +180,49 @@ describe("QueuePanel row actions", () => {
     expect(Boolean(rows()[0].querySelector("[data-send-now]"))).toBe(queue_send_now);
   });
 
+  it("offers Send now for a pane Codex session whose node advertises no explicit queue capability (#21867)", async () => {
+    vi.mocked(api).mockResolvedValue({});
+    const codex: Session = { ...session, agent: "codex", source_kind: undefined, capabilities: undefined, queued: ["First queued Codex note"] } as unknown as Session;
+    render(<QueuePanel session={codex} draftKey="qp-codex-send" canEdit />);
+    // Edit/delete stay (queue_edit fallback), and Send now is offered for Codex too.
+    expect(rows()[0].querySelector("[data-queue-edit]")).not.toBeNull();
+    const send = within(0, "[data-send-now]");
+    click(send);
+    expect(calls()).toEqual([["/sessions/m/s/queue/send-now", {}]]);
+    await settle();
+  });
+
+  it("offers Send now on the in-flight optimistic Codex row before the server projection returns (#21867 real UI)", async () => {
+    vi.mocked(api).mockResolvedValue({});
+    // Real default /t acceptance: POST already answered {queued:true} and the
+    // app-server holds the entry, but the session push has not carried
+    // session.queued yet, so only the optimistic row (i=-1) is on screen.
+    const codex: Session = { ...session, agent: "codex", source_kind: undefined, capabilities: { queue_send_now: true }, queued: [] } as unknown as Session;
+    render(
+      <QueuePanel
+        session={codex}
+        draftKey="qp-codex-optimistic-send"
+        canEdit
+        optimistic={[{ id: "opt-busy-1", raw: "Marker optimistic follow-up" }]}
+      />,
+    );
+    expect(rows()).toHaveLength(1);
+    const send = rows()[0].querySelector<HTMLElement>("[data-send-now]");
+    expect(send).not.toBeNull();
+    click(send!);
+    expect(calls()).toEqual([["/sessions/m/s/queue/send-now", {}]]);
+    await settle();
+  });
+
+  it("hides Send now for a Codex row whose node explicitly disables it (external owner, Desktop, no app-server route) (#21867)", () => {
+    const codex: Session = {
+      ...session, agent: "codex", source_kind: "codex_app_server",
+      capabilities: { queue_edit: false, queue_send_now: false }, queued: ["Native read-only queue"],
+    } as unknown as Session;
+    render(<QueuePanel session={codex} draftKey="qp-codex-disabled" canEdit />);
+    expect(rows()[0].querySelector("[data-send-now]")).toBeNull();
+  });
+
   it("says in the Persona chat's words what sending now does", () => {
     const persona = { ...session, agent: undefined, assistant: true, queued: ["我的"] } as unknown as Session;
     render(<QueuePanel session={persona} draftKey="qp-persona-send" canEdit persona="Nova" />);

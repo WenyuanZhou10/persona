@@ -97,8 +97,9 @@ describe("opening a page for an extension awaiting setup", () => {
     await act(async () => control!.click());
     expect(location.pathname).toBe("/settings");
     const query = new URLSearchParams(location.search);
-    expect(query.get("tab")).toBe("extensions");
-    expect(query.get("extension")).toBe(`${extension}@work`);
+    expect(query.get("tab")).toBe("integrations");
+    expect(query.get("integration")).toBe(`ext:${extension}@work`);
+    expect(query.get("manager")).toBe("work");
   });
 
   it("explains the default installation's missing settings and opens that same copy when default is selected", async () => {
@@ -116,8 +117,9 @@ describe("opening a page for an extension awaiting setup", () => {
     await act(async () => control!.click());
     expect(location.pathname).toBe("/settings");
     const query = new URLSearchParams(location.search);
-    expect(query.get("tab")).toBe("extensions");
-    expect(query.get("extension")).toBe(`${extension}@home`);
+    expect(query.get("tab")).toBe("integrations");
+    expect(query.get("integration")).toBe(`ext:${extension}@home`);
+    expect(query.get("manager")).toBe("home");
   });
 
   it("opens a healthy page directly, with no installation lookup", async () => {

@@ -109,9 +109,9 @@ class CheckFastServerInputsTests(unittest.TestCase):
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
 
-    def check_fast(self, code=0):
-        run = subprocess.run(["bash", "scripts/test/check-fast.sh", "--base", "base"], cwd=self.repo, env=self.env,
-                             capture_output=True, text=True, timeout=300)
+    def check_fast(self, code=0, env=None, args=()):
+        run = subprocess.run(["bash", "scripts/test/check-fast.sh", "--base", "base", *args], cwd=self.repo,
+                             env={**self.env, **(env or {})}, capture_output=True, text=True, timeout=300)
         out = run.stdout + run.stderr
         self.assertEqual(code, run.returncode, out)
         calls = self.go_log.read_text().splitlines() if self.go_log.exists() else []
@@ -499,6 +499,185 @@ class CheckFastServerInputsTests(unittest.TestCase):
         timeouts = {re.search(r" -timeout (\S+)", call).group(1)
                     for call in self.go_log.read_text().splitlines() if call.startswith("server|test -count=1 ")}
         self.assertEqual({"290s"}, timeouts)  # inside CHECK_FAST_TIMEOUT_GO_TEST's 300 s, as before
+
+    # The assistant component rule (#22548): a change whose server/ and sdk/go/ paths are all in component packages
+    # under server/internal/assistant/ runs those packages' subtrees and the assistant packages whose tests link them,
+    # then builds the root package instead of running its tests; anything in the root package, or another server/ or
+    # sdk/go/ path, keeps the whole subtree.
+    ASSISTANT_BASE = {
+        "server/internal/assistant/assistant.go":
+            'package assistant\n\nimport (\n\t"example.com/server/internal/assistant/launch"\n'
+            '\t"example.com/server/internal/assistant/kernel"\n)\n',
+        "server/internal/assistant/prompts/answer.md": "answer\n",  # embedded by the root package: no .go file here
+        "server/internal/assistant/launch/launch.go": "package launch\n",
+        "server/internal/assistant/launch/launchadapt/adapt.go":
+            'package launchadapt\n\nimport "example.com/server/internal/assistant/launch"\n',
+        # A non-test importer, and one that imports it in turn.
+        "server/internal/assistant/todo/todo.go":
+            'package todo\n\nimport (\n\tl "example.com/server/internal/assistant/launch"\n)\n',
+        "server/internal/assistant/board/board.go":
+            'package board\n\nimport "example.com/server/internal/assistant/todo"\n',
+        # A test-only importer: its tests run, but what imports it is not reached through it.
+        "server/internal/assistant/kbsent/kbsent_test.go":
+            'package kbsent\n\nimport "example.com/server/internal/assistant/launch"\n',
+        "server/internal/assistant/kbsent/kbsent.go": "package kbsent\n",
+        "server/internal/assistant/digest/digest.go":
+            'package digest\n\nimport "example.com/server/internal/assistant/kbsent"\n',
+        # Not importers: a comment, a file go leaves out, and a package outside internal/assistant.
+        "server/internal/assistant/saved/saved.go":
+            'package saved\n\n// Like "example.com/server/internal/assistant/launch".\n',
+        "server/internal/assistant/testdata/planted/planted.go":
+            'package planted\n\nimport "example.com/server/internal/assistant/launch"\n',
+        "server/internal/hub/hub.go": 'package hub\n\nimport "example.com/server/internal/assistant/launch"\n',
+        # Importers through a package outside internal/assistant: kblark's tests and kbmods link kernel through
+        # modules/all, and kbuser through kbmods. kbroot's tests reach kernel only through the root package.
+        "server/internal/assistant/kernel/kernel.go": "package kernel\n",
+        "server/internal/modules/all/all.go": 'package all\n\nimport "example.com/server/internal/assistant/kernel"\n',
+        "server/internal/assistant/kblark/link_test.go":
+            'package kblark\n\nimport "example.com/server/internal/modules/all"\n',
+        "server/internal/assistant/kbmods/mods.go":
+            'package kbmods\n\nimport "example.com/server/internal/modules/all"\n',
+        "server/internal/assistant/kbuser/user.go":
+            'package kbuser\n\nimport "example.com/server/internal/assistant/kbmods"\n',
+        "server/internal/viaroot/viaroot.go": 'package viaroot\n\nimport "example.com/server/internal/assistant"\n',
+        "server/internal/assistant/kbroot/root_test.go":
+            'package kbroot\n\nimport "example.com/server/internal/viaroot"\n',
+        # A root package test that reads a fixture.
+        "server/internal/assistant/answer_test.go": 'package assistant\n\nconst cases = "spec/fixtures/answer"\n',
+        "spec/fixtures/answer/a.json": "{}\n",
+    }
+    ASSISTANT_INFO_COMPONENTS = ("INFO  assistant: every changed server/ and sdk/go/ path is in a component package "
+                                 "under internal/assistant")
+
+    def assistant_repo(self):
+        for path, text in self.ASSISTANT_BASE.items():
+            self.write(path, text)
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "assistant")
+        self.git("tag", "-f", "base")
+
+    def assistant_packages(self, packages):
+        return [package for package in packages if package.startswith("./internal/assistant")]
+
+    def guard_run_call(self):
+        return [call for call in self.go_calls() if call.startswith("server|test -count=1 -run ^(")]
+
+    def test_a_component_change_runs_it_and_its_assistant_importers_and_builds_the_root(self):
+        self.assistant_repo()
+        for changed in ("server/internal/assistant/launch/launch.go",
+                        "server/internal/assistant/launch/testdata/case.json"):  # testdata is its package's
+            with self.subTest(changed=changed):
+                self.git("checkout", "-q", "--", ".")
+                self.git("clean", "-fdq", "--", "server")
+                self.go_log.unlink(missing_ok=True)
+                self.write(changed, "package launch\n\n// changed\n")
+                out, packages = self.check_fast()
+                self.assertEqual(["./internal/assistant/board/...", "./internal/assistant/kbsent/...",
+                                  "./internal/assistant/launch/...", "./internal/assistant/todo/..."],
+                                 self.assistant_packages(packages), out)
+                self.assertIn("PASS     server go build ./internal/assistant", out)
+                self.assertIn("server|build ./internal/assistant", self.go_calls())
+                # The root package's guard tests are root package tests: the guard job leaves the package out.
+                self.assertEqual(1, len(self.guard_run_call()), out)
+                self.assertTrue(self.guard_run_call()[0].endswith(
+                    " ./internal/hub ./internal/update ./cmd/persona-hub ./cmd/persona-manager ./cmd/persona-node"), out)
+                self.assertIn(self.ASSISTANT_INFO_COMPONENTS + " (internal/assistant/launch)", out)
+                self.assertIn("left to the PR gate (scripts/ci/affected.sh) and CI on main", out)
+
+    def test_a_failing_root_build_fails_a_component_change(self):
+        self.assistant_repo()
+        (self.go_log.parent / "go").write_text(
+            FAKE_GO + 'case "$*" in "build ./internal/assistant") echo "assistant.go:3:8: undefined: launch.X"; exit 1 ;; esac\n')
+        self.write("server/internal/assistant/launch/launch.go", "package launch\n\n// changed\n")
+        out, _ = self.check_fast(code=1)
+        self.assertIn("FAIL     server go build ./internal/assistant", out)
+        self.assertIn("undefined: launch.X", out)
+
+    def test_a_root_package_change_runs_the_whole_assistant_subtree(self):
+        self.assistant_repo()
+        for changed in ("server/internal/assistant/assistant.go", "server/internal/assistant/testdata/case.json",
+                        "server/internal/assistant/prompts/answer.md"):  # a directory without Go files is the root's
+            with self.subTest(changed=changed):
+                self.git("checkout", "-q", "--", ".")
+                self.git("clean", "-fdq", "--", "server")
+                self.go_log.unlink(missing_ok=True)
+                self.write("server/internal/assistant/launch/launch.go", "package launch\n\n// changed\n")
+                self.write(changed, "package assistant\n\n// changed\n")
+                out, packages = self.check_fast()
+                self.assertEqual(["./internal/assistant/..."], self.assistant_packages(packages), out)
+                self.assertNotIn("server|build ./internal/assistant", self.go_calls())
+                self.assertTrue(self.guard_run_call()[0].endswith(" " + GUARD_RUN_PACKAGES), out)
+                self.assertIn("INFO  assistant: %s is in the root package, so go test ./internal/assistant/... runs whole"
+                              % changed, out)
+
+    def test_a_root_test_reading_a_changed_input_runs_the_whole_assistant_subtree(self):
+        self.assistant_repo()
+        self.write("server/internal/assistant/launch/launch.go", "package launch\n\n// changed\n")
+        self.write("spec/fixtures/answer/a.json", '{"changed": true}\n')
+        out, packages = self.check_fast()
+        self.assertEqual(["./internal/assistant/..."], self.assistant_packages(packages), out)
+        self.assertIn("INFO  assistant: a test of the root package reads a changed file", out)
+
+    def test_the_root_tests_run_on_request(self):
+        self.assistant_repo()
+        self.write("server/internal/assistant/launch/launch.go", "package launch\n\n// changed\n")
+        for env, args in (({"CHECK_FAST_ASSISTANT_ROOT_TESTS": "1"}, ()), ({}, ("--assistant-root-tests",))):
+            with self.subTest(env=env, args=args):
+                self.go_log.unlink(missing_ok=True)
+                out, packages = self.check_fast(env=env, args=args)
+                self.assertEqual(["./internal/assistant/..."], self.assistant_packages(packages), out)
+                self.assertNotIn("server|build ./internal/assistant", self.go_calls())
+                self.assertTrue(self.guard_run_call()[0].endswith(" " + GUARD_RUN_PACKAGES), out)
+                self.assertIn("INFO  assistant: the root package's tests run, on request", out)
+
+    def test_a_component_linked_through_a_package_outside_assistant_runs_its_importers(self):
+        self.assistant_repo()
+        self.write("server/internal/assistant/kernel/kernel.go", "package kernel\n\n// changed\n")
+        out, packages = self.check_fast()
+        # Not kbroot: its tests reach kernel only through the root package.
+        self.assertEqual(["./internal/assistant/kblark/...", "./internal/assistant/kbmods/...",
+                          "./internal/assistant/kbuser/...", "./internal/assistant/kernel/..."],
+                         self.assistant_packages(packages), out)
+        self.assertNotIn("./internal/modules/all/...", packages, out)  # outside internal/assistant: the PR gate's
+        self.assertIn("server|build ./internal/assistant", self.go_calls())
+
+    def test_a_gone_component_is_not_tested_but_its_importers_are(self):
+        self.assistant_repo()
+        self.git("rm", "-rq", "server/internal/assistant/kbsent")  # the root package does not import it
+        self.write("server/internal/assistant/digest/digest.go", "package digest\n")
+        out, packages = self.check_fast()
+        self.assertEqual(["./internal/assistant/digest/..."], self.assistant_packages(packages), out)
+        self.assertIn("server|build ./internal/assistant", self.go_calls())
+        self.assertIn("INFO  assistant: not tested, the directory is gone: ./internal/assistant/kbsent/...", out)
+
+    def test_a_component_and_another_server_path_run_the_whole_assistant_subtree(self):
+        self.assistant_repo()
+        for other in ("server/internal/foo/x.go", "server/go.mod", "sdk/go/x.go"):
+            with self.subTest(other=other):
+                self.git("checkout", "-q", "--", ".")
+                self.git("clean", "-fdq", "--", "server", "sdk")
+                self.go_log.unlink(missing_ok=True)
+                self.write("server/internal/assistant/kbsent/kbsent.go", "package kbsent\n\n// changed\n")
+                self.write(other, "package foo\n" if other.endswith(".go") else "module example.com/server\n\n// x\n")
+                out, packages = self.check_fast()
+                self.assertEqual(["./internal/assistant/..."], self.assistant_packages(packages), out)
+                self.assertNotIn("server|build ./internal/assistant", self.go_calls())
+                # The root package's guard and contract tests check the other change: they stay.
+                self.assertTrue(self.guard_run_call()[0].endswith(" " + GUARD_RUN_PACKAGES), out)
+                self.assertIn("INFO  assistant: %s changes too, outside internal/assistant" % other, out)
+                if other == "server/internal/foo/x.go":
+                    self.assertIn("./internal/foo/...", packages, out)  # its own row applies too
+
+    def test_a_component_and_a_path_outside_server_keep_the_component_rule(self):
+        self.assistant_repo()
+        self.write("server/internal/assistant/kbsent/kbsent.go", "package kbsent\n\n// changed\n")
+        self.write("docs/other.md", "other, changed\n")
+        out, packages = self.check_fast()
+        # digest imports kbsent outside a test: it runs too.
+        self.assertEqual(["./internal/assistant/digest/...", "./internal/assistant/kbsent/..."],
+                         self.assistant_packages(packages), out)
+        self.assertIn("server|build ./internal/assistant", self.go_calls())
+        self.assertIn(self.ASSISTANT_INFO_COMPONENTS + " (internal/assistant/kbsent)", out)
 
     def test_go_runs_with_trimpath_and_the_callers_flags(self):
         # Worktrees share compiled packages only under -trimpath (#10614): check-fast adds it with

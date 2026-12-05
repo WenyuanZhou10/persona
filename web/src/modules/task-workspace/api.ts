@@ -36,6 +36,7 @@ export interface WorkspaceBoardQuery {
   manager?: string;
   direction?: string;
   repository?: string;
+  repositories?: readonly string[];
   includeOpenChildren?: boolean;
   stale?: boolean;
   staleHours?: number;
@@ -479,21 +480,35 @@ export function isWorkspaceManagerOfflineError(err: unknown): boolean {
 }
 
 export async function fetchWorkspaceBoard(opts: WorkspaceBoardQuery = {}): Promise<TodoBoardProjection> {
-  const query: Record<string, string> = {};
+  const params = new URLSearchParams();
   const dir = opts.direction?.trim();
-  const repo = opts.repository?.trim();
+  const selectedRepos: string[] = [];
+  const seenRepos = new Set<string>();
+  const addRepo = (raw?: string) => {
+    const id = raw?.trim();
+    if (!id || seenRepos.has(id)) return;
+    seenRepos.add(id);
+    selectedRepos.push(id);
+  };
+  if (opts.repositories) {
+    for (const item of opts.repositories) addRepo(item);
+  }
+  addRepo(opts.repository);
+
   const includeOpenChildren = opts.includeOpenChildren ?? true;
-  if (dir) query.direction = dir;
-  if (repo) query.repository = repo;
-  if (includeOpenChildren) query.include_open_children = "true";
+  if (dir) params.set("direction", dir);
+  for (const repoId of selectedRepos) {
+    params.append("repository", repoId);
+  }
+  if (includeOpenChildren) params.set("include_open_children", "true");
   if (opts.stale) {
-    query.stale = "true";
+    params.set("stale", "true");
     if (opts.staleHours !== undefined && Number.isFinite(opts.staleHours) && opts.staleHours > 0) {
-      query.stale_hours = String(opts.staleHours);
+      params.set("stale_hours", String(opts.staleHours));
     }
   }
-  const raw = await api<TodoBoardProjection>(`${PREFIX}/board`, {
-    query: Object.keys(query).length ? query : undefined,
+  const qs = params.toString();
+  const raw = await api<TodoBoardProjection>(qs ? `${PREFIX}/board?${qs}` : `${PREFIX}/board`, {
     headers: managerHeaders(opts.manager),
     signal: opts.signal,
     dedupe: false,
@@ -501,7 +516,7 @@ export async function fetchWorkspaceBoard(opts: WorkspaceBoardQuery = {}): Promi
   });
   const board = normalizeBoard(raw);
   const owner = opts.owner ?? credentialOwner();
-  if (!dir && !repo && !opts.stale && includeOpenChildren && owner === credentialOwner()) {
+  if (!dir && selectedRepos.length === 0 && !opts.stale && includeOpenChildren && owner === credentialOwner()) {
     mergeSnapshot(owner, opts.manager, { board });
   }
   return board;

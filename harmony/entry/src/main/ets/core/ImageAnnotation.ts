@@ -1,6 +1,6 @@
-export type AnnotationTool = 'box' | 'arrow' | 'pen' | 'text' | 'crop';
+export type AnnotationTool = 'box' | 'arrow' | 'pen' | 'eraser' | 'text' | 'crop';
 
-export type AnnotationMarkKind = 'box' | 'arrow' | 'pen' | 'text';
+export type AnnotationMarkKind = 'box' | 'arrow' | 'pen' | 'text' | 'ellipse' | 'line';
 
 export type CropAspectRatio = 'free' | 'original' | 'square' | '4:3' | '3:4' | '16:9' | '9:16';
 
@@ -45,6 +45,7 @@ export interface AnnotationMark {
   ink: number;
   width: number;
   points: AnnotationPoint[];
+  widths?: number[];
   text?: string;
   fontSize?: number;
 }
@@ -140,6 +141,7 @@ function cloneMark(mark: AnnotationMark): AnnotationMark {
     width: mark.width,
     points: points
   };
+  if (mark.widths !== undefined) cloned.widths = mark.widths.slice();
   if (mark.text !== undefined) cloned.text = mark.text;
   if (mark.fontSize !== undefined) cloned.fontSize = mark.fontSize;
   return cloned;

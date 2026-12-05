@@ -35,12 +35,13 @@ var errNotConfigured = errors.New("还没有能直接调用的模型：在 设�
 func IsNotConfigured(err error) bool { return errors.Is(err, errNotConfigured) }
 
 type Client struct {
-	cfg      Config
-	http     *http.Client
-	resolve  func(context.Context) (*Client, error)
-	run      func(context.Context, Request) (Reply, error)
-	onResult func(Reply, error)
-	onPanic  func()
+	cfg          Config
+	http         *http.Client
+	resolve      func(context.Context) (*Client, error)
+	run          func(context.Context, Request) (Reply, error)
+	onResult     func(Reply, error)
+	onCallResult func(Reply, error, bool)
+	onPanic      func()
 }
 
 // NewResolved resolves the execution configuration at the start of every request.
@@ -55,6 +56,14 @@ func (c *Client) Config() Config { return c.cfg }
 func (c *Client) WithResult(report func(Reply, error)) *Client {
 	copied := *c
 	copied.onResult = report
+	return &copied
+}
+
+// WithCallResult returns a client that reports each completed Chat call along with
+// whether ctx entered Chat with a short timeout budget (ShortTimeoutBudget).
+func (c *Client) WithCallResult(report func(reply Reply, err error, shortBudget bool)) *Client {
+	copied := *c
+	copied.onCallResult = report
 	return &copied
 }
 
@@ -252,10 +261,14 @@ func (c *Client) Chat(ctx context.Context, r Request) (Reply, error) {
 			}
 		}()
 	}
+	shortBudget := ShortTimeoutBudget(ctx)
 	reply, err := c.chat(ctx, r)
 	completed = true
 	if c.onResult != nil {
 		c.onResult(reply, err)
+	}
+	if c.onCallResult != nil {
+		c.onCallResult(reply, err, shortBudget)
 	}
 	return reply, err
 }

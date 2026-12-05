@@ -41,5 +41,9 @@
   "tags_remove": "移除标签 {tag}",
   "tags_hint": "按 Enter 键添加标签。每个对话最多可添加 {max} 个标签，每个标签不超过 {length} 个字符。",
   "tag_too_long": "单个标签不能超过 {max} 个字符。",
-  "tag_count_limit": "每个对话最多可添加 {max} 个标签。"
+  "tag_count_limit": "每个对话最多可添加 {max} 个标签。",
+  "topics_filter": "按议题筛选",
+  "topics_needs_action_filter": "待处理议题",
+  "topics_needs_action_empty": "暂无含待处理议题的对话",
+  "topics_needs_action_clear": "清除筛选"
 }

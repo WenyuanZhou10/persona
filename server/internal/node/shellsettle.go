@@ -224,7 +224,7 @@ func lastLine(screen string) string {
 // reaches the tty before the shell does (#5450). A startup question on the last line is waited out for
 // shellQuestionWait (keptQuestionWait in a failed start's kept tab); one still there ends the start: shellWaiting.
 func (n *Node) settleShell(ctx context.Context, pane string) error {
-	if n.shellSettled {
+	if n.shellSettled || herdrCoreProgramIn(ctx) != nil {
 		return nil
 	}
 	settle, quiet, ask := n.shellWaits()

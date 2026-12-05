@@ -93,7 +93,7 @@ func (pl *Plugin) serveTranscriptionWS(w http.ResponseWriter, r *http.Request) {
 // to nobody, its socket open and billed until the service drops it).
 func newTrJob(pl *Plugin, c *websocket.Conn, ctx context.Context, cancel context.CancelFunc, uiLang i18n.Lang) *trJob {
 	return &trJob{pl: pl, id: trJobs.Add(1), c: c, ctx: ctx, cancel: cancel, began: time.Now(), uiLang: uiLang,
-		in: make(chan trIn, 64), ups: make(chan trUp), reads: make(chan trRead, 256)}
+		in: make(chan trIn, 64), ups: make(chan trUp), reads: make(chan trRead, 256), overHook: trOverHook}
 }
 
 // usableForTranscription: a provider meeting transcription can use, GPT-Live-compatible (or the fake dialect).

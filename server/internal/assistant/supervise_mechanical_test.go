@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -11,35 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func mechanicalFixture(t *testing.T) (*Service, *fakeHub, Todo, proto.Session, time.Time) {
-	t.Helper()
-	s, f := workService(t)
-	now := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
-	c := stopped("mech-agent", "finished at PR")
-	c.MachineID, c.Cwd = "box", "/code/repo"
-	f.setSessions("box", c)
-	todo := Todo{ID: "todo-mechanical", Title: "Ship change", PRURL: "https://github.com/example/repo/pull/12",
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: c.SessionID, Cwd: c.Cwd, Source: "manual"}},
-		Delivery:    &TodoDelivery{State: deliveryPR, Unblock: unblockOther, Gate: "upstream review", At: now.Add(-time.Hour)},
-		Supervision: &Supervision{Supervisor: "conv1", DoneWhen: []string{"live and verified"}, UpdatedAt: now.Add(-2 * time.Hour)}}
-	s.todos.mu.Lock()
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
-	}
-	copy := copyTodoLocked(&todo)
-	s.todos.todos[todo.ID] = &copy
-	s.todos.mu.Unlock()
-	setPR := func(pr map[string]any) {
-		f.answerNode("git.pr", func(string, json.RawMessage) (any, error) {
-			return map[string]any{"pr": pr}, nil
-		})
-	}
-	setPR(map[string]any{"url": todo.PRURL, "state": "OPEN", "review": "REVIEW_REQUIRED", "mergeable": "MERGEABLE",
-		"head_oid": "head-1", "checks_state": "pending", "checks_complete": true, "reviews_complete": true,
-		"threads_complete": true, "threads": []any{}})
-	return s, f, todo, c, now
-}
 
 func TestMechanicalSignalTable(t *testing.T) {
 	for _, tc := range []struct {
@@ -68,7 +41,7 @@ func TestMechanicalSignalTable(t *testing.T) {
 		{name: "current future wake defers", setup: func(t *testing.T, s *Service, _ *fakeHub, _ *Todo, c *proto.Session, now time.Time) {
 			at := now.Add(time.Hour)
 			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt, WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: &at}})
+				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
 		}},
 		{name: "native scheduled wake defers with triage wake disabled", setup: func(_ *testing.T, s *Service, f *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
 			todo.Delivery = nil
@@ -79,19 +52,19 @@ func TestMechanicalSignalTable(t *testing.T) {
 		{name: "expired wake does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
 			at := now.Add(-time.Minute)
 			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt, WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: &at}})
+				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
 			todo.Delivery = nil
 		}},
 		{name: "stale wake does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
 			at := now.Add(time.Hour)
 			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt.Add(-time.Hour), WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: &at}})
+				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
 			todo.Delivery = nil
 		}},
 		{name: "wake disabled does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
 			at := now.Add(time.Hour)
 			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt, WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: &at}})
+				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
 			s.work.switches = &TriageSwitches{Enabled: true, Wake: false}
 			todo.Delivery = nil
 		}},

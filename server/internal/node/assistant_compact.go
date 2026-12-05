@@ -2,6 +2,7 @@ package node
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -50,8 +50,11 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 	n.mu.Lock()
 	p := n.procs[id]
 	n.mu.Unlock()
+	if err := n.checkLiveAssistantDir(p); err != nil {
+		return err
+	}
 	if p.cacheWarmTripped() {
-		if !n.recycleTrippedCacheWarm(p, false) {
+		if !n.recycleTrippedCacheWarm(p) {
 			return cacheWarmBusy(ctx)
 		}
 		p = nil
@@ -74,12 +77,9 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			return refusal("gone", "这个对话的记录已经不在了", nil)
 		}
 		st, _ := n.state.get(id)
-		launcher, cwd := launcherOr("", st.Launcher), st.Cwd
+		launcher, cwd := st.Launcher, st.Cwd
 		if launcher == "" {
-			launcher = "claude"
-		}
-		if cwd == "" {
-			cwd = identity.AssistantDir(n.home)
+			launcher = cmp.Or(n.conversationAgent(id), "claude")
 		}
 		var agentKind string
 		if !proto.IsExternalLauncher(launcher) {
@@ -131,6 +131,13 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			// An older or unavailable hub leaves the saved window in effect.
 			execution.MainCompactWindow = n.mainWindowOn(launcher, current.MainCompactWindow)
 		}
+		if agentKind == "codex" {
+			if cwd, err = n.codexAssistantResumeDir(id, st); err != nil {
+				return err
+			}
+		} else if cwd == "" {
+			cwd = n.assistantFallbackDir()
+		}
 		if current.SupervisionResolved {
 			execution.SupervisionInstructions = current.SupervisionInstructions
 		}
@@ -146,8 +153,11 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		}
 		if st.Origin != execution.Origin || st.OriginKnown != execution.OriginKnown {
 			// Tool selection reads session state during spawn. Record the explicit decision before the process can start.
-			st.Origin, st.OriginKnown = execution.Origin, execution.OriginKnown
-			n.state.put(id, st)
+			n.state.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: cwd}, func(v *sessionState) bool {
+				v.Origin, v.OriginKnown = execution.Origin, execution.OriginKnown
+				v.Cwd = cmp.Or(v.Cwd, cwd)
+				return true
+			})
 		}
 		// A trailing refused turn is no context the compaction would summarize: it is cut, and a session left with no
 		// file by that starts under the id rather than resuming nothing.
@@ -156,16 +166,22 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 				drop = n.startsBegun.begin(id, n.startWait()) // started again right below: an empty chat meanwhile
 			}
 		}
-		if p, err = n.spawnAssistant(id, cwd, launcher, n.transcriptPath(id) != "", false, execution); err != nil {
+		if p, err = n.spawnAssistant(id, cwd, launcher, agentKind == "codex" || n.transcriptPath(id) != "", false, execution); err != nil {
 			return err
 		}
 		if st.SupervisionInstructions != execution.SupervisionInstructions {
-			st.SupervisionInstructions = execution.SupervisionInstructions
-			n.state.put(id, st)
+			n.state.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: cwd}, func(v *sessionState) bool {
+				v.SupervisionInstructions = execution.SupervisionInstructions
+				v.Cwd = cmp.Or(v.Cwd, cwd)
+				return true
+			})
 		}
 	}
 	if proto.IsExternalLauncher(p.launcher) && ctx.Err() != nil {
 		return externalAdapterError(ctx, ctx.Err())
+	}
+	if err := n.checkLiveAssistantDir(p); err != nil {
+		return err
 	}
 	if err := n.compactAssistantProc(ctx, p, time.Now().UTC(), origin...); err != nil {
 		return err
@@ -187,7 +203,7 @@ func (n *Node) compactAssistantProc(ctx context.Context, p *assistantProc, start
 	p.compactionStartedAt = startedAt
 	p.lastActive = startedAt
 	p.mu.Unlock()
-	n.setCompaction(id, &proto.Compaction{State: proto.CompactionRunning, StartedAt: startedAt})
+	n.setCompaction(id, p.cwd, &proto.Compaction{State: proto.CompactionRunning, StartedAt: startedAt})
 	var err error
 	if p.cx != nil {
 		err = p.cx.compact(ctx)
@@ -208,13 +224,12 @@ func (n *Node) compactAssistantProc(ctx context.Context, p *assistantProc, start
 }
 
 // setCompaction records where the user's compaction is at and pushes the session list.
-func (n *Node) setCompaction(id string, c *proto.Compaction) {
-	if !n.state.update(id, func(st *sessionState) bool {
+func (n *Node) setCompaction(id, cwd string, c *proto.Compaction) {
+	n.state.updateOrCreate(id, sessionState{Cwd: cwd}, func(st *sessionState) bool {
 		st.Compaction = c
+		st.Cwd = cmp.Or(st.Cwd, cwd)
 		return true
-	}) {
-		n.state.put(id, sessionState{Compaction: c})
-	}
+	})
 	n.notifySessions()
 }
 

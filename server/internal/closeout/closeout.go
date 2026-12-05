@@ -46,7 +46,7 @@ func ParseForWait(reply string) (proto.Closeout, []proto.WorkArtifact, bool) {
 
 func parse(reply string, waitingLimit int) (c proto.Closeout, artifacts []proto.WorkArtifact, ok bool) {
 	if report, ok := textfmt.FinalWorkReport(reply); ok {
-		c.Status, c.Merged, c.Deployed = report.Status, yesNo(report.Merged), yesNo(report.Deployed)
+		c.Status, c.Merged, c.Deployed = proto.CloseoutStatus(report.Status), yesNo(report.Merged), yesNo(report.Deployed)
 		return readFields(c, report.Body, waitingLimit)
 	}
 	blocks := closeoutBlocks(reply)
@@ -58,7 +58,7 @@ func parse(reply string, waitingLimit int) (c proto.Closeout, artifacts []proto.
 		v := strings.ToLower(strings.TrimSpace(a[2]))
 		switch a[1] {
 		case "status":
-			c.Status = strings.ReplaceAll(v, "-", "_")
+			c.Status = proto.CloseoutStatus(strings.ReplaceAll(v, "-", "_"))
 		case "merged":
 			c.Merged = yesNo(v)
 		case "deployed":
@@ -108,7 +108,7 @@ func readFields(c proto.Closeout, body string, waitingLimit int) (proto.Closeout
 			kind, ref, _ := strings.Cut(val, " ")
 			kind, ref = strings.ToLower(strings.TrimSuffix(kind, ":")), strings.TrimSpace(ref)
 			if len(artifacts) < 5 && ref != "" && isKind(kind) {
-				artifacts = append(artifacts, proto.WorkArtifact{Kind: kind, Ref: clip(ref, 300)})
+				artifacts = append(artifacts, proto.WorkArtifact{Kind: proto.WorkArtifactKind(kind), Ref: clip(ref, 300)})
 			}
 		case "delivery":
 			val = strings.ToLower(val)

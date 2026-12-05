@@ -427,6 +427,9 @@ func (s *Service) pickModel(ctx context.Context, sid, machine string, in proto.M
 	if in.Launcher != "" || in.Runtime != "" || in.Channel != "" {
 		var err error
 		if in, err = s.projectPick(ctx, sid, machine, in); err != nil {
+			if storedPickRefused(err) {
+				return modelPick{}, err
+			}
 			return modelPick{}, refusePick(http.StatusBadRequest, err)
 		}
 	}

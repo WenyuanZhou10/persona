@@ -25,7 +25,7 @@ func TestTemporaryModelContinuation(t *testing.T) {
 				triage(t, s, "s1")
 				e := entryOf(t, s, "s1")
 				if i == 4 {
-					if e.WakeAt != nil || e.Work.WakeAt != nil || e.Work.Attempts != 4 || e.Work.Max != 4 {
+					if e.WakeAt != nil || !e.Work.WakeAt.IsZero() || e.Work.Attempts != 4 || e.Work.Max != 4 {
 						t.Fatalf("retry budget did not stop the session: %+v", e)
 					}
 					break

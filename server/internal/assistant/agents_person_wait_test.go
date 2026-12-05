@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -23,7 +25,7 @@ func TestBackgroundDoesNotHideAPersonWait(t *testing.T) {
 	triage(t, s, "s1")
 	w := entryOf(t, s, "s1").Work
 	if w.By != "rule" || w.Closeout == nil || w.Closeout.Unblock != unblockOther || w.On != proto.WaitExternal ||
-		w.Wait != w.Closeout.Waiting || w.WakeAt != nil {
+		w.Wait != w.Closeout.Waiting || !w.WakeAt.IsZero() {
 		t.Fatalf("a person wait with background work read as %+v", w)
 	}
 	c.Work = &w

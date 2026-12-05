@@ -6,6 +6,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import persona.core.contracts.GitReview
+import persona.core.contracts.GitReviewTargetSpec
 import java.io.File
 import java.io.OutputStream
 
@@ -133,6 +135,14 @@ interface SessionFiles {
         throw UnsupportedOperationException("trash")
     /** `POST …/files/restore` (Undo): what [trash] took put back where it was; the paths it is at again. */
     suspend fun restore(machineId: String, trashIds: List<String>): List<String> = throw UnsupportedOperationException("restore")
+    /** Whether [review] works for [machineId] (its hub's `git_review` feature): Compare Runs and Branch review. */
+    fun reviewsChanges(machineId: String): Boolean = false
+    /**
+     * `GET /api/v1/machines/{id}/git/review` (docs/web/review.md, #151): every file changed in [target]'s scope
+     * (`uncommitted`, `branch`, `commit`, `turn`), with its hunks.
+     */
+    suspend fun review(machineId: String, cwd: String, target: GitReviewTargetSpec = GitReviewTargetSpec()): GitReview =
+        throw UnsupportedOperationException("review")
 }
 
 /** `POST …/files/rename` and each of `…/files/restore`'s answers: where the file is now. */

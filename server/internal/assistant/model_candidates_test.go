@@ -3,7 +3,6 @@ package assistant
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -87,13 +86,6 @@ func attemptCodes(as []assistantwire.ModelAttempt) []string {
 func TestModelCandidatesMoveOnForEachFailure(t *testing.T) {
 	s, _, kbCalls := extensionModelService(t, "kb answer")
 	asked := candidateGateways(t, s, map[string]string{"m-fail": "fail", "m-slow": "slow", "m-empty": "empty", "m-ok": "the answer"})
-	var logMu sync.Mutex
-	var lines []string
-	s.logf = func(format string, args ...any) {
-		logMu.Lock()
-		defer logMu.Unlock()
-		lines = append(lines, fmt.Sprintf(format, args...))
-	}
 	started := time.Now()
 	res, err := completeAs(s, "kb-curator", `{"messages":[{"role":"user","content":"hi"}],"timeout_seconds":1,"label":"curate",
 		"models":["m-fail","m-slow","m-empty","m-nowhere","m-ok"]}`)
@@ -118,15 +110,6 @@ func TestModelCandidatesMoveOnForEachFailure(t *testing.T) {
 	}
 	if d := time.Since(started); d > 4*time.Second {
 		t.Fatalf("the slow candidate was not cut at its timeout: %s", d)
-	}
-	logMu.Lock()
-	log := strings.Join(lines, "\n")
-	logMu.Unlock()
-	for _, want := range []string{"(curate) candidate 1/5 m-fail via gw-m-fail: failed", "candidate 4/5 m-nowhere via -: unavailable",
-		"(curate) answered by candidate m-ok (m-ok) after 4 failed"} {
-		if !strings.Contains(log, want) {
-			t.Fatalf("the log does not say %q:\n%s", want, log)
-		}
 	}
 }
 

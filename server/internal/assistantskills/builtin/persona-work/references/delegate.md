@@ -11,7 +11,7 @@ Use Persona's `task_plan` for delegation, including new requests. Keep starts wi
 
 Use separate tasks for independent deliverables. For a change to the current task, record the scope and steer the existing Agent. See [planning fields](task-plan.md) for overlap, shared checkouts and cross-repository integration.
 
-For multiple models, pick an available preset per Agent. For Agents that report only to this space, use `a2a_sessions(presets: true)`, `a2a_send` with `machine_id`, project `cwd` and `tier`, then `a2a_get` for progress. If the requested model has no preset, tell the owner.
+For Agents that report only to this space, check each computer's available runtimes, channels, models and presets with `a2a_sessions(presets: true)`, dispatch with `a2a_send` (`machine_id` and project `cwd`; `tier` is a preset shortcut), then check `a2a_get`. Pass any user-requested model verbatim in `model` (adding `runtime`, `channel` and `effort` when needed): Persona normalizes it against that computer's catalog, and if it cannot run, returns an error with the available list—adjust from that list and retry instead of swapping models or dropping a branch.
 
 Respect requested models and effort. Otherwise choose a configured tier for the work and explain it in `why`. For rework, raise effort before moving up a tier.
 

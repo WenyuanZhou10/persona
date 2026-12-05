@@ -3,9 +3,10 @@
 // asks of the core (Host), each in terms both sides name (the standard library, the knowledge base, the contracts).
 // The composition root (internal/modules/all) provides the module in the init of its file, under the module's build
 // constraint; without it nothing is provided and the core runs with no such layer: no history import, its tools and
-// its chat lists, and no checkpoint for an installed import provider to read. The marks of what the owner sent from
-// Persona on a knowledge base day are the core's (internal/assistant/kbsent): the sent-as-user ledger and
-// the day files they are read from both are.
+// its chat lists. The owner's consent plan, the STOP record and the import checkpoint are the core's
+// (internal/kb/historyconsent and its adapter, #16266 K2): kb.import_checkpoint answers from the host-held plan
+// with or without the module. The marks of what the owner sent from Persona on a knowledge base day are the core's
+// too (internal/assistant/kbsent): the sent-as-user ledger and the day files they are read from both are.
 //
 // The module is provided while the program initializes, before main runs, and only read afterwards.
 package knowledgeuihost
@@ -13,9 +14,8 @@ package knowledgeuihost
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"time"
-
-	"github.com/nwverse/persona/sdk/go/wire"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -32,15 +32,11 @@ const ModuleID = "knowledge-history"
 // until #16266: switching it off switches the import off too.
 const PagesModuleID = "knowledge-ui"
 
-// Layer is what the core asks of the knowledge pages' module.
+// Layer is what the core asks of the knowledge history module. The consent/checkpoint projection is core-owned
+// (internal/kb/historyconsent); the module is the driver.
 type Layer interface {
-	// ProviderCheckpoint is the import's durable progress for the chat an installed provider's binding names
-	// (kb.import_checkpoint, kb.sent_markers; docs/assistant/knowledge.md "Reading a selected import from an
-	// extension"): false unless the owner's approved plan lists that exact chat and still covers what the selection
-	// reads of it.
-	ProviderCheckpoint(e *kb.Engine, cfg *assistantwire.KBHistory, binding assistantwire.KBImportProvider, day string, now time.Time) (wire.KBImportCheckpointResult, bool)
-	// Tool runs one of the history import's assistant tools (kb_history_plan, kb_history_status, kb_history_stop,
-	// kb_history_resume).
+	// Tool runs one of the history import's assistant tools (kb_history_plan, kb_history_status,
+	// kb_history_stop, kb_history_resume).
 	Tool(ctx context.Context, name string, args json.RawMessage) (string, error)
 	// RunOnce runs what the history import of the knowledge base in data can run now.
 	RunOnce(ctx context.Context, data string) error
@@ -86,11 +82,31 @@ type Host interface {
 
 var port = moduleswitch.NewPort[func(Host) Layer]("knowledgeuihost")
 
-// Provide provides the module under its id: new makes its layer for one manager's host (init only; twice panics).
-func Provide(module string, new func(Host) Layer) { port.Provide(module, new) }
+// tools are the provider's assistant tool names, the mcp_tools list of the knowledge-history module's module.json
+// (server/internal/modules/knowledge-history/module.json), passed to Provide by the composition root. They are static
+// per build and switch: the core lists and routes them through Tools without building the layer, so tool discovery
+// before New finishes lists them exactly as the switch says and there is no discovery race.
+var tools []string
+
+// Provide provides the module under its id: new makes its layer for one manager's host (init only; twice panics), and
+// names are the module's mcp_tools, the assistant tools this seam answers (Tools).
+func Provide(module string, new func(Host) Layer, names ...string) {
+	tools = slices.Clone(names)
+	port.Provide(module, new)
+}
 
 // InBuild says whether the module is in this build and s has it on.
 func InBuild(s moduleswitch.Set) bool { return port.On(s) }
+
+// Tools are the assistant tool names the layer answers (the module.json mcp_tools Provide stored), known without making
+// one: nil when the module is not in this build (nothing provided) or s switches it off. The core appends their
+// definitions from prompts/mcp and routes calls to the layer through historyTool.
+func Tools(s moduleswitch.Set) []string {
+	if !port.On(s) {
+		return nil
+	}
+	return slices.Clone(tools)
+}
 
 // New is the module's layer for h; false when the module is not in this build or s switched it off (the `modules`
 // setting the manager started with), so it is absent exactly as one built out.

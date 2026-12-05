@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connector/proc"
+	"github.com/nwverse/persona/server/internal/imessagewire"
 )
 
 // A plugin may take over one of the hub's own connectors while it moves out of the hub (connector.MigratableConnectors:
@@ -62,9 +63,31 @@ func (h *Manager) restoreOwnConnector(id string) {
 func (h *Manager) removeExtensionConnector(id string) {
 	ch := h.connectorChange(id)
 	ch.mu.Lock()
-	defer ch.mu.Unlock()
+	// The Messages package -> built-in rollback is the reverse of the forward atomic hand-off: the package
+	// proc.Conn stays registered and applyIMessage (below, after this lock is released) Replace's it with the
+	// module Remote in one registry lock. Removing the package connector here first would open a window where
+	// concurrent All/Get readers observe zero imessage connectors (#16271, T16271-5 Round-1 finding).
+	atomicIMessageRollback := id == imessagewire.ID && h.imessageRollbackRestoresBuiltin()
+	h.removeExtensionConnectorLocked(id, atomicIMessageRollback)
+	ch.mu.Unlock()
+	if id == imessagewire.ID {
+		// The package's Messages connector is gone (removed, rolled back or replaced): re-run the Messages
+		// reconciliation after releasing the connector lock. For the restorable rollback it performs the atomic
+		// proc.Conn -> Remote swap; when an installed row still owns the id the provider branch stands down.
+		h.applyIMessage()
+	}
+}
+
+// removeExtensionConnectorLocked is the body of removeExtensionConnector; the caller holds connectorChange(id).mu.
+// atomicIMessageRollback is true only for the imessage package -> built-in rollback whose module Remote is restored
+// atomically by applyIMessage: the incumbent package connector is left in the registry for that Replace instead of
+// being removed here.
+func (h *Manager) removeExtensionConnectorLocked(id string, atomicIMessageRollback bool) {
 	if id == "github" {
 		h.clearGitHubExtToken()
+	}
+	if atomicIMessageRollback {
+		return
 	}
 	h.connectors.Remove(id)
 	h.restoreOwnConnector(id)

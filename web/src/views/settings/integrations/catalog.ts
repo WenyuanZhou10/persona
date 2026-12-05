@@ -22,7 +22,7 @@ import {
   subscriptionSourceState,
   type HubSubscription,
 } from "../../../lib/subscriptions";
-import { integrationManager, type IntegrationFilter, type IntegrationsRoute, type IntegrationView } from "../integrations-route";
+import { integrationManager, type IntegrationFilter, type IntegrationsRoute, type IntegrationView } from "../../../lib/settings-href";
 import type { IntegrationTarget } from "./model";
 
 export type IntegrationListFilter = IntegrationFilter | "attention";

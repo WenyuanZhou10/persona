@@ -290,17 +290,20 @@ func newHistoryTest(t *testing.T, src *fakeHistory) *historyTest {
 func (ht *historyTest) plan(approve bool, modes map[string]string) *Plan {
 	ht.t.Helper()
 	p, ok, err := LoadPlan(ht.data, testSource)
-	if err != nil || !ok {
+	if err != nil {
+		ht.t.Fatal(err)
+	}
+	if !ok {
 		p = &Plan{Source: testSource}
 	}
-	p.Regenerate(ht.src.chats, ht.clock.Now())
+	mustRegenerate(ht.t, p, ht.src.chats, ht.clock.Now())
 	for id, m := range modes {
 		ht.item(id, m)
 	}
 	if approve {
 		ht.approve(p)
 	} else {
-		p.revoke()
+		mustRevoke(ht.t, p)
 	}
 	if err := SavePlan(ht.data, p); err != nil {
 		ht.t.Fatal(err)
@@ -312,7 +315,7 @@ func (ht *historyTest) plan(approve bool, modes map[string]string) *Plan {
 func (ht *historyTest) approve(p *Plan) {
 	ht.t.Helper()
 	sel, ret := Selection(ht.e)
-	p.approve(sel, ret, ht.clock.Now())
+	mustApprove(ht.t, p, sel, ret, ht.clock.Now())
 }
 
 func (ht *historyTest) run() {
@@ -384,7 +387,7 @@ func recentStart(n int, step time.Duration) time.Time {
 func TestHistoryPlanByTheSelection(t *testing.T) {
 	now := time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)
 	p := &Plan{Source: "x"}
-	p.Regenerate([]connectorwire.HistoryChat{
+	mustRegenerate(t, p, []connectorwire.HistoryChat{
 		{ID: "d", Name: "D", Kind: "dm", Estimate: 120},
 		{ID: "g", Name: "G", Kind: "group", Estimate: 9000},
 		{ID: "m", Name: "M", Kind: "group", Muted: true},
@@ -395,7 +398,7 @@ func TestHistoryPlanByTheSelection(t *testing.T) {
 	}, now)
 	sel, ret := kb.Defaults(), kb.Retention{TextDays: 365}
 	read := func(id string) string {
-		switch need := Need(&sel, ret, "x", *p.chat(id)); {
+		switch need := Need(&sel, ret, "x", *chatOf(p, id)); {
 		case need.Whole:
 			return "whole"
 		case need.Read:
@@ -411,25 +414,25 @@ func TestHistoryPlanByTheSelection(t *testing.T) {
 	}
 	sel.SetItem(kb.SelectionItem{Source: "x", Kind: kb.ItemChat, ID: "m", Read: true, Store: true})
 	sel.SetItem(kb.SelectionItem{Source: "x", Kind: kb.ItemChat, ID: "d", Read: false})
-	p.Regenerate([]connectorwire.HistoryChat{
+	mustRegenerate(t, p, []connectorwire.HistoryChat{
 		{ID: "m", Name: "M renamed", Kind: "group", Muted: true, Collapsed: true, Estimate: 5},
 		{ID: "g", Name: "G", Kind: "group", Estimate: 9100},
 		{ID: "n", Name: "N", Kind: "dm"},
 	}, now.Add(time.Hour))
-	if m := p.chat("m"); m.Name != "M renamed" || m.Estimate != 5 || !m.Collapsed || read("m") != "whole" {
+	if m := chatOf(p, "m"); m.Name != "M renamed" || m.Estimate != 5 || !m.Collapsed || read("m") != "whole" {
 		t.Fatalf("m %+v %s", m, read("m"))
 	}
-	if read("d") != "none" || read("n") != "whole" || p.chat("g").Estimate != 9100 || len(p.Chats) != 8 {
+	if read("d") != "none" || read("n") != "whole" || chatOf(p, "g").Estimate != 9100 || len(p.Chats) != 8 {
 		t.Fatalf("d %s n %s chats %d", read("d"), read("n"), len(p.Chats))
 	}
-	g := p.grouped(&sel, ret)
+	g := groupPlan(*p, &sel, ret)
 	if len(g.whole) != 2 || g.whole[0].ID != "m" || len(g.none) != 1 || len(g.personal) != 5 || g.personal[0].ID != "g" { // m (5) before n (0)
 		t.Fatalf("groups %+v", g)
 	}
 	// back_days bounds how far back the import goes, whatever the rule's days.
 	sel.History = map[string]kb.HistorySelection{"x": {BackDays: new(int)}}
 	*sel.History["x"].BackDays = 30
-	if need := Need(&sel, ret, "x", *p.chat("g")); need.Days != 30 {
+	if need := Need(&sel, ret, "x", *chatOf(p, "g")); need.Days != 30 {
 		t.Fatalf("back days: %+v", need)
 	}
 }
@@ -698,7 +701,7 @@ func TestHistoryUnreadableChatKeepsTheHits(t *testing.T) {
 	// nothing of it is read before the owner approves the plan with it.
 	p, _, _ := LoadPlan(ht.data, testSource)
 	sel, ret := Selection(ht.e)
-	if c := p.chat("gone"); c == nil || c.Kind != Unlisted || !Need(sel, ret, testSource, *c).Personal || p.ApprovedAt != nil {
+	if c := chatOf(p, "gone"); c == nil || c.Kind != Unlisted || !Need(sel, ret, testSource, *c).Personal || p.ApprovedAt != nil {
 		t.Fatalf("plan %+v", p)
 	}
 	if src.count("page") != 0 || len(ht.notices) != 1 || !strings.Contains(ht.notices[0], "plan_changed") {
@@ -827,7 +830,7 @@ func TestHistoryStopFileHonouredBeforeTheNextCall(t *testing.T) {
 	ht := newHistoryTest(t, src)
 	src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
 		if n == 3 {
-			if err := os.WriteFile(historyStopPath(ht.data), nil, 0o600); err != nil { // a person, by hand
+			if err := os.WriteFile(filepath.Join(Dir(ht.data), "STOP"), nil, 0o600); err != nil { // a person, by hand
 				t.Error(err)
 			}
 		}

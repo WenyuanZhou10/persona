@@ -176,6 +176,7 @@ export interface TranscriptItem extends JsonObject {
   readonly kind: string;
   readonly role?: string;
   readonly text?: string;
+  readonly text_lang?: string;
   readonly tool_use_id?: string;
   readonly toolUseId?: string;
   readonly supervision_user?: boolean;
@@ -189,6 +190,7 @@ export interface TranscriptItem extends JsonObject {
   readonly retired_segment?: boolean;
   readonly branch_group?: JsonObject;
   readonly branch_ref?: JsonObject;
+  readonly botmux?: JsonObject;
 }
 
 export type TranscriptGap = "none" | "fill" | "reload";
@@ -209,6 +211,7 @@ export interface TranscriptBatch {
   readonly backlog?: boolean;
   readonly hasMore?: boolean | null;
   readonly moreAfter?: boolean;
+  readonly fallback?: boolean;
 }
 
 export type TranscriptAction =
@@ -350,6 +353,8 @@ export class TranscriptReducer {
   private _hasMore: boolean | null = null;
   private _loadedOnce = false;
   private _contentVersion = 0;
+  private cachedItems: readonly TranscriptItem[] | null = null;
+  private cachedItemsVersion = -1;
   get contentVersion(): number { return this._contentVersion; }
 
   get history(): string | null { return this._history; }
@@ -364,12 +369,18 @@ export class TranscriptReducer {
   }
 
   get items(): readonly TranscriptItem[] {
-    return [...this.byId.values()].sort(compareItems).map(cloneItem);
+    if (this.cachedItems !== null && this.cachedItemsVersion === this._contentVersion) {
+      return this.cachedItems;
+    }
+    const sorted = Object.freeze([...this.byId.values()].sort(compareItems));
+    this.cachedItems = sorted;
+    this.cachedItemsVersion = this._contentVersion;
+    return sorted;
   }
 
   snapshot(): TranscriptSnapshot {
     return {
-      items: this.items,
+      items: this.items.map(cloneItem),
       covered: this._covered,
       history: this._history,
       hasMore: this._hasMore,
@@ -379,6 +390,7 @@ export class TranscriptReducer {
 
   restore(state: TranscriptInitialState): void {
     this.byId.clear(); this._contentVersion++;
+    this.cachedItems = null; this.cachedItemsVersion = -1;
     this.openedFoldRanges.clear();
     this.cachedPromotionIds.clear();
     for (const item of state.items) {
@@ -443,6 +455,7 @@ export class TranscriptReducer {
     }
     this.openedFoldRanges.clear();
     this.byId.clear(); this._contentVersion++;
+    this.cachedItems = null; this.cachedItemsVersion = -1;
     this._hasMore = hasMore;
     if (history !== null) this._history = history;
     this.merge(items);
@@ -456,6 +469,15 @@ export class TranscriptReducer {
   older(items: readonly TranscriptItem[], hasMore: boolean | null = null): void {
     if (hasMore !== null) this._hasMore = hasMore;
     this.merge(items);
+  }
+
+  /**
+   * Merges degraded (`fallback: true`) or unanchored incremental items for display without
+   * advancing `covered` or `loadedOnce`, and without locking `hasMore` to `false`.
+   */
+  mergeUnanchored(items: readonly TranscriptItem[], hasMore: boolean | null = null): void {
+    if (items.length > 0) this.merge(items, false, null);
+    if (hasMore === true) this._hasMore = true;
   }
 
   /** Replace one fold with its fetched work, ignoring fold placeholders in range responses. */
@@ -597,7 +619,8 @@ export class TranscriptSync {
     this.finishFill();
   }
 
-  reconnect(): readonly TranscriptAction[] {
+  reconnect(anchored: boolean = true): readonly TranscriptAction[] {
+    if (!anchored) return [{ kind: "subscribe", foldWork: true }];
     const covered = this.reducer.covered;
     return covered > 0
       ? [{ kind: "subscribe", sinceSeq: covered, foldWork: true }]
@@ -1618,4 +1641,526 @@ export class ScopedTabRoutes {
     this.scopes.set(key, created);
     return created;
   }
+}
+
+export interface DomainTurnFrozen {
+  readonly seq: number;
+  readonly part: number;
+}
+
+export interface DomainCoreTurn {
+  readonly id: string;
+  readonly user_ids: readonly string[];
+  readonly process_ids: readonly string[];
+  readonly answer_id: string | null;
+  readonly trailing_ids: readonly string[];
+  readonly wake_ids: readonly string[];
+  readonly has_pending_wake: boolean;
+  readonly tail_ids: readonly string[];
+  readonly ordered_ids: readonly string[];
+  readonly tool_count: number;
+  readonly thought_count: number;
+  readonly interim_count: number;
+  readonly start: string | null;
+  readonly end: string | null;
+}
+
+export interface DomainCoreTaskIndex {
+  readonly started: readonly string[];
+  readonly calls: Record<string, string>;
+  readonly descriptions: Record<string, string>;
+  readonly started_at: Record<string, string>;
+  readonly statuses: Record<string, (string | null)[]>;
+}
+
+export interface DomainCoreHooks {
+  projectTurns?: (input: string) => string;
+  projectTaskIndex?: (input: string) => string;
+}
+
+let domainCoreHooks: DomainCoreHooks = {};
+
+/** Binds optional native Rust projection hooks (`coreProjectTurns`, `coreProjectTaskIndex`) into `Domain`. */
+export function bindDomainCoreHooks(hooks: DomainCoreHooks): void {
+  const next: DomainCoreHooks = {};
+  if (hooks.projectTurns) next.projectTurns = hooks.projectTurns;
+  if (hooks.projectTaskIndex) next.projectTaskIndex = hooks.projectTaskIndex;
+  domainCoreHooks = next;
+}
+
+interface FallbackTurnRow {
+  id: string;
+  kind: 'user' | 'assistant' | 'thinking' | 'tool' | 'notice' | 'image' | 'recap';
+  entry: string | null;
+  queued: boolean;
+  supervision: boolean;
+  wake: boolean;
+  refusal: boolean;
+  interrupt: boolean;
+  start: string | null;
+  end: string | null;
+  tools: number;
+  thoughts: number;
+}
+
+function normalizeIsoTimestamp(raw: JsonValue | undefined): string | null {
+  if (typeof raw !== 'string' || !raw) return null;
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) return null;
+  const iso = new Date(ms).toISOString();
+  return iso.replace(/\.000Z$/, 'Z');
+}
+
+function isSupervisionItemFallback(item: TranscriptItem): boolean {
+  if (item.role !== 'user' || item.kind !== 'text') return false;
+  const inj = transcriptRecord(item.injected);
+  if (inj && typeof inj.state === 'string') return inj.state === 'supervise';
+  if (typeof item.client_msg_id === 'string' || typeof item.from === 'string') return false;
+  const text = (item.text || '').trim();
+  const nl = text.indexOf('\n');
+  if (nl < 0) return false;
+  const head = text.slice(0, nl);
+  const rest = text.slice(nl + 1);
+  return /^📋 督办：你派出去的任务有 \d+ 个要你处理$/.test(head) && rest.includes('这是 Persona 的督办消息');
+}
+
+function projectCoreTurnsFallback(items: readonly TranscriptItem[], frozen?: DomainTurnFrozen): DomainCoreTurn[] {
+  let active: readonly TranscriptItem[] = items;
+  if (frozen !== undefined) {
+    let endIdx = items.length;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.seq > frozen.seq || (it.seq === frozen.seq && itemPart(it.id) > frozen.part)) {
+        endIdx = i;
+        break;
+      }
+    }
+    active = items.slice(0, endIdx);
+  }
+
+  // Reorder user images immediately preceding user text of the same seq.
+  const ordered: TranscriptItem[] = [];
+  let pendingPictures: TranscriptItem[] = [];
+  for (let i = 0; i < active.length; i++) {
+    const item = active[i];
+    const isPic = item.kind === 'image' && item.role === 'user' && !itemToolUseId(item);
+    if (isPic) {
+      if (pendingPictures.length > 0 && pendingPictures[0].seq !== item.seq) {
+        for (const pic of pendingPictures) ordered.push(pic);
+        pendingPictures = [];
+      }
+      pendingPictures.push(item);
+      continue;
+    }
+    if (pendingPictures.length > 0) {
+      if (item.kind === 'text' && item.role === 'user' && item.seq === pendingPictures[0].seq) {
+        ordered.push(item);
+        for (const pic of pendingPictures) ordered.push(pic);
+        pendingPictures = [];
+      } else {
+        for (const pic of pendingPictures) ordered.push(pic);
+        pendingPictures = [];
+        ordered.push(item);
+      }
+    } else {
+      ordered.push(item);
+    }
+  }
+  for (const pic of pendingPictures) ordered.push(pic);
+
+  // Fold contiguous tool/fold/thinking runs into tool rows matching `turns.rs`.
+  const rows: FallbackTurnRow[] = [];
+  let tools: FallbackTurnRow[] = [];
+  let thinking: FallbackTurnRow[] = [];
+  const flushThoughts = (): void => {
+    if (tools.length === 0) {
+      for (const t of thinking) rows.push(t);
+    } else {
+      for (const t of thinking) tools.push(t);
+    }
+    thinking = [];
+  };
+  const flushTools = (): void => {
+    if (tools.length === 0) return;
+    let firstTs: string | null = null;
+    let lastTs: string | null = null;
+    let toolCount = 0;
+    let thoughtCount = 0;
+    for (let i = 0; i < tools.length; i++) {
+      const r = tools[i];
+      if (firstTs === null && r.start !== null) firstTs = r.start;
+      if (r.end !== null) lastTs = r.end;
+      toolCount += r.tools;
+      thoughtCount += r.thoughts + (r.kind === 'thinking' ? 1 : 0);
+    }
+    rows.push({
+      id: 'tools-' + tools[0].id,
+      kind: 'tool',
+      entry: null,
+      queued: false,
+      supervision: false,
+      wake: false,
+      refusal: false,
+      interrupt: false,
+      start: firstTs,
+      end: lastTs,
+      tools: toolCount,
+      thoughts: thoughtCount
+    });
+    tools = [];
+  };
+
+  for (let i = 0; i < ordered.length; i++) {
+    const item = ordered[i];
+    const ts = normalizeIsoTimestamp(item.ts);
+    if (item.kind === 'tool_use') {
+      flushThoughts();
+      const useId = itemToolUseId(item);
+      let resultTs: string | null = null;
+      if (useId) {
+        for (let r = ordered.length - 1; r >= 0; r--) {
+          if (ordered[r].kind === 'tool_result' && itemToolUseId(ordered[r]) === useId) {
+            resultTs = normalizeIsoTimestamp(ordered[r].ts);
+            break;
+          }
+        }
+      }
+      tools.push({
+        id: item.id,
+        kind: 'tool',
+        entry: null,
+        queued: false,
+        supervision: false,
+        wake: false,
+        refusal: false,
+        interrupt: false,
+        start: ts,
+        end: resultTs ?? ts,
+        tools: 1,
+        thoughts: 0
+      });
+    } else if (item.kind === 'thinking') {
+      thinking.push({
+        id: item.id,
+        kind: 'thinking',
+        entry: null,
+        queued: false,
+        supervision: false,
+        wake: false,
+        refusal: false,
+        interrupt: false,
+        start: ts,
+        end: ts,
+        tools: 0,
+        thoughts: 0
+      });
+    } else if (item.kind === 'fold') {
+      flushThoughts();
+      const fold = item.fold;
+      const untilTs = normalizeIsoTimestamp(fold?.['until']);
+      tools.push({
+        id: item.id,
+        kind: 'tool',
+        entry: null,
+        queued: false,
+        supervision: false,
+        wake: false,
+        refusal: false,
+        interrupt: false,
+        start: ts,
+        end: untilTs ?? ts,
+        tools: typeof fold?.tools === 'number' ? fold.tools : 0,
+        thoughts: typeof fold?.thoughts === 'number' ? fold.thoughts : 0
+      });
+    } else if (item.kind === 'tool_result') {
+      const task = transcriptRecord(item['task']);
+      if (task?.['kind'] === 'agent' && item.wake === true) {
+        flushThoughts();
+        flushTools();
+        rows.push({
+          id: item.id,
+          kind: 'notice',
+          entry: null,
+          queued: false,
+          supervision: false,
+          wake: true,
+          refusal: false,
+          interrupt: false,
+          start: ts,
+          end: ts,
+          tools: 0,
+          thoughts: 0
+        });
+      }
+    } else if (item.kind === 'image' && itemToolUseId(item) !== null) {
+      continue;
+    } else {
+      flushThoughts();
+      flushTools();
+      let kind: FallbackTurnRow['kind'] | null = null;
+      if (item.kind === 'text') kind = item.role === 'user' ? 'user' : 'assistant';
+      else if (item.kind === 'notice') kind = 'notice';
+      else if (item.kind === 'image') kind = 'image';
+      else if (item.kind === 'recap') kind = 'recap';
+      if (kind !== null) {
+        const isUserEntry = kind === 'user' || (kind === 'image' && item.role === 'user' && itemToolUseId(item) === null);
+        rows.push({
+          id: item.id,
+          kind,
+          entry: isUserEntry ? entryId(item.id) : null,
+          queued: item.queued === true,
+          supervision: isSupervisionItemFallback(item),
+          wake: item.wake === true,
+          refusal: item['model_refusal'] !== undefined && item['model_refusal'] !== null,
+          interrupt: (item['task'] === undefined || item['task'] === null) && typeof item.text === 'string' && item.text.includes('中断'),
+          start: ts,
+          end: ts,
+          tools: 0,
+          thoughts: 0
+        });
+      }
+    }
+  }
+  flushThoughts();
+  flushTools();
+
+  interface MutableTurn {
+    id: string;
+    users: FallbackTurnRow[];
+    process: FallbackTurnRow[];
+    trailing: FallbackTurnRow[];
+    wakes: FallbackTurnRow[];
+    ordered: FallbackTurnRow[];
+  }
+
+  const turns: DomainCoreTurn[] = [];
+  let current: MutableTurn | null = null;
+  let messageEntry: string | null = null;
+  let supervisionRound = false;
+
+  const closeTurn = (): void => {
+    if (current === null) return;
+    const steps = current.process.slice();
+    let answer: FallbackTurnRow | null = null;
+    for (let i = current.process.length - 1; i >= 0; i--) {
+      if (current.process[i].kind === 'assistant') {
+        answer = current.process.splice(i, 1)[0];
+        break;
+      }
+    }
+    let start: string | null = null;
+    for (const r of current.users) { if (r.start !== null) { start = r.start; break; } }
+    if (start === null) { for (const r of steps) { if (r.start !== null) { start = r.start; break; } } }
+    let end: string | null = null;
+    for (let i = current.trailing.length - 1; i >= 0; i--) { if (current.trailing[i].end !== null) { end = current.trailing[i].end; break; } }
+    if (end === null) { for (let i = steps.length - 1; i >= 0; i--) { if (steps[i].end !== null) { end = steps[i].end; break; } } }
+    let toolCount = 0;
+    let thoughtCount = 0;
+    let interimCount = 0;
+    for (const r of current.process) {
+      toolCount += r.tools;
+      thoughtCount += r.thoughts + (r.kind === 'thinking' ? 1 : 0);
+      if (r.kind === 'assistant') interimCount++;
+    }
+    turns.push({
+      id: current.id,
+      user_ids: current.users.map((r: FallbackTurnRow): string => r.id),
+      process_ids: current.process.map((r: FallbackTurnRow): string => r.id),
+      answer_id: answer ? answer.id : null,
+      trailing_ids: current.trailing.map((r: FallbackTurnRow): string => r.id),
+      wake_ids: current.wakes.map((r: FallbackTurnRow): string => r.id),
+      has_pending_wake: false,
+      tail_ids: [],
+      ordered_ids: current.ordered.map((r: FallbackTurnRow): string => r.id),
+      tool_count: toolCount,
+      thought_count: thoughtCount,
+      interim_count: interimCount,
+      start,
+      end
+    });
+    current = null;
+  };
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const isUser = row.kind === 'user' || (row.kind === 'image' && row.entry !== null);
+    if (isUser) {
+      const lastOrdered = current && current.ordered.length > 0 ? current.ordered[current.ordered.length - 1] : null;
+      const lastWasUser = lastOrdered !== null && (lastOrdered.kind === 'user' || (lastOrdered.kind === 'image' && lastOrdered.entry !== null));
+      const same = lastWasUser && row.entry === messageEntry;
+      if (current !== null && (same || (row.queued && !row.supervision && !supervisionRound))) {
+        current.users.push(row);
+        current.ordered.push(row);
+      } else {
+        closeTurn();
+        current = { id: row.id, users: [row], process: [], trailing: [], wakes: [], ordered: [row] };
+      }
+      if (!same) supervisionRound = row.supervision;
+      messageEntry = row.entry;
+      continue;
+    }
+    if (row.kind === 'recap') {
+      closeTurn();
+    } else if (row.kind === 'notice') {
+      if (row.refusal) {
+        if (current === null) current = { id: row.id, users: [], process: [], trailing: [], wakes: [], ordered: [] };
+        current.trailing.push(row);
+      } else if (row.wake) {
+        closeTurn();
+        current = { id: row.id, users: [], process: [row], trailing: [], wakes: [row], ordered: [row] };
+      } else if (current === null) {
+        current = { id: row.id, users: [], process: [row], trailing: [], wakes: [], ordered: [row] };
+      } else if (row.interrupt) {
+        current.trailing.push(row);
+      } else {
+        current.process.push(row);
+        current.ordered.push(row);
+      }
+    } else {
+      if (current === null) current = { id: row.id, users: [], process: [], trailing: [], wakes: [], ordered: [] };
+      current.process.push(row);
+      current.ordered.push(row);
+    }
+  }
+  closeTurn();
+  return turns;
+}
+
+/**
+ * Projects canonical turn boundaries matching `persona_core::turns::project`.
+ * Delegates to `libpersona_core_ohos.so` (`coreProjectTurns`) when registered.
+ */
+export function projectCoreTurns(items: readonly TranscriptItem[], frozen?: DomainTurnFrozen): DomainCoreTurn[] {
+  const hook = domainCoreHooks.projectTurns;
+  if (hook) {
+    try {
+      const payload: Record<string, Object> = { items: Array.from(items) as Object };
+      if (frozen !== undefined) payload['frozen'] = { seq: frozen.seq, part: frozen.part };
+      const parsed = JSON.parse(hook(JSON.stringify(payload))) as Object;
+      if (Array.isArray(parsed)) return parsed as DomainCoreTurn[];
+    } catch (_) {}
+  }
+  return projectCoreTurnsFallback(items, frozen);
+}
+
+function extractLaunchedTaskId(text: string): string | undefined {
+  const prefixes = ['running in background with ID', 'Monitor started (task', 'moved to the background (ID)', 'agentId:'];
+  for (let p = 0; p < prefixes.length; p++) {
+    const prefix = prefixes[p];
+    let idx = text.indexOf(prefix);
+    while (idx >= 0) {
+      let rest = text.slice(idx + prefix.length);
+      rest = rest.replace(/^[\s:]+/, '');
+      const match = /^([A-Za-z0-9_-]+)/.exec(rest);
+      if (match && match[1]) return match[1];
+      idx = text.indexOf(prefix, idx + prefix.length);
+    }
+  }
+  return undefined;
+}
+
+function projectCoreTaskIndexFallback(items: readonly TranscriptItem[]): DomainCoreTaskIndex {
+  const startedSet = new Set<string>();
+  const calls: Record<string, string> = {};
+  const descriptions: Record<string, string> = {};
+  const startedAt: Record<string, string> = {};
+  const statuses: Record<string, (string | null)[]> = {};
+  const byTask = new Map<string, string>();
+  const uses = new Map<string, TranscriptItem>();
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.kind === 'tool_use') {
+      const id = itemToolUseId(item);
+      if (id) uses.set(id, item);
+    } else if (item.kind === 'tool_result') {
+      const id = itemToolUseId(item);
+      const task = transcriptRecord(item['task']);
+      if (id && task && task['kind'] === 'agent') {
+        calls[item.id] = id;
+        const st = typeof task['status'] === 'string' ? (task['status'] as string) : null;
+        if (!statuses[id]) statuses[id] = [];
+        statuses[id].push(st);
+        if (typeof task['task_id'] === 'string') byTask.set(task['task_id'] as string, id);
+      }
+      const isAgentTask = task?.['kind'] === 'agent';
+      const text = typeof item.text === 'string' ? item.text : '';
+      const isReceipt = (!isAgentTask || ((task?.['status'] === 'running' || task?.['status'] === 'waiting') && (task?.['detail'] === undefined || task?.['detail'] === null))) &&
+        (text.startsWith('Async agent launched successfully') || text.includes('moved to the background (ID:'));
+      if (isAgentTask && !isReceipt) continue;
+      if (!id || !text) continue;
+      if (!(text.includes('background') || text.includes('Monitor started') || text.includes('agentId'))) continue;
+      const taskId = extractLaunchedTaskId(text);
+      if (!taskId) continue;
+      const toolUse = uses.get(id);
+      const toolName = typeof toolUse?.['tool_name'] === 'string' ? (toolUse['tool_name'] as string) : '';
+      const toolInput = transcriptRecord(toolUse?.['tool_input']);
+      if ((toolName === 'Agent' || toolName === 'Task') &&
+          !text.includes('Async agent launched') &&
+          !text.includes('moved to the background') &&
+          toolInput?.['run_in_background'] !== true) {
+        continue;
+      }
+      byTask.set(taskId, id);
+      startedSet.add(id);
+      if (toolUse) {
+        if (typeof toolInput?.['description'] === 'string') descriptions[id] = toolInput['description'] as string;
+        const ts = normalizeIsoTimestamp(toolUse.ts);
+        if (ts) startedAt[id] = ts.replace(/\.\d+Z$/, 'Z');
+      }
+    } else if (item.kind === 'notice') {
+      const task = transcriptRecord(item['task']);
+      if (!task) continue;
+      const explicitCall = typeof task['tool_use_id'] === 'string' ? (task['tool_use_id'] as string) : undefined;
+      const mappedCall = typeof task['task_id'] === 'string' ? byTask.get(task['task_id'] as string) : undefined;
+      const call = explicitCall || mappedCall;
+      if (!call) continue;
+      calls[item.id] = call;
+      const st = typeof task['status'] === 'string' ? (task['status'] as string) : null;
+      if (!statuses[call]) statuses[call] = [];
+      statuses[call].push(st);
+      if (!Object.prototype.hasOwnProperty.call(descriptions, call)) {
+        const toolUse = uses.get(call);
+        if (toolUse) {
+          const toolInput = transcriptRecord(toolUse['tool_input']);
+          if (typeof toolInput?.['description'] === 'string') descriptions[call] = toolInput['description'] as string;
+          const ts = normalizeIsoTimestamp(toolUse.ts);
+          if (ts) startedAt[call] = ts.replace(/\.\d+Z$/, 'Z');
+        }
+      }
+    }
+  }
+  return {
+    started: Array.from(startedSet).sort(),
+    calls,
+    descriptions,
+    started_at: startedAt,
+    statuses
+  };
+}
+
+function isPlainObjectRecord(value: Object | undefined | null): boolean {
+  return value !== undefined && value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Projects background task/call index matching `persona_core::task_index::project`.
+ * Delegates to `libpersona_core_ohos.so` (`coreProjectTaskIndex`) when registered.
+ */
+export function projectCoreTaskIndex(items: readonly TranscriptItem[]): DomainCoreTaskIndex {
+  const hook = domainCoreHooks.projectTaskIndex;
+  if (hook) {
+    try {
+      const parsed = JSON.parse(hook(JSON.stringify({ items: Array.from(items) as Object }))) as Record<string, Object>;
+      if (parsed &&
+          Array.isArray(parsed['started']) &&
+          isPlainObjectRecord(parsed['calls']) &&
+          isPlainObjectRecord(parsed['descriptions']) &&
+          isPlainObjectRecord(parsed['started_at']) &&
+          isPlainObjectRecord(parsed['statuses'])) {
+        return parsed as Object as DomainCoreTaskIndex;
+      }
+    } catch (_) {}
+  }
+  return projectCoreTaskIndexFallback(items);
 }

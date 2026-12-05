@@ -35,7 +35,7 @@ func (p workspaceConfigPort) RepositoryProviders(ctx context.Context) []modapi.W
 }
 
 func (p workspaceConfigPort) PreviewRepository(ctx context.Context, in modapi.WorkspaceRepositorySave) (modapi.WorkspaceRepository, error) {
-	return workspaceRepositoryResult(p.s.repositorySaveBinding(withProviderBudget(ctx), repositorySaveRequestOf(in), ""))
+	return workspaceRepositoryResult(p.s.repositorySaveBinding(withProviderBudget(ctx), repositorySaveRequestOf(in), "", false))
 }
 
 func (p workspaceConfigPort) SaveRepository(ctx context.Context, id modapi.WorkspaceRepositoryID, in modapi.WorkspaceRepositorySave) (modapi.WorkspaceRepository, error) {

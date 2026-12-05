@@ -13,14 +13,10 @@ import (
 type channelThreadRouting struct {
 	mode          channel.ThreadMode
 	legacyThreads bool
-	structured    bool
 }
 
-func threadRouting(v channel.View, configured channel.ThreadMode, integrationsV2 bool) channelThreadRouting {
-	if !integrationsV2 {
-		configured = ""
-	}
-	return channelThreadRouting{mode: configured, legacyThreads: v.Capabilities.Threads, structured: integrationsV2}
+func threadRouting(v channel.View, configured channel.ThreadMode) channelThreadRouting {
+	return channelThreadRouting{mode: configured, legacyThreads: v.Capabilities.Threads}
 }
 
 type threadRouteKeys struct {
@@ -41,7 +37,7 @@ func (r channelThreadRouting) keys(m channel.Message) threadRouteKeys {
 	case "":
 		if r.legacyThreads {
 			primary = legacy
-			if r.structured && topic != "" {
+			if topic != "" {
 				primary = topic
 			}
 		}

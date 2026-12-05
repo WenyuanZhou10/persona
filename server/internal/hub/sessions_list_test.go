@@ -579,7 +579,7 @@ func TestIndexRowReuseMatchesFullPath(t *testing.T) {
 		func(r *proto.Session, n int) { r.UpdatedAt = r.UpdatedAt.Add(time.Second) },
 		func(r *proto.Session, n int) {
 			wake := base.Add(time.Hour)
-			r.Work = []*proto.WorkState{nil, {Phase: "blocked", On: "external", WakeAt: &wake}, {Phase: "blocked", On: "user", Wait: "answer"},
+			r.Work = []*proto.WorkState{nil, {Phase: "blocked", On: "external", WakeAt: wake}, {Phase: "blocked", On: "user", Wait: "answer"},
 				{Phase: "done", Line: strings.Repeat("w", 181)}}[n%4]
 		},
 		func(r *proto.Session, n int) {
@@ -1081,6 +1081,20 @@ func TestRuntimeSummaryKeepsBypassPending(t *testing.T) {
 	}
 	if got, ok := fields["bypass_pending"]; !ok || got != true {
 		t.Fatalf("summary lost the queued restart: %s", body)
+	}
+}
+
+func TestRuntimeSummaryKeepsForegroundStall(t *testing.T) {
+	stamp := proto.UnixTime32Of(time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC))
+	for _, since := range []proto.UnixTime32{0, stamp} {
+		body, err := json.Marshal(runtimeSummary(proto.Session{Status: proto.StatusWorking, ForegroundStalledSince: since}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got proto.Session
+		if err := json.Unmarshal(body, &got); err != nil || got.ForegroundStalledSince != since {
+			t.Fatalf("summary foreground stall = %v, want %v: %v", got.ForegroundStalledSince, since, err)
+		}
 	}
 }
 

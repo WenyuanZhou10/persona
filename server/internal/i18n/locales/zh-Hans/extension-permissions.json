@@ -111,6 +111,7 @@
   "scope_transcription": "把它自己的音频交给你给会议选的转写服务转成文字（不经手密钥，拿不到别的音频）",
   "scope_market_refresh_own": "重新读取它安装来源的扩展市场",
   "scope_assistant_events": "向你的 Persona 主对话通报它观察到的情况（由助手决定是否转告你；不能新建或改动对话）",
+  "scope_conversations_quiet_write": "向你的 Persona 对话静默留记账消息（不唤醒对话、不读取内容、不触达隐私空间）",
   "scope_lark_messages_read": "接收飞书同步到的新消息元数据事件（绑定、会话 ID、消息 ID、发送人 open_id、时间和类型；不含正文）",
   "scope_call": "调用扩展「{id}」的接口",
   "slot_nav_page": "主导航上的入口",
@@ -162,5 +163,18 @@
   "web_shells_detail": "提供 {names} 作为可选的 Web / 桌面端界面外壳。安装后不会自动切换；手动启用后其前端脚本会在你的 hub 同源下运行，随时可通过 ?shell=builtin 切回内置界面",
   "skills_agents_title": "把技能交给你所有电脑上的 Agent",
   "skills_agents_more_title": "把更多技能交给你所有电脑上的 Agent",
-  "skills_agents_detail": "Persona 在你每台电脑上启动的 Agent 也会拿到 {names}，和 Persona 自带的技能放在一起。只有官方市场的扩展包会这样做"
+  "skills_agents_detail": "Persona 在你每台电脑上启动的 Agent 也会拿到 {names}，和 Persona 自带的技能放在一起。只有官方市场的扩展包会这样做",
+  "mcp_tools_title": "为助手添加工具",
+  "mcp_tools_more_title": "为助手添加更多工具",
+  "mcp_tools_detail": "{tools}",
+  "mcp_tools_write_detail": "{tools}。其中会代你执行操作的，每次使用前都会先问你：{writes}",
+  "mcp_tools_agents_title": "让你电脑上的 Agent 也能用工具",
+  "mcp_tools_agents_more_title": "让你电脑上的 Agent 用更多工具",
+  "mcp_tools_agents_detail": "{tools}。只有官方市场的扩展包会把工具交给 Agent",
+  "prompt_sections_title": "补充助手的说明",
+  "prompt_sections_detail": "它开着的时候，会把几段简短的说明加进助手读的内容",
+  "schedules_title": "按计划自动运行",
+  "schedules_more_title": "新增按计划自动运行",
+  "schedule_item": "{title}（{rule}）",
+  "notification_categories_title": "会发送这几类提醒"
 }

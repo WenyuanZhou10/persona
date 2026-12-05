@@ -17,7 +17,7 @@ registerHooks({
     if (specifier === '../core/SessionSnapshot' || context.parentURL?.endsWith('/SessionSnapshot.ts') && specifier === './TranscriptCache') return {url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true};
     if (specifier === '@kit.ArkTS') return {url:'client-boundary:'+specifier,shortCircuit:true};
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
-      if (['./Wire', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './MutationStore', './Compatibility', './InteractionDecision', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit'].includes(specifier)) {
+      if (['./Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './MutationStore', './Compatibility', './InteractionDecision', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules', '../core/HubCompat', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue'].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return {url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true};
       }
@@ -28,18 +28,19 @@ registerHooks({
       if (specifier.startsWith('.')) { const base=new URL(specifier,context.parentURL); return {url:base.href+(existsSync(new URL(base.href+'.ts'))?'.ts':'.ets'),shortCircuit:true}; }
     }
     if (context.parentURL?.endsWith('/DemoRepository.ets') || context.parentURL?.endsWith('/DemoTransport.ets') || context.parentURL?.endsWith('/HubRepository.ets') || context.parentURL?.endsWith('/MutationStore.ets')) {
-      if (['./Wire','./HubRepository','./InteractionDecision','./MutationStore','./DemoTransport'].includes(specifier)) return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
-      if (specifier==='../core/StorageOwnership' || specifier==='../core/DemoRichMediaFixtures') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
+      if (['./Wire','./TodoViewWire','./IDsWire','./HubRepository','./InteractionDecision','./MutationStore','./DemoTransport'].includes(specifier)) return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
+      if (specifier==='../core/StorageOwnership' || specifier==='../core/DemoRichMediaFixtures' || specifier==='../core/ClientLocale' || specifier==='../core/SupervisionFleet') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
       return {url:'client-boundary:'+specifier,shortCircuit:true};
     }
-    if (context.parentURL?.endsWith('/InboxWorkspace.ets') || context.parentURL?.endsWith('/TodoWorkspace.ets') || context.parentURL?.endsWith('/TodoHubView.ets') || context.parentURL?.endsWith('/TodoPhoneSections.ets') || context.parentURL?.endsWith('/PhoneTodoDetailEditor.ets') ||
+    if (context.parentURL?.endsWith('/InboxWorkspace.ets') || context.parentURL?.endsWith('/TodoWorkspace.ets') || context.parentURL?.endsWith('/TodoHubView.ets') || context.parentURL?.endsWith('/TodoViewWire.ets') || context.parentURL?.endsWith('/TodoPhoneSections.ets') || context.parentURL?.endsWith('/PhoneTodoDetailEditor.ets') ||
       context.parentURL?.endsWith('/MessageImage.ets') || context.parentURL?.endsWith('/RemoteDocument.ets')) {
       if (specifier === '@kit.ArkTS' || specifier === '../platform/HubTransport') return {url:'client-boundary:'+specifier,shortCircuit:true};
-      if (specifier === '../core/ConnectorThread') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
+      if (specifier === '../core/ConnectorThread' || specifier === '../core/InboxActions' || specifier === '../core/InboxFolders' || specifier === '../core/OutboundSenders') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
       if (specifier.startsWith('.')) return {url:new URL(specifier.endsWith('.ets') || specifier.endsWith('.ts') ? specifier : specifier + '.ets',context.parentURL).href,shortCircuit:true};
     }
     if((context.parentURL?.endsWith('/SessionArchive.ets') || context.parentURL?.endsWith('/SessionRelations.ets')||context.parentURL?.endsWith('/NavigationContext.ets')||context.parentURL?.endsWith('/ChatDraftStore.ets')||context.parentURL?.endsWith('/Compatibility.ets'))&&specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
     if(context.parentURL?.endsWith('/QuestionWorkspace.ets') && specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
+    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ItemsLoadRecovery' || specifier === '../core/SupervisionFleet')) return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
     if(context.parentURL?.endsWith('/AgentAttention.ets') || context.parentURL?.endsWith('/AgentViews.ets') || context.parentURL?.endsWith('/InteractionDecision.ets')&&specifier.startsWith('.'))return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
     return next(specifier, context);
   },
@@ -58,6 +59,10 @@ registerHooks({
       export class ChatAttachments { static allowHub() {} static async forgetHub() {} static suppressStoredSnapshot(...args) {globalThis.clientAttachmentSuppressed?.push(args);} static async commitStoredSnapshot(...args) {globalThis.clientAttachmentCommits?.push(args);if(globalThis.clientAttachmentCommitGate)await globalThis.clientAttachmentCommitGate();} }
       export function clearImagePreviews() {}
       export const common = {};
+      export const bundleManager = { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 }, getBundleInfoForSelfSync: () => ({ versionCode: 1000000 }) };
+      export const preferences = { async getPreferences(){ return { getSync:()=>'', putSync(){}, async flush(){} }; } };
+      export const replyTranslationStore = { pauseAll(){}, resumeAll(){}, resetAll(){}, async loadLocalPrefs(){}, toggle(){}, retry(){}, async setDefaultReplyMode(){}, async fetchRemotePrefs(){ return { enabled:false, target:'zh-Hans', mail:true }; }, async saveRemotePrefs(){ return true; } };
+      export class ReplyTranslationOwner { constructor(scopeKey='', callDirect=async()=>({}), deviceId=async()=>'') { this.scopeKey=scopeKey; this.callDirect=callDirect; this.deviceId=deviceId; } }
       export const url = {URL:{parseURL:value=>new URL(value)}};
       export const util = {TextEncoder:class {static create(){return new this();}encodeInto(value){return new TextEncoder().encode(value);}},generateRandomUUID:()=> 'synthetic-operation-'+(++globalThis.clientTestUUID)};
       export const tr = key => key; export const Strings = {refresh(){}}; export const i18n = {getSystemLanguage(){return 'zh-CN';},System:{setAppPreferredLanguage(value){globalThis.clientLanguageChanges?.push(value);}}};
@@ -71,6 +76,10 @@ registerHooks({
       export function scheduleWidgetSnapshotSync(){}
       export const conversationTopicsStore = { forgetHub(){}, invalidate(){}, reconnect(){} };
       export function parseReplyTokenUsage(){ return undefined; }
+      export class IndexedArchiveStore { allowHub(){} hubEpoch(){return 0;} scopeFor(h,m,e=0){return JSON.stringify([h,m,e]);} isOpen(){return false;} isScopeCurrent(){return true;} async open(){} async close(){} async purgeHub(){} async clearOnDemo(){} async search(){return [];} async indexConversations(){} async indexMessages(){} async indexKnowledge(){} }
+      export class LocalAiBridge { allowHub(){} async initialize(){} async release(){} async purgeHub(){} async indexImage(){return false;} async searchImages(){return [];} async answerFromArchive(){return {query:'',answer:'',engine:'extractive_fallback',citations:[],promptBytes:0,redactionCount:0,rejectedCrossScopeCount:0,truncated:false};} getDiagnostics(){return {localChatModelSupported:false,ragSupported:false,retrievalSupported:false,visionSearchSupported:false,activeRagEngine:'extractive_fallback',indexedImageCount:0,lastError:''};} }
+      export class ConfidentialVault { probeCapability(){return {capability:'SystemCapability.Security.ConfidentialSpace',capabilitySupported:false,enclaveAppConfigured:false,assetStoreReady:false,mode:'asset_store_fallback',lastProbeError:''};} async remove(){} async redactForLocalInference(_h,t){return {redactedText:t,redactionCount:0,categories:[],mode:'asset_store_fallback',enclaveUsed:false,fallbackReason:''};} }
+      export const nativePushKit = { diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
     `};
     if (url.endsWith('.ets')) return {format:'module', shortCircuit:true, source:stripTypeScriptTypes(readFileSync(new URL(url),'utf8').replace(/@ObservedV2\s*/g,'').replace(/@Trace\s+/g,''))};
     return next(url, context);
@@ -2494,4 +2503,105 @@ test('chat export keeps tool names and arguments for both tool wire shapes', asy
   assert.equal(workExportText({ tool: 'Read', input: { path: 'a.txt' } }, results, 'Work'), 'Read\n{\n  "path": "a.txt"\n}\nok');
   assert.equal(workExportText({ tool_name: 'Grep', tool_input: {}, text: 'pattern' }, [], 'Work'), 'Grep\npattern');
   assert.equal(workExportText({ text: 'raw' }, [], 'Work'), 'Work\nraw');
+});
+
+test('ClientModel manages todosV2 default, CAS 409 conflict + X-Persona-Manager, SLA prefs, labs_seen, and WS events', async () => {
+  const model = createClient();
+  model.connected = true;
+  model.profile = Object.assign(model.profile || {}, { id: 'hub-1', manager: 'work' });
+  model.features = ['todo_view', 'todo_seen'];
+  const calls = [];
+  let assistantDoc = { manager: 'work' };
+  let failConflict = false;
+  const repo = {
+    async call(path, method = 'GET', body = {}, _op = '', _admit, _ack, _cb, _empty, _bytes, extraHeaders = {}) {
+      calls.push({ path, method, body, extraHeaders });
+      if (method === 'GET' && path.startsWith('/api/v1/assistant')) return { ...assistantDoc };
+      if (method === 'PUT' && path.startsWith('/api/v1/assistant')) {
+        if (failConflict) {
+          throw new HttpFailure(409, 'configuration_conflict');
+        }
+        assistantDoc = { ...assistantDoc, ...body };
+        return { ...assistantDoc };
+      }
+      return {};
+    },
+    async bootstrap() { return {}; }
+  };
+  model.repository = repo;
+  model.queueRefresh = () => {};
+
+  // Server omitting todos_v2 defaults todosV2 to true and unsupported flag
+  assert.equal(model.todosV2, true);
+  await model.refreshAssistantSettings();
+  assert.equal(model.todosV2Supported, false);
+  assert.equal(model.todosV2, true);
+  assert.equal(calls.at(-1).extraHeaders['X-Persona-Manager'], 'work');
+
+  // Supported server + CAS toggle sends expected_todos_v2 & X-Persona-Manager
+  assistantDoc = { manager: 'work', todos_v2: true };
+  await model.refreshAssistantSettings();
+  assert.equal(model.todosV2Supported, true);
+  assert.equal(await model.setTodosV2(false), true);
+  assert.deepEqual(calls.at(-1).body, { todos_v2: false, expected_todos_v2: true });
+  assert.equal(calls.at(-1).extraHeaders['X-Persona-Manager'], 'work');
+  assert.equal(model.todosV2, false);
+
+  // 409 configuration_conflict reverts toggle, sets conflict state, preserves notice, and releases todosV2Saving
+  failConflict = true;
+  assert.equal(await model.setTodosV2(true), false);
+  assert.equal(model.todosV2, false);
+  assert.equal(model.todosV2Conflict, true);
+  assert.equal(model.todosV2Saving, false);
+  assert.equal(model.todosV2Error, 'labs_conflict_notice');
+  failConflict = false;
+
+  // Save SLA attention pref + labs_seen
+  assert.equal(await model.saveTodosV2AttentionPrefs({ todos_v2_auto_seen: 'subtasks', todos_v2_pending_review_sla_hours: 12 }), true);
+  assert.equal(model.todosV2Prefs.todos_v2_auto_seen, 'subtasks');
+  assert.equal(model.todosV2Prefs.todos_v2_pending_review_sla_hours, 12);
+  assert.equal(await model.markLabsSeen(['todos_v2']), true);
+  assert.deepEqual(model.labsSeen, ['todos_v2']);
+
+  // Live WS assistant_settings & assistant_labs_seen updates
+  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work', settings: { manager: 'work', todos_v2: true, todos_v2_fold_children: false } }));
+  assert.equal(model.todosV2, true);
+  assert.equal(model.todosV2Prefs.todos_v2_fold_children, false);
+  model.event(JSON.stringify({ type: 'assistant_labs_seen', manager: 'work', labs_seen: ['todos_v2', 'other'] }));
+  assert.deepEqual(model.labsSeen, ['todos_v2', 'other']);
+});
+
+test('ClientModel.updateHubAddresses enforces https://-only, max 8 alternates, canonical trailing slash, and refreshes active transport', async () => {
+  const model = new ClientModel();
+  const profile = new HubProfile('hub-net-1', 'Primary', 'https://hub.example.com/');
+  model.profile = profile;
+  model.profiles = [profile];
+  model.demo = false;
+  let saved = 0;
+  let selectedCalls = 0;
+  model.saveProfiles = async () => { saved++; };
+  model.selectProfile = async () => { selectedCalls++; };
+
+  // Reject http:// and malformed inputs
+  assert.equal(await model.updateHubAddresses('hub-net-1', ['http://insecure.example.com']), false);
+  assert.equal(await model.updateHubAddresses('hub-net-1', ['https://user:pass@hub.example.com']), false);
+  assert.equal(await model.updateHubAddresses('hub-net-1', ['https://hub.example.com/a/../b']), false);
+  assert.equal(saved, 0);
+
+  // Reject > 8 distinct alternate addresses
+  const nine = Array.from({ length: 9 }, (_, i) => `https://alt${i + 1}.hub.local`);
+  assert.equal(await model.updateHubAddresses('hub-net-1', nine), false);
+  assert.equal(saved, 0);
+
+  // Accept valid https:// alternates (<= 8), deduplicate primary & trailing slash, normalize trailing slash, and refresh transport
+  const ok = await model.updateHubAddresses('hub-net-1', [
+    'https://hub.example.com:443',
+    'https://alt1.hub.local',
+    'https://alt1.hub.local/',
+    'https://alt2.hub.local:8443/sub'
+  ]);
+  assert.equal(ok, true);
+  assert.deepEqual(model.profile.addresses, ['https://alt1.hub.local/', 'https://alt2.hub.local:8443/sub/']);
+  assert.equal(saved, 1);
+  assert.equal(selectedCalls, 1);
 });

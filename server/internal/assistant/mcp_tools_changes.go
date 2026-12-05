@@ -5,39 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// A cursor is process-local: rebuilding it after a manager restart invalidates old
-// watches. Take it before listing tools so a concurrent link cannot be missed.
-type mcpToolChanges struct {
-	mu      sync.Mutex
-	cursor  string
-	changed chan struct{}
-}
-
-func (c *mcpToolChanges) snapshot() (string, <-chan struct{}) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.changed == nil {
-		c.cursor, c.changed = randomHex(16), make(chan struct{})
-	}
-	return c.cursor, c.changed
-}
-
-func (c *mcpToolChanges) notify() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.changed != nil {
-		close(c.changed)
-	}
-	c.cursor, c.changed = randomHex(16), make(chan struct{})
-}
 
 // mcpToolsHeartbeat is a discovery heartbeat, not a legacy startup wait. Revision-aware calls never use leaderListWait.
 var mcpToolsHeartbeat = 30 * time.Second
@@ -58,7 +31,7 @@ func (s *Service) sessionMCPToolsSince(ctx context.Context, machine, session str
 		ctx = context.WithValue(ctx, revisionDiscoveryKey{}, true)
 	}
 	ctx = s.mcpDiscoveryContext(ctx, machine, session, assistant)
-	base, changed := s.mcpChanges.snapshot()
+	base, changed := s.mcpChanges.Snapshot()
 	decision := s.toolVisibilityDecision(ctx, machine, session, true)
 	if decision.Mode == assistantwire.ToolVisibilityFailClosed {
 		return s.mcpVisibilityDiscoveryFailure(ctx, decision)
@@ -74,7 +47,7 @@ func (s *Service) sessionMCPToolsSince(ctx context.Context, machine, session str
 		case <-timer.C:
 			noteMCPWatchEvent("heartbeat")
 			// A heartbeat also rechecks filter state: expiry and read recovery do not call notify themselves.
-			base, _ = s.mcpChanges.snapshot()
+			base, _ = s.mcpChanges.Snapshot()
 			ctx = s.mcpDiscoveryContext(ctx, machine, session, assistant)
 			decision = s.toolVisibilityDecision(ctx, machine, session, true)
 			if decision.Mode == assistantwire.ToolVisibilityFailClosed {
@@ -85,7 +58,7 @@ func (s *Service) sessionMCPToolsSince(ctx context.Context, machine, session str
 				return mcpDiscoveryUnchanged(cursor, decision, session)
 			}
 		case <-changed:
-			base, _ = s.mcpChanges.snapshot()
+			base, _ = s.mcpChanges.Snapshot()
 		}
 	}
 	// Filter with a fresh capture and return its decision as the revision too. An admission read and a list read may
@@ -133,6 +106,11 @@ func (s *Service) mcpVisibilityCursor(ctx context.Context, machine, session stri
 	digest := sha256.Sum256(encoded)
 	return base + ":visibility=" + hex.EncodeToString(digest[:16])
 }
+
+// extensionToolsChanged is the extmgr Manager's Options.MCPToolsChanged callback (wired in main.go beside
+// TracksChanged): an extension install, upgrade, switch or market change altered the offered mcp_tools set, so
+// running personad mcp discovery watches must rotate their cursor and relist.
+func (s *Service) extensionToolsChanged() { s.mcpChanges.Notify() }
 
 func (s *Service) mcpDiscoveryContext(ctx context.Context, machine, session string, assistant bool) context.Context {
 	if assistant && machine != "" && session != "" {

@@ -254,6 +254,49 @@ func TestModuleRouteSemanticConflictDropsLaterModule(t *testing.T) {
 	}
 }
 
+// A refused module's routes reserve nothing: a later module may take a pattern the refused one registered before its
+// conflict, and the module accepted after that still holds it against the next (#22060: the route check keeps one
+// mux across modules).
+func TestModuleRouteRefusedModuleLeavesNoRoutes(t *testing.T) {
+	core := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return &memStore{} }, Logf: testLogf(t), Modules: []modapi.Module{}})
+	if len(core.Routes()) == 0 {
+		t.Fatal("core has no routes for the conflict fixture")
+	}
+	const shared = "GET /api/v1/module-refused-leftover"
+	newModule := func(id string, patterns ...string) testSlotModule {
+		m := testSlotModule{info: moduleTestInfo(id)}
+		m.info.HubRoutes = patterns
+		m.register = func(h modapi.Host) error {
+			for _, pattern := range patterns {
+				if err := h.AddHubRoute(pattern, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(id)) }); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		return m
+	}
+	refused := newModule("route-refused", shared, core.Routes()[0])
+	later := newModule("route-later", shared)
+	third := newModule("route-third", shared)
+	s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return &memStore{} }, Logf: testLogf(t),
+		Modules: []modapi.Module{refused, later, third}})
+	if s.modules.Loaded("route-refused") || !strings.Contains(s.modules.Skipped("route-refused"), "conflicts with a core or loaded module route") {
+		t.Fatalf("core-conflicting module loaded %v, skipped %q", s.modules.Loaded("route-refused"), s.modules.Skipped("route-refused"))
+	}
+	if !s.modules.Loaded("route-later") {
+		t.Fatalf("a refused module's route blocked a later module: skipped %q", s.modules.Skipped("route-later"))
+	}
+	if s.modules.Loaded("route-third") || !strings.Contains(s.modules.Skipped("route-third"), shared) {
+		t.Fatalf("a loaded module's route did not hold: third loaded %v, skipped %q", s.modules.Loaded("route-third"), s.modules.Skipped("route-third"))
+	}
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/module-refused-leftover", nil))
+	if w.Code != http.StatusOK || w.Body.String() != "route-later" {
+		t.Fatalf("shared route = %d %q, want the later module's", w.Code, w.Body.String())
+	}
+}
+
 func TestModuleSwitchSettingIsListedAndReadable(t *testing.T) {
 	ctx := context.Background()
 	st := &memStore{}

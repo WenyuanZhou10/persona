@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -234,15 +235,32 @@ func (task PlanTask) continuationNeedsOwner(orchestrates bool) bool {
 type handoffBlockerError struct {
 	code string
 	msg  string
+	err  error
 }
 
 func (e handoffBlockerError) Error() string { return e.msg }
+func (e handoffBlockerError) Unwrap() error { return e.err }
+func (e handoffBlockerError) Text(l i18n.Lang) string {
+	if e.err != nil {
+		return i18n.Localize(e.err, l)
+	}
+	return e.msg
+}
 
-// checkContinuationBlockers enforces the safety-refusal, unresolved-approval, and non-escalation
-// invariants before a continuation or provider switch may proceed.
+// checkContinuationBlockers enforces the safety-refusal, unresolved-approval, unknown-agent-state,
+// and non-escalation invariants before a continuation or provider switch may proceed.
 func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targetPermission string, targetReadonly, isProviderSwitch bool) error {
 	for _, a := range todo.Agents {
 		if !a.active() {
+			continue
+		}
+		s.todos.mu.RLock()
+		other := s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}]
+		s.todos.mu.RUnlock()
+		if other != "" && other != todo.ID {
+			continue
+		}
+		if agyCompanionIDRe.MatchString(a.SessionID) && s.otherTodoOwnsNamedSession(ctx, a, todo.ID) {
 			continue
 		}
 		var sess proto.Session
@@ -252,8 +270,23 @@ func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targ
 		} else if c, ok := s.session(ctx, a.MachineID, a.SessionID); ok {
 			sess, has = c, true
 		}
+		liveRow, isStopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
+		if listErr != nil {
+			return continuesAgentStateUnknownErr(todo.ID, a.MachineID, a.SessionID, listErr)
+		}
 		if !has {
-			sess = proto.Session{MachineID: a.MachineID, SessionID: a.SessionID}
+			if listed {
+				sess, has = liveRow, true
+			} else {
+				sess = proto.Session{MachineID: a.MachineID, SessionID: a.SessionID}
+			}
+		}
+		if !isStopped && !listed {
+			if _, ok := s.device(ctx, a.MachineID); ok {
+				if s.probeUnlistedSession(ctx, a.MachineID, a.SessionID, false) != sessionPresenceMissing {
+					return continuesAgentStateUnknownErr(todo.ID, a.MachineID, a.SessionID, nil)
+				}
+			}
 		}
 		if refused, why := sessionSafetyRefusal(sess); refused {
 			return handoffBlockerError{
@@ -262,7 +295,16 @@ func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targ
 					todo.ID, a.MachineID, short(a.SessionID), why),
 			}
 		}
-		if s.sessionUnresolvedApproval(sess) {
+		if listed {
+			if refused, why := sessionSafetyRefusal(liveRow); refused {
+				return handoffBlockerError{
+					code: "safety_refusal",
+					msg: fmt.Sprintf("to-do %s is blocked by a provider safety refusal on %s/%s (%s): a safety refusal remains a recorded blocker and cannot trigger a provider switch or replay",
+						todo.ID, a.MachineID, short(a.SessionID), why),
+				}
+			}
+		}
+		if s.sessionUnresolvedApproval(sess) || (listed && s.sessionUnresolvedApproval(liveRow)) {
 			return handoffBlockerError{
 				code: "unresolved_approval",
 				msg: fmt.Sprintf("to-do %s has an unresolved approval or question on %s/%s: resolve it directly with the owner first; switching never grants or dismisses approvals",

@@ -82,6 +82,7 @@ func (s *Store) putEntity(kind, id string, v any, t *Tagging, manual bool) (err 
 		s.mu.Lock()
 	}
 	changed := false
+	entityHasStyle := false
 	defer func() {
 		if kind == KindChat {
 			s.mu.Unlock()
@@ -89,6 +90,9 @@ func (s *Store) putEntity(kind, id string, v any, t *Tagging, manual bool) (err 
 		s.metaMu.Unlock()
 		if kind == KindRecording {
 			s.recFilesMu.Unlock()
+		}
+		if err == nil && (kind == KindChat || kind == KindPerson) {
+			s.noteCommunicationStyle(kind, id, entityHasStyle)
 		}
 		if err == nil && changed {
 			s.notify(kind, id, "metadata")
@@ -108,6 +112,12 @@ func (s *Store) putEntity(kind, id string, v any, t *Tagging, manual bool) (err 
 	if !exists && t.Persisted {
 		return nil
 	} // forgotten during an external call
+	switch entity := v.(type) {
+	case *Chat:
+		entity.CommunicationStyle = SanitizeCommunicationStyle(entity.CommunicationStyle)
+	case *Person:
+		entity.CommunicationStyle = SanitizeCommunicationStyle(entity.CommunicationStyle)
+	}
 	incoming := protectedEntity(v, t, current, manual)
 	if kind == KindProject && exists {
 		// Only a digest commit or a summary write can change the field records.
@@ -149,6 +159,12 @@ func (s *Store) putEntity(kind, id string, v any, t *Tagging, manual bool) (err 
 			*entity = Topic{}
 		}
 		_ = json.Unmarshal(after, v)
+		switch entity := v.(type) {
+		case *Chat:
+			entityHasStyle = entity.CommunicationStyle != ""
+		case *Person:
+			entityHasStyle = entity.CommunicationStyle != ""
+		}
 		t.Persisted = true
 	}
 	return err
@@ -305,7 +321,8 @@ func protectUpdate(u Update, t *Tagging, le linkEdit) {
 	fields := []string{}
 	for key, set := range map[string]bool{
 		"name": u.Name != "", "project_kind": u.Kind != "", "status": u.Status != "", "goal": u.Goal != "", "my_role": u.MyRole != "", "note": u.Note != "", "summary": u.Summary != "",
-		"importance": u.Importance != "", "relevance": u.Relevance != nil, "tags": u.Tags != nil, "dirs": len(u.Dirs) > 0,
+		"communication_style": u.CommunicationStyle != nil,
+		"importance":          u.Importance != "", "relevance": u.Relevance != nil, "tags": u.Tags != nil, "dirs": len(u.Dirs) > 0,
 		"aliases": len(u.Aliases)+len(u.RemoveAliases) > 0, "chats": len(u.Chats)+len(u.RemoveChats) > 0, "people": len(u.People)+len(u.RemovePeople) > 0, "projects": len(u.Projects)+len(u.RemoveProjects) > 0,
 	} {
 		if set {

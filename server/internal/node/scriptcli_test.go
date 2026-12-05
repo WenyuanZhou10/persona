@@ -79,7 +79,7 @@ func newScriptHub(t *testing.T, create func(ctx context.Context, ix proto.Intera
 			h.notified = append(h.notified, p)
 			h.mu.Unlock()
 			return notify()
-		case "direction.create", "direction.progress":
+		case "direction.create", "direction.progress", "direction.file", "conversation.quiet_send":
 			h.mu.Lock()
 			h.directionCalls = append(h.directionCalls, scriptDirectionCall{method: method, params: params})
 			h.mu.Unlock()
@@ -598,7 +598,7 @@ func TestDialSocketCancel(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	_ = os.MkdirAll(filepath.Join(home, ".persona"), 0o700)
+	_ = os.MkdirAll(filepath.Dir(nodeclient.SocketPath()), 0o700)
 	ln, err := net.Listen("unix", nodeclient.SocketPath())
 	if err != nil {
 		t.Fatal(err)
@@ -711,5 +711,68 @@ func TestScriptNotifyFailures(t *testing.T) {
 	h2.n.peer = nil
 	if rep, _ = nodeclient.NotifyNode(context.Background(), h2.dial, nodeclient.NotifyRequest{Title: "t"}, ""); rep.Sent || rep.Error == "" {
 		t.Fatalf("no hub: %+v", rep)
+	}
+}
+
+func TestScriptDirectionFileFillsLocalMachineAndForwardsOnce(t *testing.T) {
+	h := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
+	h.n.mu.Lock()
+	h.n.machineID = "local-canonical-box"
+	h.n.mu.Unlock()
+	h.direction = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		var in map[string]any
+		if err := json.Unmarshal(params, &in); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"status":    "ok",
+			"direction": in["direction"],
+			"previous":  nil,
+			"changed":   true,
+		}, nil
+	}
+
+	dir := "conv_lead_a"
+	rep, err := nodeclient.FileDirectionSessionNode(context.Background(), h.dial, assistantwire.DirectionFileRequest{
+		SessionID: "sess-1", Direction: &dir,
+	})
+	if err != nil || rep.Status != assistantwire.DirectionFileOK || rep.Direction == nil || *rep.Direction != "conv_lead_a" || !rep.Changed {
+		t.Fatalf("omitted machine reply: %+v err=%v", rep, err)
+	}
+
+	// Explicit machine and null remove must pass through untouched.
+	rep2, err := nodeclient.FileDirectionSessionNode(context.Background(), h.dial, assistantwire.DirectionFileRequest{
+		MachineID: "other-box", SessionID: "sess-2", Direction: nil,
+	})
+	if err != nil || rep2.Status != assistantwire.DirectionFileOK || rep2.Direction != nil || !rep2.Changed {
+		t.Fatalf("explicit machine remove reply: %+v err=%v", rep2, err)
+	}
+
+	h.mu.Lock()
+	calls := append([]scriptDirectionCall(nil), h.directionCalls...)
+	h.mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("forwarded %d calls, want 2", len(calls))
+	}
+	var first, second map[string]any
+	_ = json.Unmarshal(calls[0].params, &first)
+	_ = json.Unmarshal(calls[1].params, &second)
+	if calls[0].method != nodeclient.DirectionFileKind || first["machine_id"] != "local-canonical-box" || first["session_id"] != "sess-1" || first["direction"] != "conv_lead_a" {
+		t.Fatalf("first forwarded call: method=%q params=%v", calls[0].method, first)
+	}
+	if calls[1].method != nodeclient.DirectionFileKind || second["machine_id"] != "other-box" || second["session_id"] != "sess-2" || second["direction"] != nil {
+		t.Fatalf("second forwarded call: method=%q params=%v", calls[1].method, second)
+	}
+	if _, hasDir := second["direction"]; !hasDir {
+		t.Fatalf("null direction key was dropped: %s", string(calls[1].params))
+	}
+
+	// Disconnected node returns unavailable cleanly without panicking.
+	h.n.peer = nil
+	rep3, err := nodeclient.FileDirectionSessionNode(context.Background(), h.dial, assistantwire.DirectionFileRequest{
+		SessionID: "sess-1", Direction: &dir,
+	})
+	if err != nil || rep3.Status != assistantwire.DirectionFileUnavailable || rep3.Message == "" {
+		t.Fatalf("no hub reply: %+v err=%v", rep3, err)
 	}
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -21,55 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
-
-func logicalPair(t *testing.T, engine string, source ...string) (*Service, *fakeHub, *db.DB, *db.LogicalConversation) {
-	t.Helper()
-	s, f, d, _ := historyFixture(t, func(string, ...any) {})
-	src := "claude"
-	if len(source) > 0 {
-		src = source[0]
-	}
-	ctx := t.Context()
-	for _, method := range []string{"assistant.segment.restore", "assistant.segment.retire"} {
-		f.answerNode(method, func(string, json.RawMessage) (any, error) { return map[string]bool{"ok": true}, nil })
-	}
-	f.setSessions("server", proto.Session{SessionID: "side-chat", Assistant: true, Agent: src, Rev: 100}, proto.Session{SessionID: "target-chat", Assistant: true, Agent: engine, Rev: 100})
-	if err := d.AdoptConversation(ctx, "server", "side-chat", "one", src, "h1"); err != nil {
-		t.Fatal(err)
-	}
-	p, _ := json.Marshal(logicalSwitchRequest{OperationID: "operation", ExpectedEpoch: 1, MachineID: "server", Launcher: engine, Model: "target-model", Effort: "medium"})
-	if err := d.BeginConversationSwitch(ctx, "server", "side-chat", db.ConversationSwitch{OperationID: "operation", ExpectedEpoch: 1, SourceSegment: "one", Request: p}); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.PutConversationHandoff(ctx, "server", "side-chat", "operation", json.RawMessage(`{"summary":"fake source summary","recent":[{"role":"user","text":"same conversation"}]}`)); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.PrepareConversationSegment(ctx, "server", "side-chat", "operation", logicalFixtureTarget(engine), db.SegmentRoute{}, 6); err != nil {
-		t.Fatal(err)
-	}
-	c, err := d.LogicalConversation(ctx, "server", "side-chat")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s, f, d, c
-}
-
-func logicalFixtureTarget(engine string) conversationlog.Segment {
-	return conversationlog.Segment{ID: "two", MachineID: "server", SessionID: "target-chat", Engine: engine, SourceHistory: "h2", Launcher: engine, Model: "target-model", Effort: "medium"}
-}
-
-func activatePair(t *testing.T, d *db.DB) *db.LogicalConversation {
-	t.Helper()
-	ctx := t.Context()
-	if err := d.ActivateConversationSegment(ctx, "server", "side-chat", "operation", 1); err != nil {
-		t.Fatal(err)
-	}
-	c, err := d.LogicalConversation(ctx, "server", "side-chat")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return c
-}
 
 func TestLogicalUserInputsKeepsExcerptsWithinVisibleSegments(t *testing.T) {
 	s, f, d, _ := logicalPair(t, "pi")
@@ -323,22 +276,6 @@ func TestLogicalInDoubtSendIsNeverRepeated(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("ambiguous input repeated or overtaken %d", count)
 	}
-}
-
-func logicalSummaryTestTimeout(t *testing.T, d time.Duration) {
-	t.Helper()
-	old := logicalSummaryTimeout
-	logicalSummaryTimeout = d
-	t.Cleanup(func() { logicalSummaryTimeout = old })
-}
-
-func logicalSummaryTestHandoff() mainHandoff {
-	h := mainHandoff{}
-	h.Recent = append(h.Recent, struct {
-		Role string `json:"role"`
-		Text string `json:"text"`
-	}{Role: "user", Text: "fake recent turn"})
-	return h
 }
 
 func TestLogicalSummaryIsOneBoundedCall(t *testing.T) {
@@ -1247,69 +1184,47 @@ func TestLogicalNonResumableGraceEndDoesNotReopenCancelledRow(t *testing.T) {
 	}
 }
 
-func TestLogicalUnreachableElicitationDoesNotPersistPendingRow(t *testing.T) {
-	s, _, d, _ := logicalPair(t, "codex")
-	activatePair(t, d)
-	ctx := context.WithValue(t.Context(), logicalAuthenticatedKey{}, logicalAuthenticated{Machine: "server", Session: "side-chat", PhysicalMachine: "server", PhysicalSession: "target-chat", Epoch: 2})
-	ix := proto.Interaction{ID: "logical-unreachable-elicitation", MachineID: "server", SessionID: "side-chat", Kind: proto.IxElicitation, CreatedAt: time.Now().UTC(), Private: true, ExpiresAt: time.Now().Add(time.Hour)}
-	if s.elicitationReachable(ix) {
-		t.Fatal("test requires an unreachable elicitation client")
-	}
-	if err := d.PutConversationInteraction(ctx, ix.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
-		t.Fatal(err)
-	}
-	res, err := s.waitInteraction(ctx, ix)
-	if err != nil || !res.Dismiss {
-		t.Fatalf("unreachable elicitation = %+v, %v; want dismissal", res, err)
-	}
-	record, err := d.InteractionRecord(ctx, ix.ID)
-	if err != nil || record != nil {
-		t.Fatalf("unreachable elicitation left a durable pending row: %+v, %v", record, err)
-	}
-}
-
-func TestLogicalUnreachableElicitationReplayDoesNotReopenCancelledRow(t *testing.T) {
-	s, _, d, _ := logicalPair(t, "codex")
-	activatePair(t, d)
-	ctx := context.WithValue(t.Context(), logicalAuthenticatedKey{}, logicalAuthenticated{Machine: "server", Session: "side-chat", PhysicalMachine: "server", PhysicalSession: "target-chat", Epoch: 2})
-	ix := proto.Interaction{ID: "logical-unreachable-elicitation-cancelled", MachineID: "server", SessionID: "side-chat", Kind: proto.IxElicitation, CreatedAt: time.Now().UTC(), Private: true, ExpiresAt: time.Now().Add(time.Hour)}
-	if err := d.InsertInteraction(ctx, ix); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.FinishInteraction(ctx, ix.ID, "cancelled", nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.PutConversationInteraction(ctx, ix.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
-		t.Fatal(err)
-	}
-	res, err := s.waitInteraction(ctx, ix)
-	if err != nil || !res.Dismiss {
-		t.Fatalf("cancelled unreachable elicitation replay = %+v, %v; want dismissal", res, err)
-	}
-	record, err := d.InteractionRecord(ctx, ix.ID)
-	if err != nil || record == nil || record.Status != "cancelled" {
-		t.Fatalf("unreachable replay reopened the cancelled row: %+v, %v", record, err)
-	}
-}
-
-func TestLogicalUnreachableElicitationResolvesRecordedPendingRow(t *testing.T) {
-	s, _, d, _ := logicalPair(t, "codex")
-	activatePair(t, d)
-	ctx := context.WithValue(t.Context(), logicalAuthenticatedKey{}, logicalAuthenticated{Machine: "server", Session: "side-chat", PhysicalMachine: "server", PhysicalSession: "target-chat", Epoch: 2})
-	ix := proto.Interaction{ID: "logical-unreachable-elicitation-pending", MachineID: "server", SessionID: "side-chat", Kind: proto.IxElicitation, CreatedAt: time.Now().UTC(), Private: true, ExpiresAt: time.Now().Add(time.Hour)}
-	if err := d.InsertInteraction(ctx, ix); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.PutConversationInteraction(ctx, ix.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
-		t.Fatal(err)
-	}
-	res, err := s.waitInteraction(ctx, ix)
-	if err != nil || !res.Dismiss {
-		t.Fatalf("pending unreachable elicitation replay = %+v, %v; want dismissal", res, err)
-	}
-	record, err := d.InteractionRecord(ctx, ix.ID)
-	if err != nil || record == nil || record.Status != "dismissed" || record.Resolution == nil || !record.Resolution.Dismiss {
-		t.Fatalf("unreachable replay stranded the durable pending row: %+v, %v", record, err)
+// An elicitation no client can answer is dismissed: with no durable row it leaves none behind, a recorded pending row
+// is resolved as dismissed, and a replay of one already cancelled does not reopen it.
+func TestLogicalUnreachableElicitationIsDismissed(t *testing.T) {
+	for _, recorded := range []string{"", "pending", "cancelled"} {
+		t.Run("recorded "+recorded, func(t *testing.T) {
+			s, _, d, _ := logicalPair(t, "codex")
+			activatePair(t, d)
+			ctx := context.WithValue(t.Context(), logicalAuthenticatedKey{}, logicalAuthenticated{Machine: "server", Session: "side-chat", PhysicalMachine: "server", PhysicalSession: "target-chat", Epoch: 2})
+			ix := proto.Interaction{ID: "logical-unreachable-elicitation-" + recorded, MachineID: "server", SessionID: "side-chat", Kind: proto.IxElicitation, CreatedAt: time.Now().UTC(), Private: true, ExpiresAt: time.Now().Add(time.Hour)}
+			if recorded == "" && s.elicitationReachable(ix) {
+				t.Fatal("test requires an unreachable elicitation client")
+			}
+			if recorded != "" {
+				if err := d.InsertInteraction(ctx, ix); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if recorded == "cancelled" {
+				if err := d.FinishInteraction(ctx, ix.ID, "cancelled", nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := d.PutConversationInteraction(ctx, ix.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
+				t.Fatal(err)
+			}
+			res, err := s.waitInteraction(ctx, ix)
+			if err != nil || !res.Dismiss {
+				t.Fatalf("unreachable elicitation = %+v, %v; want dismissal", res, err)
+			}
+			record, err := d.InteractionRecord(ctx, ix.ID)
+			switch {
+			case err != nil:
+				t.Fatal(err)
+			case recorded == "" && record != nil:
+				t.Fatalf("unreachable elicitation left a durable pending row: %+v", record)
+			case recorded == "pending" && (record == nil || record.Status != "dismissed" || record.Resolution == nil || !record.Resolution.Dismiss):
+				t.Fatalf("unreachable replay stranded the durable pending row: %+v", record)
+			case recorded == "cancelled" && (record == nil || record.Status != "cancelled"):
+				t.Fatalf("unreachable replay reopened the cancelled row: %+v", record)
+			}
+		})
 	}
 }
 
@@ -1339,57 +1254,37 @@ func TestLogicalUnreachableElicitationDoesNotReplaceTerminalOccurrence(t *testin
 	}
 }
 
-func TestLogicalTerminalDetachableReplayDoesNotReopen(t *testing.T) {
-	s, _, d, _ := logicalPair(t, "codex")
-	activatePair(t, d)
-	ctx := context.WithValue(t.Context(), logicalAuthenticatedKey{}, logicalAuthenticated{Machine: "server", Session: "side-chat", PhysicalMachine: "server", PhysicalSession: "target-chat", Epoch: 2})
-	original := proto.Interaction{ID: "logical-terminal-detachable-replay", MachineID: "server", SessionID: "side-chat", Kind: proto.IxPermission, CreatedAt: time.Now().UTC(), Private: true, ExpiresAt: time.Now().Add(time.Hour), Resumable: true, Detachable: true, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"write-file"}`), ExecutionCwd: "/workspace"}
-	if err := d.InsertInteraction(ctx, original); err != nil {
-		t.Fatal(err)
-	}
-	allow := true
-	if err := d.FinishInteraction(ctx, original.ID, "approved", &proto.Resolution{Allow: &allow}); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.PutConversationInteraction(ctx, original.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
-		t.Fatal(err)
-	}
-	replay := original
-	replay.CreatedAt = original.CreatedAt.Add(time.Second)
-	fresh, err := s.logicalPublishInteraction(ctx, replay)
-	if err != nil || fresh {
-		t.Fatalf("terminal detachable replay: fresh=%v err=%v", fresh, err)
-	}
-	record, err := d.InteractionRecord(ctx, original.ID)
-	if err != nil || record == nil || record.Status != "approved" || !record.Interaction.CreatedAt.Equal(original.CreatedAt) {
-		t.Fatalf("terminal detachable replay reopened the operation: %+v, %v", record, err)
-	}
-}
-
-func TestLogicalTerminalPersistentOwnerReplayDoesNotReopen(t *testing.T) {
-	s, _, d, _ := logicalPair(t, "codex")
-	activatePair(t, d)
-	ctx := context.WithValue(t.Context(), logicalAuthenticatedKey{}, logicalAuthenticated{Machine: "server", Session: "side-chat", PhysicalMachine: "server", PhysicalSession: "target-chat", Epoch: 2})
-	original := proto.Interaction{ID: ownerActionInteractionID("logical-owner-batch", "item"), MachineID: "server", SessionID: "side-chat", Kind: proto.IxPermission, CreatedAt: time.Now().UTC(), Private: true, ExpiresAt: time.Now().Add(time.Hour), Resumable: true, NoExpiry: true, OwnerProposal: true, ApprovalBatchID: "logical-owner-batch", ApprovalItemID: "item", ToolName: "persona_settings"}
-	if err := d.InsertInteraction(ctx, original); err != nil {
-		t.Fatal(err)
-	}
-	allow := true
-	if err := d.FinishInteraction(ctx, original.ID, "approved", &proto.Resolution{Allow: &allow}); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.PutConversationInteraction(ctx, original.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
-		t.Fatal(err)
-	}
-	replay := original
-	replay.CreatedAt = original.CreatedAt.Add(time.Second)
-	fresh, err := s.logicalPublishInteraction(ctx, replay)
-	if err != nil || fresh {
-		t.Fatalf("terminal persistent-owner replay: fresh=%v err=%v", fresh, err)
-	}
-	record, err := d.InteractionRecord(ctx, original.ID)
-	if err != nil || record == nil || record.Status != "approved" || !record.Interaction.CreatedAt.Equal(original.CreatedAt) {
-		t.Fatalf("terminal persistent-owner replay reopened the operation: %+v, %v", record, err)
+// A replay of an interaction that already ended (a detachable one, a persistent owner proposal) does not reopen it.
+func TestLogicalTerminalReplayDoesNotReopen(t *testing.T) {
+	for _, original := range []proto.Interaction{
+		{ID: "logical-terminal-detachable-replay", MachineID: "server", SessionID: "side-chat", Kind: proto.IxPermission, CreatedAt: time.Now().UTC(), Private: true, ExpiresAt: time.Now().Add(time.Hour), Resumable: true, Detachable: true, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"write-file"}`), ExecutionCwd: "/workspace"},
+		{ID: ownerActionInteractionID("logical-owner-batch", "item"), MachineID: "server", SessionID: "side-chat", Kind: proto.IxPermission, CreatedAt: time.Now().UTC(), Private: true, ExpiresAt: time.Now().Add(time.Hour), Resumable: true, NoExpiry: true, OwnerProposal: true, ApprovalBatchID: "logical-owner-batch", ApprovalItemID: "item", ToolName: "persona_settings"},
+	} {
+		t.Run(original.ID, func(t *testing.T) {
+			s, _, d, _ := logicalPair(t, "codex")
+			activatePair(t, d)
+			ctx := context.WithValue(t.Context(), logicalAuthenticatedKey{}, logicalAuthenticated{Machine: "server", Session: "side-chat", PhysicalMachine: "server", PhysicalSession: "target-chat", Epoch: 2})
+			if err := d.InsertInteraction(ctx, original); err != nil {
+				t.Fatal(err)
+			}
+			allow := true
+			if err := d.FinishInteraction(ctx, original.ID, "approved", &proto.Resolution{Allow: &allow}); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.PutConversationInteraction(ctx, original.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
+				t.Fatal(err)
+			}
+			replay := original
+			replay.CreatedAt = original.CreatedAt.Add(time.Second)
+			fresh, err := s.logicalPublishInteraction(ctx, replay)
+			if err != nil || fresh {
+				t.Fatalf("terminal replay: fresh=%v err=%v", fresh, err)
+			}
+			record, err := d.InteractionRecord(ctx, original.ID)
+			if err != nil || record == nil || record.Status != "approved" || !record.Interaction.CreatedAt.Equal(original.CreatedAt) {
+				t.Fatalf("terminal replay reopened the operation: %+v, %v", record, err)
+			}
+		})
 	}
 }
 

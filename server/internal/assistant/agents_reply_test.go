@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -101,6 +103,28 @@ func TestAwaitsReplyHonoursCloseout(t *testing.T) {
 		decorateAwaits(&s, askReader{})
 		if s.State != proto.StateNeedsYou || s.PendingInteractions != 1 || s.AwaitsReply {
 			t.Errorf("card pending, reply %q: state %s pending %d awaits %v; want Needs You from the card alone", reply, s.State, s.PendingInteractions, s.AwaitsReply)
+		}
+	}
+}
+
+// A coding Agent's report that leaves a decision to someone else ("要不要返工，由负责人决定。") does not wait on the
+// user; a real question, or a decision left to the user, still does (#22188). Read by the node and by the manager alike.
+func TestAwaitsReplyDecisionLeftToOthers(t *testing.T) {
+	for _, c := range []struct {
+		name, reply string
+		want        bool
+	}{
+		{"left to the person in charge", "它的独立验收判定是「不通过」，报告已经交给负责人。要不要返工，由负责人决定。", false},
+		{"real question", "两个方案都整理好了。你要 A 还是 B？", true},
+		{"left to the user", "报告已经写好。要不要返工，由你决定。", true},
+	} {
+		s := proto.Session{Status: proto.StatusDone, State: proto.StateIdle, LastText: c.reply, Asks: closeout.AskOf(c.reply), AsksRead: true}
+		if decorateAwaits(&s, askReader{}); s.AwaitsReply != c.want {
+			t.Errorf("%s, read by the node: awaits %v asks %q, want %v", c.name, s.AwaitsReply, s.Asks, c.want)
+		}
+		s = proto.Session{Status: proto.StatusDone, State: proto.StateUnread, LastText: c.reply}
+		if decorateAwaits(&s, askReader{}); s.AwaitsReply != c.want {
+			t.Errorf("%s, read by the manager: awaits %v asks %q, want %v", c.name, s.AwaitsReply, s.Asks, c.want)
 		}
 	}
 }

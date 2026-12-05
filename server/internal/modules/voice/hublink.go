@@ -397,7 +397,7 @@ func (h *hubLink) sessions(machine string, b []byte) {
 func fingerprint(s *proto.Session) string {
 	work := ""
 	if s.Work != nil {
-		work = s.Work.Phase
+		work = string(s.Work.Phase)
 	}
 	b, _ := json.Marshal([]any{s.Status, s.State, s.Starting, s.PendingInteractions, len(s.Background), s.Subagents, s.TurnError, work})
 	return string(b)

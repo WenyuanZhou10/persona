@@ -47,6 +47,14 @@ WKWebView ─ http://localhost:5173 ─▶ local 127.0.0.1:5173 (App listens)
   Ones that don't answer with HTTP (ssh, databases) are not listed. Results are cached per `pid:port` and dropped when the process or port goes away.
 - **How often**: every 15 seconds while there is a live Agent. When an Agent's transcript changes (usually a tool ran; starting / stopping a server is one tool call)
   or a forward finds the port gone, an extra scan runs within 4 seconds. No Agents, no scanning.
+  On macOS a scan a transcript change asked for runs `lsof` only when a process the Agents own appeared in the last 30 seconds (#21939), or when the last
+  listing is 15 seconds old; otherwise it reuses the last listing, minus the processes that have exited. A dev server is a new process that starts listening
+  seconds later, so the scans in the 30 seconds after it appears still list. A reused listing is never 15 seconds old, so a port an older process opens later
+  (or closes without exiting) shows up within about 15 to 19 seconds, even while transcript changes keep the 15-second scan from running on time. The
+  15-second scan always runs `lsof`, and so does the next scan that gets as far as listing sockets after a forward finds its port gone. While no new process
+  appears this is about 6 listings a minute (the 15-second scan, plus one when the last listing is 15 seconds old), down from about 15. For 30 seconds after
+  each new process the Agents own, a command an Agent runs included, every scan lists as before, so Agents that keep starting builds, tests or other commands
+  save little.
 - **How it is pushed**: results go in `Session.ports` and travel with the session list. If the port set (port, pid, title) hasn't changed, nothing is pushed (`listKey` includes it),
   so scanning adds no extra pushes (the lesson of #178: don't push what hasn't changed, don't make the UI recompute).
 

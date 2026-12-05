@@ -13,11 +13,50 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/repository"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/repositorywire"
 )
+
+func TestPRStatusPollsNodeAdapterDelivery(t *testing.T) {
+	ctx := t.Context()
+	s, _, _, task := newLinkedDeliveryTask(t, repository.TaskLink{
+		Kind: "pull_request", CanonicalURL: adapterTaskLink, Role: repository.LinkRoleDelivery,
+	})
+	s.deploy.forge = &fakeForge{}
+	d := reviewAdapterDevices(s, repositorywire.AdapterLinkMerged, repositorywire.AdapterLinkOpen)
+	now := time.Now().UTC()
+	s.sweepPRStatuses(ctx, now)
+	checkReviewAdapterCalls(t, d.takeCalls(), repositorywire.AdapterOpRepoGet, repositorywire.AdapterOpLinkResolve, repositorywire.AdapterOpPRGet)
+	facts := prFacts(todoNow(s, task.ID), adapterTaskLink)
+	if facts == nil || facts.State != "open" || facts.Title != "Check the app" || !facts.Draft ||
+		facts.HeadOID != "0123456789abcdef0123456789abcdef01234567" || !facts.Own ||
+		facts.Review != "changes_requested" || facts.Checks != "failure" || !facts.Conflicts || !facts.CheckedAt.Equal(now) {
+		t.Fatalf("polled adapter facts: %+v", facts)
+	}
+
+	node := d.nodes["computer-a"]
+	node.online = false
+	d.set("computer-a", node)
+	s.sweepPRStatuses(ctx, now.Add(deployRecheck))
+	if got := prFacts(todoNow(s, task.ID), adapterTaskLink); got == nil || !got.CheckedAt.Equal(now) || got.State != "open" {
+		t.Fatalf("offline poll changed the last observation: %+v", got)
+	}
+	if calls := d.takeCalls(); len(calls) != 0 {
+		t.Fatalf("offline poll called the adapter: %+v", calls)
+	}
+	node.online = true
+	node.connected = node.connected.Add(time.Second)
+	d.set("computer-a", node)
+	next := now.Add(2 * deployRecheck)
+	s.sweepPRStatuses(ctx, next)
+	if got := prFacts(todoNow(s, task.ID), adapterTaskLink); got == nil || !got.CheckedAt.Equal(next) {
+		t.Fatalf("poll did not resume after reconnect: %+v", got)
+	}
+}
 
 func TestPRStatusPublishesObservedFactsAfterExplicitBlockerWrites(t *testing.T) {
 	st := todoTestDB(t)
@@ -602,7 +641,7 @@ func TestPRStatusConflictSignalsWithoutRunningAgents(t *testing.T) {
 			if ok != tc.want {
 				t.Fatalf("conflict signal = %+v, %v; want %v", g, ok, tc.want)
 			}
-			if tc.want && (!g.urgent() || g.level() != supervisionTriage) {
+			if tc.want && (!g.immediate() || g.level() != supervisionTriage) {
 				t.Fatalf("conflict is not actionable and urgent: %+v", g)
 			}
 			sendPendingPRConflicts(t, s)

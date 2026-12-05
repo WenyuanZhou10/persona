@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { usageAccountFromQuota } from '../lib/usage.js'
+import { quotaFromUsageCli, usageAccountFromQuota } from '../lib/usage.js'
 
 const sampledAt = new Date('2026-11-20T23:00:00Z')
 
@@ -181,4 +181,82 @@ test('epoch-zero resetTime on an untouched bucket omits resets_at instead of dro
     { label: '5h', window_minutes: 300, used_percent: 0, model: 'Claude and GPT models' },
     { label: '7d', window_minutes: 10080, used_percent: 0, model: 'Claude and GPT models' },
   ])
+})
+
+// What agy 1.5.24 printed for `agy usage --json` on 2026-12-04.
+const CLI_SAMPLE = JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [
+  { name: 'Gemini Models', buckets: [
+    { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.19386, reset_time: '2026-12-08T06:04:48Z' },
+    { id: 'gemini-5h', window: '5h', remaining_fraction: 0.77356, reset_time: '2026-12-04T09:04:48Z' },
+  ] },
+  { name: 'Claude and GPT models', buckets: [
+    { id: '3p-weekly', window: 'weekly', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+    { id: '3p-5h', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+  ] },
+] } } })
+const cliAt = new Date('2026-12-04T08:00:00Z')
+const round3 = (windows) => windows.map((w) => ({ ...w, used_percent: Math.round(w.used_percent * 1000) / 1000 }))
+
+test('agy usage --json becomes the same windows; an epoch-zero reset is an open window', () => {
+  const account = usageAccountFromQuota(quotaFromUsageCli({ code: 0, stdout: CLI_SAMPLE + '\n', stderr: '' }), cliAt)
+  assert.equal(account.name, 'Antigravity')
+  assert.equal('account_key' in account, false)
+  assert.deepEqual(round3(account.windows), [
+    { label: '5h', window_minutes: 300, used_percent: 22.644, resets_at: '2026-12-04T09:04:48.000Z', model: 'Gemini Models' },
+    { label: '5h', window_minutes: 300, used_percent: 0, model: 'Claude and GPT models' },
+    { label: '7d', window_minutes: 10080, used_percent: 80.614, resets_at: '2026-12-08T06:04:48.000Z', model: 'Gemini Models' },
+    { label: '7d', window_minutes: 10080, used_percent: 0, model: 'Claude and GPT models' },
+  ])
+  // Shell startup output before the JSON line, and a status a worker returned, are both kept apart from the quota.
+  const withStatus = usageAccountFromQuota(quotaFromUsageCli({ code: 0, stdout: `motd\n${CLI_SAMPLE}\n` }), cliAt,
+    { userStatus: { email: 'me@example.com', userTier: { name: 'Google AI Ultra' } } })
+  assert.equal(withStatus.name, 'me@example.com')
+  assert.equal(withStatus.plan, 'Google AI Ultra')
+  assert.match(withStatus.account_key, /^[0-9a-f]{64}$/)
+  assert.equal(withStatus.windows.length, 4)
+})
+
+test('agy usage --json: top-level buckets, camelCase, and skipped buckets', () => {
+  const stdout = JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { buckets: [
+    { id: 'a-5h', remaining_fraction: 0.5 },
+    { bucketId: 'b', window: 'weekly', remainingFraction: 0.25, resetTime: '2026-12-09T00:00:00Z', modelId: 'm' },
+    { id: 'c-5h', window: '5h', remaining_fraction: 0.5, disabled: true },
+    { id: 'd-5h', window: '5h' },
+    { id: 'e-5h', window: '5h', remaining_fraction: 0.5, reset_time: '2026-12-04T07:00:00Z' },
+    { id: 'credits', remaining_fraction: 0.5 },
+  ] } } })
+  assert.deepEqual(usageAccountFromQuota(quotaFromUsageCli({ code: 0, stdout }), cliAt).windows, [
+    { label: '5h', window_minutes: 300, used_percent: 50 },
+    { label: '7d', window_minutes: 10080, used_percent: 75, resets_at: '2026-12-09T00:00:00.000Z', model: 'm' },
+  ])
+})
+
+test('agy usage --json: empty buckets give no windows, malformed answers fail', () => {
+  for (const data of [{ groups: [] }, { groups: [{ name: 'G', buckets: [] }] }, {}]) {
+    const stdout = JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data } })
+    assert.deepEqual(usageAccountFromQuota(quotaFromUsageCli({ code: 0, stdout }), cliAt).windows, [])
+  }
+  for (const data of [{ groups: null }, { buckets: 'bad' }, { groups: [{ name: 'G', buckets: null }] }]) {
+    const stdout = JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data } })
+    assert.throws(() => usageAccountFromQuota(quotaFromUsageCli({ code: 0, stdout }), cliAt), TypeError)
+  }
+  for (const answer of [
+    { code: 0, stdout: '{"status":"SUCCESS","command":' },
+    { code: 0, stdout: JSON.stringify({ status: 'SUCCESS', command: { name: 'version', data: {} } }) },
+    { code: 0, stdout: JSON.stringify({ status: 'ERROR', command: { name: 'usage', data: {} } }) },
+    { code: 1, stdout: JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: {} } }) },
+    { code: null, stdout: '' },
+  ]) {
+    assert.throws(() => quotaFromUsageCli(answer), (error) => error.unsupported !== true, JSON.stringify(answer))
+  }
+})
+
+test('agy before 1.5.22 is recognised as having no usage subcommand', () => {
+  for (const answer of [
+    { code: 2, stdout: '', stderr: 'error: unexpected argument "usage" found\n' },
+    { code: 0, stdout: 'Error: unknown command "usage" for "agy"\n' },
+    { code: 1, stdout: 'not json' },
+  ]) {
+    assert.throws(() => quotaFromUsageCli(answer), (error) => error.unsupported === true, JSON.stringify(answer))
+  }
 })

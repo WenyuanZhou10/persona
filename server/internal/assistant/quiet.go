@@ -448,13 +448,13 @@ func noticeAsk(ix proto.Interaction) string {
 	switch {
 	case len(ix.Questions) > 0:
 		for _, q := range ix.Questions {
-			fmt.Fprintf(&b, "- %s", clip(oneLine(q.Question), 300))
+			fmt.Fprintf(&b, "- %s", q.Question)
 			if len(q.Options) > 0 {
 				labels := make([]string, 0, len(q.Options))
 				for _, o := range q.Options {
 					labels = append(labels, o.Label)
 				}
-				fmt.Fprintf(&b, "（选项：%s）", clip(strings.Join(labels, " / "), 300))
+				fmt.Fprintf(&b, "（选项：%s）", strings.Join(labels, " / "))
 			}
 			b.WriteByte('\n')
 		}

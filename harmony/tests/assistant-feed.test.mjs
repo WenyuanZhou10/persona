@@ -5,6 +5,9 @@ import {readFileSync} from 'node:fs';
 
 registerHooks({
   resolve(specifier, context, next) {
+    if (context.parentURL?.endsWith('.ets') && specifier === '../core/OutboundSenders') {
+      return {url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true};
+    }
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
       return {url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true};
     }
@@ -892,4 +895,44 @@ test('starting a plan refused with plan_overlap preserves the localized message 
   assert.equal(feed.planActionMessage(plan.id), overlapMsg);
   assert.equal(feed.planActionTodoId(plan.id), existingTodo.id);
   assert.equal(feed.openTodo(feed.planActionTodoId(plan.id))?.id, existingTodo.id);
+});
+
+test('AssistantFeedModel acceptVerifications posts conversation items, refreshes todos, and exposes partial detailCode', async () => {
+  const calls = [];
+  const { feed } = await opened(async (call) => {
+    calls.push(call);
+    if (call.path.includes('/feed?')) return feedPage([]);
+    if (call.path.startsWith('/api/v1/todos/accept-verifications')) {
+      return {
+        results: [
+          { todo_id: 'v1', result: 'accepted' },
+          { todo_id: 'v2', result: 'skipped', code: 'round_changed' }
+        ],
+        accepted: 1,
+        handled: 0,
+        skipped: 1,
+        failed: 0
+      };
+    }
+    if (call.path.startsWith('/api/v1/todos?')) return { todos: [] };
+    return {};
+  });
+
+  const reply = await feed.acceptVerifications([
+    { todo_id: 'v1', asked_at: '2026-11-27T09:00:00Z' },
+    { todo_id: 'v2' }
+  ]);
+  assert.equal(feed.acceptingVerifications, false);
+  assert.equal(reply?.accepted, 1);
+  assert.equal(reply?.skipped, 1);
+  assert.equal(reply?.detailCode, 'round_changed');
+  const post = calls.find((c) => c.path.startsWith('/api/v1/todos/accept-verifications'));
+  assert.equal(post?.method, 'POST');
+  assert.deepEqual(post?.body, {
+    conversation: conversationId,
+    items: [
+      { todo_id: 'v1', asked_at: '2026-11-27T09:00:00Z' },
+      { todo_id: 'v2' }
+    ]
+  });
 });

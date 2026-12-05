@@ -1,27 +1,65 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import { api, credentialOwner, enc, errorText } from "../../../lib/api";
+import { conversationPage } from "../../../lib/conversation-page";
+import { directionLabel, useDirectionNames } from "../../../lib/direction-names";
 import { currentHosts } from "../../../lib/engines";
+import { mainConversationMachine } from "../../../lib/feed-cache";
 import { activityOf, sessionCan, uuid } from "../../../lib/format";
 import { openFromPage } from "../../../lib/handoff";
 import { initialLauncher, launcherBlock, usableFirst } from "../../../lib/launcher-health";
 import { defaultLabel, inlineTextStart, machineLaunchers, type LauncherDefault } from "../../../lib/launcher-models";
 import { launchAgent } from "../../../lib/new-agent";
+import { adoptConversation, askPersonaOf, entryReason, outboxEntry, queueToSession } from "../../../lib/outbox";
 import { providerLabel } from "../../../lib/provider-names";
 import { navigate } from "../../../lib/router";
 import { composing } from "../../../lib/send-history";
 import { useFullAgentSessions } from "../../../lib/sessions";
-import { refresh, refreshTodos } from "../../../lib/store";
+import { refresh, refreshAssistant, refreshTodos, useStore } from "../../../lib/store";
 import { byTime } from "../../../lib/times";
 import { formatTodoContext } from "../../../lib/todo-details";
-import { updateTodo, type Todo } from "../../../lib/todos";
-import type { Launcher, Machine } from "../../../lib/types";
+import { fetchTodoDecisions, updateTodo, type Todo, type TodoDecision } from "../../../lib/todos";
+import type { Launcher, Machine, Session } from "../../../lib/types";
 import { useMedia } from "../../../lib/viewport";
 import { Button, cx, Dialog, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { SHEET_QUERY } from "../../../ui/overlay";
 import { StatusMark } from "../../../ui/StatusMark";
-import { settingsHref } from "../../../views/settings/nav";
+import { settingsHref } from "../../../lib/settings-href";
+import { todoWithDetail, useTodoDetail } from "../todo-reads";
+
+type PersonaTarget =
+  | { key: "main"; kind: "main"; label: string; session?: Session; machineId?: string }
+  | { key: string; kind: "direction"; label: string; session: Session; machineId: string };
+
+function buildPersonaTodoContext(todo: Todo, decisions: readonly TodoDecision[]): string {
+  const parts: string[] = [`todo_id: ${todo.id}`];
+  const notes = todo.notes?.trim();
+  if (notes) parts.push(notes);
+  const activeDecisions = decisions.filter((d) => !d.superseded_by);
+  if (activeDecisions.length > 0) {
+    const lines = activeDecisions.map((d) => {
+      const head = [d.question?.trim(), d.choice?.trim()].filter(Boolean).join(" → ");
+      return d.reason?.trim() ? `- ${head} (${d.reason.trim()})` : `- ${head}`;
+    }).filter((line) => line !== "- ");
+    if (lines.length > 0) parts.push(`Active decisions:\n${lines.join("\n")}`);
+  }
+  const linked: string[] = [];
+  if (todo.project?.trim()) linked.push(`project: ${todo.project.trim()}`);
+  if (todo.effective_direction_name?.trim()) linked.push(`direction: ${todo.effective_direction_name.trim()}`);
+  const activeAgents = (todo.agents ?? []).filter((a) => !a.released_at);
+  if (activeAgents.length > 0) {
+    const names = activeAgents.map((a) => a.title?.trim() || `${a.machine_id}/${a.session_id}`);
+    linked.push(`linked agents: ${names.join(", ")}`);
+  }
+  if (linked.length > 0) parts.push(`Context: ${linked.join(" · ")}`);
+  return parts.join("\n\n");
+}
+
+function formatPersonaTodoHandoff(todo: Todo, decisions: readonly TodoDecision[], prompt: string): string {
+  const context = formatTodoContext(todo.title, buildPersonaTodoContext(todo, decisions));
+  return [context, prompt.trim()].filter(Boolean).join("\n\n");
+}
 
 export type HandoverDialogProps = {
   open: boolean;
@@ -37,7 +75,9 @@ export function HandoverDialog({
   onClose,
   initialMachine,
 }: HandoverDialogProps & { initialMachine: string }) {
-  const [tab, setTab] = useState<"new" | "existing">("new");
+  const detail = useTodoDetail(open ? todo.id : undefined, todo.manager);
+  const assistant = useStore((s) => s.assistant);
+  const [tab, setTab] = useState<"persona" | "new" | "existing">(() => (assistant ? "persona" : "new"));
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
   const mountedRef = useRef(true);
@@ -55,9 +95,59 @@ export function HandoverDialog({
     sessionGenRef.current += 1;
     inFlightGenRef.current = -1;
     setBusy(false);
-  }, [open, todo.id]);
+  }, [open, todo.id, todo.manager]);
   const phone = useMedia(SHEET_QUERY);
   const pickLabel = useId();
+  const personaPickLabel = useId();
+
+  // For "persona": Main chat (default) + pinned Direction leader conversations.
+  const leadersKey = useMemo(() => {
+    if (!open || !assistant?.leaders?.length) return "";
+    const byId = new Map((assistant.conversations ?? []).map((c) => [c.session_id, c]));
+    return assistant.leaders
+      .filter((id) => {
+        if (!id || id === assistant.main) return false;
+        const conv = byId.get(id);
+        return Boolean(conv && !conv.archived && !conv.space && sessionCan(conv, "send"));
+      })
+      .map((id) => `${id}\u0000${byId.get(id)?.title ?? ""}`)
+      .join("\u0001");
+  }, [open, assistant?.leaders, assistant?.conversations, assistant?.main]);
+  const directionNames = useDirectionNames(leadersKey);
+
+  const personaTargets = useMemo<PersonaTarget[]>(() => {
+    const convs = assistant?.conversations ?? [];
+    const mainSession = assistant?.main ? convs.find((c) => c.session_id === assistant.main) : undefined;
+    const mainMid = mainConversationMachine(assistant);
+    const list: PersonaTarget[] = [
+      {
+        key: "main",
+        kind: "main",
+        label: t("todos.target_main_chat"),
+        session: mainSession,
+        machineId: mainMid,
+      },
+    ];
+    const byId = new Map(convs.map((c) => [c.session_id, c]));
+    const seen = new Set<string>(assistant?.main ? [assistant.main] : []);
+    for (const id of assistant?.leaders ?? []) {
+      if (!id || seen.has(id)) continue;
+      const conv = byId.get(id);
+      if (!conv || conv.archived || conv.space || !sessionCan(conv, "send")) continue;
+      const machineId = conv.machine_id || assistant?.machine_id || "";
+      if (!machineId) continue;
+      seen.add(id);
+      list.push({
+        key: `direction:${id}`,
+        kind: "direction",
+        label: directionLabel(directionNames, id, conv.title || t("todos.unnamed")),
+        session: conv,
+        machineId,
+      });
+    }
+    return list;
+  }, [assistant, directionNames]);
+  const [selectedPersonaKey, setSelectedPersonaKey] = useState("main");
 
   // For "new":
   const onlineMachines = useMemo(() => machines.filter((m) => m.online), [machines]);
@@ -91,7 +181,10 @@ export function HandoverDialog({
     const opening = open && !wasOpen.current;
     wasOpen.current = open;
     if (!open) return;
-    if (opening) setPrompt("");
+    if (opening) {
+      setPrompt("");
+      setTab(assistant ? "persona" : "new");
+    }
     if (!mid || !onlineMachines.some((m) => m.id === mid)) {
       setMid(onlineMachines[0]?.id ?? "");
     }
@@ -99,7 +192,8 @@ export function HandoverDialog({
     setSelectedKey((key) => opening || !eligibleSessions.some((s) => `${s.machine_id}/${s.session_id}` === key)
       ? first ? `${first.machine_id}/${first.session_id}` : ""
       : key);
-  }, [open, onlineMachines, eligibleSessions]);
+    setSelectedPersonaKey((key) => opening || !personaTargets.some((target) => target.key === key) ? "main" : key);
+  }, [open, onlineMachines, eligibleSessions, personaTargets, assistant]);
 
   useEffect(() => {
     if (!open) return;
@@ -126,9 +220,9 @@ export function HandoverDialog({
     return () => controller.abort();
   }, [open, mid]);
 
-  const previewCard = useMemo(() => {
-    return formatTodoContext(todo.title, todo.notes);
-  }, [todo]);
+  const previewTodo = todoWithDetail(todo, detail);
+  const readyTodo = todo.notes !== undefined || (detail.data && !detail.loading && detail.error == null) ? previewTodo : undefined;
+  const previewNotes = readyTodo ? readyTodo.notes : previewTodo.notes ?? todo.notes_preview;
   // the default is held to what it runs here
   const pickedBlock = launcherBlock(launchers.find((l) => l.name === (launcher || hubDefault?.provider)));
   const defaultChoice = hubDefault ? defaultLabel(hubDefault, "", launchers) : t("newagent.follow_model_settings");
@@ -136,19 +230,20 @@ export function HandoverDialog({
   // A failed start (#3713) is closed on the hub, which refuses a hand-over to a done to-do (#1856): handing it over reopens
   // it first, only then, so a dialog closed without a choice leaves it as it was.
   const reopenFailed = async () => {
-    if (todo.done_at && todo.start_error) await updateTodo(todo.id, { done: false });
+    if (todo.done_at && todo.start_error) await updateTodo(todo.id, { done: false }, todo.manager);
   };
 
   const submitNew = async () => {
     const gen = sessionGenRef.current;
-    if (!machine || inFlightGenRef.current === gen) return;
+    if (!readyTodo || !machine || inFlightGenRef.current === gen) return;
+    const owner = credentialOwner();
     inFlightGenRef.current = gen;
     setBusy(true);
     let succeeded = false;
     try {
       await reopenFailed();
-      if (!mountedRef.current || sessionGenRef.current !== gen) return;
-      const fullText = [previewCard, prompt.trim()].filter(Boolean).join("\n\n");
+      if (!mountedRef.current || sessionGenRef.current !== gen || owner !== credentialOwner()) return;
+      const fullText = [formatTodoContext(readyTodo.title, readyTodo.notes), prompt.trim()].filter(Boolean).join("\n\n");
       // It only queues the start and opens the new agent's page, which says how it went: no success toast before the hub
       // has answered (#1856).
       const inline = launchersOf === JSON.stringify([mid, credentialOwner()])
@@ -178,14 +273,15 @@ export function HandoverDialog({
   const submitExisting = async () => {
     const gen = sessionGenRef.current;
     const s = eligibleSessions.find((x) => `${x.machine_id}/${x.session_id}` === selectedKey);
-    if (!s || inFlightGenRef.current === gen) return;
+    if (!readyTodo || !s || inFlightGenRef.current === gen) return;
+    const owner = credentialOwner();
     inFlightGenRef.current = gen;
     setBusy(true);
     let succeeded = false;
     try {
       await reopenFailed();
-      if (!mountedRef.current || sessionGenRef.current !== gen) return;
-      const fullText = [previewCard, prompt.trim()].filter(Boolean).join("\n\n");
+      if (!mountedRef.current || sessionGenRef.current !== gen || owner !== credentialOwner()) return;
+      const fullText = [formatTodoContext(readyTodo.title, readyTodo.notes), prompt.trim()].filter(Boolean).join("\n\n");
       const clientMsgId = uuid();
       await api(`/sessions/${enc(s.machine_id)}/${enc(s.session_id)}/messages`, {
         method: "POST",
@@ -212,20 +308,93 @@ export function HandoverDialog({
     }
   };
 
+  const submitPersona = async () => {
+    const gen = sessionGenRef.current;
+    const target = personaTargets.find((x) => x.key === selectedPersonaKey) ?? personaTargets[0];
+    if (!readyTodo || !target || inFlightGenRef.current === gen) return;
+    inFlightGenRef.current = gen;
+    setBusy(true);
+    let succeeded = false;
+    try {
+      await reopenFailed();
+      if (!mountedRef.current || sessionGenRef.current !== gen) return;
+      const decisions = await fetchTodoDecisions(todo.id).catch(() => [] as TodoDecision[]);
+      if (!mountedRef.current || sessionGenRef.current !== gen) return;
+      const fullText = formatPersonaTodoHandoff(readyTodo, decisions, prompt);
+      if (target.kind === "main") {
+        if (assistant?.main && target.machineId) {
+          adoptConversation(todo.manager, assistant.main, target.machineId);
+          const entry = queueToSession(target.machineId, assistant.main, { text: fullText });
+          if (!(await entry.sent)) {
+            const failed = outboxEntry(target.machineId, assistant.main, entry.id);
+            throw new Error((failed && entryReason(failed)) || t("todos.send_failed", { error: "" }));
+          }
+          if (!mountedRef.current || sessionGenRef.current !== gen) return;
+          void refreshAssistant().catch(() => {});
+          succeeded = true;
+          toast(t("todos.sent_persona", { target: target.label }), "ok");
+          onClose();
+          openFromPage(conversationPage(assistant.main, target.machineId, todo.manager));
+        } else {
+          const { sent } = await askPersonaOf(todo.manager, fullText);
+          if (!(await sent)) {
+            throw new Error(t("todos.send_failed", { error: "" }));
+          }
+          if (!mountedRef.current || sessionGenRef.current !== gen) return;
+          succeeded = true;
+          toast(t("todos.sent_persona", { target: target.label }), "ok");
+          onClose();
+        }
+      } else {
+        adoptConversation(todo.manager, target.session.session_id, target.machineId);
+        const entry = queueToSession(target.machineId, target.session.session_id, { text: fullText });
+        if (!(await entry.sent)) {
+          const failed = outboxEntry(target.machineId, target.session.session_id, entry.id);
+          throw new Error((failed && entryReason(failed)) || t("todos.send_failed", { error: "" }));
+        }
+        if (!mountedRef.current || sessionGenRef.current !== gen) return;
+        void refreshAssistant().catch(() => {});
+        succeeded = true;
+        toast(t("todos.sent_persona", { target: target.label }), "ok");
+        onClose();
+        openFromPage(
+          conversationPage(
+            target.session.session_id,
+            target.machineId,
+            todo.manager,
+            undefined,
+            target.machineId !== assistant?.machine_id,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mountedRef.current && sessionGenRef.current === gen) toast(t("todos.send_failed", { error: errorText(e) }), "error");
+    } finally {
+      if (!succeeded) {
+        if (inFlightGenRef.current === gen) inFlightGenRef.current = -1;
+        if (mountedRef.current && sessionGenRef.current === gen) setBusy(false);
+      }
+    }
+  };
+
   const actions = (
     <>
       <Button tone="secondary" onClick={onClose}>
         {t("common.cancel")}
       </Button>
-      {tab === "new" ? (
-        <Button tone="accent" onClick={submitNew} disabled={!machine || busy} busy={busy}>
+      {tab === "persona" ? (
+        <Button tone="accent" onClick={submitPersona} disabled={!readyTodo || !selectedPersonaKey || busy} busy={busy}>
+          {t("todos.send_to_persona")}
+        </Button>
+      ) : tab === "new" ? (
+        <Button tone="accent" onClick={submitNew} disabled={!readyTodo || !machine || busy} busy={busy}>
           {t("todos.launch_and_hand")}
         </Button>
       ) : (
         <Button
           tone="accent"
           onClick={submitExisting}
-          disabled={!selectedKey || busy || eligibleSessions.length === 0}
+          disabled={!readyTodo || !selectedKey || busy || eligibleSessions.length === 0}
           busy={busy}
         >
           {t("todos.send_and_hand")}
@@ -233,6 +402,19 @@ export function HandoverDialog({
       )}
     </>
   );
+
+  // The arrows move the pick through the Persona target rows, and the focus with it, round from the last to the first.
+  const pickPersonaByArrow = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = e.key === "ArrowDown" || e.key === "ArrowRight" ? 1 : e.key === "ArrowUp" || e.key === "ArrowLeft" ? -1 : 0;
+    if (!step) return;
+    e.preventDefault();
+    const n = personaTargets.length;
+    if (n === 0) return;
+    const at = personaTargets.findIndex((target) => target.key === selectedPersonaKey);
+    const i = at < 0 ? (step > 0 ? 0 : n - 1) : (at + step + n) % n;
+    setSelectedPersonaKey(personaTargets[i].key);
+    e.currentTarget.querySelector<HTMLElement>(`[data-persona-choice="${i}"]`)?.focus();
+  };
 
   // The arrows move the pick through the Existing agent rows, and the focus with it, round from the last to the first.
   const pickByArrow = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -254,9 +436,19 @@ export function HandoverDialog({
         <div className="flex rounded-control bg-field p-0.5">
           <button
             type="button"
+            onClick={() => setTab("persona")}
+            className={cx(
+              "flex-1 whitespace-nowrap rounded-[6px] py-1 text-meta font-medium transition-colors pointer-coarse:min-h-11",
+              tab === "persona" ? "bg-surface text-ink shadow-hairline" : "text-ink-3 hover:text-ink-2",
+            )}
+          >
+            {t("todos.tab_persona")}
+          </button>
+          <button
+            type="button"
             onClick={() => setTab("new")}
             className={cx(
-              "flex-1 rounded-[6px] py-1 text-[13px] font-medium transition-colors pointer-coarse:min-h-11",
+              "flex-1 whitespace-nowrap rounded-[6px] py-1 text-meta font-medium transition-colors pointer-coarse:min-h-11",
               tab === "new" ? "bg-surface text-ink shadow-hairline" : "text-ink-3 hover:text-ink-2",
             )}
           >
@@ -266,13 +458,62 @@ export function HandoverDialog({
             type="button"
             onClick={() => setTab("existing")}
             className={cx(
-              "flex-1 rounded-[6px] py-1 text-[13px] font-medium transition-colors pointer-coarse:min-h-11",
+              "flex-1 whitespace-nowrap rounded-[6px] py-1 text-meta font-medium transition-colors pointer-coarse:min-h-11",
               tab === "existing" ? "bg-surface text-ink shadow-hairline" : "text-ink-3 hover:text-ink-2",
             )}
           >
             {t("todos.tab_existing")}
           </button>
         </div>
+
+        {/* Tab 0: Persona (Main chat & Direction leaders) */}
+        {tab === "persona" && (
+          <div>
+            <label id={personaPickLabel} className="mb-1 block text-label font-medium text-ink-2">{t("todos.pick_persona")}</label>
+            <div
+              role="radiogroup"
+              aria-labelledby={personaPickLabel}
+              onKeyDown={pickPersonaByArrow}
+              className="max-h-44 overflow-y-auto rounded-control border border-line p-1"
+            >
+              {personaTargets.map((target, i) => {
+                const isSel = target.key === selectedPersonaKey;
+                const st = target.session ? activityOf(target.session) : "idle";
+                return (
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={isSel}
+                    tabIndex={isSel || (!selectedPersonaKey && i === 0) ? 0 : -1}
+                    data-persona-choice={i}
+                    key={target.key}
+                    onClick={() => setSelectedPersonaKey(target.key)}
+                    className={cx(
+                      "flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-tree-row transition-colors pointer-coarse:min-h-11",
+                      isSel ? "bg-accent-ink text-surface" : "hover:bg-hover text-ink",
+                    )}
+                    style={{ textRendering: "inherit" }}
+                  >
+                    <span className="block min-w-0">
+                      <span className="flex min-w-0 items-center gap-2">
+                        {target.kind === "main" ? (
+                          <Icon name="spark" size={13} className={cx("shrink-0", isSel ? "text-surface" : "text-accent")} />
+                        ) : (
+                          <StatusMark state={st} size="sm" />
+                        )}
+                        <span className="truncate font-medium">{target.label}</span>
+                        <span className={cx("shrink-0 text-submeta", isSel ? "text-surface" : "text-ink-3")}>
+                          {target.kind === "main" ? t("todos.target_main_hint") : t("todos.target_direction")}
+                        </span>
+                      </span>
+                    </span>
+                    {isSel && <Icon name="check" size={13} stroke={2.5} />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Tab 1: New Agent */}
         {tab === "new" && (
@@ -412,7 +653,8 @@ export function HandoverDialog({
               if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey) || composing(e.nativeEvent)) return;
               e.preventDefault();
               if (busy) return;
-              if (tab === "new") void (machine && submitNew());
+              if (tab === "persona") void submitPersona();
+              else if (tab === "new") void (machine && submitNew());
               else void submitExisting();
             }}
             placeholder={t("todos.prompt_placeholder")}
@@ -423,15 +665,19 @@ export function HandoverDialog({
         {/* Context Preview Card */}
         <div>
           <label className="mb-1 block text-[11px] font-medium text-ink-3">{t("todos.preview")}</label>
-          <div className="flex flex-col gap-1 rounded-control bg-field p-2.5 shadow-hairline">
+          <div className="flex flex-col gap-1 rounded-control bg-field p-2.5 shadow-hairline" aria-busy={!readyTodo && detail.loading}>
             <div className="rounded border-l-2 border-accent bg-surface px-2.5 py-1.5 text-left shadow-hairline">
-              <div className="text-[11.5px] font-medium text-ink-2">{t("todos.preview_todo", { title: todo.title })}</div>
-              {todo.notes && <div className="mt-0.5 line-clamp-2 text-[12px] text-ink-3">{todo.notes}</div>}
+              <div className="text-[11.5px] font-medium text-ink-2">{t("todos.preview_todo", { title: previewTodo.title })}</div>
+              {previewNotes && <div className="mt-0.5 line-clamp-2 text-[12px] text-ink-3">{previewNotes}</div>}
             </div>
             {prompt.trim() && (
               <div className="mt-1 px-1 text-[13px] whitespace-pre-wrap text-ink">{prompt.trim()}</div>
             )}
           </div>
+          {!readyTodo && (detail.error != null || detail.data === null) && <div role="alert" className="flex items-center gap-2 text-meta text-ink-2">
+            {t("todos.detail_load_failed")}
+            <Button size="sm" icon="retry" onClick={detail.retry}>{t("todos.retry")}</Button>
+          </div>}
         </div>
 
         {!phone && <div className="mt-2 flex justify-end gap-2">{actions}</div>}

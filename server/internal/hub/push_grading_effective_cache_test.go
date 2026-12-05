@@ -116,7 +116,7 @@ func TestPushGradingSnapshotManagerActivation(t *testing.T) {
 		ownerWant bool
 		otherWant bool
 	}{
-		{name: "automatic", baseRaw: `{"version":1}`, ownerWant: true, otherWant: false},
+		{name: "automatic", baseRaw: `{"version":1}`, ownerWant: true, otherWant: true},
 		{name: "owner disabled", baseRaw: `{"version":1,"enabled":false}`, ownerWant: false, otherWant: false},
 		{name: "owner enabled", baseRaw: `{"version":1,"enabled":true}`, ownerWant: true, otherWant: true},
 	} {

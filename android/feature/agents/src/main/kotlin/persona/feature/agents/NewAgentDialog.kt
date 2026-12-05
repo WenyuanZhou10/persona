@@ -423,6 +423,36 @@ private fun LazyListScope.newAgentItems(
                 ?.let { "~" + path.removePrefix(it) } ?: path), maxLines = 2,
                 style = PersonaTheme.type.codeSmall, color = PersonaTheme.palette.ink2)
         }
+        if (state.runsOffered) {
+            Column(
+                modifier = Modifier.padding(top = Tokens.Space.s),
+                verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+            ) {
+                Text(
+                    text = stringResource(R.string.agents_new_runs_label),
+                    style = PersonaTheme.type.labelSmall,
+                    color = PersonaTheme.palette.ink2,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+                    (1..persona.core.domain.compareruns.COMPARE_MAX_RUNS).forEach { count ->
+                        JChip(
+                            text = count.toString(),
+                            selected = state.runCount == count,
+                            onClick = if (editable) ({ model.runTimes(count) }) else null,
+                            modifier = Modifier.testTag("newAgent.runs.$count"),
+                        )
+                    }
+                }
+                if (state.runCount > 1) {
+                    Text(
+                        text = stringResource(R.string.agents_new_runs_hint, state.runCount),
+                        style = PersonaTheme.type.caption,
+                        color = PersonaTheme.palette.ink2,
+                        modifier = Modifier.testTag("newAgent.runs.hint"),
+                    )
+                }
+            }
+        }
     } }
     if (state.tiers.isNotEmpty()) {
         item("presets-title") {
@@ -686,7 +716,12 @@ private fun NewAgentFooter(
         if (state.browsing) {
             JButton(stringResource(R.string.agents_new_use_directory), { model.closeBrowser(use = true) }, enabled = state.browser != null && !state.loading, modifier = Modifier.fillMaxWidth())
         } else {
-            JButton(stringResource(if (state.pending != null) R.string.agents_new_retry_check else R.string.agents_new_start), model::submit, loading = state.starting,
+            val startLabel = when {
+                state.pending != null -> stringResource(R.string.agents_new_retry_check)
+                state.runCount > 1 -> stringResource(R.string.agents_new_start_runs, state.runCount)
+                else -> stringResource(R.string.agents_new_start)
+            }
+            JButton(startLabel, model::submit, loading = state.starting,
                 enabled = !state.starting && blocker == null,
                 modifier = Modifier.fillMaxWidth())
         }

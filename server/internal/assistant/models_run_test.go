@@ -1003,3 +1003,107 @@ func TestModelRunDisableThinkingAndOffEffortForAgy(t *testing.T) {
 		}
 	})
 }
+
+type scriptedRunDevs struct {
+	viaDevs
+	answers []proto.ModelRunAnswer
+	calls   int
+}
+
+func (d *scriptedRunDevs) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
+	if method != proto.MethodModelRun || id != "server" {
+		return nil, fmt.Errorf("unexpected %s on %s", method, id)
+	}
+	idx := d.calls
+	d.calls++
+	if idx >= len(d.answers) {
+		return nil, fmt.Errorf("unexpected extra model.run call #%d", idx+1)
+	}
+	return json.Marshal(d.answers[idx])
+}
+
+func TestModelRunPropagatesTruncatedRefusedEmptyAndCLIErrors(t *testing.T) {
+	s, _, _ := modelService(t)
+	ctx := context.Background()
+	cfg := ai.Config{ViaMachine: "server", RunLauncher: "agy"}
+
+	t.Run("truncated retries JSONRequest and succeeds on second attempt", func(t *testing.T) {
+		devs := &scriptedRunDevs{
+			answers: []proto.ModelRunAnswer{
+				{Text: `{"ok":`, Model: "m-run", Truncated: true, Usage: ai.Usage{InputTokens: 10, OutputTokens: 5}},
+				{Text: `{"ok":true}`, Model: "m-run", Usage: ai.Usage{InputTokens: 10, OutputTokens: 8}},
+			},
+		}
+		s.devs = devs
+		var out struct {
+			OK bool `json:"ok"`
+		}
+		if err := s.runClient(cfg).JSONRequest(ctx, ai.Request{Messages: []ai.Message{{Role: ai.RoleUser, Content: "hi"}}}, &out); err != nil {
+			t.Fatalf("JSONRequest failed: %v", err)
+		}
+		if !out.OK || devs.calls != 2 {
+			t.Fatalf("got out=%+v calls=%d, want ok=true calls=2", out, devs.calls)
+		}
+	})
+
+	t.Run("repeated truncation returns ai.ErrTruncated", func(t *testing.T) {
+		devs := &scriptedRunDevs{
+			answers: []proto.ModelRunAnswer{
+				{Text: `{"half":`, Model: "m-run", Truncated: true},
+				{Text: `{"still_half":`, Model: "m-run", Truncated: true},
+			},
+		}
+		s.devs = devs
+		var out map[string]any
+		err := s.runClient(cfg).JSONRequest(ctx, ai.Request{Messages: []ai.Message{{Role: ai.RoleUser, Content: "hi"}}}, &out)
+		if !errors.Is(err, ai.ErrTruncated) || devs.calls != 2 {
+			t.Fatalf("got err=%v calls=%d, want ErrTruncated after 2 calls", err, devs.calls)
+		}
+	})
+
+	t.Run("refused returns ai.RefusalError wrapping ai.ErrRefused without retrying", func(t *testing.T) {
+		devs := &scriptedRunDevs{
+			answers: []proto.ModelRunAnswer{
+				{Text: "", Model: "m-run", Refused: true, Usage: ai.Usage{InputTokens: 9, OutputTokens: 1}},
+			},
+		}
+		s.devs = devs
+		var out map[string]any
+		err := s.runClient(cfg).JSONRequest(ctx, ai.Request{Messages: []ai.Message{{Role: ai.RoleUser, Content: "hi"}}}, &out)
+		var ref *ai.RefusalError
+		if !errors.Is(err, ai.ErrRefused) || !errors.As(err, &ref) || ref.StopReason != "refusal" || devs.calls != 1 {
+			t.Fatalf("got err=%v calls=%d, want RefusalError(refusal) after 1 call", err, devs.calls)
+		}
+	})
+
+	t.Run("empty non-truncated answer fails instead of returning ok", func(t *testing.T) {
+		devs := &scriptedRunDevs{
+			answers: []proto.ModelRunAnswer{
+				{Text: "   \n\t ", Model: "m-run"},
+			},
+		}
+		s.devs = devs
+		_, err := s.runClient(cfg).Chat(ctx, ai.Request{Messages: []ai.Message{{Role: ai.RoleUser, Content: "hi"}}})
+		if err == nil || !strings.Contains(err.Error(), "empty answer") {
+			t.Fatalf("got err=%v, want empty answer error", err)
+		}
+	})
+
+	t.Run("broadened CLI errors fail cleanly", func(t *testing.T) {
+		for _, line := range []string{
+			"API error: The stream was interrupted",
+			"Agent execution terminated due to error",
+			"⚠ INTERNAL: Service overloaded\nPlease retry",
+			"⚠ RESOURCE_EXHAUSTED: Individual quota reached.\nResets in 12h.",
+		} {
+			devs := &scriptedRunDevs{
+				answers: []proto.ModelRunAnswer{{Text: line, Model: "m-run"}},
+			}
+			s.devs = devs
+			_, err := s.runClient(cfg).Chat(ctx, ai.Request{Messages: []ai.Message{{Role: ai.RoleUser, Content: "hi"}}})
+			if err == nil {
+				t.Fatalf("expected error for CLI output %q, got nil", line)
+			}
+		}
+	})
+}

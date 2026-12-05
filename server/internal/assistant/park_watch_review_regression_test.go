@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -173,15 +175,15 @@ func (st *parkWatchPermissionStore) ParkWatchApproved(_ context.Context, machine
 	return st.granted[machine+"\n"+command], nil
 }
 
-func TestParkWatchPendingApprovalRoutesToSupervisorAndRequiresRetry(t *testing.T) {
+func TestParkWatchPendingApprovalRoutesToReviewerAndRequiresRetry(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	holdDigest(s)
 	st := &parkWatchPermissionStore{parkWatchTestStore: &parkWatchTestStore{memStore: &memStore{}}}
 	s.setStore(func() Store { return st })
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "supervisor-box" })
-	w := &parkWatch{Machine: "execution-box", Command: "custom-cli get jobs", Trigger: "changed"}
+	w := &parkWatch{Machine: "execution-box", Command: "kubectl get jobs", Trigger: "changed"}
 	for i := 0; i < 2; i++ {
-		err := s.approveParkWatch(t.Context(), "conv1", w)
+		err := s.approveParkWatch(t.Context(), parkWatchAsk{Todo: task, Session: "conv1"}, w)
 		if err == nil || !strings.Contains(err.Error(), "pending approval") || !strings.Contains(err.Error(), "not parked") {
 			t.Fatalf("pending receipt: %v", err)
 		}
@@ -190,8 +192,10 @@ func TestParkWatchPendingApprovalRoutesToSupervisorAndRequiresRetry(t *testing.T
 		t.Fatalf("duplicate approval cards: %d", len(s.askLaters.list))
 	}
 	ix := s.askLaters.list[0].Interaction
-	if ix.SessionID != "conv1" || ix.MachineID != "supervisor-box" || !ix.Resumable || questionOwnerSource(ix) == "" {
-		t.Fatalf("approval hidden on execution computer: %+v", ix)
+	in, reviewed := parkWatchReviewInput(ix)
+	if ix.SessionID != "conv1" || ix.MachineID != "supervisor-box" || !ix.Resumable || questionOwnerSource(ix) != "" ||
+		!reviewed || in.Reviewer == "conv1" || in.Requester != "conv1" || in.Scope != parkWatchScopeReviewer {
+		t.Fatalf("approval not raised for an independent reviewer on the asker's computer: %+v", ix)
 	}
 	if err := s.recordParkWatchPermission(t.Context(), ix, proto.Resolution{}); err != nil {
 		t.Fatal(err)
@@ -200,24 +204,38 @@ func TestParkWatchPendingApprovalRoutesToSupervisorAndRequiresRetry(t *testing.T
 		t.Fatal("unanswered card granted approval")
 	}
 	allow := false
-	if err := s.recordParkWatchPermission(t.Context(), ix, proto.Resolution{Allow: &allow}); err != nil {
-		t.Fatal(err)
+	for _, r := range []proto.Resolution{{Allow: &allow}, {Allow: &allow, AnsweredBy: proto.AnsweredByAssistant}} {
+		if err := s.recordParkWatchPermission(t.Context(), ix, r); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if len(st.granted) != 0 {
 		t.Fatal("denied card granted approval")
 	}
 	allow = true
-	if err := s.recordParkWatchPermission(t.Context(), ix, proto.Resolution{Allow: &allow, Late: true}); err != nil {
-		t.Fatal(err)
+	for _, r := range []proto.Resolution{{Allow: &allow, Late: true}, {Allow: &allow, AnsweredBy: proto.AnsweredByAssistant, Late: true}} {
+		if err := s.recordParkWatchPermission(t.Context(), ix, r); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if len(st.granted) != 0 {
 		t.Fatal("expired card granted approval")
 	}
-	if err := s.recordParkWatchPermission(t.Context(), ix, proto.Resolution{Allow: &allow, AnsweredBy: proto.AnsweredByAssistant}); err != nil {
-		t.Fatal(err)
+	// The reviewer's allow covers only a read-only query on a card whose reviewer is not its asker.
+	for _, mutate := range []func(*parkWatchPermission){
+		func(p *parkWatchPermission) { p.Scope = parkWatchScopeOwner },
+		func(p *parkWatchPermission) { p.Reviewer = p.Requester },
+		func(p *parkWatchPermission) { p.Requester = "someone-else" },
+	} {
+		other, bound := ix, in
+		mutate(&bound)
+		other.ToolInput, _ = json.Marshal(bound)
+		if err := s.recordParkWatchPermission(t.Context(), other, proto.Resolution{Allow: &allow, AnsweredBy: proto.AnsweredByAssistant}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if len(st.granted) != 0 {
-		t.Fatal("assistant substituted for owner approval")
+		t.Fatal("assistant substituted for the owner outside a reviewer's read-only scope")
 	}
 	restored, _ := newQuietServiceOn(t, st)
 	holdDigest(restored)
@@ -238,7 +256,7 @@ func TestParkWatchPendingApprovalRoutesToSupervisorAndRequiresRetry(t *testing.T
 	if todoNow(s, task.ID).Supervision.parking() != nil {
 		t.Fatal("approval silently parked a task")
 	}
-	if err := s.approveParkWatch(t.Context(), "conv1", w); err != nil {
+	if err := s.approveParkWatch(t.Context(), parkWatchAsk{Todo: task, Session: "conv1"}, w); err != nil {
 		t.Fatalf("approved retry: %v", err)
 	}
 	changed := *w

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -10,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
 // autoRetryTask plans one supervised task whose start fails with startErr until fail starts have been tried, and
@@ -67,12 +70,6 @@ func autoRetryTask(t *testing.T, s *Service, f *fakeHub, startErr error, fail in
 	return found
 }
 
-func startCount(f *fakeHub) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.starts)
-}
-
 func stuckSignals(list []superviseSignal, kind string) []superviseSignal {
 	var out []superviseSignal
 	for _, g := range list {
@@ -81,17 +78,6 @@ func stuckSignals(list []superviseSignal, kind string) []superviseSignal {
 		}
 	}
 	return out
-}
-
-// assignSupervisor makes conversation to the task's explicitly assigned supervisor, apart from the main one.
-func assignSupervisor(t *testing.T, s *Service, id, to string) {
-	t.Helper()
-	if _, _, err := s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
-		v.Supervisor, v.SupervisorSource = to, "explicit"
-		return true
-	}); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestAutoRetryableStartSortsPassingFromDefinite(t *testing.T) {
@@ -114,6 +100,11 @@ func TestAutoRetryableStartSortsPassingFromDefinite(t *testing.T) {
 		{errors.New("Failed to authenticate"), false},
 		{errors.New("synthetic start failure"), false},
 		{&rpc.Error{Code: "bad_request", Message: "session.start: missing cwd"}, false},
+		{taskworkspace.Failure("operation_unknown", "start", "op1", "", "/ws"), false},
+		{taskworkspace.FailureReason("operation_unknown", "start", "op1", "", "/ws", errors.New(proto.CodeAgentStartStalled+": Codex exited\nCould not stop pane: context deadline exceeded")), false},
+		{taskworkspace.FailureReason("operation_unknown", "start", "op1", "", "/ws", errors.New("Codex exited during startup")), false},
+		{taskworkspace.FailureReason("operation_unknown", "start", "op1", "", "/ws", errors.New("context deadline exceeded")), true},
+		{taskworkspace.Failure("engine_start_failed", "start", "op1", "", "/ws"), false},
 		{nil, false},
 	} {
 		if got := autoRetryableStart(tc.err); got != tc.want {
@@ -241,11 +232,6 @@ func TestStuckWakeHandledInTimeIsNotEscalated(t *testing.T) {
 	if len(again) != 0 {
 		t.Fatalf("handled failure woke again: %+v", again)
 	}
-}
-
-func stuckLedgerTask(now time.Time) Todo {
-	return Todo{ID: "todo_sample", Title: "sample", CreatedAt: now.Add(-3 * time.Hour),
-		Supervision: &Supervision{Supervisor: "conv1", UpdatedAt: now.Add(-3 * time.Hour)}}
 }
 
 func TestStuckOfOpenTasks(t *testing.T) {

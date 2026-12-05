@@ -1,4 +1,5 @@
-import { FolderCrumb, folderCrumbs, parentFolder, joinedFilePath } from './WorkspaceBrowser';
+import { util } from '@kit.ArkTS';
+import { FolderCrumb, folderCrumbs, parentFolder, joinedFilePath, isWithinFolderPath, duplicateTargetName } from './WorkspaceBrowser';
 import { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
 import { segment } from './HubRepository';
@@ -11,6 +12,31 @@ import {
   buildTerminalSubscribePayload,
   canSendTerminalKeysFallback
 } from '../core/TerminalFit';
+import type {
+  FileConflictDetail,
+  FileEditEligibility,
+  FileOperationStatus,
+  FileZipResult,
+  MachineFilePreviewResult,
+  NormalizedEditText,
+  ResolvedMachineFilePath
+} from '../core/RemoteFileEdit';
+import {
+  FILE_EDIT_MAX_BYTES,
+  MACHINE_FILE_SENSITIVE_CONFIRM_CODE,
+  buildFileMkdirPayload,
+  checkFileEditEligibility,
+  copyFileName,
+  normalizeEditText,
+  parseFileConflictDetail,
+  parseFileOperationStatus,
+  parseFileZipResponse,
+  parseMachineFilePreviewResponse,
+  resolveMachineFilePath,
+  restoreEditText,
+  sha256HexUtf8,
+  splitMkdirTarget
+} from '../core/RemoteFileEdit';
 
 const TRANSFER_LIMIT: number = 32 * 1024 * 1024;
 const TERMINAL_COLS_MIN: number = 10;
@@ -148,6 +174,34 @@ export interface DownloadedWorkspaceFile {
   contentType: string;
 }
 
+export interface QuickFileWriteOutcome {
+  ok: boolean;
+  status: number;
+  conflict?: FileConflictDetail;
+  path: string;
+  revision: string;
+  mtime: string;
+  error: string;
+}
+
+export interface MachineFileSaveOutcome {
+  ok: boolean;
+  status: number;
+  sensitiveConfirmationRequired: boolean;
+  sensitiveReason: string;
+  conflict?: FileConflictDetail;
+  revision: string;
+  mtime: string;
+  sha256: string;
+  error: string;
+}
+
+export interface MachineFilePreviewOutcome {
+  ok: boolean;
+  preview?: MachineFilePreviewResult;
+  error: string;
+}
+
 function query(parts: string[]): string { return parts.join('&'); }
 
 function blankGrid(cols: number, rows: number): string[][] {
@@ -230,6 +284,12 @@ export class SessionWorkspace {
   @Trace fileOffset: number = 0;
   @Trace fileNext: number = 0;
   @Trace fileHasMore: boolean = false;
+  @Trace selectedFileRevision: string = '';
+  @Trace selectedFileMtime: string = '';
+  @Trace selectedFileSha256: string = '';
+  @Trace fileOperation: FileOperationStatus | undefined = undefined;
+  @Trace fileOperationBusy: boolean = false;
+  @Trace lastZipResult: FileZipResult | undefined = undefined;
   @Trace gitBusy: boolean = false;
   @Trace gitError: string = '';
   @Trace gitStatus: Record<string, Object> = {};
@@ -372,6 +432,8 @@ export class SessionWorkspace {
     this.gitStashes = [];
     this.gitWriteBusy = false; this.gitWriteState = 'idle'; this.gitWriteError = ''; this.gitPullState = '';
     this.fileWriteBusy = false; this.fileWriteState = 'idle'; this.fileWriteError = ''; this.fileConflictName = ''; this.trashUndo = [];
+    this.selectedFileRevision = ''; this.selectedFileMtime = ''; this.selectedFileSha256 = '';
+    this.fileOperation = undefined; this.fileOperationBusy = false; this.lastZipResult = undefined;
     this.fileError = '';
     this.gitError = '';
     this.previewServers = []; this.previewError = ''; this.previewState = 'idle'; this.previewFrame = undefined;
@@ -448,8 +510,41 @@ export class SessionWorkspace {
   }
 
   canEditFiles(): boolean {
-    return this.current() && this.visible && this.tab === 0 && this.feature('file_edit') &&
-      this.machineTrustedOnline() && this.sessionWritable() && !this.fileWriteBusy && !this.hasPendingFilesEdit();
+    return this.current() && this.visible && this.tab === 0 && (this.model?.demo === true ||
+      this.feature('file_edit') && this.machineTrustedOnline() && this.sessionWritable()) &&
+      !this.fileWriteBusy && !this.hasPendingFilesEdit();
+  }
+
+  canWriteTextFiles(): boolean {
+    return this.current() && this.visible && (this.tab === 0 || this.fileSheetOpen) &&
+      (this.model?.demo === true || this.feature('file_write') && this.machineTrustedOnline() && this.sessionWritable()) &&
+      !this.fileWriteBusy && !this.hasPendingFilesEdit();
+  }
+
+  canMkdirFiles(): boolean {
+    return this.current() && this.visible && this.tab === 0 &&
+      (this.model?.demo === true || (this.feature('file_mkdir') || this.feature('file_write') || this.feature('file_edit')) &&
+        this.machineTrustedOnline() && this.sessionWritable()) && !this.fileWriteBusy && !this.hasPendingFilesEdit();
+  }
+
+  canCopyFiles(): boolean {
+    return this.current() && this.visible && this.tab === 0 &&
+      (this.model?.demo === true || (this.feature('file_copy') || this.feature('file_write') || this.feature('file_edit')) &&
+        this.machineTrustedOnline() && this.sessionWritable()) && !this.fileWriteBusy && !this.hasPendingFilesEdit();
+  }
+
+  canZipFiles(): boolean {
+    return this.current() && this.visible && this.tab === 0 &&
+      (this.model?.demo === true || this.feature('file_zip') && this.machineTrustedOnline()) && !this.fileOperationBusy;
+  }
+
+  fileEditEligibility(): FileEditEligibility {
+    return checkFileEditEligibility(
+      this.selectedFileIsText ? this.selectedFileText : undefined,
+      this.selectedFileSize,
+      this.fileTruncated,
+      this.fileNext
+    );
   }
 
   private writableGitTarget(): boolean {
@@ -488,7 +583,7 @@ export class SessionWorkspace {
   private hasPendingFilesEdit(): boolean {
     const prefix = this.requestPath('/files/');
     const records = this.model?.repo().mutations?.blocked() || [];
-    return records.some((record) => record.method === 'POST' && record.path.startsWith(prefix));
+    return records.some((record) => ['POST', 'PUT'].includes(record.method) && record.path.startsWith(prefix));
   }
 
   private hasPendingUpload(): boolean {
@@ -835,6 +930,7 @@ export class SessionWorkspace {
     this.selectedFileName = name;
     this.selectedFileSize = 0; this.selectedFileMime = '';
     this.selectedFileText = ''; this.selectedFileIsText = false;
+    this.selectedFileRevision = ''; this.selectedFileMtime = ''; this.selectedFileSha256 = '';
     this.selectedFileBase64 = ''; this.selectedFileBytes = undefined; this.selectedFileBytesBusy = false;
     this.fileOffset = 0; this.fileNext = 0; this.fileHasMore = false;
     this.fileSheetOpen = true;
@@ -852,9 +948,19 @@ export class SessionWorkspace {
       if (epoch !== this.fileReadEpoch || revision !== this.revision || !this.current() || !this.fileSheetOpen || this.selectedFile !== path) return;
       this.selectedFileName = Wire.text(result, 'name', this.selectedFileName);
       this.selectedFileSize = Wire.number(result, 'size'); this.selectedFileMime = Wire.text(result, 'mime');
+      this.selectedFileRevision = Wire.text(result, 'revision', this.selectedFileRevision);
+      this.selectedFileMtime = Wire.text(result, 'mtime', this.selectedFileMtime);
       const textValue = result['text'];
       this.selectedFileIsText = typeof textValue === 'string';
-      if (typeof textValue === 'string') this.selectedFileText = append ? this.selectedFileText + textValue : textValue;
+      if (typeof textValue === 'string') {
+        this.selectedFileText = append ? this.selectedFileText + textValue : textValue;
+        const explicitSha = Wire.text(result, 'sha256');
+        if (explicitSha) {
+          this.selectedFileSha256 = explicitSha;
+        } else if (!append && !Wire.bool(result, 'truncated')) {
+          this.selectedFileSha256 = sha256HexUtf8(this.selectedFileText);
+        }
+      }
       this.fileOffset = Wire.number(result, 'offset', offset);
       this.fileNext = Wire.number(result, 'next');
       this.fileHasMore = this.fileNext > 0 && Wire.bool(result, 'truncated', true);
@@ -1087,6 +1193,416 @@ export class SessionWorkspace {
     const result = await this.request(this.requestPath('/files/chmod'), 'POST', Wire.payload(['path', 'cwd', 'mode'], [path, this.cwd, cleanMode]));
     if (!this.sameOwner(target, generation)) throw new Error('scope_changed');
     return Wire.number(result, 'mode', cleanMode);
+  }
+
+  async reloadSelectedFile(): Promise<boolean> {
+    if (!this.current() || !this.selectedFile) return false;
+    const path = this.selectedFile, revision = this.revision;
+    this.fileError = '';
+    this.fileSheetOpen = true;
+    await this.readFilePage(path, 0, revision, false);
+    return !this.fileError;
+  }
+
+  private errorDetailRecord(error: Error): Record<string, Object> {
+    if (error instanceof HttpFailure && error.rawBody) {
+      const parsed = Wire.parse(error.rawBody);
+      if (Object.keys(parsed).length > 0) return parsed;
+    }
+    const obj = error as Object as Record<string, Object>;
+    return obj && typeof obj === 'object' ? obj : {};
+  }
+
+  async writeQuickFile(
+    path: string,
+    text: string,
+    create: boolean = false,
+    revisionGuard: string = '',
+    sha256Guard: string = '',
+    force: boolean = false,
+    lineEnding: 'lf' | 'crlf' = 'lf',
+    hasBom: boolean = false
+  ): Promise<QuickFileWriteOutcome> {
+    if (!this.canWriteTextFiles() || !path.trim()) {
+      return { ok: false, status: 0, path, revision: '', mtime: '', error: 'write_unavailable' };
+    }
+    const rev = this.revision, target = this.ownerTarget, generation = this.ownerGeneration;
+    const url = this.requestPath('/files/write');
+    const wireText = restoreEditText(text, { body: text, crlf: lineEnding === 'crlf', bom: hasBom });
+    const body = Wire.payload(['path', 'cwd', 'text'], [path, this.cwd, wireText]);
+    if (create) body['create'] = true;
+    if (revisionGuard) body['revision'] = revisionGuard;
+    if (sha256Guard) body['sha256'] = sha256Guard;
+    if (force) body['force'] = true;
+    this.fileWriteBusy = true; this.fileWriteState = 'busy'; this.fileWriteError = '';
+    try {
+      const res = await this.request(url, 'POST', body);
+      if (!this.sameOwner(target, generation)) {
+        return { ok: false, status: 0, path, revision: '', mtime: '', error: 'request_updated' };
+      }
+      const outPath = Wire.text(res, 'path', path);
+      const nextRev = Wire.text(res, 'revision');
+      const nextMtime = Wire.text(res, 'mtime');
+      const nextSize = Wire.number(res, 'size', wireText.length);
+      this.fileWriteState = 'acknowledged';
+      this.fileWriteError = '';
+      if (this.selectedFile === outPath) {
+        this.selectedFileText = wireText;
+        this.selectedFileIsText = true;
+        this.selectedFileSize = nextSize;
+        if (nextRev) this.selectedFileRevision = nextRev;
+        if (nextMtime) this.selectedFileMtime = nextMtime;
+        this.selectedFileSha256 = sha256HexUtf8(wireText);
+      }
+      this.loadFiles().catch(() => {});
+      return { ok: true, status: 200, path: outPath, revision: nextRev, mtime: nextMtime, error: '' };
+    } catch (error) {
+      const failure = error as HttpFailure;
+      const status = failure instanceof HttpFailure ? failure.status : Wire.number(error as Object as Record<string, Object>, 'status', 0);
+      const detail = this.errorDetailRecord(error as Error);
+      const code = failure instanceof HttpFailure ? failure.code : this.message(error as Error);
+      if (this.sameOwner(target, generation)) {
+        if (status === 409) {
+          this.fileWriteState = 'conflict';
+          this.fileWriteError = code || 'file_changed';
+          const parsed = parseFileConflictDetail(409, code || 'file_changed', detail);
+          return { ok: false, status: 409, conflict: parsed, path, revision: parsed.revision, mtime: parsed.mtime, error: this.fileWriteError };
+        }
+        this.fileWriteState = failure instanceof HttpFailure && failure.resultUnknown ? (failure.resultPending ? 'pending' : 'unknown') : 'failed';
+        this.fileWriteError = this.message(error as Error);
+      }
+      return { ok: false, status, path, revision: '', mtime: '', error: code || 'failed' };
+    } finally {
+      if (rev === this.revision) this.fileWriteBusy = false;
+    }
+  }
+
+  async loadMachineFilePreview(
+    path: string,
+    root: string = '',
+    applyToSelected: boolean = true
+  ): Promise<MachineFilePreviewOutcome> {
+    if (!this.current() || !path.trim()) {
+      return { ok: false, error: 'offline' };
+    }
+    const target = this.ownerTarget, generation = this.ownerGeneration;
+    const resolved: ResolvedMachineFilePath = root ? { path: path.trim(), root: root.trim() } : resolveMachineFilePath(path, this.cwd);
+    const params: string[] = ['path=' + segment(resolved.path), 'max_bytes=' + String(FILE_EDIT_MAX_BYTES)];
+    if (resolved.root) params.push('root=' + segment(resolved.root));
+    try {
+      const res = await this.request(this.requestPath('/files/preview?' + query(params)));
+      if (!this.sameOwner(target, generation)) {
+        return { ok: false, error: 'request_updated' };
+      }
+      const preview = parseMachineFilePreviewResponse(res);
+      if (applyToSelected && this.selectedFile === path) {
+        if (preview.name) this.selectedFileName = preview.name;
+        this.selectedFileSize = preview.size;
+        if (preview.mime) this.selectedFileMime = preview.mime;
+        if (preview.revision) this.selectedFileRevision = preview.revision;
+        if (preview.mtime) this.selectedFileMtime = preview.mtime;
+        if (preview.sha256) this.selectedFileSha256 = preview.sha256;
+        if (!preview.binary && !preview.truncated) {
+          this.selectedFileText = preview.text;
+          this.selectedFileIsText = true;
+        }
+      }
+      return { ok: true, preview, error: '' };
+    } catch (error) {
+      return { ok: false, error: this.message(error as Error) };
+    }
+  }
+
+  async saveMachineFileContent(
+    path: string,
+    text: string,
+    expectedMtime: string,
+    expectedSha256: string,
+    expectedRevision: string = '',
+    confirmSensitive: boolean = false,
+    root: string = '',
+    lineEnding: 'lf' | 'crlf' = 'lf',
+    hasBom: boolean = false
+  ): Promise<MachineFileSaveOutcome> {
+    if (!this.canWriteTextFiles() || !path.trim()) {
+      return {
+        ok: false, status: 0, sensitiveConfirmationRequired: false, sensitiveReason: '',
+        revision: '', mtime: '', sha256: '', error: 'write_unavailable'
+      };
+    }
+    if (!expectedMtime.trim() || !expectedSha256.trim()) {
+      return {
+        ok: false, status: 400, sensitiveConfirmationRequired: false, sensitiveReason: '',
+        revision: '', mtime: '', sha256: '', error: 'invalid_request'
+      };
+    }
+    const rev = this.revision, target = this.ownerTarget, generation = this.ownerGeneration;
+    const url = this.requestPath('/files/content');
+    const resolved: ResolvedMachineFilePath = root ? { path: path.trim(), root: root.trim() } : resolveMachineFilePath(path, this.cwd);
+    const wireText = restoreEditText(text, { body: text, crlf: lineEnding === 'crlf', bom: hasBom });
+    const body = Wire.payload(
+      ['path', 'text', 'expected_mtime', 'expected_sha256'],
+      [resolved.path, wireText, expectedMtime, expectedSha256]
+    );
+    if (resolved.root) body['root'] = resolved.root;
+    if (expectedRevision) body['expected_revision'] = expectedRevision;
+    if (confirmSensitive) body['confirm_sensitive'] = true;
+    this.fileWriteBusy = true; this.fileWriteState = 'busy'; this.fileWriteError = '';
+    try {
+      const res = await this.request(url, 'PUT', body);
+      if (!this.sameOwner(target, generation)) {
+        return {
+          ok: false, status: 0, sensitiveConfirmationRequired: false, sensitiveReason: '',
+          revision: '', mtime: '', sha256: '', error: 'request_updated'
+        };
+      }
+      const nextRev = Wire.text(res, 'revision');
+      const nextMtime = Wire.text(res, 'mtime');
+      const nextSha = Wire.text(res, 'sha256', sha256HexUtf8(wireText));
+      const nextSize = Wire.number(res, 'size', wireText.length);
+      this.fileWriteState = 'acknowledged';
+      this.fileWriteError = '';
+      if (this.selectedFile === path) {
+        this.selectedFileText = wireText;
+        this.selectedFileIsText = true;
+        this.selectedFileSize = nextSize;
+        if (nextRev) this.selectedFileRevision = nextRev;
+        if (nextMtime) this.selectedFileMtime = nextMtime;
+        this.selectedFileSha256 = nextSha;
+      }
+      this.loadFiles().catch(() => {});
+      return {
+        ok: true, status: 200, sensitiveConfirmationRequired: false, sensitiveReason: '',
+        revision: nextRev, mtime: nextMtime, sha256: nextSha, error: ''
+      };
+    } catch (error) {
+      const failure = error as HttpFailure;
+      const status = failure instanceof HttpFailure ? failure.status : Wire.number(error as Object as Record<string, Object>, 'status', 0);
+      const detail = this.errorDetailRecord(error as Error);
+      const code = failure instanceof HttpFailure ? failure.code : this.message(error as Error);
+      const conflict = parseFileConflictDetail(status, code || '', detail);
+      if (this.sameOwner(target, generation)) {
+        if (status === 412 || code === MACHINE_FILE_SENSITIVE_CONFIRM_CODE) {
+          this.fileWriteState = 'idle';
+          this.fileWriteError = '';
+          return {
+            ok: false, status: 412, sensitiveConfirmationRequired: true,
+            sensitiveReason: conflict.sensitive_reason || code || 'sensitive_file',
+            revision: '', mtime: '', sha256: '', error: ''
+          };
+        }
+        if (status === 409) {
+          this.fileWriteState = 'conflict';
+          this.fileWriteError = code || 'file_changed';
+          return {
+            ok: false, status: 409, sensitiveConfirmationRequired: false, sensitiveReason: '',
+            conflict, revision: conflict.revision, mtime: conflict.mtime, sha256: conflict.sha256,
+            error: this.fileWriteError
+          };
+        }
+        this.fileWriteState = failure instanceof HttpFailure && failure.resultUnknown ? (failure.resultPending ? 'pending' : 'unknown') : 'failed';
+        this.fileWriteError = this.message(error as Error);
+      }
+      return {
+        ok: false, status, sensitiveConfirmationRequired: false, sensitiveReason: '',
+        revision: '', mtime: '', sha256: '', error: code || 'failed'
+      };
+    } finally {
+      if (rev === this.revision) this.fileWriteBusy = false;
+    }
+  }
+
+  async saveSelectedAsCopy(text: string, lineEnding: 'lf' | 'crlf' = 'lf', hasBom: boolean = false): Promise<QuickFileWriteOutcome> {
+    if (!this.selectedFile) {
+      return { ok: false, status: 0, path: '', revision: '', mtime: '', error: 'file_not_selected' };
+    }
+    const existing = new Set<string>(this.entries.map((entry: WorkspaceEntry) => entry.name));
+    const parent = parentFolder(this.selectedFile) || this.currentPath || this.cwd;
+    const baseName = this.selectedFileName || this.selectedFile.split('/').pop() || 'file';
+    let copyIdx = 1;
+    let targetName = copyFileName(baseName, copyIdx);
+    while (existing.has(targetName) && copyIdx < 500) {
+      copyIdx++;
+      targetName = copyFileName(baseName, copyIdx);
+    }
+    const targetPath = this.joinPath(parent, targetName);
+    return this.writeQuickFile(targetPath, text, true, '', '', false, lineEnding, hasBom);
+  }
+
+  async makeFolder(nameOrPath: string): Promise<boolean> {
+    const split = splitMkdirTarget(nameOrPath, this.currentPath || this.cwd);
+    if (!this.canMkdirFiles() || !split) {
+      this.fileWriteError = 'invalid_name';
+      return false;
+    }
+    const rev = this.revision, target = this.ownerTarget, generation = this.ownerGeneration;
+    this.fileWriteBusy = true; this.fileWriteState = 'busy'; this.fileWriteError = '';
+    try {
+      await this.request(
+        this.requestPath('/files/mkdir'),
+        'POST',
+        buildFileMkdirPayload(split.dir, split.name, this.cwd)
+      );
+      if (this.sameOwner(target, generation)) {
+        this.fileWriteState = 'acknowledged';
+        this.fileWriteError = '';
+      }
+      this.loadFiles().catch(() => {});
+      return true;
+    } catch (error) {
+      if (this.sameOwner(target, generation)) {
+        const failure = error as HttpFailure;
+        this.fileWriteState = failure instanceof HttpFailure && failure.resultUnknown ? (failure.resultPending ? 'pending' : 'unknown') : 'failed';
+        this.fileWriteError = this.message(error as Error);
+      }
+      return false;
+    } finally {
+      if (rev === this.revision) this.fileWriteBusy = false;
+    }
+  }
+
+  async copyFiles(paths: string[], directory: string, conflict: string = '', name: string = ''): Promise<boolean> {
+    const targetDir = directory.trim();
+    if (!this.canCopyFiles() || !paths.length || !targetDir) throw new Error('write_unavailable');
+    if (conflict && !['keep', 'replace'].includes(conflict)) throw new Error('invalid_conflict');
+    for (const p of paths) {
+      if (isWithinFolderPath(p, targetDir)) {
+        this.fileWriteState = 'failed';
+        this.fileWriteError = 'session_tools_copy_into_self';
+        return false;
+      }
+    }
+    const rev = this.revision, target = this.ownerTarget, generation = this.ownerGeneration;
+    const body: Record<string, Object> = Wire.payload(['paths', 'cwd', 'dir'], [paths as Object, this.cwd, targetDir]);
+    if (conflict) body['conflict'] = conflict;
+    if (name.trim()) body['name'] = name.trim();
+    this.fileWriteBusy = true; this.fileWriteState = 'busy'; this.fileWriteError = ''; this.fileConflictName = '';
+    try {
+      await this.request(this.requestPath('/files/copy'), 'POST', body);
+      if (this.sameOwner(target, generation)) {
+        this.fileWriteState = 'acknowledged';
+        this.fileWriteError = '';
+      }
+      this.loadFiles().catch(() => {});
+      return true;
+    } catch (error) {
+      if (this.sameOwner(target, generation)) {
+        const failure = error as HttpFailure;
+        if (failure instanceof HttpFailure && failure.status === 409 && failure.code === 'exists' && !conflict) {
+          this.fileConflictName = paths[0].split('/').pop() || paths[0];
+          this.fileWriteState = 'conflict';
+        } else {
+          this.fileWriteState = failure instanceof HttpFailure && failure.resultUnknown ? (failure.resultPending ? 'pending' : 'unknown') : 'failed';
+          this.fileWriteError = this.message(error as Error);
+        }
+      }
+      return false;
+    } finally {
+      if (rev === this.revision) this.fileWriteBusy = false;
+    }
+  }
+
+  async duplicateEntry(entry: WorkspaceEntry): Promise<boolean> {
+    if (!entry.path || !entry.name || !this.canCopyFiles()) return false;
+    const dir = parentFolder(entry.path) || this.currentPath || this.cwd;
+    const existing = this.entries.map((item: WorkspaceEntry) => item.name);
+    let attempt = 2;
+    let nextName = duplicateTargetName(entry.name, attempt);
+    while (existing.includes(nextName) && attempt < 50) {
+      attempt++;
+      nextName = duplicateTargetName(entry.name, attempt);
+    }
+    return this.copyFiles([entry.path], dir, 'keep', nextName);
+  }
+
+  async pollFileOperation(operationId: string): Promise<FileOperationStatus | undefined> {
+    if (!this.current() || !operationId.trim()) return undefined;
+    const target = this.ownerTarget, generation = this.ownerGeneration;
+    try {
+      const raw = await this.request(this.requestPath('/files/operations/' + segment(operationId)));
+      if (!this.sameOwner(target, generation)) return undefined;
+      const parsed = parseFileOperationStatus(raw);
+      this.fileOperation = parsed;
+      return parsed;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  async zipFiles(paths: string[], dir: string = '', name: string = ''): Promise<FileZipResult | undefined> {
+    if (!this.canZipFiles() || !paths.length || paths.length > 1000) return undefined;
+    const rev = this.revision, target = this.ownerTarget, generation = this.ownerGeneration;
+    const operationId = util.generateRandomUUID();
+    const body: Record<string, Object> = Wire.payload(['paths', 'cwd'], [paths as Object, this.cwd]);
+    if (dir.trim()) body['dir'] = dir.trim();
+    if (name.trim()) body['name'] = name.trim();
+    body['operation_id'] = operationId;
+    this.fileOperationBusy = true;
+    this.fileWriteError = '';
+    this.fileOperation = {
+      id: operationId, kind: 'zip', state: 'running',
+      files_done: 0, files_total: paths.length, bytes_done: 0, bytes_total: 0
+    };
+    let pollTimer: number = -1;
+    let pollingStopped = false;
+    const schedulePoll = (): void => {
+      if (pollingStopped) return;
+      pollTimer = setTimeout(() => {
+        if (pollingStopped || !this.sameOwner(target, generation) || rev !== this.revision) return;
+        this.pollFileOperation(operationId).then((op?: FileOperationStatus) => {
+          if (!pollingStopped && (!op || op.state === 'running' || op.state === 'pending')) {
+            schedulePoll();
+          }
+        }).catch(() => {});
+      }, 650);
+    };
+    schedulePoll();
+    try {
+      const raw = await this.request(this.requestPath('/files/zip'), 'POST', body);
+      pollingStopped = true;
+      if (pollTimer !== -1) clearTimeout(pollTimer);
+      if (!this.sameOwner(target, generation)) return undefined;
+      const result = parseFileZipResponse(raw);
+      this.lastZipResult = result;
+      this.fileOperation = {
+        id: operationId, kind: 'zip', state: 'done',
+        files_done: result.files, files_total: result.files,
+        bytes_done: result.size, bytes_total: result.size
+      };
+      if (dir.trim()) this.loadFiles().catch(() => {});
+      return result;
+    } catch (error) {
+      pollingStopped = true;
+      if (pollTimer !== -1) clearTimeout(pollTimer);
+      if (this.sameOwner(target, generation)) {
+        const msg = this.message(error as Error);
+        this.fileWriteError = msg;
+        this.fileOperation = {
+          id: operationId, kind: 'zip', state: 'failed',
+          files_done: 0, files_total: paths.length, bytes_done: 0, bytes_total: 0
+        };
+      }
+      return undefined;
+    } finally {
+      pollingStopped = true;
+      if (pollTimer !== -1) clearTimeout(pollTimer);
+      if (rev === this.revision) this.fileOperationBusy = false;
+    }
+  }
+
+  async downloadZipArchive(paths: string[], archiveName: string = 'archive.zip'): Promise<DownloadedWorkspaceFile> {
+    const model = this.model;
+    if (!model || !this.current() || !paths.length) throw new Error('file_not_selected');
+    const zipped = await this.zipFiles(paths, '', archiveName);
+    if (!zipped || !zipped.path) throw new Error(this.fileWriteError || 'zip_failed');
+    if (zipped.size > TRANSFER_LIMIT) throw new Error('transfer_limit');
+    const revision = this.revision;
+    const response = await model.repo().transport.requestBytes(this.requestPath('/file/download?' + query([
+      'path=' + segment(zipped.path), 'cwd=' + segment(this.cwd)
+    ])), 'GET');
+    if (revision !== this.revision || !this.current()) throw new Error('scope_changed');
+    if (response.data.byteLength > TRANSFER_LIMIT) throw new Error('transfer_limit');
+    return { data: response.data, name: zipped.name || archiveName, contentType: response.contentType || 'application/zip' };
   }
 
   private applyGitStatus(result:Record<string,Object>, forcePr:boolean):void {

@@ -39,8 +39,10 @@ const (
 	CapMachines Capability = "machines" // Machines
 	CapRecall   Capability = "recall"   // (none: a program's connector declares it; Recaller is found by RecallerOf)
 	// CapInboxVisibility is a promise that the provider enforces initialize.inbox_visibility before returning source
-	// content, including a positive group-type preflight for the all-direct-chats switch. Older providers do not
-	// declare it, so the manager's fallback refuses reads it cannot authorize on their behalf.
+	// content, including a positive group-type preflight for the all-direct-chats switch. A declaring provider may still
+	// refuse global reads; when it returns them as normalized message/chat rows, the manager independently filters them
+	// again before model delivery (docs/assistant/inbox.md). Older providers do not declare it, so reads they cannot
+	// authorize remain refused.
 	CapInboxVisibility Capability = "inbox_visibility" // (none)
 	// History import (docs/protocol/connector-protocol.md "History"): CapHistory needs CapArchive, CapHistoryAnchors
 	// needs CapHistory.

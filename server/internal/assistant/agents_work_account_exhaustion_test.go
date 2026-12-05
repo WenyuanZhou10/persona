@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -5,36 +7,34 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func autoContinueTextForTest(text string) string {
-	return prompts.MessageSourceText(text, &proto.MessageSource{Kind: "auto-continue"})
-}
-
-func requireAutoContinueSource(t *testing.T, params map[string]any) {
-	t.Helper()
-	source, _ := params["message_source"].(map[string]any)
-	if source["kind"] != "auto-continue" {
-		t.Fatalf("message_source = %v, want kind auto-continue", params["message_source"])
-	}
-}
-
+// An exhausted account is not continued automatically, for a coding Agent and for an assistant conversation alike:
+// the main chat, leader and background-supervision conversations, side chats, scheduled-task and health chats, and
+// meeting rooms share the coding Agents' account-exhaustion budget, since another launcher cannot help when no account
+// is eligible.
 func TestAccountExhaustionDoesNotAutoContinueByDefault(t *testing.T) {
-	for _, errText := range []string{
-		"API Error: 503 no other eligible account",
-		"API Error: 503 no eligible upstream account",
-		"API Error: 503 the upstream request failed and no other eligible upstream account",
-		"API Error: 503 upstream attempt budget is exhausted",
-		"API Error: 503 no eligible upstream",
+	for _, tc := range []struct {
+		assistant bool
+		errText   string
+	}{
+		{false, "API Error: 503 no other eligible account"},
+		{false, "API Error: 503 no eligible upstream account"},
+		{false, "API Error: 503 the upstream request failed and no other eligible upstream account"},
+		{false, "API Error: 503 upstream attempt budget is exhausted"},
+		{false, "API Error: 503 no eligible upstream"},
+		{true, "API Error: 503 no eligible upstream account"},
+		{true, "API Error: 503 the upstream request failed and no other eligible upstream account"},
 	} {
-		t.Run(errText, func(t *testing.T) {
+		t.Run(map[bool]string{false: "agent ", true: "assistant "}[tc.assistant]+tc.errText, func(t *testing.T) {
 			s, f := transientService(t)
-			f.setSessions("box", apiErrorTurn("s1", errText))
+			c := apiErrorTurn("s1", tc.errText)
+			c.Assistant = tc.assistant
+			f.setSessions("box", c)
 			triage(t, s, "s1")
 
-			if e, ok := s.workEntry([2]string{"box", "s1"}); ok && (e.WakeAt != nil || e.Work.WakeAt != nil) {
+			if e, ok := s.workEntry([2]string{"box", "s1"}); ok && (e.WakeAt != nil || !e.Work.WakeAt.IsZero()) {
 				t.Fatalf("account exhaustion scheduled an automatic continuation: %+v", e)
 			}
 			s.workTick(context.Background(), time.Now().Add(time.Hour))
@@ -64,7 +64,7 @@ func TestAccountExhaustionRetryBudgetIsOptInAndBounded(t *testing.T) {
 		failAgain(t, s, f, continuation, errText)
 	}
 
-	if e := entryOf(t, s, "s1"); e.WakeAt != nil || e.Work.WakeAt != nil {
+	if e := entryOf(t, s, "s1"); e.WakeAt != nil || !e.Work.WakeAt.IsZero() {
 		t.Fatalf("account exhaustion exceeded its configured budget: %+v", e)
 	}
 	s.workTick(context.Background(), time.Now().Add(time.Hour))
@@ -88,7 +88,7 @@ func TestAccountExhaustionRetryBudgetCanBeDisabledWhilePending(t *testing.T) {
 	if got := f.sentToAgents(); len(got) != 0 {
 		t.Fatalf("disabled account-exhaustion policy still sent: %v", got)
 	}
-	if current := entryOf(t, s, "s1"); current.WakeAt != nil || current.Work.WakeAt != nil {
+	if current := entryOf(t, s, "s1"); current.WakeAt != nil || !current.Work.WakeAt.IsZero() {
 		t.Fatalf("disabled account-exhaustion policy kept its wake: %+v", current)
 	}
 }
@@ -113,35 +113,8 @@ func TestAccountExhaustionCancelsAlreadyQueuedContinuation(t *testing.T) {
 	if got := f.sentToAgents(); len(got) != 0 {
 		t.Fatalf("queued account-exhaustion continuation was sent: %v", got)
 	}
-	if current := entryOf(t, s, "s1"); current.WakeAt != nil || current.Work.WakeAt != nil {
+	if current := entryOf(t, s, "s1"); current.WakeAt != nil || !current.Work.WakeAt.IsZero() {
 		t.Fatalf("account-exhaustion wake survived the due recheck: %+v", current)
-	}
-}
-
-// Assistant is the shared classification for the main chat, leader and
-// background-supervision conversations, side chats, scheduled-task and health
-// chats, and meeting rooms. They all use the same account-exhaustion budget as
-// coding Agents: selecting another launcher cannot help when no account is eligible.
-func TestAssistantAccountExhaustionDoesNotAutoContinue(t *testing.T) {
-	for _, errText := range []string{
-		"API Error: 503 no eligible upstream account",
-		"API Error: 503 the upstream request failed and no other eligible upstream account",
-	} {
-		t.Run(errText, func(t *testing.T) {
-			s, f := transientService(t)
-			c := apiErrorTurn("s1", errText)
-			c.Assistant = true
-			f.setSessions("box", c)
-			triage(t, s, "s1")
-
-			if e, ok := s.workEntry([2]string{"box", "s1"}); ok && (e.WakeAt != nil || e.Work.WakeAt != nil) {
-				t.Fatalf("assistant account exhaustion scheduled an automatic continuation: %+v", e)
-			}
-			s.workTick(context.Background(), time.Now().Add(time.Hour))
-			if got := f.sentToAgents(); len(got) != 0 {
-				t.Fatalf("assistant account exhaustion automatically continued: %v", got)
-			}
-		})
 	}
 }
 

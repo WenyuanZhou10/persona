@@ -152,7 +152,7 @@ func (s *Service) closeDoneSpawnedAgents(ctx context.Context, refused taskCloseR
 		}
 		doneAt, reported := s.spawnedDone.get(a.machine, a.session)
 		byWork := false
-		if !reported && c.Work != nil && c.Work.Phase == proto.WorkDone && c.Work.RetiredAt == nil {
+		if !reported && c.Work != nil && c.Work.Phase == proto.WorkDone && c.Work.RetiredAt.IsZero() {
 			doneAt = cmp.Or(c.Work.TurnAt, c.Work.At, c.UpdatedAt)
 			byWork = !doneAt.IsZero()
 		}
@@ -164,7 +164,7 @@ func (s *Service) closeDoneSpawnedAgents(ctx context.Context, refused taskCloseR
 		if w.resumed || w.running.IsZero() {
 			continue
 		}
-		if c.Work != nil && (c.Work.Phase == proto.WorkBlocked || c.Work.WakeAt != nil) {
+		if c.Work != nil && (c.Work.Phase == proto.WorkBlocked || !c.Work.WakeAt.IsZero()) {
 			continue
 		}
 		if !retirableAfter(c, doneAt, now, spawnedCloseIdle) {

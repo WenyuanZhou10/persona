@@ -16,6 +16,8 @@ import { chooseManager, chosenManager, managerHeaderFor, resetManagerChoice, set
 import { adoptedConversation } from "../../lib/outbox";
 import { navigate } from "../../lib/router";
 import { HandOffDialog } from "./InboxDialogs";
+import { handOffs as queue } from "./handoff-send";
+import { HandOffToasts } from "./InboxHandOff";
 import { getState } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { t } from "../../i18n";
@@ -53,6 +55,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const header = new Headers(init?.headers).get("X-Persona-Manager");
     calls.push({ url, method: init?.method ?? "GET", header, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    if (String(url).endsWith("/handoff/queue")) return new Response(null, { status: 404 });
     const main = mains[header ?? "assistant"];
     const body = url.endsWith("/assistant/conversations") ? { session: { machine_id: "mac", session_id: "s-new" } }
       : url.endsWith("/assistant") ? { machine_id: "mac", conversations: [], ...(main ? { main } : {}) }
@@ -67,6 +70,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  queue.reset();
   act(() => root.unmount());
   host.remove();
   Object.assign(getState(), { machines: [], sessions: {} });
@@ -163,23 +167,25 @@ describe("Hand to AI: Persona's main conversation", () => {
     expect(calls.findIndex(filed)).toBeGreaterThan(calls.findIndex(handedOff));
   });
 
-  it("stays open with the reason when the hand-off fails; the same text again after no answer is the same hand-off", async () => {
+  it("keeps the retryable toast and reuses the handoff ID after a lost answer", async () => {
     let reply = { status: 502, body: { code: "assistant_in_doubt", error: "It may have gone through", delivered: "unknown" } as Record<string, unknown> };
     answerWith((url) => url.endsWith("/handoff"), () => reply);
     const onClose = vi.fn();
-    act(() => root.render(<HandOffDialog item={item("assistant")} onClose={onClose} />));
+    act(() => root.render(<><HandOffDialog item={item("assistant")} onClose={onClose} /><HandOffToasts /></>));
     await send(handedOff);
     await vi.waitFor(() => expect(document.body.textContent).toContain("It may have gone through"));
-    expect(onClose).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalled();
     expect(navigate).not.toHaveBeenCalled();
     reply = { status: 409, body: { code: "refused", error: "Refused for now" } };
-    await send(() => handOffs().length === 2);
+    await act(async () => queue.retry(queue.snapshot()[0].id));
+    await vi.waitFor(() => expect(handOffs()).toHaveLength(2));
     await vi.waitFor(() => expect(document.body.textContent).toContain("Refused for now"));
     const ids = handOffs().map((c) => (c.body as { client_id: string }).client_id);
     expect(ids[1]).toBe(ids[0]);
     // An answer the hub keeps under that id: trying again is a new hand-off.
     reply = { status: 200, body: { item: item("assistant"), session: { machine_id: "mac", session_id: "main-a" } } };
-    await send(() => handOffs().length === 3);
+    await act(async () => queue.retry(queue.snapshot()[0].id));
+    await vi.waitFor(() => expect(handOffs()).toHaveLength(3));
     expect((handOffs()[2].body as { client_id: string }).client_id).not.toBe(ids[0]);
     await vi.waitFor(() => expect(onClose).toHaveBeenCalled());
     expect(calls.some((c) => c.url.includes("/messages"))).toBe(false);
@@ -279,14 +285,14 @@ describe("Hand to AI: an older hub or manager", () => {
     expect(managerHeaderFor("/assistant/conversations/s-new/feed")).toBe("m-1");
   });
 
-  it("stays open with the reason when the manager can't be read, moving nothing", async () => {
+  it("shows a retryable failure when the manager cannot be read", async () => {
     olderHub();
     answerWith((url) => url.endsWith("/assistant"), () => ({ status: 503, body: { code: "assistant_offline", error: "Assistant temporarily unavailable" } }));
     const onClose = vi.fn();
-    act(() => root.render(<HandOffDialog item={item("m-1")} onClose={onClose} />));
+    act(() => root.render(<><HandOffDialog item={item("m-1")} onClose={onClose} /><HandOffToasts /></>));
     await send((c) => c.url === "/api/v1/assistant");
     await vi.waitFor(() => expect(document.body.textContent).toContain(t("lib-api.manager_offline")));
-    expect(onClose).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalled();
     expect(navigate).not.toHaveBeenCalled();
     expect(chosenManager()).toBeNull();
     expect(calls.some((c) => c.url.includes("/messages") || c.url.endsWith("/assistant/conversations"))).toBe(false);

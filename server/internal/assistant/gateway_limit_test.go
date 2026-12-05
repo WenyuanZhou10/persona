@@ -19,7 +19,7 @@ func TestGatewayLimitsUseExistingContinuation(t *testing.T) {
 	f.setSessions("box", quota)
 	triage(t, s, "s1")
 	entry := entryOf(t, s, "s1")
-	if entry.WakeAt == nil || entry.Work.On != proto.WaitExternal || entry.InteractionID != "" || entry.Work.ResetsAt == nil {
+	if entry.WakeAt == nil || entry.Work.On != proto.WaitExternal || entry.InteractionID != "" || entry.Work.ResetsAt.IsZero() {
 		t.Fatalf("quota did not use reset wait: %+v", entry)
 	}
 	s.workTick(t.Context(), reset.Add(-time.Minute))

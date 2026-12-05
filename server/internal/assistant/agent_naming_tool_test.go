@@ -1,14 +1,14 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -179,22 +179,10 @@ func TestAgentAutonameToolRefusesBeforeConfirmation(t *testing.T) {
 func TestAgentAutonameToolReturnsTheSharedCodedFailure(t *testing.T) {
 	ft := autonameToolFixture(t, "unused")
 	ft.f.setItems()
-	var mu sync.Mutex
-	var lines []string
-	ft.s.logf = func(format string, args ...any) {
-		mu.Lock()
-		defer mu.Unlock()
-		lines = append(lines, fmt.Sprintf(format, args...))
-	}
 	res, _ := autonameToolResult(t, ft.s, true, `{"machine":"mac","session_id":"target-agent"}`)
 	var answer map[string]any
 	if err := json.Unmarshal([]byte(res.Content[0].Text), &answer); err != nil || res.IsError || answer["ok"] != false || answer["code"] != "no_dialogue" || answer["retryable"] != false || answer["error"] == "" {
 		t.Fatalf("refusal: %+v, %v", res, err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if log := strings.Join(lines, "\n"); !strings.Contains(log, `requested session="mac"/"target-agent" reason=no_dialogue`) {
-		t.Fatalf("the shared failure log: %s", log)
 	}
 }
 

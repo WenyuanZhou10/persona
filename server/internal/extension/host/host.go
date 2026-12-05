@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -178,6 +179,24 @@ func (s *Spec) callTimeout() time.Duration {
 		return s.CallTimeout
 	}
 	return DefaultCall
+}
+
+// callTimeoutKey carries a per-call timeout override through the context to Proc.call. It lets a method whose
+// contract allows longer than the protocol default (the extension mcp_tools read call, two minutes) raise the cap
+// for that one call without changing Spec.CallTimeout for every other call to the same program.
+type callTimeoutKey struct{}
+
+// WithCallTimeout returns ctx carrying d as the per-call Proc.Call timeout. A non-positive d leaves ctx unchanged.
+func WithCallTimeout(ctx context.Context, d time.Duration) context.Context {
+	if d <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, callTimeoutKey{}, d)
+}
+
+func callTimeoutFromContext(ctx context.Context) (time.Duration, bool) {
+	d, ok := ctx.Value(callTimeoutKey{}).(time.Duration)
+	return d, ok && d > 0
 }
 
 func (s *Spec) attached() bool { return s.Attached && s.Command == "" }
@@ -561,12 +580,16 @@ func (p *Proc) call(ctx context.Context, method string, params, out any) error {
 			return p.notRunningErr()
 		}
 	}
-	cctx, cancel := context.WithTimeout(ctx, p.spec.callTimeout())
+	timeout := p.spec.callTimeout()
+	if d, ok := callTimeoutFromContext(ctx); ok {
+		timeout = d // a per-call override (e.g. the two-minute mcp_tools read bound) wins over the spec/default cap
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	err := s.peer.Call(cctx, method, params, out)
 	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 		p.strike(method + " timed out")
-		return newCallTimeout(p.spec.Name, method, p.spec.callTimeout())
+		return newCallTimeout(p.spec.Name, method, timeout)
 	}
 	if err == nil {
 		p.mu.Lock()
@@ -943,6 +966,27 @@ func (p *Proc) waitWanted(ctx context.Context) bool {
 }
 
 // child is a run's program, or a remote plugin's connection.
+// sentStdin is an RPC program's stdin that remembers whether the hub wrote anything on it. A program built on the Go
+// SDK takes a stdin closed with nothing sent on it for a hub that speaks no protocol to it (rpc: none) and serves on
+// until SIGTERM (sdk/go/ext Main), so end signals one stopped before initialize at once instead of after StopGrace.
+type sentStdin struct {
+	*os.File
+	wrote atomic.Bool
+}
+
+func (s *sentStdin) Write(b []byte) (int, error) {
+	if len(b) > 0 {
+		s.wrote.Store(true)
+	}
+	return s.File.Write(b)
+}
+
+// nothingSent reports whether ch's stdin, an RPC program's, was closed with nothing ever written on it.
+func nothingSent(ch *child) bool {
+	s, ok := ch.stdin.(*sentStdin)
+	return ok && !s.wrote.Load()
+}
+
 type child struct {
 	cmd    *exec.Cmd
 	stdin  io.Closer
@@ -1419,7 +1463,7 @@ func (p *Proc) spawn(ctx context.Context) (*child, io.Reader, error) {
 		}
 		cmd.Stdin = inR
 		cmd.Stdout = outW
-		ch.stdin, ch.stdout, out = inW, outR, outR
+		ch.stdin, ch.stdout, out = &sentStdin{File: inW}, outR, outR
 	} else {
 		cmd.Stdout = logsW
 	}
@@ -1469,7 +1513,7 @@ func writerOf(ch *child) io.Writer {
 }
 
 // end stops a run: closes stdin (a program exits when the hub goes away), then SIGTERM, then SIGKILL, to its whole
-// process group. A program that does not speak the protocol gets SIGTERM right away.
+// process group. A program that does not speak the protocol, or that was sent nothing yet, gets SIGTERM right away.
 func (p *Proc) end(ch *child, peer *rpc.Peer) {
 	if ch.conn != nil {
 		if peer != nil {
@@ -1506,14 +1550,17 @@ func (p *Proc) end(ch *child, peer *rpc.Peer) {
 	}
 	if ch.stdin != nil {
 		_ = ch.stdin.Close()
-		timer := time.NewTimer(StopGrace)
-		select {
-		case <-ch.exited:
-			timer.Stop()
-			_ = osproc.StopGroup(pid, false) // its children, if it left any
-			p.drainStdout(ch, peer)
-			return
-		case <-timer.C:
+		// Stopped before anything was sent (before initialize): to the program that close is no stop, so SIGTERM now.
+		if !nothingSent(ch) {
+			timer := time.NewTimer(StopGrace)
+			select {
+			case <-ch.exited:
+				timer.Stop()
+				_ = osproc.StopGroup(pid, false) // its children, if it left any
+				p.drainStdout(ch, peer)
+				return
+			case <-timer.C:
+			}
 		}
 	}
 	_ = osproc.StopGroup(pid, false)

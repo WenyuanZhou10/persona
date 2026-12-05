@@ -184,7 +184,7 @@ class BriefRichTextTest {
         val presence = PathPresence(scope, { paths -> SessionPathStats(paths.map { SessionPathStat(it, there[it] ?: "missing") }) })
         presence.ask(listOf(deepPath, codePath))
         val deadline = System.currentTimeMillis() + 5_000
-        while (presence.kind(codePath) == null && System.currentTimeMillis() < deadline) Thread.sleep(20)
+        while ((presence.kind(codePath) == null || presence.kind(deepPath) == null) && System.currentTimeMillis() < deadline) Thread.sleep(20)
 
         val openedPaths = mutableListOf<Pair<String, Int?>>()
         val messageMenu = MessageMenuState()
@@ -228,10 +228,17 @@ class BriefRichTextTest {
         rule.waitForIdle()
 
         // Short tap on the right half of the multi-character file chip opens the file preview at line 520.
-        rule.onNodeWithText("$codePath:520", substring = true).performTouchInput {
-            click(Offset(width * 0.65f, centerY))
+        // A chip only opens once its path is known to exist (PathPresence resolves off the compose clock), so a tap on a
+        // starved runner can land before the chip is wired: tap again until the open arrives instead of racing it once.
+        rule.waitUntil(10_000) {
+            if (openedPaths.isEmpty()) {
+                rule.onNodeWithText("$codePath:520", substring = true).performTouchInput {
+                    click(Offset(width * 0.65f, centerY))
+                }
+                rule.waitForIdle()
+            }
+            openedPaths.isNotEmpty()
         }
-        rule.waitForIdle()
         assertEquals(listOf(codePath to 520), openedPaths)
         assertNull(messageMenu.target)
 

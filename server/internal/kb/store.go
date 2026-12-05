@@ -91,6 +91,9 @@ type Chat struct {
 	// it names (heldOffProjects). The user linking a project to it by hand, or allowing one again, lifts it; an
 	// extension's link does not.
 	HeldOffProjects bool `json:"held_off_projects,omitempty"`
+	// CommunicationStyle is an optional, bounded note describing how the owner writes in this conversation
+	// (cold-start fallback when fewer than 3 pure human historical samples exist).
+	CommunicationStyle string `json:"communication_style,omitempty"`
 }
 
 // Ended reports whether the conversation has ended at its source (a pull request merged or closed, an issue closed).
@@ -98,16 +101,17 @@ func (c *Chat) Ended() bool { return kbwire.ChatEnded(c.State) }
 
 // Person is someone the owner talks to: lark-<userId> or mail-<address>.
 type Person struct {
-	ID        string    `json:"id"`
-	Source    string    `json:"source"`
-	SourceID  string    `json:"source_id"`
-	Connector string    `json:"connector,omitempty"`
-	Name      string    `json:"name"`
-	Note      string    `json:"note,omitempty"`   // who they are to the owner, one line (AI)
-	Status    string    `json:"status,omitempty"` // empty or active | ignored | self
-	Chats     []string  `json:"chats,omitempty"`
-	Projects  []string  `json:"projects,omitempty"`
-	LastSeen  time.Time `json:"last_seen,omitempty"`
+	ID                 string    `json:"id"`
+	Source             string    `json:"source"`
+	SourceID           string    `json:"source_id"`
+	Connector          string    `json:"connector,omitempty"`
+	Name               string    `json:"name"`
+	Note               string    `json:"note,omitempty"`                // who they are to the owner, one line (AI)
+	CommunicationStyle string    `json:"communication_style,omitempty"` // optional, bounded note on how the owner writes to them
+	Status             string    `json:"status,omitempty"`              // empty or active | ignored | self
+	Chats              []string  `json:"chats,omitempty"`
+	Projects           []string  `json:"projects,omitempty"`
+	LastSeen           time.Time `json:"last_seen,omitempty"`
 	Tagging
 }
 
@@ -284,6 +288,8 @@ type Store struct {
 	ingestWrite func(string, []byte) error
 	// search is the search index over the files (search_index.go): its own locks, leaves.
 	search searchIndex
+	// commStyle caches chat and person IDs that hold a non-empty communication_style (communication_style.go): leaf locks.
+	commStyle commStyleIndex
 }
 
 func NewStore(dir string) (*Store, error) {
@@ -333,6 +339,95 @@ func readJSON(p string, out any) (bool, error) {
 		return false, err
 	}
 	return true, json.Unmarshal(raw, out)
+}
+
+// readRegularFileStrict reads p only if neither its parent directory nor p itself is a symlink
+// and p is a regular file. Missing paths return (nil, false, nil); all other errors fail closed.
+func readRegularFileStrict(p string) ([]byte, bool, error) {
+	parentInfo, err := os.Lstat(filepath.Dir(p))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if parentInfo.Mode()&os.ModeSymlink != 0 || !parentInfo.IsDir() {
+		return nil, false, fmt.Errorf("%s is not a regular directory", filepath.Base(filepath.Dir(p)))
+	}
+	info, err := os.Lstat(p)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("%s is not a regular file", filepath.Base(p))
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return raw, true, nil
+}
+
+func readRegularJSONStrict(p string, out any) (bool, error) {
+	raw, ok, err := readRegularFileStrict(p)
+	if err != nil || !ok {
+		return false, err
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Store) readMetaStrict(p string, out any) (bool, error) {
+	parentInfo, err := os.Lstat(filepath.Dir(p))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			s.meta.drop(p)
+			return false, nil
+		}
+		return false, err
+	}
+	if parentInfo.Mode()&os.ModeSymlink != 0 || !parentInfo.IsDir() {
+		s.meta.drop(p)
+		return false, fmt.Errorf("%s is not a regular directory", filepath.Base(filepath.Dir(p)))
+	}
+	info, err := os.Lstat(p)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			s.meta.drop(p)
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		s.meta.drop(p)
+		return false, fmt.Errorf("%s is not a regular file", filepath.Base(p))
+	}
+	st := stampOf(info)
+	if s.meta.get(p, st, out) {
+		return true, nil
+	}
+	s.meta.misses.Add(1)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			s.meta.drop(p)
+			return false, nil
+		}
+		return false, err
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return false, err
+	}
+	s.meta.put(p, st, out)
+	return true, nil
 }
 
 func writeJSON(p string, v any) error {
@@ -399,7 +494,28 @@ func (s *Store) Chat(id string) (*Chat, bool) {
 		return nil, false
 	}
 	c.Persisted = true
+	if c.CommunicationStyle != "" {
+		c.CommunicationStyle = SanitizeCommunicationStyle(c.CommunicationStyle)
+	}
 	return &c, true
+}
+
+// ChatStrict reads chat id distinguishing missing files (nil, false, nil) from symlink,
+// non-regular file, I/O, or JSON decode errors so security/privacy callers can fail closed.
+func (s *Store) ChatStrict(id string) (*Chat, bool, error) {
+	if s == nil || SafeID(id) == "" {
+		return nil, false, fmt.Errorf("invalid chat id %q", id)
+	}
+	var c Chat
+	ok, err := s.readMetaStrict(s.path(KindChat, id, "meta.json"), &c)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	c.Persisted = true
+	if c.CommunicationStyle != "" {
+		c.CommunicationStyle = SanitizeCommunicationStyle(c.CommunicationStyle)
+	}
+	return &c, true, nil
 }
 
 func (s *Store) PutChat(c *Chat) error { return s.putEntity(KindChat, c.ID, c, &c.Tagging, false) }
@@ -411,7 +527,28 @@ func (s *Store) Person(id string) (*Person, bool) {
 		return nil, false
 	}
 	p.Persisted = true
+	if p.CommunicationStyle != "" {
+		p.CommunicationStyle = SanitizeCommunicationStyle(p.CommunicationStyle)
+	}
 	return &p, true
+}
+
+// PersonStrict reads person id distinguishing missing files (nil, false, nil) from symlink,
+// non-regular file, I/O, or JSON decode errors so security/privacy callers can fail closed.
+func (s *Store) PersonStrict(id string) (*Person, bool, error) {
+	if s == nil || SafeID(id) == "" {
+		return nil, false, fmt.Errorf("invalid person id %q", id)
+	}
+	var p Person
+	ok, err := readRegularJSONStrict(s.path(KindPerson, id, "meta.json"), &p)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	p.Persisted = true
+	if p.CommunicationStyle != "" {
+		p.CommunicationStyle = SanitizeCommunicationStyle(p.CommunicationStyle)
+	}
+	return &p, true, nil
 }
 
 func (s *Store) PutPerson(p *Person) error {
@@ -428,6 +565,21 @@ func (s *Store) Project(slug string) (*Project, bool) {
 	return &p, true
 }
 
+// ProjectStrict reads project slug distinguishing missing files (nil, false, nil) from symlink,
+// non-regular file, I/O, or JSON decode errors so security/privacy callers can fail closed.
+func (s *Store) ProjectStrict(slug string) (*Project, bool, error) {
+	if s == nil || SafeID(slug) == "" {
+		return nil, false, fmt.Errorf("invalid project slug %q", slug)
+	}
+	var p Project
+	ok, err := s.readMetaStrict(s.path(KindProject, slug, "meta.json"), &p)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	p.Persisted = true
+	return &p, true, nil
+}
+
 func (s *Store) PutProject(p *Project) error {
 	p.Updated = time.Now().UTC()
 	return s.putEntity(KindProject, p.Slug, p, &p.Tagging, false)
@@ -441,6 +593,21 @@ func (s *Store) Item(kind, id string) (*Item, bool) {
 	}
 	it.Persisted = true
 	return &it, true
+}
+
+// ItemStrict reads item kind/id distinguishing missing files (nil, false, nil) from invalid kind,
+// symlink, non-regular file, I/O, or JSON decode errors so security/privacy callers can fail closed.
+func (s *Store) ItemStrict(kind, id string) (*Item, bool, error) {
+	if s == nil || kind == "" || kind == "." || kind == ".." || strings.ContainsAny(kind, "/\\") || SafeID(id) == "" {
+		return nil, false, fmt.Errorf("invalid item %q/%q", kind, id)
+	}
+	var it Item
+	ok, err := readRegularJSONStrict(filepath.Join(s.Dir, kind, SafeID(id)+".json"), &it)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	it.Persisted = true
+	return &it, true, nil
 }
 
 func (s *Store) PutItem(it *Item) error {

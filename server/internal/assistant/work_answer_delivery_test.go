@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type workAnswerDeliveryHub struct {
@@ -67,7 +68,7 @@ func workAnswerDeliveryFixture(t *testing.T) (*fleetTest, *workAnswerDeliveryHub
 	ft.f.setSessions("mac", row)
 	w := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: now, Questions: []proto.Question{{Question: "Which color?", Options: []proto.QuestionOption{{Label: "Blue"}, {Label: "Green"}}}}}
 	ix := workCard("mac", row, w, "work_delivery")
-	w.InteractionID = ix.ID
+	w.InteractionID = wireids.InteractionID(ix.ID)
 	ft.s.work.mu.Lock()
 	ft.s.work.init()
 	ft.s.work.loaded = true

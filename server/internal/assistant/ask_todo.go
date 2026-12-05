@@ -335,6 +335,7 @@ func (s *Service) claimAskTodoChecked(ctx context.Context, id string, answered, 
 		return askTodo{}, false, err
 	}
 	s.snapshotStale() // the turn the answer starts must not read "still waiting for the user's call"
+	s.directionTreeSoon()
 	return prev, true, nil
 }
 
@@ -351,6 +352,7 @@ func (s *Service) settleAskClaim(ctx context.Context, id string, sent bool) {
 		if err := s.saveAskTodosLocked(ctx); err != nil {
 			s.logf("ask_user to-do %s: save: %v", id, err)
 		}
+		s.directionTreeSoon()
 	}
 }
 

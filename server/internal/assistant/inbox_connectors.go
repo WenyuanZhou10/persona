@@ -281,10 +281,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			it.SuggestSeq = 1
 		}
 		b.setConnectorExternalPath(it, t)
-		if r := t.OwnerResponse; r != nil && r.Kind == connectorwire.OwnerResponseReaction && r.Position != "" {
-			keep := *r
-			it.OwnerResponse = &keep // judged once triage makes it Needs you
-		}
+		initOwnerResponse(it, t.OwnerResponse) // judged once triage makes it Needs you
 		b.noteReceived(it, inboxSeen{}, nil)
 		if t.Tier != "" {
 			b.noteTriaged(it)
@@ -326,11 +323,19 @@ func (b *inboxBook) settleThing(open *InboxItem, t connector.InboxThing, now tim
 	if t.Done == connector.DoneReplied {
 		b.noteSelfReplied(open, now)
 		open.done(now, t.Done)
-		b.closeHandling(open, "self_replied", now) // told on the AI twin's next pass (deliverPending)
+		if replaceableReplyDraft(open, currentSuggestion(open)) {
+			b.clearSupersededReplyDraft(open, "self_replied", true, now)
+		} else {
+			if open.Suggestion != nil && open.Suggestion.OnDemand && open.Agent != nil && open.Handling != nil {
+				rememberRejectedReplyDraft(open, open.Suggestion.Text)
+			}
+			b.closeHandling(open, "self_replied", now) // told on the AI twin's next pass (deliverPending)
+		}
 	} else {
 		b.file(open, now, t.Done)
 		b.closeHandling(open, t.Done, now)
 	}
+	open.OwnerResponse = nil
 	if t.Why != "" {
 		open.Reason = t.Why
 	}

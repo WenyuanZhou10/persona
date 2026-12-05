@@ -308,6 +308,7 @@ import os
             guard let question = card.questions?.first else { return }
             pending = Pending(resolution: Resolution(answers: [question.question: label]), said: QuestionOption.display(label).0)
         case (.allow, .permission):
+            guard !card.requiresInput else { pending = nil; return }
             pending = Pending(resolution: Resolution(allow: true), said: String(localized: "Allow"))
         case (.deny, .permission):
             pending = Pending(resolution: Resolution(allow: false), said: String(localized: "Deny"))
@@ -411,6 +412,9 @@ import os
                     let options = optionLabels(card).map { QuestionOption.display($0).0 }
                     if !options.isEmpty { parts.append(String(localized: "You can say: \(options.formatted(.list(type: .or))).")) }
                 }
+            case .permission where card.requiresInput:
+                parts.append(card.summary ?? card.toolDisplayName ?? "")
+                parts.append(String(localized: "It's waiting on your phone."))
             case .permission, .plan:
                 parts.append(card.summary ?? card.toolDisplayName ?? "")
                 parts.append(String(localized: "Say “approve” or “reject”."))

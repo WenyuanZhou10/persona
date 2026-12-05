@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -132,13 +134,13 @@ func TestTaskCloseWorkSignals(t *testing.T) {
 	expired, future := now.Add(-time.Second), now.Add(time.Hour)
 	row.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: expired}
 	row.Background = []proto.BackgroundTask{{Kind: "monitor", ExpiresAt: &expired}}
-	row.Work = &proto.WorkState{WakeAt: &expired}
+	row.Work = &proto.WorkState{WakeAt: expired}
 	ft.d.setSessions("mac", []proto.Session{row})
 	if got := ft.s.taskCloseWorkSnapshot(todo, now); got != nil {
 		t.Fatalf("expired work blocked closure: %+v", got)
 	}
 	row.Background = append(row.Background, proto.BackgroundTask{Kind: "monitor", ExpiresAt: &future}, proto.BackgroundTask{Kind: "shell"})
-	row.Work.WakeAt = &future
+	row.Work.WakeAt = future
 	ft.d.setSessions("mac", []proto.Session{row})
 	if got := ft.s.taskCloseWorkSnapshot(todo, now); got == nil || got.items != "background work, monitor, scheduled wake" {
 		t.Fatalf("active work: %+v", got)

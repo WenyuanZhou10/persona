@@ -41,21 +41,22 @@ type chatData struct {
 	opened   []assistantwire.ChatOpenTodo
 
 	// What the core answers, when a test sets it.
-	resolve     func(t assistantwire.ChatTarget) (assistantwire.ChatResolved, error)
-	answer      func(id string, r proto.Resolution) (bool, error)
-	view        func(ix proto.Interaction) assistantwire.AskView
-	route       func(ix proto.Interaction) assistantwire.AskRoute
-	sensitive   func(ix proto.Interaction) bool
-	direct      func(ix proto.Interaction) bool
-	state       func(id string) (ended, pending bool)
-	pendingIx   func(id string) (proto.Interaction, bool)
-	deadline    func(ix proto.Interaction) (time.Time, bool)
-	gone        func(ix proto.Interaction) bool
-	todoOf      func(chat, thread string) (assistantwire.ChatTodo, bool)
-	decision    func(todoID, text, messageID string) string
-	openTodo    func(t assistantwire.ChatOpenTodo) (string, error)
-	acceptReply func(messageID, text string) bool
-	batchDecide func(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse
+	resolve        func(t assistantwire.ChatTarget) (assistantwire.ChatResolved, error)
+	answer         func(id string, r proto.Resolution) (bool, error)
+	view           func(ix proto.Interaction) assistantwire.AskView
+	route          func(ix proto.Interaction) assistantwire.AskRoute
+	sensitive      func(ix proto.Interaction) bool
+	direct         func(ix proto.Interaction) bool
+	state          func(id string) (ended, pending bool)
+	pendingIx      func(id string) (proto.Interaction, bool)
+	deadline       func(ix proto.Interaction) (time.Time, bool)
+	gone           func(ix proto.Interaction) bool
+	todoOf         func(chat, thread string) (assistantwire.ChatTodo, bool)
+	decision       func(todoID, text, messageID string) string
+	openTodo       func(t assistantwire.ChatOpenTodo) (string, error)
+	acceptReply    func(messageID, text string) bool
+	batchDecide    func(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse
+	resolutionText func(l i18n.Lang, ix proto.Interaction, r proto.Resolution) string
 
 	guest *guestFake
 }
@@ -345,7 +346,10 @@ func (s *Service) EndedText(l i18n.Lang, status, fallback string) string {
 	return i18n.T(l, fallback)
 }
 
-func (s *Service) ResolutionText(_ i18n.Lang, _ proto.Interaction, r proto.Resolution) string {
+func (s *Service) ResolutionText(l i18n.Lang, ix proto.Interaction, r proto.Resolution) string {
+	if f := s.ch().resolutionText; f != nil {
+		return f(l, ix, r)
+	}
 	for _, a := range r.Answers {
 		return "answered: " + a
 	}

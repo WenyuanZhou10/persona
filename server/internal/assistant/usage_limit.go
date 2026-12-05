@@ -95,7 +95,7 @@ func limitTakenUp(sess proto.Session, now time.Time) bool {
 		return false
 	}
 	w := sess.Work
-	return w != nil && w.ResetsAt != nil && (w.WakeAt != nil || w.InteractionID != "")
+	return w != nil && !w.ResetsAt.IsZero() && (!w.WakeAt.IsZero() || w.InteractionID != "")
 }
 
 // limitLookAgain is when a usage-limit wait sess's CLI or the manager takes up is looked at again for its task's

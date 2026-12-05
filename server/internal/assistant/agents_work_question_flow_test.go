@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -109,7 +111,7 @@ func TestWorkQuestionCancelAndPauseThroughPhoneLifecycle(t *testing.T) {
 			c := stopped("s1", "Continue now?")
 			c.UpdatedAt = time.Now().UTC()
 			f.setSessions("box", c)
-			triage(t, s, "s1")
+			ruleCard(t, s, "s1", "Choose when to continue", choice("Continue now?", "Continue", "Later"))
 			cards := s.workCards()
 			if len(cards) != 1 || cards[0].ID == ix.ID {
 				t.Fatal("new turn's question was swallowed")

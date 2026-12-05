@@ -1,9 +1,11 @@
 """Signing preflight and export use the same configured account resource names, without live Apple requests."""
+import base64
 import contextlib
 import importlib.util
 import io
 from pathlib import Path
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -110,6 +112,79 @@ class SigningProfileTests(unittest.TestCase):
         asc.create.assert_not_called()
         asc.request.assert_not_called()
         asc.get_all.assert_not_called()
+
+    def test_profile_filters_exact_name_and_type_before_deleting_or_checking(self):
+        bid = 'com.example.persona'
+        signing, _, asc = self.signing({'app': {'bundle_id': bid}})
+        exact_profile = {
+            'id': 'prof-exact',
+            'attributes': {
+                'name': 'Persona App Store',
+                'profileType': 'IOS_APP_STORE',
+                'profileState': 'ACTIVE',
+                'profileContent': base64.b64encode(b'old-exact').decode(),
+            },
+        }
+        prefix_profile = {
+            'id': 'prof-prefix',
+            'attributes': {
+                'name': 'Persona App Store Extra',
+                'profileType': 'IOS_APP_STORE',
+                'profileState': 'ACTIVE',
+                'profileContent': base64.b64encode(b'unrelated-prefix').decode(),
+            },
+        }
+        other_type_profile = {
+            'id': 'prof-dev',
+            'attributes': {
+                'name': 'Persona App Store',
+                'profileType': 'IOS_APP_DEVELOPMENT',
+                'profileState': 'ACTIVE',
+                'profileContent': base64.b64encode(b'unrelated-type').decode(),
+            },
+        }
+        created_bytes = b'new-profile-bytes'
+        created_response = {
+            'data': {
+                'id': 'prof-new',
+                'attributes': {
+                    'uuid': '11111111-2222-3333-4444-555555555555',
+                    'profileContent': base64.b64encode(created_bytes).decode(),
+                },
+            }
+        }
+        calls = []
+
+        def fake_request(method, path, body=None):
+            calls.append((method, path))
+            if method == 'DELETE':
+                return {}
+            if method == 'POST' and path == '/v1/profiles':
+                return created_response
+            raise AssertionError((method, path, body))
+
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                patch.object(signing, 'PROFILE_DIR', tmpdir), \
+                patch.object(signing, 'get_all', return_value=[exact_profile, prefix_profile, other_type_profile]), \
+                patch.object(signing, 'request', side_effect=fake_request), \
+                contextlib.redirect_stdout(io.StringIO()):
+            signing.profile('bid-1', 'Persona App Store', 'cert-1', kind='IOS_APP_STORE', check_only=False)
+            installed = Path(tmpdir) / '11111111-2222-3333-4444-555555555555.mobileprovision'
+            self.assertEqual(installed.read_bytes(), created_bytes)
+
+        self.assertEqual(calls, [
+            ('DELETE', '/v1/profiles/prof-exact'),
+            ('POST', '/v1/profiles'),
+        ])
+        asc.create.assert_not_called()
+
+        # In --check mode, prefix-matching or wrong-type ACTIVE profiles must not satisfy the target check.
+        signing.NOT_READY.clear()
+        with patch.object(signing, 'get_all', return_value=[prefix_profile, other_type_profile]), \
+                patch.object(signing, 'request', side_effect=AssertionError('no writes in check_only')), \
+                contextlib.redirect_stdout(io.StringIO()):
+            signing.profile('bid-1', 'Persona App Store', 'cert-1', kind='IOS_APP_STORE', check_only=True)
+        self.assertEqual(signing.NOT_READY, ['profile Persona App Store: missing or invalid'])
 
 
 class SiriCallsSigningTests(unittest.TestCase):

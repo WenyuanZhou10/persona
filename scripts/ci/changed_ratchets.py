@@ -14,6 +14,16 @@ conflicting ways is left to the merge itself, which refuses it. Holding a change
 the checkers do with --base, is not done here: a change that raises a count back into the room a fall left under the
 baseline merges.
 
+A Go test file the change adds under a review-round name (`*_review8_test.go`, `*_r6_fix_test.go`) is refused (#22918).
+
+Every other count baseline the change edits is held to never rising (#22564): any file with "baseline" in its name
+(.json or .txt), the prompt sizes and Android lint's baseline, read as counts by baseline_counts below. No entry may
+rise and no new entry, line or list item may appear; a renamed source file keeps its entry, and new entries keyed by a
+path may take only what other paths' entries of the same metric gave up in the same change (a split or a move). A
+metric the file never had (a new count kept per path, {"<path>": {"<new metric>": n}}) is a new ratchet and starts free. The
+prompt sizes keep their own rule: the pieces' total and each role's fixed prefix never grow (docs/assistant/prompts.md).
+Lowering or removing entries is always allowed, and so is a new baseline file (a new ratchet).
+
 scripts/hooks/merge-pr.sh runs it before merging, with its trusted copy of this script and of the ratchets:
 
   python3 scripts/ci/changed_ratchets.py --base <base sha> --head <head sha> [--root <repository>]
@@ -21,8 +31,10 @@ scripts/hooks/merge-pr.sh runs it before merging, with its trusted copy of this 
 Exit codes: 0 the merge adds no ratchet failure, 1 it adds one (a line per file), 2 the check could not run.
 """
 import argparse
+import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -301,13 +313,226 @@ def global_failures(change):
             + wire_types_ratchet.exceptions_grow(candidate[0], candidate[1], previous[0], previous[1], change.base[:12])), []
 
 
+# Go test files named for the review round that added them, not for what they test (#22918): a file per round, next to
+# the feature's own, left the same scenario tested in several places (73 such files were folded back in 12-2026). A new
+# one is refused; the files the tree has stay. A segment of the name before _test.go: reviewN, roundN, rN_fix,
+# adversarial (with _rN), final_audit / final_review / final_round, hardening, regression, gaps, fix. A feature's own
+# name (project_review, supervise_review_cards) is none of them.
+ROUND_NAME = re.compile(r"(?:^|_)(review\d+|round\d+|r\d+_fix|adversarial(?:_r\d+)?|final_(?:audit|review|round)|hardening"
+                        r"|regression|gaps|fix)(?=_|$)")
+
+
+def round_name(path):
+    """The review-round part of a Go test file's name, None for any other path."""
+    name = path.rsplit("/", 1)[-1]
+    if not name.endswith("_test.go"):
+        return None
+    found = ROUND_NAME.search(name[:-len("_test.go")])
+    return found.group(1) if found else None
+
+
+def round_files(change):
+    """Failure lines for the Go test files the change adds (or renames to) under a review-round name: absent where the
+    branch started and on the base, present at the head."""
+    named = [path for path in change.touched if round_name(path)]
+    if not named:
+        return [], []
+    head = change.repo.blobs(change.head, named)
+    before = change.repo.blobs(change.ancestor, named)
+    base = change.repo.blobs(change.base, named)
+    return ["{0}: a new test file named for a review round ({1}): put its tests in the test file of the feature they "
+            "cover (docs/operations/testing.md, \"Test files by feature\")".format(path, round_name(path))
+            for path in named if path in head and path not in before and path not in base], []
+
+
+# Baselines with their own never-raise check above (wire types, fixed sleeps, everyday copy), and files named like a
+# baseline that hold no counts (source files, Android's baseline profile, test fixtures).
+OWN_CHECK = {wire_types_ratchet.BASELINE_REL, sleep_ratchet.BASELINE_REL, everyday_copy_ratchet.BASELINE_REL}
+NOT_COUNTS = re.compile(r"(^|/)baseline-prof\.txt$|^spec/fixtures/")
+PROMPT_SIZES = "server/internal/assistant/testdata/prompt_sizes.json"
+LINT_BASELINE = re.compile(r"(^|/)lint-baseline\.xml$")
+BASELINE_NAME = re.compile(r"(^|/)[^/]*baseline[^/]*\.(json|txt)$", re.IGNORECASE)
+DOMAIN_LAYERS = "server/internal/archguard/testdata/domain_layers/baseline.txt"
+LIST_ITEM = "[]"  # the key under which a leaf stands for an item of a list (or a line of a text baseline)
+
+
+def is_baseline(path):
+    """Whether a path is a count baseline the generic never-raise check reads."""
+    if path in OWN_CHECK or NOT_COUNTS.search(path):
+        return False
+    return path == PROMPT_SIZES or bool(LINT_BASELINE.search(path) or BASELINE_NAME.search(path))
+
+
+def domain_counts(text):
+    """The domain rules' baseline as counts, read like lower_baselines.domain_counts: "<key> <rule> <n>" lines plus
+    one per "<key> <rule> <Type> #PR ..." allowance as {"<key> <rule>": limit}, each allowance also {"<key> <rule> <Type>": 1}."""
+    counts = {}
+    for line in text.splitlines():
+        fields = line.split()
+        if not fields or fields[0].startswith("#"):
+            continue
+        key = " ".join(fields[:2])
+        if len(fields) == 3 and fields[2].isdigit():
+            counts[key] = counts.get(key, 0) + int(fields[2])
+        elif len(fields) > 3 and not fields[2].isdigit():
+            counts[key] = counts.get(key, 0) + 1
+            counts[" ".join(fields[:3])] = 1
+        else:
+            raise ValueError("neither <key> <rule> <count> nor <key> <rule> <Type> #PR ...: " + line)
+    return counts
+
+
+def baseline_counts(path, data):
+    """A baseline file as nested counts: JSON as it is; Android lint's baseline as its number of issues; the domain
+    rules' counts; any other text file as the list of its lines, comments and blank lines left out."""
+    text = data.decode("utf-8")
+    if path.endswith(".json"):
+        return json.loads(text)
+    if LINT_BASELINE.search(path):
+        return {"issues": len(re.findall(r"<issue\b", text))}
+    if path == DOMAIN_LAYERS:
+        return domain_counts(text)
+    return [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def leaves(value, keys=()):
+    """{key path: number} for every number in nested dicts; any other value (a list item, a string) is an entry of its
+    own, {key path + ("[]", its JSON): None}, that can be added or removed but has no number."""
+    found = {}
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            found.update(leaves(inner, keys + (str(key),)))
+    elif isinstance(value, list):
+        for item in value:
+            found.update(leaves(item, keys + (LIST_ITEM,)) if isinstance(item, dict) else
+                         {keys + (LIST_ITEM, json.dumps(item, ensure_ascii=False, sort_keys=True)): None})
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        found[keys] = value
+    else:
+        found[keys + (LIST_ITEM, json.dumps(value, ensure_ascii=False, sort_keys=True))] = None
+    return found
+
+
+def entry_at(keys):
+    """The position of the key that names a source path (it has a "/"), or None: entries keyed by a path may move."""
+    for at, key in enumerate(keys):
+        if "/" in key and (at == 0 or keys[at - 1] != LIST_ITEM):
+            return at
+    return None
+
+
+def renamed_key(key, moved):
+    """The key a path entry had before the change renamed its file, or None. Keys may hold the path relative to some
+    directory ("Persona/App/X.swift" for apple/Persona/App/X.swift) and may carry a suffix ("<path>::Function")."""
+    for new, old in moved.items():
+        for at in range(len(key), 0, -1):
+            stem = key[:at]
+            if stem and new.endswith(stem) and (len(stem) == len(new) or new[-len(stem) - 1] == "/"):
+                prefix = new[:len(new) - len(stem)]
+                if old.startswith(prefix) and (at == len(key) or not key[at].isalnum()):
+                    return old[len(prefix):] + key[at:]
+    return None
+
+
+def raised_entries(rel, before, after, moved):
+    """Lines for what after has above before: a higher number, or a new entry, line or list item. A path entry a
+    rename carries keeps its number; new path entries take only what other path entries of their metric gave up."""
+    old, new = leaves(before), leaves(after)
+    was = {}
+    for keys in new:
+        at = entry_at(keys)
+        if keys not in old and at is not None:
+            renamed = renamed_key(keys[at], moved)
+            if renamed is not None and keys[:at] + (renamed,) + keys[at + 1:] in old:
+                was[keys] = keys[:at] + (renamed,) + keys[at + 1:]
+    now = {prior: keys for keys, prior in was.items()}  # an old entry -> the key that carries it on
+    room = {}  # metric (the key path without the path key) -> what path entries of that metric gave up
+    for keys, number in old.items():
+        at = entry_at(keys)
+        if at is not None and number is not None:
+            metric = keys[:at] + keys[at + 1:]
+            room[metric] = room.get(metric, 0) + number - (new.get(now.get(keys, keys)) or 0)
+    found, added = [], {}
+    for keys in sorted(new):
+        number, name = new[keys], "/".join(k for k in keys if k != LIST_ITEM)
+        prior = was.get(keys, keys)
+        if prior in old:
+            if number is not None and old[prior] is not None and number > old[prior]:
+                found.append("{0}: {1}: {2} -> {3}".format(rel, name, old[prior], number))
+            continue
+        at = entry_at(keys)
+        if number is not None and at is not None:
+            metric = keys[:at] + keys[at + 1:]
+            if at < len(keys) - 1 and metric not in room:
+                continue  # a metric the base's file never had: a new ratchet starts at its current counts
+            added.setdefault(metric, []).append((name, number))
+        else:
+            found.append("{0}: adds {1}{2}".format(rel, name, "" if number is None else " = {0}".format(number)))
+    for metric, entries in sorted(added.items()):
+        if sum(number for _, number in entries) > max(room.get(metric, 0), 0):
+            found.extend("{0}: adds {1} = {2}".format(rel, name, number) for name, number in entries)
+    return found
+
+
+def prompt_size_raises(before, after):
+    """The prompt sizes' own rule (docs/assistant/prompts.md): pieces may move between prompts, but their total never
+    grows, and neither does any role's fixed prefix (fixed_prefix.*, kept out of the total)."""
+    fixed = lambda key: key.startswith("fixed_prefix.")  # noqa: E731
+    total = lambda counts: sum(v for k, v in counts.items() if not fixed(k))  # noqa: E731
+    found = []
+    if total(after) > total(before):
+        found.append("{0}: total {1} -> {2}".format(PROMPT_SIZES, total(before), total(after)))
+    for key in sorted(k for k in after if fixed(k) and k in before):  # a new role's prefix starts its own ratchet
+        if after[key] > before[key]:
+            found.append("{0}: {1}: {2} -> {3}".format(PROMPT_SIZES, key, before[key], after[key]))
+    return found
+
+
+def baseline_raises(change):
+    """(failure lines, notes) for the count baselines the change edits, the base's against the merge's."""
+    paths = sorted(path for path in change.touched if is_baseline(path))
+    if not paths:
+        return [], []
+    base_texts = change.repo.blobs(change.base, paths)
+    merged = change.as_merged(paths)
+    moved = None
+    failures, notes = [], []
+    for path in paths:
+        if path not in base_texts or merged[path] is None:
+            continue  # a new baseline (a new ratchet) or one the change removes: nothing rises
+        if merged[path] is CONFLICT:
+            notes.append("{0}: conflicts with the base; baseline not checked".format(path))
+            continue
+        try:
+            before = baseline_counts(path, base_texts[path])
+        except (ValueError, UnicodeDecodeError) as error:
+            notes.append("{0}: the base's copy does not read as counts ({1}); baseline not checked".format(path, error))
+            continue
+        try:
+            after = baseline_counts(path, merged[path])
+        except (ValueError, UnicodeDecodeError) as error:
+            failures.append("{0}: the merge's copy does not read as counts: {1}".format(path, error))
+            continue
+        if path == PROMPT_SIZES:
+            failures.extend(prompt_size_raises(before, after))
+            continue
+        if moved is None:
+            moved = change.repo.renames(change.base, change.head)
+        failures.extend(raised_entries(path, before, after, moved))
+    if any(": adds " in line or " -> " in line for line in failures):
+        failures.insert(0, "changed ratchets: the merge raises a baseline; baselines only go down, so fix the new "
+                           "findings instead of recording them (docs/operations/testing.md, \"Count ratchets\"):")
+    return failures, notes
+
+
 def check(root, base, head):
     """(failure lines, notes, number of files checked) for merging head onto base."""
     change = Change(Repository(root), base, head)
     failures, notes, checked = [], [], set()
-    found, skipped = global_failures(change)
-    failures.extend(found)
-    notes.extend(skipped)
+    for gate in (global_failures, baseline_raises, round_files):
+        found, skipped = gate(change)
+        failures.extend(found)
+        notes.extend(skipped)
     for ratchet in RATCHETS:
         found, skipped = ratchet_failures(change, ratchet)
         failures.extend(found)
@@ -333,7 +558,7 @@ def main(argv=None):
         print("\n".join(failures), file=sys.stderr)
         return 1
     print("changed ratchets: {0} changed file(s) under the fixed-sleep, web font and everyday-copy ratchets; the "
-          "merge adds no failure".format(checked))
+          "merge adds no failure and raises no baseline".format(checked))
     return 0
 
 

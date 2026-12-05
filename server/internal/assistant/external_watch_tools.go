@@ -132,6 +132,7 @@ func (s *Service) toolWatchSource(ctx context.Context, call ToolCall, raw json.R
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
+		s.broadcastWatchesChanged(ctx)
 		return watchToolJSONResult(map[string]any{"watch": saved})
 	case "resume":
 		text, err := s.resumeExternalWatchTool(ctx, call, store, space, in)
@@ -153,6 +154,7 @@ func (s *Service) toolWatchSource(ctx context.Context, call ToolCall, raw json.R
 		if err := store.DeleteExternalWatch(ctx, in.WatchID); err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
+		s.broadcastWatchesChanged(ctx)
 		return watchToolJSONResult(map[string]any{"deleted": true, "watch_id": in.WatchID})
 	default:
 		return proto.TextResult("action must be create, list, pause, resume, or delete", true)
@@ -196,6 +198,7 @@ func (s *Service) createExternalWatchTool(ctx context.Context, call ToolCall, st
 		if err != nil {
 			return "", err
 		}
+		s.broadcastWatchesChanged(ctx)
 		raw, err := json.Marshal(map[string]any{"watch": saved})
 		return string(raw), err
 	}
@@ -257,6 +260,7 @@ func (s *Service) resumeExternalWatchTool(ctx context.Context, call ToolCall, st
 			}
 			return "", err
 		}
+		s.broadcastWatchesChanged(ctx)
 		raw, err := json.Marshal(map[string]any{"watch": saved})
 		return string(raw), err
 	}

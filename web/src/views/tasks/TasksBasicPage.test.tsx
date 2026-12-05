@@ -4,9 +4,17 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTaskCache, getCachedTaskList } from "../../features/tasks";
 import { t } from "../../i18n";
+import { SIDEBAR_DEFAULT } from "../../lib/layout";
 import { MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
 import { reset } from "../../lib/store";
+import { RESIZE_STEP } from "../../ui/ResizeHandle";
+import {
+  TASKS_SPLIT_DEFAULT,
+  TASKS_SPLIT_MAX,
+  TASKS_SPLIT_MIN,
+  TASKS_SPLIT_WIDTH_KEY,
+} from "./tasks-split-layout";
 import { TasksBasicPage } from "./TasksBasicPage";
 import { TaskDetailView } from "./TaskDetailView";
 
@@ -371,8 +379,11 @@ describe("TasksBasicPage", () => {
     expect(host.textContent).toContain("Completed migration");
     expect(host.textContent).not.toContain("Review API contract");
 
-    // Quick create task.
-    const newBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.new_task")))!;
+    // Quick create task (compact header button keeps full accessible label).
+    const newBtn = host.querySelector<HTMLButtonElement>('[data-testid="tasks-new-btn"]')!;
+    expect(newBtn).not.toBeNull();
+    expect(newBtn.textContent?.trim()).toBe(t("tasks-core.new_task_short"));
+    expect(newBtn.getAttribute("aria-label")).toBe(t("tasks-core.new_task"));
     act(() => newBtn.click());
     await flush();
     const form = host.querySelector<HTMLFormElement>('[data-testid="tasks-create-form"]')!;
@@ -1453,8 +1464,16 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(patches).toEqual([{ title: "Refined task title" }]);
     expect(host.querySelector('[data-testid="task-title-display"]')?.textContent).toBe("Refined task title");
 
-    // 5. Click notes -> edit -> Cmd/Ctrl+Enter saves via editTask PATCH.
-    act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-notes-display"]')!.click());
+    // 5. Reading notes are NOT wrapped in a button (text is freely selectable); clicking reading text does not open editor.
+    const notesDisplay = host.querySelector<HTMLElement>('[data-testid="task-notes-display"]')!;
+    expect(notesDisplay.tagName).toBe("DIV");
+    expect(notesDisplay.closest("button")).toBeNull();
+    act(() => notesDisplay.click());
+    await flush();
+    expect(host.querySelector('[data-testid="task-notes-input"]')).toBeNull();
+
+    // Clicking the dedicated Edit button enters edit mode -> Cmd/Ctrl+Enter saves via editTask PATCH.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-notes-edit-btn"]')!.click());
     await flush();
     const notesInput1 = host.querySelector<HTMLTextAreaElement>('[data-testid="task-notes-input"]')!;
     act(() => setTextarea(notesInput1, "Updated notes line"));
@@ -1469,7 +1488,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
 
     // 6. Save failure preserves user's input in edit mode and surfaces inline error.
     failNextPatch = true;
-    act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-notes-display"]')!.click());
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-notes-edit-btn"]')!.click());
     await flush();
     const notesInput2 = host.querySelector<HTMLTextAreaElement>('[data-testid="task-notes-input"]')!;
     act(() => {
@@ -1480,5 +1499,810 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     await flush();
     expect(host.querySelector<HTMLTextAreaElement>('[data-testid="task-notes-input"]')?.value).toBe("Draft kept on failure");
     expect(host.querySelector('[data-testid="task-notes-error"]')).not.toBeNull();
+  });
+
+  it("omits single top-bar Open PR button, promotes multi-PR/Issue links above Markdown notes, and folds long Markdown descriptions with toggle (P4-18b)", async () => {
+    const longMarkdownNotes = [
+      "### Implementation plan",
+      "",
+      "Deliver **structured above-the-fold layout** using `TaskDetailView.tsx` and `task-detail.css`.",
+      "",
+      "- Remove the misleading single top-bar `Open PR` button",
+      "- List every delivery PR, linked issue, and doc right below subtasks",
+      "- Render `task.notes` with Markdown and fold long instructions by default",
+      "- Preserve free text selection without accidental edit mode triggers",
+      "- Verify dark and light themes at default and large text sizes",
+      "- Run full Web CI gates and count ratchets before opening PR",
+    ].join("\n");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        if (url.endsWith("/timeline")) return json({ id: "todo_p418b", manager: "team-mgr", events: [] });
+        return json({
+          ...makeRichDetail({
+            id: "todo_p418b",
+            title: "Refactor Task Detail Structured Layout",
+            notes: longMarkdownNotes,
+            images: [],
+            ask: null,
+            start_error: "",
+            wait: { kind: "external", reason: "Waiting on PR review across 2 pull requests" },
+          }),
+          links: [
+            {
+              id: "lk_pr_1",
+              kind: "github_pr",
+              external_ref: "nwverse/persona#22101",
+              role: "delivery",
+              delivery_state: "open",
+              label: "feat(web): structured task detail layout",
+              url: "https://github.com/nwverse/persona/pull/22101",
+              created_at: "2026-12-01T08:20:00Z",
+              updated_at: "2026-12-01T08:20:00Z",
+            },
+            {
+              id: "lk_pr_2",
+              kind: "github_pr",
+              external_ref: "nwverse/persona#22102",
+              role: "delivery",
+              delivery_state: "merged",
+              label: "fix(web): deduplicate direction and project labels",
+              url: "https://github.com/nwverse/persona/pull/22102",
+              created_at: "2026-12-01T08:25:00Z",
+              updated_at: "2026-12-01T08:25:00Z",
+            },
+            {
+              id: "lk_issue_1",
+              kind: "github_issue",
+              external_ref: "nwverse/persona#19908",
+              role: "delivery",
+              label: "Tasks Architecture & Workspace Evolution",
+              url: "https://github.com/nwverse/persona/issues/19908",
+              created_at: "2026-12-01T08:30:00Z",
+              updated_at: "2026-12-01T08:30:00Z",
+            },
+          ],
+        });
+      }),
+    );
+
+    act(() => root.render(<TaskDetailView taskId="todo_p418b" manager="team-mgr" />));
+    await flush();
+
+    // 1. Top sticky bar MUST NOT render the single misleading task-open-pr button.
+    expect(host.querySelector('[data-testid="task-open-pr"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-sticky-actions"]')?.querySelector('a')).toBeNull();
+    expect(host.querySelector('[data-testid="task-open-active-agent"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-toggle-done"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-more-menu"]')).not.toBeNull();
+
+    // 2. Wait reason renders in its own highlighted banner below meta.
+    const waitBanner = host.querySelector('[data-testid="task-detail-wait-banner"]');
+    expect(waitBanner?.textContent).toContain("Waiting on PR review across 2 pull requests");
+
+    // 3. Multi-PR & Issue links section renders ABOVE task-notes-section in DOM order.
+    const linksSection = host.querySelector<HTMLElement>('[data-testid="task-links-section"]')!;
+    const notesSection = host.querySelector<HTMLElement>('[data-testid="task-notes-section"]')!;
+    expect(linksSection).not.toBeNull();
+    expect(notesSection).not.toBeNull();
+    expect(Boolean(linksSection.compareDocumentPosition(notesSection) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    const repoHeaderAnchors = [...linksSection.querySelectorAll<HTMLAnchorElement>("a[data-repo-header-link]")];
+    expect(repoHeaderAnchors.map((a) => a.getAttribute("href"))).toEqual(["https://github.com/nwverse/persona"]);
+    const linkAnchors = [...linksSection.querySelectorAll<HTMLAnchorElement>("a[data-task-link-anchor]")];
+    expect(linkAnchors.map((a) => a.getAttribute("href"))).toEqual([
+      "https://github.com/nwverse/persona/pull/22101",
+      "https://github.com/nwverse/persona/pull/22102",
+      "https://github.com/nwverse/persona/issues/19908",
+    ]);
+    expect(linksSection.textContent).toContain("#22101");
+    expect(linksSection.textContent).toContain("#22102");
+    expect(linksSection.textContent).toContain("#19908");
+
+    // 4. Notes render real Markdown elements (heading, strong, inline code, list) inside a non-button reading container.
+    const notesDisplay = notesSection.querySelector<HTMLElement>('[data-testid="task-notes-display"]')!;
+    expect(notesDisplay.tagName).toBe("DIV");
+    expect(notesDisplay.closest("button")).toBeNull();
+    expect(notesDisplay.querySelector("h3")?.textContent).toContain("Implementation plan");
+    expect(notesDisplay.querySelector("strong")?.textContent).toContain("structured above-the-fold layout");
+    expect(notesDisplay.querySelector("code")?.textContent).toContain("TaskDetailView.tsx");
+    expect(notesDisplay.querySelectorAll("li").length).toBeGreaterThanOrEqual(6);
+
+    // 5. Long Markdown notes collapse by default with fade mask & aria-expanded toggle.
+    const notesContent = notesDisplay.querySelector<HTMLElement>(".task-detail-notes-content")!;
+    expect(notesContent.getAttribute("data-collapsed")).toBe("true");
+    expect(notesDisplay.querySelector(".task-detail-notes-fade")).not.toBeNull();
+    const toggleBtn = notesDisplay.querySelector<HTMLButtonElement>('[data-testid="task-notes-toggle"]')!;
+    expect(toggleBtn).not.toBeNull();
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(toggleBtn.textContent).toContain(t("tasks-core.notes_expand"));
+
+    // Expand -> removes fade mask and updates aria-expanded.
+    act(() => toggleBtn.click());
+    await flush();
+    expect(notesContent.getAttribute("data-collapsed")).toBe("false");
+    expect(notesDisplay.querySelector(".task-detail-notes-fade")).toBeNull();
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(toggleBtn.textContent).toContain(t("tasks-core.notes_collapse"));
+
+    // Collapse back.
+    act(() => toggleBtn.click());
+    await flush();
+    expect(notesContent.getAttribute("data-collapsed")).toBe("true");
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+
+    // 6. Short notes do NOT show collapse toggle or fade mask.
+    clearTaskCache();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        if (url.endsWith("/timeline")) return json({ id: "todo_short_notes", manager: "team-mgr", events: [] });
+        return json(
+          makeRichDetail({
+            id: "todo_short_notes",
+            title: "Short notes task",
+            notes: "Just a concise **two-word** note.",
+            images: [],
+            ask: null,
+            start_error: "",
+          }),
+        );
+      }),
+    );
+    act(() => root.render(<TaskDetailView taskId="todo_short_notes" manager="team-mgr" />));
+    await flush();
+    const shortDisplay = host.querySelector<HTMLElement>('[data-testid="task-notes-display"]')!;
+    expect(shortDisplay.querySelector("strong")?.textContent).toBe("two-word");
+    expect(shortDisplay.querySelector('[data-testid="task-notes-toggle"]')).toBeNull();
+    expect(shortDisplay.querySelector(".task-detail-notes-fade")).toBeNull();
+  });
+
+  it("aligns default split width to 284px, resizes via pointer/keyboard, persists shared key, and resets on dblclick/Enter (P4-18a)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        json({
+          tasks: [
+            {
+              id: "todo_split_1",
+              manager: "assistant",
+              title: "Verify resizable split",
+              phase: "working",
+              updated_at: "2026-12-01T10:00:00Z",
+            },
+          ],
+          counts: { open: 1, closed: 0, needs_you: 0 },
+        }),
+      ),
+    );
+
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+
+    const listPane = host.querySelector<HTMLElement>(".tasks-core-list-pane")!;
+    const splitter = host.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(TASKS_SPLIT_DEFAULT).toBe(SIDEBAR_DEFAULT);
+    expect(TASKS_SPLIT_DEFAULT).toBe(284);
+    expect(listPane.getAttribute("data-split-pane")).toBe("true");
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe("284px");
+    expect(splitter).not.toBeNull();
+    expect(splitter.getAttribute("aria-controls")).toBe(listPane.id);
+    expect(splitter.getAttribute("aria-valuemin")).toBe(String(TASKS_SPLIT_MIN));
+    expect(splitter.getAttribute("aria-valuemax")).toBe(String(TASKS_SPLIT_MAX));
+    expect(splitter.getAttribute("aria-valuenow")).toBe("284");
+
+    // Pointer drag updates live width without persisting until pointerup, clamped to [260, 480].
+    act(() => {
+      splitter.dispatchEvent(new PointerEvent("pointerdown", { clientX: 284, pointerId: 1, button: 0, bubbles: true, cancelable: true }));
+    });
+    expect(splitter.hasAttribute("data-dragging")).toBe(true);
+    act(() => {
+      window.dispatchEvent(new PointerEvent("pointermove", { clientX: 364, pointerId: 1, button: 0, bubbles: true, cancelable: true }));
+    });
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe("364px");
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBeNull();
+
+    act(() => {
+      window.dispatchEvent(new PointerEvent("pointermove", { clientX: 900, pointerId: 1, button: 0, bubbles: true, cancelable: true }));
+    });
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe(`${TASKS_SPLIT_MAX}px`);
+
+    act(() => {
+      window.dispatchEvent(new PointerEvent("pointermove", { clientX: 340, pointerId: 1, button: 0, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new PointerEvent("pointerup", { clientX: 340, pointerId: 1, button: 0, bubbles: true, cancelable: true }));
+    });
+    expect(splitter.hasAttribute("data-dragging")).toBe(false);
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe("340px");
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBe("340");
+
+    // Keyboard ArrowRight / Home / End adjust and persist.
+    act(() => {
+      splitter.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    });
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe(`${340 + RESIZE_STEP}px`);
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBe(String(340 + RESIZE_STEP));
+
+    act(() => {
+      splitter.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true }));
+    });
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe(`${TASKS_SPLIT_MIN}px`);
+
+    // Double-click resets to 284px and clears localStorage; Enter does the same.
+    act(() => {
+      splitter.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe("284px");
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBeNull();
+
+    act(() => {
+      splitter.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }));
+    });
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe(`${TASKS_SPLIT_MAX}px`);
+    act(() => {
+      splitter.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe("284px");
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBeNull();
+  });
+
+  it("uses dedicated left-aligned vertical classes for criteria and decisions, auto-links safe URLs, merges repeated titles, folds past 3 groups, and auto-expands after recording (P4-18c)", async () => {
+    const baseDecisions = [
+      {
+        id: "dec_layout",
+        todo_id: "todo_p418c",
+        question: "How to fix vertical alignment?",
+        choice: "Use dedicated vertical classes in task-detail.css instead of overriding unlayered .tasks-core-item-row.",
+        reason: "Tailwind v4 @layer utilities cannot override unlayered align-items: center (see https://example.com/docs/css-layers).",
+        source: "agent",
+        created_at: "2026-12-01T08:10:00Z",
+      },
+      {
+        id: "dec_links",
+        todo_id: "todo_p418c",
+        question: "How to handle unsafe URLs in decision text?",
+        choice: "Allow https://example.com/guide?tab=1#top and reject javascript:alert(1), data:text/html,<script>1</script>, https://user:pass@evil.example/x, and https:/admin.",
+        reason: "Reuse safeWebURL so only credential-free http(s) links become anchors.",
+        source: "agent",
+        created_at: "2026-12-01T08:15:00Z",
+      },
+      {
+        id: "dec_group",
+        todo_id: "todo_p418c",
+        question: "How should repeated titles render?",
+        choice: "Group identical trimmed titles into one compact bulleted list.",
+        reason: "Avoids repeating the same heading and timestamp for every pitfall.",
+        source: "agent",
+        created_at: "2026-12-01T08:20:00Z",
+      },
+      {
+        id: "dec_fold",
+        todo_id: "todo_p418c",
+        question: "Default disclosure threshold",
+        choice: "Show 3 groups by default and expand the rest on demand.",
+        source: "agent",
+        created_at: "2026-12-01T08:25:00Z",
+      },
+      {
+        id: "dec_pit_1",
+        todo_id: "todo_p418c",
+        question: "踩过的坑",
+        choice: "Sibling PRs touching TasksBasicPage.test.tsx may need manual rebase resolution.",
+        created_at: "2026-12-01T08:30:00Z",
+        source: "agent",
+      },
+      {
+        id: "dec_pit_2",
+        todo_id: "todo_p418c",
+        question: " 踩过的坑 ",
+        choice: "Avoid unlayered flex alignment rules that clash with Tailwind v4 utilities.",
+        reason: "Always declare explicit vertical container classes.",
+        created_at: "2026-12-01T08:35:00Z",
+        source: "agent",
+      },
+      {
+        id: "dec_pit_3",
+        todo_id: "todo_p418c",
+        question: "踩过的坑",
+        choice: "Never hardcode pixel font sizes in new CSS rules.",
+        created_at: "2026-12-01T08:40:00Z",
+        source: "agent",
+      },
+      {
+        id: "dec_outcome",
+        todo_id: "todo_p418c",
+        question: "做完的结论",
+        choice: "Shipped task detail decisions polish.\nPR: https://github.com/nwverse/persona/pull/22375。",
+        reason: "All web quality gates passed.",
+        source: "agent",
+        created_at: "2026-12-01T09:00:00Z",
+      },
+    ];
+    let currentDecisions = [...baseDecisions];
+    const postedDecisions: Record<string, unknown>[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.endsWith("/timeline")) return json({ id: "todo_p418c", manager: "team-mgr", events: [] });
+        if (method === "POST" && url === "/api/v1/tasks/todo_p418c/decisions") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { question: string; choice: string; reason?: string };
+          postedDecisions.push(body);
+          const created = {
+            id: "dec_new_user",
+            todo_id: "todo_p418c",
+            question: body.question,
+            choice: body.choice,
+            ...(body.reason ? { reason: body.reason } : {}),
+            source: "manual",
+            created_at: "2026-12-01T09:10:00Z",
+          };
+          currentDecisions = [...currentDecisions, created];
+          return json({ decision: created, inserted: true });
+        }
+        if (url.endsWith("/tasks/todo_p418c_other")) {
+          return json({
+            ...makeRichDetail({ id: "todo_p418c_other", title: "Other task", images: [], ask: null, start_error: "" }),
+            decisions: baseDecisions.map((d) => ({ ...d, todo_id: "todo_p418c_other" })),
+          });
+        }
+        return json({
+          ...makeRichDetail({ id: "todo_p418c", title: "Decisions Polish Task", images: [], ask: null, start_error: "" }),
+          decisions: currentDecisions,
+        });
+      }),
+    );
+
+    act(() => root.render(<TaskDetailView taskId="todo_p418c" manager="team-mgr" />));
+    await flush();
+
+    // 1. Criteria and decisions use dedicated left-aligned vertical classes (never .tasks-core-item-row).
+    const criteriaList = host.querySelector<HTMLElement>('[data-testid="task-criteria-list"]')!;
+    expect(criteriaList).not.toBeNull();
+    const criteriaItems = [...criteriaList.querySelectorAll("li")];
+    expect(criteriaItems.length).toBeGreaterThan(0);
+    for (const item of criteriaItems) {
+      expect(item.classList.contains("tasks-core-criteria-item")).toBe(true);
+      expect(item.classList.contains("tasks-core-item-row")).toBe(false);
+    }
+
+    const decisionsSection = host.querySelector<HTMLElement>('[data-testid="task-decisions-section"]')!;
+    expect(decisionsSection.querySelector(".tasks-core-item-row")).toBeNull();
+    expect(decisionsSection.querySelector('[data-testid="task-decisions-count"]')?.textContent).toBe("8");
+
+    // 2. Progressive disclosure: default shows 3 groups with Outcome prioritized first.
+    const defaultItems = [...decisionsSection.querySelectorAll<HTMLLIElement>(".tasks-core-decision-item")];
+    expect(defaultItems).toHaveLength(3);
+    expect(defaultItems[0].getAttribute("data-outcome")).toBe("true");
+    expect(defaultItems[0].textContent).toContain("做完的结论");
+
+    // 3. Safe URLs in choice & reason render as clickable external anchors; unsafe protocols stay plain text.
+    const defaultAnchors = [...decisionsSection.querySelectorAll<HTMLAnchorElement>(".tasks-core-decision-link")];
+    expect(defaultAnchors.map((a) => a.getAttribute("href"))).toEqual([
+      "https://github.com/nwverse/persona/pull/22375",
+      "https://example.com/docs/css-layers",
+      "https://example.com/guide?tab=1#top",
+    ]);
+    expect(defaultAnchors[0].textContent).toContain("nwverse/persona#22375");
+    expect(defaultAnchors[0].getAttribute("title")).toBe("https://github.com/nwverse/persona/pull/22375");
+    expect(defaultAnchors[0].getAttribute("target")).toBe("_blank");
+    expect(defaultAnchors[0].getAttribute("rel")).toBe("noopener noreferrer");
+    expect(decisionsSection.textContent).toContain("javascript:alert(1)");
+    expect(decisionsSection.textContent).toContain("https://user:pass@evil.example/x");
+
+    // 4. Toggle button shows remaining decision count (5) and expands to reveal grouped pitfalls.
+    const toggleBtn = decisionsSection.querySelector<HTMLButtonElement>('[data-testid="task-decisions-toggle"]')!;
+    expect(toggleBtn).not.toBeNull();
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(toggleBtn.textContent).toContain(t("tasks-core.decisions_expand", { count: 5 }));
+
+    act(() => toggleBtn.click());
+    await flush();
+
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(toggleBtn.textContent).toContain(t("tasks-core.decisions_collapse"));
+
+    const expandedItems = [...decisionsSection.querySelectorAll<HTMLLIElement>(".tasks-core-decision-item")];
+    // 8 total entries -> 1 Outcome + 4 distinct decisions + 1 merged pitfall group = 6 groups.
+    expect(expandedItems).toHaveLength(6);
+
+    const pitfallGroups = expandedItems.filter((li) => li.querySelector(".tasks-core-decision-question")?.textContent === "踩过的坑");
+    expect(pitfallGroups).toHaveLength(1);
+    expect(pitfallGroups[0].getAttribute("data-grouped")).toBe("true");
+    expect(pitfallGroups[0].querySelector('[data-testid="task-decision-group-count"]')?.textContent).toBe("3");
+    expect(pitfallGroups[0].querySelectorAll(".tasks-core-decision-point")).toHaveLength(3);
+
+    // Collapse back to 3 groups.
+    act(() => toggleBtn.click());
+    await flush();
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(decisionsSection.querySelectorAll(".tasks-core-decision-item")).toHaveLength(3);
+
+    // 5. Recording a new decision while collapsed auto-expands so the new entry is immediately visible.
+    const addBtn = [...decisionsSection.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes(t("tasks-core.decision_add")),
+    )!;
+    act(() => addBtn.click());
+    await flush();
+
+    const setInput = (el: HTMLInputElement, val: string) => {
+      const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!;
+      desc.set!.call(el, val);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    const form = decisionsSection.querySelector("form")!;
+    const inputs = [...form.querySelectorAll<HTMLInputElement>("input")];
+    expect(inputs).toHaveLength(3);
+    act(() => {
+      setInput(inputs[0], "Release cadence");
+      setInput(inputs[1], "Ship P4-18c independently");
+      setInput(inputs[2], "Keeps PR diff small and reviewable");
+    });
+    act(() => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    expect(postedDecisions).toEqual([
+      {
+        question: "Release cadence",
+        choice: "Ship P4-18c independently",
+        reason: "Keeps PR diff small and reviewable",
+      },
+    ]);
+    expect(decisionsSection.querySelector('[data-testid="task-decisions-count"]')?.textContent).toBe("9");
+    const expandedToggle = decisionsSection.querySelector<HTMLButtonElement>('[data-testid="task-decisions-toggle"]')!;
+    expect(expandedToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(decisionsSection.textContent).toContain("Ship P4-18c independently");
+
+    // 6. Switching to another task resets decisions back to default collapsed state.
+    act(() => root.render(<TaskDetailView taskId="todo_p418c_other" manager="team-mgr" />));
+    await flush();
+    const otherToggle = host.querySelector<HTMLButtonElement>('[data-testid="task-decisions-toggle"]')!;
+    expect(otherToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(host.querySelectorAll('[data-testid="task-decisions-section"] .tasks-core-decision-item')).toHaveLength(3);
+  });
+
+  it("enforces five-tier attention order, renders TodoStageBar without duplicate PR link, promotes active gates, groups GitHub/GitLab repos with quick-paste, classifies Feishu/web sources, deduplicates brief goal, and folds past agents (P4-19c)", async () => {
+    const postedLinks: Record<string, unknown>[] = [];
+    let currentLinks: Array<{
+      id: string;
+      kind: string;
+      external_ref: string;
+      role: string;
+      delivery_state?: string;
+      label?: string;
+      url?: string;
+      created_at: string;
+      updated_at: string;
+    }> = [
+      {
+        id: "lk_gh_pr",
+        kind: "github_pr",
+        external_ref: "nwverse/persona#22512",
+        role: "delivery",
+        delivery_state: "open",
+        label: "Five-tier task detail redesign",
+        url: "https://github.com/nwverse/persona/pull/22512",
+        created_at: "2026-12-01T08:20:00Z",
+        updated_at: "2026-12-01T08:20:00Z",
+      },
+      {
+        id: "lk_gh_issue",
+        kind: "github_issue",
+        external_ref: "nwverse/persona#19908",
+        role: "reference",
+        label: "Tasks architecture evolution",
+        url: "https://github.com/nwverse/persona/issues/19908",
+        created_at: "2026-12-01T08:21:00Z",
+        updated_at: "2026-12-01T08:21:00Z",
+      },
+      {
+        id: "lk_gl_mr",
+        kind: "gitlab_mr",
+        external_ref: "platform/core!42",
+        role: "delivery",
+        delivery_state: "merged",
+        label: "Add pipeline hook",
+        url: "https://gitlab.com/platform/core/-/merge_requests/42",
+        created_at: "2026-12-01T08:22:00Z",
+        updated_at: "2026-12-01T08:22:00Z",
+      },
+      {
+        id: "lk_feishu_doc",
+        kind: "lark_doc",
+        external_ref: "docs.feishu.cn/docx/abc123",
+        role: "reference",
+        label: "Q4 Product Spec",
+        url: "https://docs.feishu.cn/docx/abc123",
+        created_at: "2026-12-01T08:23:00Z",
+        updated_at: "2026-12-01T08:23:00Z",
+      },
+      {
+        id: "lk_feishu_chat",
+        kind: "lark_chat",
+        external_ref: "oc_release_group",
+        role: "context",
+        label: "Release Sync Thread",
+        url: "https://applink.feishu.cn/im/chat/oc_release_group",
+        created_at: "2026-12-01T08:24:00Z",
+        updated_at: "2026-12-01T08:24:00Z",
+      },
+      {
+        id: "lk_web",
+        kind: "url",
+        external_ref: "design.example.com/tokens",
+        role: "reference",
+        label: "Token Reference",
+        url: "https://design.example.com/tokens",
+        created_at: "2026-12-01T08:25:00Z",
+        updated_at: "2026-12-01T08:25:00Z",
+      },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.endsWith("/timeline")) {
+          return json({
+            id: "todo_p419c",
+            manager: "team-mgr",
+            events: [
+              { kind: "created", at: "2026-12-01T08:00:00Z" },
+              { kind: "started", at: "2026-12-01T08:10:00Z" },
+            ],
+          });
+        }
+        if (method === "POST" && url === "/api/v1/tasks/todo_p419c/links") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          postedLinks.push(body);
+          const created = {
+            id: `lk_added_${postedLinks.length}`,
+            kind: String(body.kind ?? "url"),
+            external_ref: String(body.external_ref ?? ""),
+            role: String(body.role ?? "reference"),
+            label: body.label ? String(body.label) : undefined,
+            url: body.url ? String(body.url) : undefined,
+            created_at: "2026-12-01T11:00:00Z",
+            updated_at: "2026-12-01T11:00:00Z",
+          };
+          currentLinks = [...currentLinks, created];
+          return json({ link: created });
+        }
+        if (url.endsWith("/tasks/todo_p419c_empty")) {
+          return json({
+            task: {
+              id: "todo_p419c_empty",
+              manager: "team-mgr",
+              title: "Brand new task",
+              notes: "Fresh notes float to top.",
+              phase: "idle",
+              stage: "plan",
+              stage_kind: "general",
+              created_at: "2026-12-01T08:00:00Z",
+              updated_at: "2026-12-01T08:00:00Z",
+              done_at: null,
+              quiet: false,
+              agents: [],
+            },
+            criteria: [],
+            rounds: [],
+            decisions: [],
+            gates: [],
+            links: [],
+          });
+        }
+        if (url.endsWith("/tasks/todo_p419c_done")) {
+          return json({
+            ...makeRichDetail({
+              id: "todo_p419c_done",
+              title: "Shipped release",
+              phase: "done",
+              stage: "merge",
+              stage_kind: "code",
+              done_at: "2026-12-01T12:00:00Z",
+              ask: null,
+              start_error: "",
+              images: [],
+            }),
+            links: [],
+            gates: [],
+          });
+        }
+        return json({
+          ...makeRichDetail({
+            id: "todo_p419c",
+            title: "Ship Core Tasks Web UI",
+            stage: "review",
+            stage_kind: "code",
+            images: [],
+            brief: {
+              id: "brief_dup",
+              created_at: "2026-12-01T08:00:00Z",
+              started_by: "owner",
+              goal: "Ship Core Tasks Web UI",
+              out_of_bounds: ["No server changes"],
+            },
+            agents: [
+              {
+                machine_id: "mac-studio",
+                session_id: "sess_live",
+                linked_at: "2026-12-01T09:00:00Z",
+                title: "Live Frontend Worker",
+                agent: "claude",
+              },
+              {
+                machine_id: "mac-studio",
+                session_id: "sess_old_1",
+                linked_at: "2026-12-01T07:00:00Z",
+                released_at: "2026-12-01T07:45:00Z",
+                title: "Past Research Worker",
+                agent: "codex",
+              },
+            ],
+          }),
+          gates: [
+            {
+              id: "blk_active",
+              kind: "pr_merged",
+              target: "https://github.com/nwverse/persona/pull/22512",
+              state: "active",
+              edge_epoch: 1,
+              created_at: "2026-12-01T08:10:00Z",
+              updated_at: "2026-12-01T08:10:00Z",
+            },
+            {
+              id: "blk_done",
+              kind: "todo_done",
+              target: "todo_prereq_1",
+              state: "satisfied",
+              edge_epoch: 1,
+              created_at: "2026-12-01T07:00:00Z",
+              updated_at: "2026-12-01T07:30:00Z",
+            },
+          ],
+          links: currentLinks,
+        });
+      }),
+    );
+
+    act(() => root.render(<TaskDetailView taskId="todo_p419c" manager="team-mgr" />));
+    await flush();
+
+    // 1. Tier 1: TodoStageBar renders 6 steps with current="review" and NO duplicate PR anchor inside it.
+    const stageBar = host.querySelector<HTMLElement>('[data-testid="task-detail-stage-bar"]')!;
+    expect(stageBar).not.toBeNull();
+    expect(stageBar.querySelectorAll("ol > li")).toHaveLength(6);
+    expect(stageBar.querySelector('li[data-stage="review"]')?.getAttribute("data-state")).toBe("current");
+    expect(stageBar.querySelector('li[data-stage="develop"]')?.getAttribute("data-state")).toBe("done");
+    expect(stageBar.querySelector('li[data-stage="merge"]')?.getAttribute("data-state")).toBe("ahead");
+    expect(stageBar.querySelector("a")).toBeNull();
+
+    // 2. Five-tier DOM ordering:
+    // Tier 1 (stageBar -> startError -> askCard -> waitBanner -> activeGates)
+    // -> Tier 2 (links) -> Tier 3 (brief -> agents -> externalRun)
+    // -> Tier 4 (decisions -> notes) -> Tier 5 (gatesHistory -> timeline)
+    const orderedTestIds = [
+      "task-detail-stage-bar",
+      "task-start-error",
+      "task-ask-card",
+      "task-detail-wait-banner",
+      "task-gates-section",
+      "task-links-section",
+      "task-brief-section",
+      "task-agents-section",
+      "task-external-run-section",
+      "task-decisions-section",
+      "task-notes-section",
+      "task-gates-history",
+      "task-timeline-section",
+    ];
+    const orderedNodes = orderedTestIds.map((id) => {
+      const el = host.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+      expect(el, `missing ${id}`).not.toBeNull();
+      return el!;
+    });
+    for (let i = 0; i < orderedNodes.length - 1; i++) {
+      const follows = Boolean(
+        orderedNodes[i].compareDocumentPosition(orderedNodes[i + 1]) & Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+      expect(follows, `${orderedTestIds[i]} should precede ${orderedTestIds[i + 1]}`).toBe(true);
+    }
+
+    // Active gate is promoted in Tier 1; satisfied historical gate is folded at bottom near timeline.
+    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).toContain("pull/22512");
+    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).not.toContain("todo_prereq_1");
+    const gatesHistory = host.querySelector<HTMLDetailsElement>('[data-testid="task-gates-history"]')!;
+    expect(gatesHistory.open).toBe(false);
+    expect(gatesHistory.textContent).toContain("todo_prereq_1");
+
+    // 3. Tier 2: GitHub & GitLab grouped repo cards + Feishu/Web typed cards + quick-paste URL mount.
+    const repoGroups = [...host.querySelectorAll<HTMLElement>('[data-testid="task-links-repo-group"]')];
+    expect(repoGroups).toHaveLength(2);
+    expect(repoGroups[0].getAttribute("data-repo-provider")).toBe("github");
+    expect(repoGroups[0].querySelector('[data-repository-mark="github"]')).not.toBeNull();
+    expect(repoGroups[0].textContent).toContain("github.com/nwverse/persona");
+    expect(repoGroups[0].querySelector('[data-testid="task-links-repo-count"]')?.textContent).toBe("2");
+    expect(repoGroups[0].textContent).toContain("#22512");
+    expect(repoGroups[0].textContent).toContain("#19908");
+    expect(repoGroups[0].textContent).toContain(t("tasks-core.link_state_open"));
+
+    expect(repoGroups[1].getAttribute("data-repo-provider")).toBe("gitlab");
+    expect(repoGroups[1].querySelector('[data-repository-mark="gitlab"]')).not.toBeNull();
+    expect(repoGroups[1].textContent).toContain("gitlab.com/platform/core");
+    expect(repoGroups[1].textContent).toContain("!42");
+    expect(repoGroups[1].textContent).toContain(t("tasks-core.link_state_merged"));
+
+    const otherItems = [...host.querySelectorAll<HTMLElement>('[data-testid="task-links-other-item"]')];
+    expect(otherItems.map((el) => el.getAttribute("data-source-type"))).toEqual(["lark_doc", "lark_chat", "web"]);
+    expect(otherItems[0].textContent).toContain(t("tasks-core.link_kind_lark_doc"));
+    expect(otherItems[1].textContent).toContain(t("tasks-core.link_kind_lark_chat"));
+    expect(otherItems[2].textContent).toContain("design.example.com");
+
+    // Inline quick-paste bar: rejects invalid URL, then parses & mounts GitHub PR and GitLab Issue in one click.
+    const setInput = (el: HTMLInputElement, val: string) => {
+      const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!;
+      desc.set!.call(el, val);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const quickForm = host.querySelector<HTMLFormElement>('[data-testid="task-links-quick-paste-form"]')!;
+    const quickInput = host.querySelector<HTMLInputElement>('[data-testid="task-links-quick-paste-input"]')!;
+    act(() => setInput(quickInput, "https://docs.example.com/not-a-pr"));
+    act(() => quickForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    await flush();
+    expect(host.querySelector('[data-testid="task-links-quick-paste-error"]')).not.toBeNull();
+    expect(postedLinks).toHaveLength(0);
+
+    act(() => setInput(quickInput, "https://github.com/nwverse/persona/pull/22999"));
+    act(() => quickForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    await flush();
+    expect(postedLinks[0]).toEqual({
+      kind: "github_pr",
+      external_ref: "nwverse/persona#22999",
+      role: "delivery",
+      url: "https://github.com/nwverse/persona/pull/22999",
+    });
+
+    act(() => setInput(quickInput, "https://github.com/nwverse/persona/issues/23001"));
+    act(() => quickForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    await flush();
+    expect(postedLinks[1]).toEqual({
+      kind: "github_issue",
+      external_ref: "nwverse/persona#23001",
+      role: "reference",
+      url: "https://github.com/nwverse/persona/issues/23001",
+    });
+
+    // 4. Tier 3: Brief goal matching task.title is hidden; criteria progress count renders; past agents fold by default.
+    expect(host.querySelector('[data-testid="task-brief-goal"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-criteria-progress"]')?.textContent).toContain("1/2");
+    expect(host.querySelectorAll('[data-testid="task-agent-row"][data-agent-active="true"]')).toHaveLength(1);
+    expect(host.querySelector('[data-testid="task-agents-history-list"]')).toBeNull();
+    const agentsToggle = host.querySelector<HTMLButtonElement>('[data-testid="task-agents-history-toggle"]')!;
+    expect(agentsToggle.getAttribute("aria-expanded")).toBe("false");
+    act(() => agentsToggle.click());
+    await flush();
+    expect(agentsToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelectorAll('[data-testid="task-agent-row"][data-agent-active="false"]')).toHaveLength(1);
+
+    // 5. General stage_kind & empty new task: stage bar and empty links section stay hidden; notes sit right below hero.
+    act(() => root.render(<TaskDetailView taskId="todo_p419c_empty" manager="team-mgr" />));
+    await flush();
+    expect(host.querySelector('[data-testid="task-detail-stage-bar"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-links-section"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-notes-display"]')?.textContent).toContain("Fresh notes float to top.");
+
+    // 6. Terminal task renders Done step in TodoStageBar.
+    act(() => root.render(<TaskDetailView taskId="todo_p419c_done" manager="team-mgr" />));
+    await flush();
+    const doneBar = host.querySelector<HTMLElement>('[data-testid="task-detail-stage-bar"]')!;
+    expect(doneBar.querySelector('li[data-stage="done"]')?.getAttribute("data-state")).toBe("done");
   });
 });

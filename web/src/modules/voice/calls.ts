@@ -10,6 +10,7 @@
 // call starts, together with the page's parts for it (`ui`); until then the call's types are all this module takes from it.
 import { useSyncExternalStore } from "react";
 import { reportBoundary } from "../../lib/error-reports";
+import { sameManager } from "../../lib/manager-choice";
 import { closeContexts, openContexts, type VoiceContexts } from "./audio-contexts";
 import { showOutside } from "./outside";
 import type { VoiceConversation, VoiceDeps, VoiceSnapshot } from "./conversation";
@@ -96,7 +97,7 @@ function setCurrent(next: Current | null) {
 
 /** `ui`: the page's own code for a call (its bar, chat/VoiceCall.tsx), loaded with the call's: the first call
  *  is on only once both are in, so the bar draws at once in the composer's place. */
-type Start = VoiceOwner & { extensionID: string; recent: VoiceLine[]; label: string; deps?: VoiceDeps; ui?: () => Promise<unknown> };
+type Start = VoiceOwner & { extensionID: string; manager?: string; recent: VoiceLine[]; label: string; deps?: VoiceDeps; ui?: () => Promise<unknown> };
 
 function loadStack(ui?: () => Promise<unknown>): Promise<CallStack> {
   return (loading ??= Promise.all([import("./call-stack"), ui?.()]).then(
@@ -126,14 +127,14 @@ function dropPending() {
 function startNow(s: CallStack, o: Start, contexts?: VoiceContexts): VoiceConversation {
   if (current) {
     const c = current.call;
-    if (c.mid === o.mid && c.sid === o.sid && c.extensionID === o.extensionID && current.owner === o.owner) {
+    if (c.mid === o.mid && c.sid === o.sid && c.extensionID === o.extensionID && sameManager(c.manager, o.manager) && current.owner === o.owner) {
       if (c.over) void c.restart();
       return c;
     }
     c.end({ kind: "replaced" });
     setCurrent(null);
   }
-  const call = new s.VoiceConversation({ mid: o.mid, sid: o.sid, extensionID: o.extensionID, recent: o.recent, deps: o.deps ?? s.browserDeps(o.mid, o.sid, o.extensionID, contexts) });
+  const call = new s.VoiceConversation({ mid: o.mid, sid: o.sid, extensionID: o.extensionID, manager: o.manager, recent: o.recent, deps: o.deps ?? s.browserDeps(o.mid, o.sid, o.extensionID, contexts, o.manager) });
   setCurrent({ call, owner: o.owner, label: o.label, since: Date.now(), over: false });
   void call.begin();
   return call;
@@ -147,7 +148,7 @@ export const voiceCalls = {
    *  left, another start took its place, or the code would not load: reported, and the next tap tries again). */
   start(o: Start): Promise<VoiceConversation | null> {
     if (stack) return Promise.resolve(startNow(stack, o));
-    if (pending && samePage(pending.start, o) && pending.start.extensionID === o.extensionID) return pending.done;
+    if (pending && samePage(pending.start, o) && pending.start.extensionID === o.extensionID && sameManager(pending.start.manager, o.manager)) return pending.done;
     dropPending();
     const mine: Pending = { start: o, contexts: o.deps ? undefined : openContexts(DEFAULT_OUTPUT_RATE), done: Promise.resolve(null) };
     pending = mine;

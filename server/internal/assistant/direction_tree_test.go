@@ -1,12 +1,17 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -14,55 +19,6 @@ import (
 
 // The direction tree (direction_tree.go, #4352): grouping by supervisor, the secretary group, the task states and
 // counts, the Agents and the Agents under them, the route and the apps' event. All ids are placeholders.
-
-const treeMain = "conv_main"
-
-// treeEnv is directionEnv with a main conversation and two current leaders, A and B.
-func treeEnv(t *testing.T) *todoEventEnv {
-	t.Helper()
-	e := directionEnv(t, &memStore{})
-	setSettings(t, e.s, func(v *Settings) { v.Main = treeMain })
-	e.title("conv_lead_a", "1110 | 功能 | Android parity")
-	e.title("conv_lead_b", "1110 | 功能 | Push relay")
-	e.leaders("conv_lead_a", "conv_lead_b")
-	e.syncLeaders()
-	return e
-}
-
-// task is a new to-do changed by fn.
-func (e *todoEventEnv) task(title string, fn func(*Todo)) string {
-	e.t.Helper()
-	id := e.create(title).ID
-	e.s.todos.mu.Lock()
-	if fn != nil {
-		todo := e.s.todos.todos[id]
-		e.s.todos.indexTodoLocked(todo, false)
-		fn(todo)
-		e.s.todos.indexTodoLocked(todo, true)
-	}
-	e.s.todos.mu.Unlock()
-	return id
-}
-
-func supervisedBy(sup string) func(*Todo) {
-	return func(t *Todo) {
-		t.DirectionID = sup
-		t.Supervision = &Supervision{Supervisor: sup}
-	}
-}
-
-func (e *todoEventEnv) tree() directionTree {
-	e.t.Helper()
-	return e.s.directionTree(context.Background(), time.Now())
-}
-
-func taskIDs(d treeDirection) []string {
-	var out []string
-	for _, t := range d.Tasks {
-		out = append(out, t.ID)
-	}
-	return out
-}
 
 func sortedIDs(ids ...string) []string {
 	out := slices.Clone(ids)
@@ -359,15 +315,19 @@ func TestDirectionTreeNestsSpawnedAndSubAgents(t *testing.T) {
 
 func TestDirectionTreeStoppedSubagentSnapshot(t *testing.T) {
 	e := treeEnv(t)
-	e.task("Review", func(t *Todo) {
+	id := e.task("Review", func(t *Todo) {
 		t.DirectionID = "conv_lead_a"
 		t.Supervision = &Supervision{Supervisor: "conv_lead_a"}
 		t.Agents = []TodoAgent{{MachineID: "mac", SessionID: "root"}}
 	})
+	e.s.todos.mu.Lock()
+	e.s.todos.activeBySession[[2]string{"mac", "root"}] = id
+	e.s.todos.mu.Unlock()
 	root := proto.Session{MachineID: "mac", SessionID: "root", State: proto.StateIdle}
 	read := func() treeDirection {
 		t.Helper()
 		e.f.setSessions("mac", root)
+		e.s.directionTreeSessions(DeviceSessions{MachineID: "mac", Sessions: []proto.Session{root}})
 		rec := httptest.NewRecorder()
 		e.s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/directions/tree", nil))
 		var tree directionTree
@@ -472,16 +432,126 @@ func TestDirectionTreeRouteShape(t *testing.T) {
 	}
 }
 
-func (e *todoEventEnv) directionsEvents() int {
-	e.f.mu.Lock()
-	defer e.f.mu.Unlock()
-	n := 0
-	for _, ev := range e.f.events {
-		if ev == "directions" {
-			n++
-		}
+func TestDirectionTreeSharesChangedBuild(t *testing.T) {
+	for _, order := range []string{"notification first", "GET first"} {
+		t.Run(order, func(t *testing.T) {
+			env := treeEnv(t)
+			session := proto.Session{MachineID: "mac", SessionID: "s-run", State: proto.StateWorking, Title: "Run"}
+			env.f.setSessions("mac", session)
+			id := env.task("A's task", func(todo *Todo) {
+				supervisedBy("conv_lead_a")(todo)
+				todo.Agents = []TodoAgent{{MachineID: "mac", SessionID: session.SessionID}}
+			})
+			env.s.todos.mu.Lock()
+			env.s.todos.activeBySession[[2]string{"mac", session.SessionID}] = id
+			env.s.todos.mu.Unlock()
+			env.task("Secretary's task", supervisedBy(treeMain))
+			env.s.directionTreeSync(context.Background())
+			previous := env.s.dtree.digest
+			events := env.directionsEvents()
+
+			session.State = proto.StateNeedsYou
+			env.f.setSessions("mac", session)
+			env.s.directionTreeSessions(DeviceSessions{MachineID: "mac", Sessions: []proto.Session{session}})
+			want, err := json.Marshal(env.tree())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sha256.Sum256(want) == previous {
+				t.Fatal("fixture did not change the tree")
+			}
+
+			var calls []DeviceCall
+			ctx := context.WithValue(context.Background(), deviceCallsForTest{}, &calls)
+			if order == "notification first" {
+				env.s.directionTreeSync(ctx)
+			}
+			var clients sync.WaitGroup
+			for range 4 {
+				clients.Go(func() {
+					recorder := httptest.NewRecorder()
+					req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/assistant/directions/tree", nil)
+					env.s.ServeHTTP(recorder, req)
+					if recorder.Code != http.StatusOK || recorder.Body.String() != string(want)+"\n" {
+						t.Errorf("GET did not return the fresh tree in wire order: %d %s; want %s", recorder.Code, recorder.Body, want)
+					}
+				})
+			}
+			clients.Wait()
+			if order == "GET first" {
+				env.s.directionTreeSync(ctx)
+			}
+			if env.s.dtree.digest != sha256.Sum256(want) || env.directionsEvents() != events+1 {
+				t.Fatal("the changed tree was not announced exactly once with the GET body's digest")
+			}
+			builds := 0
+			for _, call := range calls {
+				if call.Method == DeviceSessionsList && call.Device == "mac" {
+					builds++
+				}
+			}
+			if builds != 1 {
+				t.Fatalf("tree builds for one change and four GETs: got %d, want 1", builds)
+			}
+		})
 	}
-	return n
+}
+
+func TestDirectionTreeDoesNotCacheAcrossClockChange(t *testing.T) {
+	env := treeEnv(t)
+	setTodosV2Enabled(t, env.s, false)
+	env.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-idle", State: proto.StateIdle})
+	id := env.task("Stopped task", func(todo *Todo) {
+		supervisedBy("conv_lead_a")(todo)
+		todo.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-idle"}}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		env.s.todos.mu.Lock()
+		todo := env.s.todos.todos[id]
+		todo.CreatedAt = time.Now().Add(-2 * time.Hour).Add(time.Second)
+		todo.UpdatedAt = todo.CreatedAt
+		env.s.todos.mu.Unlock()
+		env.s.directionTreeSoon()
+		read := func() string {
+			w := httptest.NewRecorder()
+			env.s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/directions/tree", nil))
+			var tree directionTree
+			if err := json.Unmarshal(w.Body.Bytes(), &tree); err != nil || w.Code != http.StatusOK {
+				t.Fatalf("GET: %d %s (%v)", w.Code, w.Body, err)
+			}
+			return tree.Directions[0].Tasks[0].State
+		}
+		if state := read(); state != treeWorking {
+			t.Fatalf("before the stuck deadline: %s", state)
+		}
+		<-time.After(time.Second)
+		if state := read(); state != treeStuck {
+			t.Fatalf("at the stuck deadline without a notification: %s", state)
+		}
+	})
+}
+
+func TestDirectionTreeDiscardsBuildInvalidatedDuringRead(t *testing.T) {
+	env := treeEnv(t)
+	session := proto.Session{MachineID: "mac", SessionID: "s-run", State: proto.StateWorking}
+	env.f.setSessions("mac", session)
+	id := env.task("Task", supervisedBy("conv_lead_a"))
+	if err := env.s.linkTodoAgent(t.Context(), id, "mac", session.SessionID, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	directionArmAfterList(env.f, "mac", func() bool {
+		session.State = proto.StateNeedsYou
+		env.f.setSessions("mac", session)
+		env.s.directionTreeSessions(DeviceSessions{MachineID: "mac", Sessions: []proto.Session{session}})
+		return false
+	})
+	ctx := listHooked(t.Context())
+	recorder := httptest.NewRecorder()
+	env.s.ServeHTTP(recorder, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/assistant/directions/tree", nil))
+	want, err := json.Marshal(env.tree())
+	if err != nil || recorder.Code != http.StatusOK || recorder.Body.String() != string(want)+"\n" {
+		t.Fatalf("GET returned the invalidated build: %d %s; want %s (%v)", recorder.Code, recorder.Body, want, err)
+	}
 }
 
 func TestDirectionTreeEventOnlyWhenTheTreeChanged(t *testing.T) {
@@ -513,6 +583,7 @@ func TestDirectionTreeEventOnlyWhenTheTreeChanged(t *testing.T) {
 
 	// A leader's name changed: the tree changed.
 	e.title("conv_lead_a", "1110 | 功能 | Android parity v2")
+	e.s.directionTreeSoon()
 	e.s.directionTreeSync(ctx)
 	if n := e.directionsEvents(); n != first+2 {
 		t.Fatalf("a renamed direction: %d", n)
@@ -521,10 +592,13 @@ func TestDirectionTreeEventOnlyWhenTheTreeChanged(t *testing.T) {
 	// An agent's session state changed.
 	e.s.todos.mu.Lock()
 	e.s.todos.todos[id].Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-1"}}
+	e.s.todos.activeBySession[[2]string{"mac", "s-1"}] = id
 	e.s.todos.mu.Unlock()
 	e.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-1", State: proto.StateWorking})
+	e.s.directionTreeSessions(DeviceSessions{MachineID: "mac"})
 	e.s.directionTreeSync(ctx)
 	e.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-1", State: proto.StateNeedsYou})
+	e.s.directionTreeSessions(DeviceSessions{MachineID: "mac"})
 	e.s.directionTreeSync(ctx)
 	if n := e.directionsEvents(); n != first+4 {
 		t.Fatalf("an agent's state: %d", n)
@@ -601,19 +675,6 @@ func TestDirectionTreeCountsAddUpToTheOpenCount(t *testing.T) {
 	if sec := taskIDs(ds[len(ds)-1]); !slices.Contains(sec, ask) || !slices.Contains(sec, concern) {
 		t.Fatalf("the secretary's tasks: %v, want the ask to-do %s and the concern %s", sec, ask, concern)
 	}
-}
-
-// askTask is an open to-do as an expired question becomes one (ask_todo.go): its id starts with askTodoPrefix.
-func (e *todoEventEnv) askTask(title string) string {
-	e.t.Helper()
-	id := e.task(title, nil)
-	e.s.todos.mu.Lock()
-	t := e.s.todos.todos[id]
-	delete(e.s.todos.todos, id)
-	t.ID = askTodoPrefix + "q1"
-	e.s.todos.todos[t.ID] = t
-	e.s.todos.mu.Unlock()
-	return t.ID
 }
 
 // Inside a state the newest activity comes first; the same activity is ordered by id.

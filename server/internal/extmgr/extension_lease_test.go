@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // leaseStore is the manager's real database, with its extension secrets made to fail on demand: a transient
@@ -255,6 +256,7 @@ func TestExtensionLeasesUnknownPastTheGrantRenewsNothing(t *testing.T) {
 // One slow machine does not hold up the others, the round fans out to at most four machines at a time, and a
 // machine's renew is bounded.
 func TestExtensionLeasesFanOutIsBounded(t *testing.T) {
+	testkit.Slow(t, "waits out the 10 s renew timeout of a machine that never answers")
 	names := []string{"slow", "m1", "m2", "m3", "m4", "m5", "m6"}
 	h, _ := leaseTestHub(t, names...)
 	var inflight, peak atomic.Int64

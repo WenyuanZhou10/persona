@@ -1,0 +1,757 @@
+import { util } from '@kit.ArkTS';
+import type { ClientModel } from './ClientModel';
+import type { HubRepository } from './HubRepository';
+import { segment } from './HubRepository';
+import { ResourceRow, Wire } from './Wire';
+import type {
+  AssistantDefaultRule,
+  AssistantEffectiveSetup,
+  AssistantLauncherCatalog,
+  AssistantLauncherOption,
+  AssistantModelOption,
+  AssistantPickState,
+  AssistantSessionSnapshot
+} from '../core/AssistantModelSwitchLogic';
+import {
+  ASSISTANT_SEGMENTS_FEATURE,
+  buildModelPickBody,
+  buildStrictSwitchRequest,
+  defaultRuleForConversation,
+  effectiveAssistantSetup,
+  isOtherEngine,
+  isSuccessSwitchPhase,
+  isTerminalSwitchPhase,
+  isUncertainSwitchPhase,
+  launcherEngine,
+  launcherSupervisionPolicy,
+  mapModelPickError,
+  mergeMainCatalog,
+  otherEngineName,
+  selectedModelForLauncher,
+  selectionAliases,
+  sessionEngine,
+  switchNeeded,
+  visibleLauncherModels
+} from '../core/AssistantModelSwitchLogic';
+
+function parseLauncherOption(raw: Record<string, Object>): AssistantLauncherOption {
+  const unavailableReason = Wire.text(raw, 'reason', Wire.text(raw, 'error'));
+  return {
+    name: Wire.text(raw, 'name').trim(),
+    displayName: Wire.text(raw, 'display_name', Wire.text(raw, 'name')).trim(),
+    runtimeAgent: Wire.text(raw, 'agent_type', Wire.text(raw, 'agent')).trim(),
+    source: Wire.text(raw, 'source').trim(),
+    model: Wire.text(raw, 'model').trim(),
+    effort: Wire.text(raw, 'effort').trim(),
+    assistant: Wire.bool(raw, 'assistant'),
+    supervisionPolicy: Wire.bool(raw, 'supervision_policy'),
+    unavailableReason
+  };
+}
+
+function parseLauncherCatalog(raw: Record<string, Object>): AssistantLauncherCatalog {
+  const def = Wire.object(raw, 'default');
+  const defLauncher = Wire.text(def, 'provider', Wire.text(def, 'launcher')).trim();
+  const defModel = Wire.text(def, 'model').trim();
+  const defEffort = Wire.text(def, 'effort').trim();
+  return {
+    launchers: Wire.rows(raw, 'launchers').map(parseLauncherOption).filter((l: AssistantLauncherOption) => !!l.name),
+    unavailable: Wire.rows(raw, 'unavailable').map(parseLauncherOption).filter((l: AssistantLauncherOption) => !!l.name),
+    defaultConfig: defLauncher ? { launcher: defLauncher, model: defModel, effort: defEffort } : undefined
+  };
+}
+
+function parseModelOption(raw: Record<string, Object>): AssistantModelOption {
+  const unavailObj = Wire.text(raw, 'unavailable_until');
+  return {
+    id: Wire.text(raw, 'id').trim(),
+    name: Wire.text(raw, 'name', Wire.text(raw, 'id')).trim(),
+    description: Wire.text(raw, 'description').trim(),
+    resolved: Wire.text(raw, 'resolved').trim(),
+    isDefault: Wire.bool(raw, 'default') || Wire.text(raw, 'id').trim() === 'default',
+    disabled: Wire.bool(raw, 'disabled'),
+    unavailableUntil: unavailObj,
+    efforts: Wire.strings(raw, 'efforts'),
+    aliases: Wire.strings(raw, 'aliases')
+  };
+}
+
+function parsePickState(data: Record<string, Object>): AssistantPickState | undefined {
+  if (!Wire.has(data, 'model_pick')) return undefined;
+  const pick = Wire.object(data, 'model_pick');
+  const launcher = Wire.text(pick, 'launcher').trim();
+  if (!launcher) return undefined;
+  return {
+    launcher,
+    model: Wire.text(pick, 'model').trim(),
+    effort: Wire.text(pick, 'effort').trim(),
+    runtime: Wire.text(pick, 'runtime').trim(),
+    channel: Wire.text(pick, 'channel').trim()
+  };
+}
+
+export function sessionSnapshotFromRow(row: ResourceRow): AssistantSessionSnapshot {
+  const data = row.data();
+  const launcher = Wire.text(data, 'launcher').trim();
+  const agent = Wire.text(data, 'agent').trim();
+  const sourceKind = Wire.text(data, 'source_kind').trim();
+  const sourceInstanceId = Wire.text(data, 'source_instance_id').trim();
+  return {
+    launcher,
+    model: Wire.text(data, 'model').trim(),
+    effort: Wire.text(data, 'effort').trim(),
+    agent,
+    sourceKind,
+    sourceInstanceId,
+    isCodex: Wire.bool(data, 'codex') || agent === 'codex' || launcher === 'codex' || launcher === 'codex-app',
+    pick: parsePickState(data)
+  };
+}
+
+@ObservedV2
+export class AssistantModelSwitchController {
+  @Trace loading: boolean = false;
+  @Trace saving: boolean = false;
+  @Trace error: string = '';
+  @Trace notice: string = '';
+
+  @Trace defaultRule: AssistantDefaultRule = 'main';
+  @Trace launchers: AssistantLauncherOption[] = [];
+  @Trace unavailableLaunchers: AssistantLauncherOption[] = [];
+  @Trace effectiveSetup: AssistantEffectiveSetup = {
+    launcher: 'claude',
+    model: '',
+    effort: '',
+    source: 'running',
+    picked: false
+  };
+
+  @Trace inspectedLauncher: string = '';
+  @Trace targetMachineId: string = '';
+  @Trace models: AssistantModelOption[] = [];
+  @Trace visibleModels: AssistantModelOption[] = [];
+  @Trace aliases: Record<string, string> = {};
+  @Trace unavailableModelMap: Record<string, string> = {};
+  @Trace modelsLocked: boolean = false;
+  @Trace modelsLoading: boolean = false;
+  @Trace modelsError: string = '';
+
+  @Trace segmentsSupported: boolean = false;
+  @Trace segmentsEnabled: boolean = false;
+  @Trace segmentEpoch: number = 1;
+  @Trace supervisionRequired: boolean = false;
+  @Trace activeSwitchOp: string = '';
+  @Trace activeSwitchPhase: string = '';
+  @Trace activeSwitchError: string = '';
+  @Trace switchPending: boolean = false;
+  @Trace switchUncertain: boolean = false;
+  @Trace missingSavedLauncher: string = '';
+
+  @Trace confirmSwitchOpen: boolean = false;
+  @Trace pendingSwitchTargetLauncher: string = '';
+  @Trace pendingSwitchTargetLabel: string = '';
+  @Trace pendingSwitchTargetModel: string = '';
+  @Trace pendingSwitchTargetEffort: string = '';
+  @Trace pendingSwitchTargetRuntime: string = '';
+  @Trace pendingSwitchTargetChannel: string = '';
+  @Trace pendingSwitchTargetReason: string = '';
+
+  private uncertainOperationId: string = '';
+  private uncertainExpectedEpoch: number = 1;
+  private frozenSwitchPayload: Record<string, Object> | undefined = undefined;
+  private frozenSwitchOpId: string = '';
+  private pollTimer: number = -1;
+  private sequence: number = 0;
+  private targetKey: string = '';
+  private mainCatalogCache: AssistantLauncherCatalog | undefined = undefined;
+  private superviseCatalogCache: AssistantLauncherCatalog | undefined = undefined;
+
+  dispose(): void {
+    this.sequence++;
+    this.clearPoll();
+    this.loading = false;
+    this.saving = false;
+    this.modelsLoading = false;
+    this.confirmSwitchOpen = false;
+    this.frozenSwitchPayload = undefined;
+    this.frozenSwitchOpId = '';
+    this.uncertainOperationId = '';
+  }
+
+  private clearPoll(): void {
+    if (this.pollTimer !== -1) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = -1;
+    }
+  }
+
+  private conversationId(row: ResourceRow): string {
+    return row.session || row.id;
+  }
+
+  private purposeFor(rule: AssistantDefaultRule): string {
+    return rule === 'supervise' ? 'assistant.supervise' : 'assistant';
+  }
+
+  async load(
+    client: ClientModel,
+    row: ResourceRow,
+    forceRefresh: boolean = false,
+    preferSwitchLauncher: boolean = false
+  ): Promise<void> {
+    const cid = this.conversationId(row);
+    const machineId = row.machine || client.mainMachineId;
+    if (!cid || !machineId || (!client.connected && !client.demo)) return;
+    const key = JSON.stringify([client.scope(), client.connectionGeneration(), machineId, cid]);
+    if (!forceRefresh && key === this.targetKey && this.launchers.length > 0 && !this.error) return;
+
+    if (key !== this.targetKey) {
+      this.targetMachineId = machineId;
+      this.frozenSwitchPayload = undefined;
+      this.frozenSwitchOpId = '';
+      this.uncertainOperationId = '';
+      this.switchUncertain = false;
+    }
+    this.clearPoll();
+    this.targetKey = key;
+    const seq = ++this.sequence;
+    this.loading = true;
+    this.error = '';
+
+    const data = row.data();
+    const sidebar = Wire.parse(client.sidebarConfig);
+    const leaders = Wire.strings(sidebar, 'leaders');
+    const bgSupervisor = Wire.text(sidebar, 'background_supervisor');
+    const isMain = cid === client.mainId && (!client.mainMachineId || machineId === client.mainMachineId);
+    const isSupervisor = (!!bgSupervisor && cid === bgSupervisor) || Wire.bool(data, 'supervisor') || Wire.text(data, 'origin') === 'supervisor';
+    const isLeader = leaders.includes(cid);
+    const rule = defaultRuleForConversation(isMain, isSupervisor, isLeader, Wire.text(data, 'origin'));
+    this.defaultRule = rule;
+
+    const repo = client.repo();
+    const targetMachine = (this.targetMachineId || machineId).trim();
+    const refreshSuffix = forceRefresh ? '&refresh=1' : '';
+    try {
+      const sharedPath = '/api/v1/machines/' + segment(targetMachine) + '/launchers?purpose=assistant' + refreshSuffix;
+      const ownMainPath = '/api/v1/machines/' + segment(targetMachine) + '/launchers?purpose=assistant.main' + refreshSuffix;
+      const requests: Promise<Record<string, Object>>[] = [
+        repo.call(sharedPath),
+        repo.call(ownMainPath)
+      ];
+      if (rule === 'supervise') {
+        const supPath = '/api/v1/machines/' + segment(targetMachine) + '/launchers?purpose=assistant.supervise' + refreshSuffix;
+        requests.push(repo.call(supPath));
+      }
+      const results = await Promise.all(requests);
+      if (seq !== this.sequence) return;
+
+      const sharedCat = parseLauncherCatalog(results[0]);
+      const mainOwnCat = parseLauncherCatalog(results[1]);
+      this.mainCatalogCache = mergeMainCatalog(sharedCat, mainOwnCat);
+      this.superviseCatalogCache = results.length > 2 ? parseLauncherCatalog(results[2]) : undefined;
+
+      this.launchers = this.mainCatalogCache.launchers;
+      this.unavailableLaunchers = this.mainCatalogCache.unavailable;
+
+      const snap = sessionSnapshotFromRow(row);
+      this.effectiveSetup = effectiveAssistantSetup(snap, this.mainCatalogCache, rule, this.superviseCatalogCache);
+
+      const savedLauncher = snap.pick?.launcher || '';
+      this.missingSavedLauncher = savedLauncher && !this.launchers.some((l: AssistantLauncherOption) => l.name === savedLauncher)
+        ? savedLauncher
+        : '';
+
+      await this.loadSegmentsState(repo, cid, machineId, seq);
+      if (seq !== this.sequence) return;
+
+      const switchCandidate = preferSwitchLauncher
+        ? this.launchers.find((l: AssistantLauncherOption) => this.requiresExplicitSwitch(row, l))
+        : undefined;
+      const initialLauncher = this.inspectedLauncher && this.launchers.some((l: AssistantLauncherOption) => l.name === this.inspectedLauncher)
+        ? this.inspectedLauncher
+        : (switchCandidate?.name ||
+          (this.effectiveSetup.launcher && this.launchers.some((l: AssistantLauncherOption) => l.name === this.effectiveSetup.launcher)
+            ? this.effectiveSetup.launcher
+            : (this.launchers[0]?.name || this.effectiveSetup.launcher)));
+      if (initialLauncher) {
+        await this.loadModelsForLauncher(client, row, initialLauncher, forceRefresh, seq);
+      }
+    } catch (e) {
+      if (seq !== this.sequence) return;
+      const errObj = e as Object as Record<string, Object>;
+      this.error = mapModelPickError(Wire.number(errObj, 'status'), Wire.text(errObj, 'code'), Wire.text(errObj, 'userMessage'));
+    } finally {
+      if (seq === this.sequence) this.loading = false;
+    }
+  }
+
+  private async loadSegmentsState(repo: HubRepository, cid: string, machineId: string, seq: number): Promise<void> {
+    try {
+      const globalSeg = await repo.call('/api/v1/assistant/segments');
+      if (seq !== this.sequence) return;
+      this.segmentsSupported = true;
+      this.segmentsEnabled = Wire.bool(globalSeg, 'enabled');
+    } catch (_) {
+      if (seq !== this.sequence) return;
+      this.segmentsSupported = false;
+      this.segmentsEnabled = false;
+    }
+
+    try {
+      const chatSeg = await repo.call('/api/v1/assistant/conversations/' + segment(cid) + '/segments?machine_id=' + segment(machineId));
+      if (seq !== this.sequence) return;
+      this.segmentsEnabled = Wire.bool(chatSeg, 'enabled');
+      const epoch = Wire.number(chatSeg, 'epoch', 1);
+      this.segmentEpoch = epoch >= 1 ? Math.floor(epoch) : 1;
+      this.supervisionRequired = Wire.bool(chatSeg, 'supervision_required');
+      const sw = Wire.object(chatSeg, 'switch');
+      this.activeSwitchOp = Wire.text(sw, 'operation_id');
+      this.activeSwitchPhase = Wire.text(sw, 'phase');
+      this.activeSwitchError = Wire.text(sw, 'error');
+      this.switchPending = !!this.activeSwitchOp && !isTerminalSwitchPhase(this.activeSwitchPhase);
+      this.switchUncertain = isUncertainSwitchPhase(this.activeSwitchPhase);
+      if (this.switchUncertain && this.activeSwitchOp) {
+        this.uncertainOperationId = this.activeSwitchOp;
+        this.uncertainExpectedEpoch = this.segmentEpoch;
+      }
+      if (this.switchPending && this.activeSwitchOp) {
+        this.schedulePoll(repo, cid, machineId, this.activeSwitchOp, seq);
+      }
+    } catch (_) {
+      // Older hub without per-conversation segments endpoint keeps segments optional.
+    }
+  }
+
+  async loadModelsForLauncher(
+    client: ClientModel,
+    row: ResourceRow,
+    launcherName: string,
+    refresh: boolean = false,
+    expectedSeq?: number
+  ): Promise<void> {
+    const seq = expectedSeq ?? ++this.sequence;
+    const machineId = (this.targetMachineId || row.machine || client.mainMachineId).trim();
+    if (!machineId || !launcherName) return;
+
+    this.inspectedLauncher = launcherName;
+    this.modelsLoading = true;
+    this.modelsError = '';
+    try {
+      const path = '/api/v1/machines/' + segment(machineId) + '/launchers/' + segment(launcherName) +
+        '/models?purpose=assistant' + (refresh ? '&refresh=1' : '');
+      const result = await client.repo().call(path);
+      if (seq !== this.sequence) return;
+      this.modelsLocked = !!Wire.text(result, 'locked');
+      const rawModels = Wire.rows(result, 'models').map(parseModelOption).filter((m: AssistantModelOption) => !!m.id);
+      this.models = rawModels;
+      this.visibleModels = visibleLauncherModels(rawModels, this.modelsLocked);
+      this.aliases = selectionAliases(rawModels);
+      const unavail: Record<string, string> = {};
+      if (Wire.has(result, 'unavailable_models')) {
+        const mapObj = Wire.object(result, 'unavailable_models');
+        for (const k of Object.keys(mapObj)) {
+          const v = mapObj[k];
+          unavail[k] = typeof v === 'string' ? v as string : '1';
+        }
+      }
+      this.unavailableModelMap = unavail;
+    } catch (_) {
+      if (seq !== this.sequence) return;
+      this.modelsError = 'flow_models_offline';
+      this.models = [];
+      this.visibleModels = [];
+    } finally {
+      if (seq === this.sequence) this.modelsLoading = false;
+    }
+  }
+
+  selectedModelIdFor(launcherName: string): string | undefined {
+    const option = this.launchers.find((l: AssistantLauncherOption) => l.name === launcherName);
+    return selectedModelForLauncher(this.effectiveSetup, launcherName, this.aliases, option?.model || '');
+  }
+
+  isOtherEngineLauncher(row: ResourceRow, option: AssistantLauncherOption): boolean {
+    const snap = sessionSnapshotFromRow(row);
+    return isOtherEngine(sessionEngine(snap), launcherEngine(option));
+  }
+
+  requiresExplicitSwitch(row: ResourceRow, option: AssistantLauncherOption): boolean {
+    const snap = sessionSnapshotFromRow(row);
+    return switchNeeded(snap, option);
+  }
+
+  launcherEligibleForRule(option: AssistantLauncherOption): boolean {
+    if (this.defaultRule === 'supervise') return launcherSupervisionPolicy(option);
+    return true;
+  }
+
+  otherEngineDisplay(option: AssistantLauncherOption): string {
+    return otherEngineName(launcherEngine(option));
+  }
+
+  async toggleSegments(client: ClientModel, row: ResourceRow, enabled: boolean): Promise<boolean> {
+    if (this.saving) return false;
+    this.saving = true;
+    this.error = '';
+    try {
+      const resp = await client.repo().call('/api/v1/assistant/segments', 'PUT', Wire.payload(['enabled'], [enabled]), util.generateRandomUUID());
+      this.segmentsEnabled = Wire.bool(resp, 'enabled', enabled);
+      await this.load(client, row, true);
+      return true;
+    } catch (e) {
+      const errObj = e as Object as Record<string, Object>;
+      this.error = mapModelPickError(Wire.number(errObj, 'status'), Wire.text(errObj, 'code'), Wire.text(errObj, 'userMessage'));
+      return false;
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  setTargetMachine(machineId: string, client?: ClientModel, row?: ResourceRow): void {
+    const clean = (machineId || '').trim();
+    if (!clean || clean === this.targetMachineId) return;
+    this.targetMachineId = clean;
+    this.inspectedLauncher = '';
+    this.models = [];
+    this.visibleModels = [];
+    this.frozenSwitchPayload = undefined;
+    this.frozenSwitchOpId = '';
+    this.error = '';
+    if (client && row) {
+      void this.load(client, row, true);
+    }
+  }
+
+  isCrossComputerSwitch(row: ResourceRow, client: ClientModel): boolean {
+    const source = (row.machine || client.mainMachineId || '').trim();
+    const target = (this.targetMachineId || source).trim();
+    return !!source && !!target && source !== target;
+  }
+
+  async chooseModelOrStageSwitch(
+    client: ClientModel,
+    row: ResourceRow,
+    launcherName: string,
+    modelId: string,
+    effort: string = ''
+  ): Promise<boolean> {
+    const option = this.launchers.find((l: AssistantLauncherOption) => l.name === launcherName);
+    const snap = sessionSnapshotFromRow(row);
+    const crossComputer = this.isCrossComputerSwitch(row, client);
+    if (option && (switchNeeded(snap, option) || crossComputer)) {
+      const segmentsAvailable = this.segmentsEnabled && Array.isArray(client.features) &&
+        client.features.includes(ASSISTANT_SEGMENTS_FEATURE);
+      if (segmentsAvailable || crossComputer) {
+        this.pendingSwitchTargetLauncher = option.name;
+        this.pendingSwitchTargetLabel = option.displayName || option.name;
+        this.pendingSwitchTargetModel = modelId;
+        this.pendingSwitchTargetEffort = effort;
+        this.pendingSwitchTargetRuntime = '';
+        this.pendingSwitchTargetChannel = '';
+        this.pendingSwitchTargetReason = crossComputer
+          ? client.machineName(this.targetMachineId)
+          : this.isOtherEngineLauncher(row, option)
+            ? this.otherEngineDisplay(option)
+            : (option.displayName || option.name);
+        this.frozenSwitchPayload = undefined;
+        this.frozenSwitchOpId = '';
+        this.uncertainOperationId = '';
+        this.switchUncertain = false;
+        this.error = '';
+        this.confirmSwitchOpen = true;
+        return false;
+      }
+      if (this.isOtherEngineLauncher(row, option)) {
+        this.error = 'assistant_pick_409_other_kind';
+        return false;
+      }
+    }
+    return this.putModelPick(client, row, launcherName, modelId, effort);
+  }
+
+  async putModelPick(
+    client: ClientModel,
+    row: ResourceRow,
+    launcherName: string,
+    modelId: string,
+    effort: string = '',
+    runtime: string = '',
+    channel: string = ''
+  ): Promise<boolean> {
+    const cid = this.conversationId(row);
+    const machineId = row.machine || client.mainMachineId;
+    if (!cid || this.saving) return false;
+    this.saving = true;
+    this.error = '';
+    this.notice = '';
+    try {
+      const body = buildModelPickBody(launcherName, modelId, effort, runtime, channel, machineId);
+      const resp = await client.repo().call(
+        '/api/v1/assistant/conversations/' + segment(cid) + '/model',
+        'PUT',
+        body,
+        util.generateRandomUUID()
+      );
+      const pick = Wire.object(resp, 'model_pick');
+      const snap = sessionSnapshotFromRow(row);
+      snap.pick = {
+        launcher: Wire.text(pick, 'launcher', launcherName),
+        model: Wire.text(pick, 'model', modelId),
+        effort: Wire.text(pick, 'effort', effort),
+        runtime: Wire.text(pick, 'runtime', runtime),
+        channel: Wire.text(pick, 'channel', channel)
+      };
+      this.effectiveSetup = effectiveAssistantSetup(snap, this.mainCatalogCache, this.defaultRule, this.superviseCatalogCache);
+      this.missingSavedLauncher = '';
+      this.notice = 'assistant_model_picked_notice';
+      await client.refresh();
+      return true;
+    } catch (e) {
+      const errObj = e as Object as Record<string, Object>;
+      this.error = mapModelPickError(Wire.number(errObj, 'status'), Wire.text(errObj, 'code'), Wire.text(errObj, 'userMessage'));
+      return false;
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  async clearPick(client: ClientModel, row: ResourceRow): Promise<boolean> {
+    const cid = this.conversationId(row);
+    if (!cid || this.saving) return false;
+    this.saving = true;
+    this.error = '';
+    this.notice = '';
+    try {
+      await client.repo().call(
+        '/api/v1/assistant/conversations/' + segment(cid) + '/model',
+        'DELETE',
+        Wire.payload([], []),
+        util.generateRandomUUID(),
+        undefined,
+        false,
+        undefined,
+        true
+      );
+      const snap = sessionSnapshotFromRow(row);
+      snap.pick = undefined;
+      this.effectiveSetup = effectiveAssistantSetup(snap, this.mainCatalogCache, this.defaultRule, this.superviseCatalogCache);
+      this.missingSavedLauncher = '';
+      this.notice = 'assistant_model_picked_notice';
+      await client.refresh();
+      return true;
+    } catch (e) {
+      const errObj = e as Object as Record<string, Object>;
+      this.error = mapModelPickError(Wire.number(errObj, 'status'), Wire.text(errObj, 'code'), Wire.text(errObj, 'userMessage'));
+      return false;
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  async submitSwitch(
+    client: ClientModel,
+    row: ResourceRow,
+    retryExisting: boolean = false,
+    allowOfflineSource: boolean = false
+  ): Promise<boolean> {
+    const cid = this.conversationId(row);
+    const sourceMachineId = row.machine || client.mainMachineId;
+    const targetMachineId = (this.targetMachineId || sourceMachineId).trim();
+    const replayFrozen = retryExisting && !!this.frozenSwitchPayload && !!this.frozenSwitchOpId;
+    const targetLauncher = replayFrozen
+      ? Wire.text(this.frozenSwitchPayload!, 'launcher')
+      : (this.pendingSwitchTargetLauncher || this.inspectedLauncher);
+    if (!cid || !sourceMachineId || !targetMachineId || !targetLauncher || this.saving) return false;
+    if (!replayFrozen) {
+      const targetOption = this.launchers.find((l: AssistantLauncherOption) => l.name === targetLauncher);
+      if (this.supervisionRequired && targetOption && !launcherSupervisionPolicy(targetOption)) {
+        this.confirmSwitchOpen = false;
+        this.error = 'assistant_model_switch_supervision_blocked';
+        return false;
+      }
+    }
+
+    this.confirmSwitchOpen = false;
+    this.saving = true;
+    this.error = '';
+    this.notice = '';
+    let opId: string;
+    let expectedEpoch: number;
+    let reqBody: Record<string, Object>;
+    if (replayFrozen) {
+      opId = this.frozenSwitchOpId;
+      reqBody = this.frozenSwitchPayload!;
+      expectedEpoch = Math.max(1, Math.floor(Wire.number(reqBody, 'expected_epoch', this.uncertainExpectedEpoch)));
+    } else {
+      opId = retryExisting && this.uncertainOperationId ? this.uncertainOperationId : util.generateRandomUUID();
+      expectedEpoch = retryExisting && this.uncertainOperationId ? this.uncertainExpectedEpoch : Math.max(1, this.segmentEpoch || 1);
+      // Concrete launcher alias switches omit runtime and channel; the hub derives them from the launcher.
+      reqBody = buildStrictSwitchRequest({
+        operationId: opId,
+        expectedEpoch,
+        sourceMachineId,
+        machineId: targetMachineId,
+        launcher: targetLauncher,
+        model: this.pendingSwitchTargetModel || undefined,
+        effort: this.pendingSwitchTargetEffort || undefined,
+        allowOfflineSource
+      });
+      this.frozenSwitchPayload = reqBody;
+      this.frozenSwitchOpId = opId;
+    }
+
+    const seq = this.sequence;
+    try {
+      const resp = await client.repo().call(
+        '/api/v1/assistant/conversations/' + segment(cid) + '/switch',
+        'POST',
+        reqBody,
+        opId
+      );
+      if (seq !== this.sequence) return false;
+      const phase = Wire.text(resp, 'phase', 'preparing');
+      const nextEpoch = Wire.number(resp, 'epoch', expectedEpoch);
+      if (nextEpoch >= 1) this.segmentEpoch = Math.floor(nextEpoch);
+      this.activeSwitchOp = Wire.text(resp, 'operation_id', opId);
+      this.activeSwitchPhase = phase;
+      this.switchUncertain = isUncertainSwitchPhase(phase);
+
+      if (isSuccessSwitchPhase(phase)) {
+        this.switchPending = false;
+        this.uncertainOperationId = '';
+        this.frozenSwitchPayload = undefined;
+        this.frozenSwitchOpId = '';
+        this.notice = 'assistant_model_switched_notice';
+        await client.refresh();
+        await client.loadChat(row);
+        return true;
+      }
+
+      if (this.switchUncertain) {
+        this.uncertainOperationId = this.activeSwitchOp;
+        this.uncertainExpectedEpoch = expectedEpoch;
+        this.switchPending = false;
+        this.error = 'assistant_model_switch_uncertain';
+        return false;
+      }
+
+      if (isTerminalSwitchPhase(phase)) {
+        this.switchPending = false;
+        this.uncertainOperationId = '';
+        this.frozenSwitchPayload = undefined;
+        this.frozenSwitchOpId = '';
+        this.error = Wire.text(resp, 'error') || 'failed';
+        return false;
+      }
+
+      this.switchPending = true;
+      return await this.pollUntilDone(client, row, this.activeSwitchOp, sourceMachineId, seq);
+    } catch (e) {
+      if (seq !== this.sequence) return false;
+      const errObj = e as Object as Record<string, Object>;
+      if (Wire.bool(errObj, 'resultUnknown')) {
+        this.uncertainOperationId = opId;
+        this.uncertainExpectedEpoch = expectedEpoch;
+        this.switchUncertain = true;
+        this.error = 'assistant_model_switch_uncertain';
+      } else {
+        this.frozenSwitchPayload = undefined;
+        this.frozenSwitchOpId = '';
+        this.error = mapModelPickError(Wire.number(errObj, 'status'), Wire.text(errObj, 'code'), Wire.text(errObj, 'userMessage'));
+      }
+      return false;
+    } finally {
+      if (seq === this.sequence) this.saving = false;
+    }
+  }
+
+  private schedulePoll(repo: HubRepository, cid: string, machineId: string, opId: string, seq: number): void {
+    this.clearPoll();
+    this.pollTimer = setTimeout(async () => {
+      this.pollTimer = -1;
+      if (seq !== this.sequence) return;
+      try {
+        const res = await repo.call(
+          '/api/v1/assistant/conversations/' + segment(cid) + '/switch/' + segment(opId) + '?machine_id=' + segment(machineId)
+        );
+        if (seq !== this.sequence) return;
+        const phase = Wire.text(res, 'phase');
+        this.activeSwitchPhase = phase;
+        this.activeSwitchError = Wire.text(res, 'error');
+        if (isUncertainSwitchPhase(phase)) {
+          this.switchUncertain = true;
+          this.switchPending = false;
+          this.uncertainOperationId = opId;
+          this.error = 'assistant_model_switch_uncertain';
+          return;
+        }
+        if (isTerminalSwitchPhase(phase)) {
+          this.switchPending = false;
+          this.uncertainOperationId = '';
+          this.frozenSwitchPayload = undefined;
+          this.frozenSwitchOpId = '';
+          if (isSuccessSwitchPhase(phase)) this.notice = 'assistant_model_switched_notice';
+          else if (this.activeSwitchError) this.error = this.activeSwitchError;
+          return;
+        }
+        this.schedulePoll(repo, cid, machineId, opId, seq);
+      } catch (_) {
+        if (seq === this.sequence) this.switchPending = false;
+      }
+    }, 1000);
+  }
+
+  private async pollUntilDone(
+    client: ClientModel,
+    row: ResourceRow,
+    opId: string,
+    machineId: string,
+    seq: number
+  ): Promise<boolean> {
+    const cid = this.conversationId(row);
+    for (let attempt = 0; attempt < 120; attempt++) {
+      if (seq !== this.sequence) return false;
+      const res = await client.repo().call(
+        '/api/v1/assistant/conversations/' + segment(cid) + '/switch/' + segment(opId) + '?machine_id=' + segment(machineId)
+      );
+      if (seq !== this.sequence) return false;
+      const phase = Wire.text(res, 'phase');
+      this.activeSwitchPhase = phase;
+      this.activeSwitchError = Wire.text(res, 'error');
+      if (isSuccessSwitchPhase(phase)) {
+        this.switchPending = false;
+        this.uncertainOperationId = '';
+        this.frozenSwitchPayload = undefined;
+        this.frozenSwitchOpId = '';
+        this.notice = 'assistant_model_switched_notice';
+        await client.refresh();
+        await client.loadChat(row);
+        return true;
+      }
+      if (isUncertainSwitchPhase(phase)) {
+        this.switchPending = false;
+        this.switchUncertain = true;
+        this.uncertainOperationId = opId;
+        this.error = 'assistant_model_switch_uncertain';
+        return false;
+      }
+      if (isTerminalSwitchPhase(phase)) {
+        this.switchPending = false;
+        this.uncertainOperationId = '';
+        this.frozenSwitchPayload = undefined;
+        this.frozenSwitchOpId = '';
+        this.error = this.activeSwitchError || 'failed';
+        return false;
+      }
+      const delayMs = attempt < 5 ? 350 : attempt < 20 ? 1000 : attempt < 60 ? 2000 : 3000;
+      await new Promise<void>((resolve) => {
+        setTimeout(() => resolve(), delayMs);
+      });
+    }
+    this.switchPending = false;
+    this.switchUncertain = true;
+    this.uncertainOperationId = opId;
+    this.error = 'assistant_model_switch_uncertain';
+    return false;
+  }
+}

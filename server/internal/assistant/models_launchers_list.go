@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"sort"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -30,23 +32,23 @@ type launcherListing struct {
 // listLaunchers asks one online machine for its list, giving it launcherSyncTimeout in total.
 // Ordinary lists never load external sources; those use their own handshake-gated, source-scoped RPC.
 func (s *Service) listLaunchers(ctx context.Context, d Device, refresh ...bool) (launcherListing, error) {
-	return s.listLaunchersWith(ctx, d, launcherListReadOpts{refresh: len(refresh) > 0 && refresh[0]})
+	return s.listLaunchersWith(ctx, d, launcherlist.ReadIn("").WithRefresh(len(refresh) > 0 && refresh[0]))
 }
 
-func (s *Service) listLaunchersWith(ctx context.Context, d Device, opts launcherListReadOpts) (launcherListing, error) {
+func (s *Service) listLaunchersWith(ctx context.Context, d Device, opts launcherlist.ReadOpts) (launcherListing, error) {
 	if !d.Online {
 		return launcherListing{}, apierr.ErrOffline
 	}
-	cctx, cancel := context.WithTimeout(ctx, launcherSyncTimeout)
+	cctx, cancel := launcherlist.WithBudget(ctx, launcherSyncTimeout, launcherSyncTimeout)
 	defer cancel()
 	var res launcherListing
 	var err error
-	if opts.refresh {
+	if opts.Refresh() {
 		// Retry starts a real scan. Reserve part of the same budget for the last node snapshot if the scan is slow
 		// or fails. Execution recovery uses machineLaunchersOn and requires a successful scan.
 		reserve := min(time.Second, launcherSyncTimeout/2)
 		rctx, stop := context.WithTimeout(cctx, launcherSyncTimeout-reserve)
-		err = s.cachedLauncherList(rctx, d.ID, launcherListReadOpts{refresh: true}, &res)
+		err = s.cachedLauncherList(rctx, d.ID, launcherlist.ReadIn("").WithRefresh(true), &res)
 		stop()
 		if err != nil && cctx.Err() == nil {
 			var cached launcherListing
@@ -315,11 +317,21 @@ func withLauncherRefresh(ctx context.Context) context.Context {
 	return context.WithValue(ctx, launcherRefreshKey{}, true)
 }
 
+type launcherStartReadKey struct{}
+
+// withLauncherStartRead marks the launcher reads of a start's fit (fitLauncher): a read failure the cache remembers
+// (launcherlist.FailureTTL) is not taken as the list, so a computer that answers again by the start is asked (#22385).
+// Views keep the remembered failure and do not wait on a failing computer.
+func withLauncherStartRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, launcherStartReadKey{}, true)
+}
+
 // known distinguishes an explicit node list (including []) from a missing/null catalog on an older node.
 func (s *Service) machineLaunchersOn(ctx context.Context, machine, host string) (list []proto.Launcher, hostRuntime, known bool, err error) {
 	var res machineLauncherListing
 	refresh, _ := ctx.Value(launcherRefreshKey{}).(bool)
-	if err := s.cachedLauncherList(ctx, machine, launcherListReadOpts{host: host, refresh: refresh}, &res); err != nil {
+	start, _ := ctx.Value(launcherStartReadKey{}).(bool)
+	if err := s.readMachineLauncherListing(ctx, machine, launcherlist.ReadIn(host).WithRefresh(refresh).WithRetryFailed(start), &res); err != nil {
 		return nil, false, false, err
 	}
 	list, hostRuntime = s.machineLaunchersFrom(ctx, machine, res, true)
@@ -404,6 +416,23 @@ func (s *Service) pickerLaunchersOn(ctx context.Context, machine, host string) (
 }
 
 func (s *Service) pickerLaunchersKnown(ctx context.Context, machine, host string) ([]ConfiguredLauncher, bool, error) {
+	if memo := taskViewMemoFrom(ctx); memo != nil && ctx.Value(launcherRefreshKey{}) != true {
+		picker := memo.pickers.read(taskViewCatalogKeyFor(ctx, machine, host), func() *taskViewPicker {
+			list, known, err := s.readPickerLaunchers(ctx, machine, host)
+			if err != nil {
+				return nil
+			}
+			return &taskViewPicker{list: list, known: known}
+		})
+		if picker == nil {
+			return nil, false, errTaskViewCatalogUnavailable
+		}
+		return picker.list, picker.known, nil
+	}
+	return s.readPickerLaunchers(ctx, machine, host)
+}
+
+func (s *Service) readPickerLaunchers(ctx context.Context, machine, host string) ([]ConfiguredLauncher, bool, error) {
 	ls, _, known, err := s.machineLaunchersOn(ctx, machine, host)
 	if err != nil {
 		return nil, false, err
@@ -925,4 +954,61 @@ func findListedChannelModel(ch proto.ChannelSupply, m proto.AgentModel) (proto.C
 		}
 	}
 	return proto.ChannelModel{}, false
+}
+
+// cachedLauncherList reads machine's launchers.list through the cache (assistant/launcherlist): shared by machine and
+// host, a stale answer while it refreshes, a recent failure at once; explicit refreshes and bypass reads ask the node.
+func (s *Service) cachedLauncherList(ctx context.Context, machine string, opts launcherlist.ReadOpts, out any) error {
+	return s.models.launcherLists.Read(withoutRequestDeviceMemo(ctx), launcherListHost{s}, machine, opts, out)
+}
+
+// launcherListHost is the launcher list cache's Host.
+type launcherListHost struct{ s *Service }
+
+func (h launcherListHost) Canonical(machine string) string { return h.s.canonical(machine) }
+func (h launcherListHost) ConnectedAt(machine string) time.Time {
+	return h.s.deviceConnectedAt(machine)
+}
+func (h launcherListHost) SyncTimeout() time.Duration { return launcherSyncTimeout }
+func (h launcherListHost) Fetch(ctx context.Context, machine, host string, refresh bool) (json.RawMessage, error) {
+	return h.s.fetchLauncherListRaw(ctx, machine, host, refresh)
+}
+
+func (s *Service) invalidateLauncherListCache(machine string) {
+	s.models.launcherLists.Invalidate(machine)
+	if machine != "" {
+		if canon := s.canonical(machine); canon != "" && canon != machine {
+			s.models.launcherLists.Invalidate(canon)
+		}
+		if phys := s.physicalDevices(); phys != nil {
+			if canon := phys.Canonical(machine); canon != "" && canon != machine {
+				s.models.launcherLists.Invalidate(canon)
+			}
+		}
+	}
+}
+
+func (s *Service) deviceConnectedAt(machine string) time.Time {
+	if s.devs == nil {
+		return time.Time{}
+	}
+	return s.devs.ConnectedAt(machine)
+}
+
+func (s *Service) fetchLauncherListRaw(ctx context.Context, machine, host string, refresh bool) (json.RawMessage, error) {
+	params := map[string]any{}
+	if refresh {
+		params["refresh"] = true
+	}
+	if host != "" {
+		params["host"] = host
+	}
+	var raw json.RawMessage
+	if err := s.call(ctx, machine, DeviceLaunchersList, params, &raw); err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		raw = json.RawMessage(`{}`)
+	}
+	return raw, nil
 }

@@ -330,8 +330,7 @@ Use the same exclusively owned mock-backed server as the navigation runner, pref
 
 The navigation hit strip is 16 px inside the native scrollbar at the right edge of the chat pane when the natural
 gutter fits; a point on the scrollbar never reaches the rail. The transcript uses symmetric padding in both wide and narrow cases.
-`useChatScrollbar` reveals the thumb during scrolling, scrollbar hover or drag, then fades after one second of idle
-through `--chat-scrollbar-fade` (220 ms, disabled by Reduce Motion). Forced colors and unsupported browsers use native presentation.
+`useChatScrollbar` changes native thumb color without cancelling input, changing scrollbar width between states, replacing the thumb or rerendering chat content. It reveals while scrolling or while the mouse actually moves along the strip, stays pinned only while the native thumb is being dragged, and fades 1 second after the last scroll, edge movement or drag release even when the pointer rests motionless on the edge; touch and pen visibility follows scroll events alone, so a fling collapses on its last real scroll and a touch press on the edge never starts a drag. The fade runs through `--chat-scrollbar-fade` (220 ms, disabled by Reduce Motion). The track stays transparent. Forced colors and unsupported browsers use native presentation.
 
 **Headless Chrome pitfall**: Playwright adds `--hide-scrollbars` by default. This runner removes that argument; otherwise screenshots can show no native thumb and a zero-width gutter even though CSS reports a visible color. Always inspect the actual scrolling/idle images as well as computed styles.
 
@@ -687,3 +686,14 @@ node web/e2e/desktop-glass-backdrop.mjs http://127.0.0.1:<web port> [--chromium 
 ```
 
 Opens the built web client in headless Chromium with every hub HTTP/WebSocket request answered by synthetic data. Verifies in both light and dark modes under `data-surface-style="liquid-glass"` + `data-desktop-glass="1"` (including split-panel `<aside>`, Palette, Modal, and ImageViewer) that every visible `[class*="backdrop-"]` node resolves `backdropFilter === "none"`, while Web-only Frosted Glass (`data-desktop-glass` unset) retains shell and utility blur and Default appearance remains unblurred.
+
+## Custom extension Web pages (#22675)
+
+Run the custom extension Web page flow against Vite or a production preview on loopback. The runner supplies a
+synthetic Hub, including the WebSocket revocation. It checks the risk card, sealed local resources, keyboard action,
+native confirmation, revocation while confirming, and fallback to a declarative page. Captures cover desktop and
+phone widths, light and dark, and standard and large text. Save the output outside the repository.
+
+```sh
+node web/e2e/extension-web-bundle.mjs http://127.0.0.1:5173 /tmp/persona-web-bundle chromium
+```

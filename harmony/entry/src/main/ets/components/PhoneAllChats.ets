@@ -1,11 +1,13 @@
 import { AssistantChatStateMark, AssistantChatTitle, assistantSourceSymbol } from './AssistantChatMarks';
 import { AllChatActions, ChatActionTarget, ChatDirection } from '../models/AllChatActions';
 import { LengthMetrics, SymbolGlyphModifier } from '@kit.ArkUI';
+import { KeyCode } from '@kit.InputKit';
 import { i18n } from '@kit.LocalizationKit';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { Motion } from '../design/Motion';
 import { PhoneStyle } from '../design/PhoneStyle';
+import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { tr, trError } from '../design/Strings';
 import { Haptics } from '../platform/Haptics';
@@ -14,13 +16,32 @@ import { AdminSnapshot, AdminWorkspace } from '../models/AdminWorkspace';
 import { AllChatGroup, allAssistantChatGroups, allChatDetail, assistantChatSource, assistantChatSourceKey,
   assistantChatState, sidebarConversationTitle, SidebarTaskHistory } from '../models/AssistantRecentChats';
 import { ClientModel } from '../models/ClientModel';
+import { toastCenter } from '../models/ToastCenter';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { ResourceRow, Wire } from '../models/Wire';
+import {
+  clearBatchItems,
+  computeBatchEligibility,
+  createBatchSelectionState,
+  enterBatchSelection,
+  exitBatchSelection,
+  isBatchItemSelected,
+  reconcileBatchSelection,
+  selectAllBatchItems,
+  toggleBatchItem
+} from '../core/BatchSelection';
+import type { BatchDomainItemMeta, BatchSelectionState } from '../core/BatchSelection';
+import { BatchSelectionBar } from './BatchSelectionBar';
+import type { BatchActionDescriptor } from './BatchSelectionBar';
+import { PersonaEmptyState } from './PersonaEmptyState';
+import { PersonaSkeleton } from './PersonaSkeleton';
 
 @ComponentV2
 export struct PhoneAllChats {
   @Require @Param model: ClientModel;
   @Require @Param history: SidebarTaskHistory;
+  @Param keyboardCommand: string = '';
+  @Param keyboardSeq: number = 0;
   @Event onClose: () => void = () => {};
   @Event onOpen: (row: ResourceRow) => void = () => {};
   @Local actions: AllChatActions = new AllChatActions();
@@ -33,6 +54,10 @@ export struct PhoneAllChats {
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private paneWidth: number = 0;
   @Local private pressedRowKey: string = '';
+  @Local private batchSelection: BatchSelectionState = createBatchSelectionState();
+  @Local private batchBusy: boolean = false;
+  @Local private shiftHeld: boolean = false;
+  @Local private focusedRowIndex: number = -1;
   private timer: number = -1;
 
   @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
@@ -68,6 +93,234 @@ export struct PhoneAllChats {
     const selected = this.groups.find((group: AllChatGroup) => group.id === this.filter);
     this.rows = reconcileBoundRows(this.rows, selected?.rows || [], (r: ResourceRow) => r.key(),
       previous, this.model, previousScope, this.scope);
+    this.batchSelection = reconcileBatchSelection(this.batchSelection, this.visibleChatIds());
+  }
+  private visibleChatIds(): string[] {
+    return this.rows.map((binding: BoundRow<ResourceRow>) => binding.key);
+  }
+  private focusedChatKey(): string {
+    if (this.focusedRowIndex < 0 || this.focusedRowIndex >= this.rows.length) return '';
+    return this.rows[this.focusedRowIndex].key;
+  }
+  private toggleChatBatchMode(): void {
+    Haptics.selection();
+    if (this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
+    } else {
+      this.batchSelection = enterBatchSelection();
+    }
+  }
+  private shiftFromClick(event?: ClickEvent): boolean {
+    let fromClick = false;
+    try {
+      fromClick = event?.getModifierKeyState ? (event.getModifierKeyState(['Shift']) === true) : false;
+    } catch (_) {
+      fromClick = false;
+    }
+    return fromClick || this.shiftHeld;
+  }
+  private toggleChatSelected(key: string, event?: ClickEvent): void {
+    Haptics.selection();
+    this.batchSelection = toggleBatchItem(this.batchSelection, key, this.visibleChatIds(), this.shiftFromClick(event));
+  }
+  private chatSeenTarget(row: ResourceRow): [string, string] {
+    const data = row.data();
+    const machine = row.machine || Wire.text(data, 'machine_id');
+    const session = row.session || Wire.text(data, 'session_id') || row.id;
+    return [machine, session];
+  }
+  private canMarkChatSeen(row: ResourceRow): boolean {
+    if (!this.model.connected) return false;
+    const pair = this.chatSeenTarget(row);
+    if (!pair[0] || !pair[1]) return false;
+    const state = assistantChatState(row);
+    return state === 'unread' || state === 'needs_you' || row.state === 'unread' || Wire.bool(row.data(), 'unread');
+  }
+  private async markConversationRowSeen(row: ResourceRow): Promise<boolean> {
+    if (!this.model.connected) return false;
+    const pair = this.chatSeenTarget(row);
+    const machine = pair[0], session = pair[1];
+    if (!machine || !session) return false;
+    const path = '/api/v1/sessions/' + encodeURIComponent(machine) + '/' + encodeURIComponent(session) + '/seen';
+    if (this.model.operationBlocked(path)) return false;
+    const generation = this.model.connectionGeneration(), scope = this.model.scope();
+    try {
+      await this.model.repo().call(
+        path,
+        'POST',
+        Wire.payload([], []),
+        '',
+        (): boolean => this.model.owns(generation, scope) && this.model.connected
+      );
+      return this.model.owns(generation, scope);
+    } catch (_) {
+      return false;
+    }
+  }
+  private selectedChatBindings(): BoundRow<ResourceRow>[] {
+    const picked = new Set<string>(this.batchSelection.selectedIds);
+    return this.rows.filter((binding: BoundRow<ResourceRow>) => picked.has(binding.key));
+  }
+  private chatBatchActions(): BatchActionDescriptor[] {
+    const meta: BatchDomainItemMeta[] = this.rows.map((binding: BoundRow<ResourceRow>): BatchDomainItemMeta => {
+      const target = new ChatActionTarget(this.model, binding.value);
+      return {
+        id: binding.key,
+        unread: this.canMarkChatSeen(binding.value),
+        canMarkSeen: this.canMarkChatSeen(binding.value),
+        canArchive: this.actions.canChangeChat(target)
+      };
+    });
+    const eligibility = computeBatchEligibility('chats', this.batchSelection.selectedIds, meta);
+    return [
+      {
+        id: 'mark_seen',
+        label: tr('batch_action_mark_seen'),
+        symbol: Symbols.check,
+        enabled: eligibility.canMarkSeen,
+        primary: true
+      },
+      {
+        id: 'archive',
+        label: tr('batch_action_archive'),
+        symbol: $r('sys.symbol.archivebox'),
+        enabled: eligibility.canArchive,
+        destructive: true
+      }
+    ];
+  }
+  private async runChatsBatchMarkSeen(): Promise<void> {
+    const targets = this.selectedChatBindings().filter((binding: BoundRow<ResourceRow>) => this.canMarkChatSeen(binding.value));
+    if (!targets.length || this.batchBusy) return;
+    this.batchBusy = true;
+    let marked = 0;
+    let failed = 0;
+    try {
+      for (const binding of targets) {
+        const ok = await this.markConversationRowSeen(binding.value);
+        if (ok) marked++;
+        else failed++;
+      }
+      if (marked > 0) {
+        Haptics.success();
+        toastCenter.success(tr('batch_toast_chats_seen').replace('{count}', String(marked)));
+        this.batchSelection = exitBatchSelection();
+        this.shiftHeld = false;
+        this.model.refresh().catch(() => {});
+      }
+      if (failed > 0 && marked === 0) {
+        Haptics.error();
+        toastCenter.error(tr(this.model.connected ? 'failed' : 'offline'));
+      }
+    } finally {
+      this.batchBusy = false;
+    }
+  }
+  private confirmChatsBatchArchive(): void {
+    const targets = this.selectedChatBindings().filter((binding: BoundRow<ResourceRow>) =>
+      this.actions.canChangeChat(new ChatActionTarget(this.model, binding.value))
+    );
+    if (!targets.length || this.batchBusy) return;
+    this.getUIContext().showAlertDialog({
+      title: tr('batch_confirm_archive_chats_title').replace('{count}', String(targets.length)),
+      message: tr('batch_confirm_archive_chats_message'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('batch_action_archive'),
+        fontColor: Colors.danger,
+        action: () => {
+          void this.runChatsBatchArchive(targets);
+        }
+      }
+    });
+  }
+  private async runChatsBatchArchive(targets: BoundRow<ResourceRow>[]): Promise<void> {
+    if (!targets.length || this.batchBusy) return;
+    this.batchBusy = true;
+    let archived = 0;
+    try {
+      for (const binding of targets) {
+        const target = new ChatActionTarget(this.model, binding.value);
+        if (!this.actions.canChangeChat(target)) continue;
+        this.actions.clearNotice();
+        await this.actions.archive(target);
+        if (this.actions.notice === 'phone_chat_archived' && !this.actions.failure) archived++;
+      }
+      if (archived > 0) {
+        Haptics.success();
+        toastCenter.success(tr('batch_toast_chats_archived').replace('{count}', String(archived)));
+        this.batchSelection = exitBatchSelection();
+        this.shiftHeld = false;
+      }
+    } finally {
+      this.batchBusy = false;
+    }
+  }
+  private handleChatBatchAction(actionId: string): void {
+    if (actionId === 'mark_seen') {
+      void this.runChatsBatchMarkSeen();
+    } else if (actionId === 'archive') {
+      this.confirmChatsBatchArchive();
+    }
+  }
+  @Monitor('keyboardSeq')
+  onChatKeyboardCommand(): void {
+    if (!this.keyboardCommand) return;
+    if (this.keyboardCommand === 'next' && this.rows.length > 0) {
+      this.focusedRowIndex = (this.focusedRowIndex + 1) % this.rows.length;
+      Haptics.tick();
+    } else if (this.keyboardCommand === 'prev' && this.rows.length > 0) {
+      this.focusedRowIndex = this.focusedRowIndex <= 0 ? this.rows.length - 1 : this.focusedRowIndex - 1;
+      Haptics.tick();
+    } else if (this.keyboardCommand === 'done' && this.focusedRowIndex >= 0 && this.rows[this.focusedRowIndex]) {
+      const row = this.rows[this.focusedRowIndex].value;
+      if (this.canMarkChatSeen(row)) {
+        void this.markConversationRowSeen(row).then((ok: boolean) => {
+          if (ok) {
+            Haptics.success();
+            toastCenter.success(tr('batch_toast_chats_seen').replace('{count}', '1'));
+            this.model.refresh().catch(() => {});
+          } else {
+            Haptics.error();
+            toastCenter.error(tr(this.model.connected ? 'failed' : 'offline'));
+          }
+        });
+      }
+    } else if (this.keyboardCommand === 'primary' && this.focusedRowIndex >= 0 && this.rows[this.focusedRowIndex]) {
+      Haptics.selection();
+      this.onOpen(this.rows[this.focusedRowIndex].value);
+    } else if (this.keyboardCommand === 'select_all' && this.rows.length > 0) {
+      Haptics.selection();
+      this.batchSelection = selectAllBatchItems(this.visibleChatIds());
+    } else if (this.keyboardCommand === 'escape' && this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
+    }
+  }
+  private handleChatsListKey(event: KeyEvent): void {
+    if (event.keyCode === KeyCode.KEYCODE_SHIFT_LEFT || event.keyCode === KeyCode.KEYCODE_SHIFT_RIGHT) {
+      this.shiftHeld = event.type === KeyType.Down;
+      return;
+    }
+    if (event.type !== KeyType.Down) return;
+    let ctrlOrMeta = event.metaKey > 0;
+    if (!ctrlOrMeta) {
+      try {
+        ctrlOrMeta = event.getModifierKeyState ? (event.getModifierKeyState(['Ctrl']) === true) : false;
+      } catch (_) {
+        ctrlOrMeta = false;
+      }
+    }
+    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A && !this.env.hasActiveTextInput) {
+      this.batchSelection = selectAllBatchItems(this.visibleChatIds());
+      Haptics.selection();
+      event.stopPropagation();
+    } else if (event.keyCode === KeyCode.KEYCODE_ESCAPE && this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
+      event.stopPropagation();
+    }
   }
   private choose(key: string): void {
     if (!this.groups.some((g: AllChatGroup) => g.id === key)) return;
@@ -117,6 +370,24 @@ export struct PhoneAllChats {
           .shadow(PhoneStyle.floatingElevation(this.env.dark))
           .responseRegion(ButtonStyles.touchRegion(40)).accessibilityText(tr('close')).id('all_chats.close').onClick(() => { Haptics.tap(); this.onClose(); })
         Blank().layoutWeight(1)
+        Button({ type: ButtonType.Capsule }) {
+          Text(tr(this.batchSelection.active ? 'done' : 'batch_select_toggle'))
+            .fontSize(Tokens.typeSize('caption', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.batchSelection.active ? Colors.onAction : Colors.link)
+            .maxLines(1)
+        }
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+        .margin({ right: this.hasOptions() ? Tokens.spaceXs : 0 })
+        .backgroundColor(this.batchSelection.active ? Colors.action : Colors.surface)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCapsule })
+        .shadow(PhoneStyle.floatingElevation(this.env.dark))
+        .accessibilityText(tr('batch_select_toggle'))
+        .onClick(() => this.toggleChatBatchMode())
+        .id('all_chats.toolbar.select')
         if (this.hasOptions()) Button({type:ButtonType.Circle}) {
           Row({space:3}) {
             ForEach([0,1,2],(dot:number) => { Circle().width(3.5).height(3.5).fill(Colors.link) },(dot:number) => String(dot))
@@ -149,6 +420,23 @@ export struct PhoneAllChats {
   }
   @Builder chat(binding: BoundRow<ResourceRow>) {
     Row({space:Tokens.inset}) {
+      if (this.batchSelection.active) {
+        Stack() {
+          Circle()
+            .width(22)
+            .height(22)
+            .fill(isBatchItemSelected(this.batchSelection, binding.key) ? Colors.action : Color.Transparent)
+            .stroke(isBatchItemSelected(this.batchSelection, binding.key) ? Colors.action : Colors.secondary)
+            .strokeWidth(1.5)
+          if (isBatchItemSelected(this.batchSelection, binding.key)) {
+            SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.onAction])
+          }
+        }
+        .width(24)
+        .height(24)
+        .flexShrink(0)
+        .id('all_chats.row.check.' + (binding.value.session || binding.value.id))
+      }
       Column({space:3}) {
         AssistantChatTitle({title:sidebarConversationTitle(binding.value,tr),source:this.source(binding.value),
           identity:'all_chats.mark.'+(binding.value.session || binding.value.id)}).width('100%')
@@ -158,7 +446,15 @@ export struct PhoneAllChats {
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       AssistantChatStateMark({state:assistantChatState(binding.value),identity:'all_chats.mark.'+(binding.value.session || binding.value.id)})
     }.width('100%').constraintSize({minHeight:PhoneStyle.formSize(74,89,this.env.fontScale)}).padding({left:20,right:16,top:8,bottom:8}).alignItems(VerticalAlign.Center)
-      .backgroundColor(this.pressedRowKey === binding.key ? Colors.pressOverlay : Color.Transparent)
+      .backgroundColor(
+        this.pressedRowKey === binding.key
+          ? Colors.pressOverlay
+          : isBatchItemSelected(this.batchSelection, binding.key)
+            ? Colors.selection
+            : this.focusedChatKey() === binding.key
+              ? Colors.needsWash
+              : Color.Transparent
+      )
       .animation(Motion.press(this.env.reduceMotion))
       .onTouch((event: TouchEvent) => {
         if (event.type === TouchType.Down) this.pressedRowKey = binding.key;
@@ -166,7 +462,11 @@ export struct PhoneAllChats {
           if (this.pressedRowKey === binding.key) this.pressedRowKey = '';
         }
       })
-      .accessibilityGroup(true).accessibilityText(this.spoken(binding.value)).onClick(() => {
+      .accessibilityGroup(true).accessibilityText(this.spoken(binding.value)).onClick((event: ClickEvent) => {
+        if (this.batchSelection.active) {
+          this.toggleChatSelected(binding.key, event);
+          return;
+        }
         Haptics.tap();
         const row=binding.value;
         if (this.model.owns(this.generation,this.scope) && this.model.conversations.includes(row)) this.onOpen(row);
@@ -200,8 +500,15 @@ export struct PhoneAllChats {
       MenuItem({content:tr('phone_chat_own')}).onClick(() => { this.actions.file(target,undefined).catch(() => {}); }).id('all_chats.move.own')
     }
   }
-  @Builder rowMenu(target: ChatActionTarget) {
+  @Builder rowMenu(bindingKey: string, target: ChatActionTarget) {
     Menu() {
+      MenuItem({ content: tr('batch_select_row'), symbolStartIcon: new SymbolGlyphModifier(Symbols.check) })
+        .onClick(() => {
+          Haptics.selection();
+          if (!this.batchSelection.active) this.batchSelection = enterBatchSelection(bindingKey);
+          else this.toggleChatSelected(bindingKey);
+        })
+        .id('all_chats.action.select')
       if (this.actions.canChangeChat(target)) MenuItem({content:tr(this.actions.pinned(target) ? 'phone_chat_unpin' : 'phone_chat_pin'),
         symbolStartIcon:new SymbolGlyphModifier($r('sys.symbol.pin'))}).onClick(() => { Haptics.selection(); this.confirmPin(target); }).id('all_chats.action.pin')
       if (this.actions.choices(target).length) MenuItem({content:tr('phone_chat_move'),builder:() => {this.moveMenu(target);}})
@@ -223,14 +530,13 @@ export struct PhoneAllChats {
     Column() { this.chat(binding); Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({left:20,right:16}) }.width('100%')
   }
   @Builder listItem(binding: BoundRow<ResourceRow>,target: ChatActionTarget) {
-    if (this.actions.canChangeChat(target)) {
+    if (this.actions.canChangeChat(target) && !this.batchSelection.active) {
       ListItem() { this.itemBody(binding) }
         .swipeAction({end:{builder:() => {this.swipeArchive(target);},actionAreaDistance:80,onAction:() => {this.actions.archive(target).catch(() => {});}}})
-        .bindContextMenu(this.rowMenu(target),ResponseType.LongPress,{preview:MenuPreviewMode.IMAGE,placement:Placement.BottomLeft})
-    } else if (this.actions.choices(target).length) {
-      ListItem() { this.itemBody(binding) }.bindContextMenu(this.rowMenu(target),ResponseType.LongPress,{preview:MenuPreviewMode.IMAGE,placement:Placement.BottomLeft})
+        .bindContextMenu(this.rowMenu(binding.key, target),ResponseType.LongPress,{preview:MenuPreviewMode.IMAGE,placement:Placement.BottomLeft})
     } else {
       ListItem() { this.itemBody(binding) }
+        .bindContextMenu(this.rowMenu(binding.key, target),ResponseType.LongPress,{preview:MenuPreviewMode.IMAGE,placement:Placement.BottomLeft})
     }
   }
   @Builder notice() {
@@ -260,23 +566,53 @@ export struct PhoneAllChats {
         ListItem() { this.filters() }
         ForEach(this.rows,(binding:BoundRow<ResourceRow>) => {
           this.listItem(binding,new ChatActionTarget(this.model,binding.value))
-        },(binding:BoundRow<ResourceRow>) => binding.key)
-        if (!this.rows.length) ListItem() {
-          Column({space:Tokens.gap}) {
-            Text(tr('phone_all_chats_empty')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
-              .lineHeight(Tokens.typeLineHeightVp('bodyUi',this.env.fontScale,this.isCompact)).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
-            Text(tr('phone_all_chats_empty_detail')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-              .lineHeight(Tokens.typeLineHeightVp('secondary',this.env.fontScale,this.isCompact)).fontColor(Colors.secondary).textAlign(TextAlign.Center)
-          }.width('100%').padding(Tokens.section)
+        },(binding:BoundRow<ResourceRow>) => binding.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + (isBatchItemSelected(this.batchSelection, binding.key) ? '1' : '0') + ':' + (this.focusedChatKey() === binding.key ? 'f' : '0'))
+        if (!this.rows.length && !this.model.ready) {
+          ListItem() {
+            Column() {
+              PersonaSkeleton({ variant: 'list_row', rows: 4, identity: 'all_chats.skeleton' })
+            }.width('100%').padding({ left: Tokens.page, right: Tokens.page })
+          }
+        } else if (!this.rows.length) {
+          ListItem() {
+            PersonaEmptyState({
+              symbol: Symbols.persona,
+              title: this.filter === 'all' ? tr('phone_all_chats_empty') : tr('craft_empty_chats_title'),
+              message: this.filter === 'all' ? tr('phone_all_chats_empty_detail') : tr('craft_empty_chats_hint'),
+              actionLabel: this.filter !== 'all' ? tr('craft_empty_chats_show_all') : '',
+              identity: 'all_chats.empty',
+              onAction: () => { this.choose('all'); }
+            })
+          }
         }
-      }.width('100%').layoutWeight(1).cachedCount(5)
+      }.width('100%').layoutWeight(1).cachedCount(5).padding({ bottom: this.batchSelection.active ? 132 : 0 })
     }.width('100%').height('100%').backgroundColor(Colors.canvas)
+      if (this.batchSelection.active) {
+        Column() {
+          BatchSelectionBar({
+            selectedCount: this.batchSelection.selectedIds.length,
+            totalCount: this.visibleChatIds().length,
+            busy: this.batchBusy,
+            actions: this.chatBatchActions(),
+            barIdentity: 'all_chats.batch.bar',
+            onSelectAll: () => { this.batchSelection = selectAllBatchItems(this.visibleChatIds()); },
+            onClearAll: () => { this.batchSelection = clearBatchItems(this.batchSelection); },
+            onCancel: () => { this.batchSelection = exitBatchSelection(); this.shiftHeld = false; },
+            onAction: (actionId: string) => { this.handleChatBatchAction(actionId); }
+          })
+        }
+        .width('100%')
+        .padding({ left: Tokens.page, right: Tokens.page, bottom: this.actions.notice ? 76 : Tokens.spaceM })
+        .alignItems(HorizontalAlign.Center)
+      }
       if (this.actions.notice) this.notice()
     }.width('100%').height('100%')
       .onAreaChange((_old: Area, area: Area) => {
         const w = Number(area.width);
         if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w;
       })
+      .onBlur(() => { this.shiftHeld = false; })
+      .onKeyEvent((event: KeyEvent) => this.handleChatsListKey(event))
       .id('shell.all_chats')
   }
 }

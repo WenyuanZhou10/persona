@@ -85,6 +85,7 @@ export interface ConversationMenuOptions {
   builtIn?: boolean;
   canDelete?: boolean;
   onDelete?: () => void;
+  onMoveToDirection?: () => void;
   canCompact?: boolean;
   canClearMain?: boolean;
   canNewMain?: boolean;

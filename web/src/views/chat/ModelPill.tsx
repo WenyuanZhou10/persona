@@ -20,6 +20,7 @@ import { effortTitle } from "../../lib/session-actions";
 import { dropPick, launcherOffered, pickServiceTier, usePickedEffort, usePickedLauncher, usePickedModel, usePickedServiceTier, usePickedStartMachine } from "../../lib/assistant-chat";
 import { isBackgroundSupervisor } from "../../lib/background-supervisor";
 import { launcherTitle } from "../../lib/provider-names";
+import { executionMachineId } from "../../lib/mesh";
 import { ASSISTANT_MODEL_PICK_FEATURE, ASSISTANT_START_SERVICE_TIER_FEATURE, assistantModelHost, assistantPickKey, assistantPillView, assistantSetup, canonicalLauncher, findAssistantLauncher, type AssistantChat } from "../../lib/assistant-models";
 import { isExecutionProviderId } from "../../lib/execution-id";
 import {
@@ -323,7 +324,8 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
   const kept = useStore((s) => hubHas(s.features, ASSISTANT_MODEL_PICK_FEATURE));
   const startServiceTier = useStore((s) => hubHas(s.features, ASSISTANT_START_SERVICE_TIER_FEATURE));
   const startMachine = usePickedStartMachine();
-  const mid = session?.machine_id ?? ((!mainStart && startMachine) || assistant?.machine_id) ?? "";
+  const logicalMid = session?.machine_id ?? "";
+  const mid = (session ? executionMachineId(session) : ((!mainStart && startMachine) || assistant?.machine_id)) || "";
   const isMain = mainStart || Boolean(session && assistant?.main === session.session_id);
   // Without a pick, what the next message runs on is a default: Main chat's for the main conversation, a leader and a
   // scheduled task's own conversation (origin "task"); the supervisor's own model purpose for the background supervisor.
@@ -336,22 +338,29 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
   usePickedModel(key);
   usePickedEffort(key);
   const tier = usePickedServiceTier();
-  const { info } = assistantLaunchers(mid);
-  // the computer's default and what can run a Persona chat: once for the pill, again behind it on each opening
+  const { info, read: renderedRead } = assistantLaunchers(mid);
+  // Read the defaults and launchers once the request can name the effective manager.
   useEffect(() => {
-    if (!mid) return;
+    if (!mid || !scope) return;
     void readAssistantLaunchers(mid);
-    if (isMain) void readMainDefault(mid, { again: true });
+    if (isMain) void readMainDefault(mid);
     if (supervisor) void readSuperviseDefault(mid);
   }, [mid, scope, supervisor, isMain]);
   // A long-open page must still show the effective Main chat model after a hub-side change (#6542): a push that moves
   // this conversation's revision re-reads the picker, so the pill can't keep an old model the hub no longer resolves.
   // Once per turn: the revision moves with every write while the turn streams (useRevisionReread).
-  useRevisionReread(session, Boolean(mid), () => {
-    if (!mid) return;
-    void readAssistantLaunchers(mid, { again: true });
+  useRevisionReread(session, Boolean(mid && scope), () => {
+    const read = readAssistantLaunchers(mid, { again: true });
     if (isMain) void readMainDefault(mid, { again: true });
     if (supervisor) void readSuperviseDefault(mid, { again: true });
+    // If this revision joined an older read, refresh after it settles. A read started by this render already covers it.
+    if (isMain && read === renderedRead) {
+      let active = true;
+      void read.then(() => {
+        if (active && scope === assistantCatalogScope()) void readAssistantLaunchers(mid, { again: true });
+      });
+      return () => { active = false; };
+    }
   });
   // a pick of this page's that the list no longer offers (gone, or it can't run the assistant) goes back to the default,
   // its model and effort with it: on the new-conversation page they would otherwise go with the start
@@ -378,7 +387,7 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
     if (!startSpeedTier(currentModelRow(list.models, setup.model), speedId(tier))) pickServiceTier(undefined);
   }, [key, mid, session, catalogLauncher, realCatalogLauncher, modelHost, setup.model, tier, startServiceTier, version]);
   useEffect(() => {
-    if (mid && realCatalogLauncher) void readModels(mid, catalogLauncher, { purpose: "assistant", first: true, host: modelHost });
+    if (mid && scope && realCatalogLauncher) void readModels(mid, catalogLauncher, { purpose: "assistant", first: true, host: modelHost });
   }, [mid, scope, catalogLauncher, realCatalogLauncher, modelHost]);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const button = useRef<HTMLButtonElement>(null);
@@ -386,11 +395,11 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
   useEffect(close, [close, scope]);
   // a model error's "Fix it" opens it (useAssistantTurnFix): the chat's own pick, not a new provider
   const sid = session?.session_id;
-  useEffect(() => (sid && mid ? onModelPicker(assistantPickerKey(mid, sid), () => setAnchor(button.current)) : undefined), [mid, sid]);
+  useEffect(() => (sid && logicalMid ? onModelPicker(assistantPickerKey(logicalMid, sid), () => setAnchor(button.current)) : undefined), [logicalMid, sid]);
   const shown = Boolean(anchor) && Boolean(mid);
   // every list again behind the one shown, once per opening
   useEffect(() => {
-    if (!shown) return;
+    if (!shown || !scope) return;
     if (realCatalogLauncher) void readModels(mid, catalogLauncher, { purpose: "assistant", again: true, first: true, host: modelHost });
     if (isMain) void readMainDefault(mid, { again: true });
     if (supervisor) void readSuperviseDefault(mid, { again: true });

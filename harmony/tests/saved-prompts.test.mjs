@@ -279,7 +279,7 @@ test('SavedPromptsStore falls back cleanly to local mode on 404/405/501 during s
   const storeStubs = new Map([
     [
       '@kit.BasicServicesKit',
-      'export const pasteboard = { MIMETYPE_TEXT_PLAIN: "text/plain", createData: (m, t) => ({ m, t }), getSystemPasteboard: () => ({ setDataSync: () => {} }) };'
+      'export const pasteboard = { MIMETYPE_TEXT_PLAIN: "text/plain", createData: (m, t) => ({ m, t }), getSystemPasteboard: () => ({ setData: async () => {} }) };'
     ],
     [
       '../design/Strings',

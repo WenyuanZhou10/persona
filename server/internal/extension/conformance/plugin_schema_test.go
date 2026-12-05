@@ -132,7 +132,7 @@ var goTypes = map[string]any{
 	"KBOwner":              assistantwire.KBOwner{},
 	// The selected import provider's reads (extmgr/extension_kb_provider.go): the manager decodes kb.sent_markers'
 	// params into assistantwire.KBImportQuery, takes kb.import_checkpoint's only as an empty object, and the assistant
-	// answers both with the generated wire results (assistant/kb_provider.go).
+	// answers both with the generated wire results (assistant/knowledge/kb_provider.go).
 	"KBImportCheckpointParams": struct{}{},
 	"KBImportCheckpointResult": wire.KBImportCheckpointResult{},
 	"KBSentMarkersParams":      assistantwire.KBImportQuery{},
@@ -231,12 +231,24 @@ var goTypes = map[string]any{
 
 	// The manager asks a routine_facts contribution with the generated wire params and reads its answer into the
 	// generated result (extmgr/routine_contributions.go), re-checking it before the routine uses it.
-	"RoutineFactsParams":       wire.RoutineFactsParams{},
-	"RoutineFactsResult":       wire.RoutineFactsResult{},
+	"RoutineFactsParams": wire.RoutineFactsParams{},
+	"RoutineFactsResult": wire.RoutineFactsResult{},
+
+	// The extension SDK answers schedule.run from Program.Schedules (sdk/go/ext/schedules.go); the manager-side
+	// scheduler that sends the call lands in the later runner slice of #13402.
+	"ScheduleRunParams":        wire.ScheduleRunParams{},
+	"ScheduleRunResult":        wire.ScheduleRunResult{},
 	"InboxScopeListParams":     wire.InboxScopeListParams{},
 	"InboxScopeListResult":     wire.InboxScopeListResult{},
 	"InboxScopeChannelsParams": wire.InboxScopeChannelsParams{},
 	"InboxScopeChannelsResult": wire.InboxScopeChannelsResult{},
+
+	// The mcp_tools protocol's calls (schema/extension/mcp_tools.schema.json, #13401) use the generated wire params and
+	// results; the manager's call path that sends them lands in the following #13401 slices.
+	"MCPToolCallParams":     wire.MCPToolCallParams{},
+	"MCPToolDoParams":       wire.MCPToolDoParams{},
+	"MCPToolCallResult":     wire.MCPToolCallResult{},
+	"MCPToolDescribeResult": wire.MCPToolDescribeResult{},
 
 	// The manager asks a model_channels contribution with the generated wire params and reads its live spec into
 	// the generated result (extmgr/extension_model_channels.go), validating before applying to stored channels.

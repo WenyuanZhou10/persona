@@ -225,6 +225,7 @@ func startTestExtensions(t *testing.T, h *Manager, cfgs ...ExtensionConfig) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() {
 		cancel()
+		h.stopIPhoneFollowups()
 		for _, p := range h.extensions.reg.List() {
 			if hp := h.extensions.get(p.Record.ID); hp != nil && hp.proc != nil {
 				hp.proc.Stop()

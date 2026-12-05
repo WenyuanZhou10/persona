@@ -66,6 +66,13 @@ type meshState struct {
 
 	// centerAPI is the API as the center serves it (http.go): the requests members pass on go there.
 	centerAPI atomic.Value
+	// localAuthedAPI is the post-auth API stack (quiesceGate -> extensionAPIs -> api) used by standby local voice
+	// fallback after the caller has been verified by the primary hub over the authenticated mesh link.
+	localAuthedAPI atomic.Value
+	// peerAuth holds in-memory primary-verified full device principals on a member hub for standby voice fallback
+	// during primary outages; peerAuthRevoked fences revoked device IDs and token hashes (never written to store).
+	peerAuth        map[string]cachedPeerAuth
+	peerAuthRevoked map[string]struct{}
 	// proxied: requests this member is passing on to the center now (peer_http.go trackProxied).
 	proxied map[*context.CancelFunc]struct{}
 }

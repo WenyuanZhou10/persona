@@ -37,6 +37,8 @@ func TestAMutedManagersPushesSkipTheDevice(t *testing.T) {
 	t.Cleanup(srv.Close)
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	h.push.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
+	// These tests are about which device a manager reaches, not about grading, which is on by default (#22529).
+	disablePushGradingForTest(t, h.push)
 	h.push.direct.Base = srv.URL
 	apps := map[string]*client{}
 	for _, d := range []string{"phone", "tablet"} {
@@ -148,6 +150,8 @@ func TestAFullNotifyForNoComputerIsTheHubsOwn(t *testing.T) {
 	t.Cleanup(srv.Close)
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	h.push.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
+	// These tests are about which device a manager reaches, not about grading, which is on by default (#22529).
+	disablePushGradingForTest(t, h.push)
 	h.push.direct.Base = srv.URL
 	h.push.register(Device{DeviceID: "desk", Name: "desk", APNSToken: "tok-desk", Topic: "app.example"})
 	if err := h.push.setPrefs("desk", NotifyPrefs{Input: true, Done: DoneAlways, MutedManagers: []string{"assistant", "m-0b0b0b"}}); err != nil {

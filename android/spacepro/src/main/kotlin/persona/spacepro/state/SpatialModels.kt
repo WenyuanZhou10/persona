@@ -4,12 +4,14 @@ import persona.core.contracts.AgentState
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.Machine
+import persona.core.contracts.MetricSample
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
 import persona.core.contracts.api.ComputerOs
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubExtension
+import persona.core.contracts.api.ItemsErrorKind
 import persona.core.contracts.api.SessionFileEntry
 import persona.core.contracts.api.UsageDay
 import persona.core.contracts.parseTime
@@ -212,6 +214,8 @@ data class HubParitySnapshot(
     val directions: List<DirectionSummary> = emptyList(),
     val tokenUsage: TokenUsageSummary = TokenUsageSummary(),
     val extensions: List<HubExtension> = emptyList(),
+    /** Each computer's latest load sample by machine id (`/metrics`, the web Overview's Computers section); empty from a hub without it. */
+    val machineLoads: Map<String, MetricSample> = emptyMap(),
     val loading: Boolean = false,
     val lastSyncedAtMs: Long = 0L,
 ) {
@@ -301,6 +305,16 @@ data class ToolStepSummary(
     val isError: Boolean = false,
 )
 
+/** Per-session `/items` tail-load recovery state (#22336). */
+data class SessionItemsLoadState(
+    val anchored: Boolean = false,
+    val partial: Boolean = false,
+    val errorKind: ItemsErrorKind? = null,
+    val errorMessage: String? = null,
+    val retrying: Boolean = false,
+    val autoRetryPending: Boolean = false,
+)
+
 data class SpatialUiState(
     val workspaceMode: WorkspaceMode = WorkspaceMode.Unpaired,
     val primaryDestination: PrimaryDestination = PrimaryDestination.Assistant,
@@ -314,6 +328,7 @@ data class SpatialUiState(
     val selectedMachineFilterId: String? = null,
     val agentFilter: AgentQuickFilter = AgentQuickFilter.All,
     val itemsBySession: Map<SessionKey, List<Item>> = emptyMap(),
+    val itemsLoadBySession: Map<SessionKey, SessionItemsLoadState> = emptyMap(),
     val pendingInteractions: List<Interaction> = emptyList(),
     val reviewedPlanIds: Set<String> = emptySet(),
     val subwindowMode: SubwindowMode = SubwindowMode.None,
@@ -352,10 +367,17 @@ data class SpatialUiState(
     val pairingStatus: PairingStatus = PairingStatus.Idle,
     val pendingPairLinkConfirmation: String? = null,
     val bannerNotice: String? = null,
+    /** Structured localized confirmation echo for the latest resolved permission card. */
+    val approvalReceipt: SpatialApprovalReceipt? = null,
+    /** Whether the Overview glance window is open now; the cockpit's button then brings it back in front instead (#21529). */
+    val overviewWindowOpen: Boolean = false,
 ) {
-    /** The state after the notice strip's dismiss: only the notice on screen goes ([bannerNotice] first, as the strip shows it). */
-    fun withShownNoticeDismissed(): SpatialUiState =
-        if (bannerNotice != null) copy(bannerNotice = null) else copy(photoNotice = null)
+    /** The state after the notice strip's dismiss: only the notice on screen goes ([bannerNotice], then [photoNotice], then [approvalReceipt]). */
+    fun withShownNoticeDismissed(): SpatialUiState = when {
+        bannerNotice != null -> copy(bannerNotice = null)
+        photoNotice != null -> copy(photoNotice = null)
+        else -> copy(approvalReceipt = null)
+    }
 
     /** Fallback active remote screen target when a detached window opens without an explicit bundle machine_id. */
     val remoteScreenTarget: RemoteScreenTarget?
@@ -584,6 +606,18 @@ fun projectTranscriptRows(
         )
     }
     return rows
+}
+
+/** Structured approval resolution echo surfaced by SpacePro windows in localized copy. */
+data class SpatialApprovalReceipt(
+    val sessionKey: SessionKey,
+    val interactionId: String,
+    val kind: Kind,
+    val edited: Boolean = false,
+    val senderLabel: String? = null,
+    val denyReason: String? = null,
+) {
+    enum class Kind { Allowed, AlwaysAllowed, Denied }
 }
 
 /** Keep a visible review on its current request, or advance after the hub removes it. */

@@ -626,10 +626,11 @@ describe("the running bar while a workflow keeps the agent working", () => {
     act(() => root.render(<RunningStatusView live={null} working startedAt={at(0)} background={bg} step={{ kind: "tool", tool: "Agent" }} />));
     expect(text("[data-running-verb]")).toBe("Agent 运行中…");
     expect(q("[data-running-background]")).toBeNull();
-    // the chat's "Working…" ticks: the bar is the turn's, with its own time beside it (cindy, #5312)
+    // the chat's live work line ticks: the guessed workflow yields to the turn, and the dock yields its foreground clock (#22156)
     act(() => root.render(<RunningStatusView live={null} working startedAt={at(0)} background={bg} clock={false} />));
     expect(text("[data-running-verb]")).toBe("正在思考…");
-    expect(text("[data-running-elapsed]")).toBe("2 分 0 秒");
+    expect(q("[data-running-background]")).toBeNull();
+    expect(q("[data-running-elapsed]")).toBeNull();
     // nothing of its own shows: the workflow, with its clock
     act(() => root.render(<RunningStatusView live={null} working startedAt={at(0)} background={bg} />));
     expect(text("[data-running-verb]")).toBe("后台 workflow · Verify · 4/5+");

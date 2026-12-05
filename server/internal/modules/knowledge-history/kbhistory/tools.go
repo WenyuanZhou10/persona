@@ -209,9 +209,11 @@ func (s *Tools) historyPlanText(ctx context.Context, l i18n.Lang, e *kb.Engine, 
 	}
 	sel, ret := Selection(e)
 	revoked := false
-	if n, unlisted := p.widened(sel, ret); n > 0 || unlisted {
-		p.revoke() // more to read than the owner saw: the owner sees it before anything runs
-		notes = append(notes, i18n.T(l, "assistant-kb_history.plan_changed", i18n.Args{"count": max(n, 1)}))
+	if w, err := widening(*p, sel, ret); err == nil && w.Changed {
+		if err := revokePlan(p); err != nil {
+			return i18n.T(l, "assistant-kb_history.plan_unreadable", i18n.Args{"source": src.Name})
+		}
+		notes = append(notes, i18n.T(l, "assistant-kb_history.plan_changed", i18n.Args{"count": max(w.Count, 1)}))
 		revoked = true
 	}
 	if refreshed || revoked {
@@ -241,9 +243,9 @@ func (s *Tools) historyPlanText(ctx context.Context, l i18n.Lang, e *kb.Engine, 
 	for _, n := range notes {
 		b.WriteString(n + "\n")
 	}
-	g := p.grouped(sel, ret)
+	g := groupPlan(*p, sel, ret)
 	for _, group := range []struct {
-		list []PlanChat
+		list []planChat
 		key  string
 		most int
 	}{{g.whole, "group_whole", historyListedWhole}, {g.personal, "group_personal", historyListedPersonal}, {g.none, "group_none", historyListedNone}} {
@@ -257,14 +259,14 @@ func (s *Tools) historyPlanText(ctx context.Context, l i18n.Lang, e *kb.Engine, 
 				b.WriteString(i18n.T(l, "assistant-kb_history.more", i18n.Args{"count": len(group.list) - group.most}) + "\n")
 				break
 			}
-			b.WriteString(historyChatLine(l, c, sel.Item(c.Filing(src.Name), kb.ItemChat, c.ID)) + "\n")
+			b.WriteString(historyChatLine(l, c, sel.Item(c.FiledAs, kb.ItemChat, c.ID)) + "\n")
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
 
 // historyChatLine is one chat of a listed plan, with its per-item setting when it has one.
-func historyChatLine(l i18n.Lang, c PlanChat, it *kb.SelectionItem) string {
+func historyChatLine(l i18n.Lang, c planChat, it *kb.SelectionItem) string {
 	kind := i18n.T(l, "assistant-kb_history.kind_other")
 	switch c.Kind {
 	case "dm", "group", "bot", "official", "system", Unlisted:
@@ -367,20 +369,21 @@ func (s *Tools) historyRefresh(ctx context.Context, data, source string, p *Plan
 	if err != nil {
 		return err
 	}
-	p.Source = source
-	p.Regenerate(chats, time.Now())
+	if err := regeneratePlan(p, chats, time.Now()); err != nil {
+		return err
+	}
 	s.Host.RefreshNames(ctx, source, chats)
 	return nil
 }
 
 // historyResolve finds the plan's chat a kb_history_plan change names: by id, else by its exact name. A name two chats
 // have, or one no chat has, is a message instead (with the ids to choose from, or names close to it).
-func historyResolve(l i18n.Lang, p *Plan, name string) (*PlanChat, string) {
-	if c := p.chat(name); c != nil {
+func historyResolve(l i18n.Lang, p *Plan, name string) (*planChat, string) {
+	if c := chatOf(p, name); c != nil {
 		return c, ""
 	}
-	var same []PlanChat
-	for _, c := range p.Chats {
+	var same []planChat
+	for _, c := range chatViews(*p) {
 		if c.Name == name {
 			same = append(same, c)
 		}
@@ -391,7 +394,7 @@ func historyResolve(l i18n.Lang, p *Plan, name string) (*PlanChat, string) {
 	case 0:
 		var close []string
 		low := strings.ToLower(strings.TrimSpace(name))
-		for _, c := range p.Chats {
+		for _, c := range chatViews(*p) {
 			if low != "" && c.Name != "" && strings.Contains(strings.ToLower(c.Name), low) && len(close) < historyCloseNames {
 				close = append(close, c.Name+" ("+c.ID+")")
 			}
@@ -422,7 +425,7 @@ func (s *Tools) historySetItems(ctx context.Context, l i18n.Lang, e *kb.Engine, 
 		return i18n.T(l, "assistant-kb_history.no_plan", i18n.Args{"source": src.Name}), nil
 	}
 	type change struct {
-		chat PlanChat
+		chat planChat
 		arg  historySetArg
 	}
 	var changes []change
@@ -445,7 +448,7 @@ func (s *Tools) historySetItems(ctx context.Context, l i18n.Lang, e *kb.Engine, 
 	}
 	_, err = s.Host.UpdateSelection(ctx, func(sel *kb.Selection) (bool, error) {
 		for _, c := range changes {
-			filing := c.chat.Filing(src.Name)
+			filing := c.chat.FiledAs
 			if c.arg.Reset {
 				sel.RemoveItem(filing, kb.ItemChat, c.chat.ID)
 				continue
@@ -481,8 +484,10 @@ func (s *Tools) historySetItems(ctx context.Context, l i18n.Lang, e *kb.Engine, 
 	}
 	// The engine reads the stored document: what it reads now decides whether the approval still holds.
 	sel, ret := Selection(e)
-	if n, unlisted := p.widened(sel, ret); !sel.Stopgap() && (n > 0 || unlisted) {
-		p.revoke()
+	if w, err := widening(*p, sel, ret); err == nil && !sel.Stopgap() && w.Changed {
+		if err := revokePlan(p); err != nil {
+			return "", err
+		}
 		if err := SavePlan(data, p); err != nil {
 			return "", err
 		}
@@ -529,7 +534,9 @@ func (s *Tools) historyResume(ctx context.Context, l i18n.Lang, e *kb.Engine, sr
 		return i18n.T(l, "assistant-kb_history.selection_unavailable"), nil
 	}
 	now := time.Now().UTC()
-	p.approve(sel, ret, now)
+	if err := approvePlan(p, sel, ret, now); err != nil {
+		return "", err
+	}
 	if err := SavePlan(data, p); err != nil {
 		return "", err
 	}
@@ -663,10 +670,10 @@ func historyStateKey(state string) string {
 func historyProgress(l i18n.Lang, data, source string, p *Plan, sel *kb.Selection, ret kb.Retention) string {
 	var done, todo, paused, failed, unreadable, read, written int
 	var errs []string
-	for _, r := range p.reading(sel, ret) {
+	for _, r := range planReading(*p, sel, ret) {
 		c := r.chat
 		var hs kb.HistoryState
-		ok, _ := ReadJSONFile(StatePathFor(data, kb.ChatID(c.Filing(source), c.ID)), &hs)
+		ok, _ := ReadJSONFile(StatePathFor(data, kb.ChatID(c.FiledAs, c.ID)), &hs)
 		if ok {
 			read += hs.Read
 			written += hs.Written

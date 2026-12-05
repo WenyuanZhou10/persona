@@ -455,7 +455,12 @@ describe("tap areas", () => {
     const html = cards({ narrow: false, interactions: [three[1]] });
     expect(hit(html, "交给电脑处理")).toBe(true);
     expect(html).toMatch(/<button[^>]*aria-pressed="false"[^>]*class="touch-hit /);
-    expect(hit(html, "下一题") || hit(html, "发送回答")).toBe(true);
+    // a lone single-choice question answers on a tap: no arrow, its hint in its place (#22683)
+    expect(hit(html, "下一题") || hit(html, "发送回答")).toBe(false);
+    expect(html).toContain("data-single-choice-hint");
+    // a card that keeps its arrow covers it: a lone question with several picks sends with the arrow (no pager to match)
+    const multi = cards({ narrow: false, interactions: [ix("d", "question", { questions: [{ question: "用哪些框架？", multi_select: true, options: [{ label: "A" }, { label: "B" }] }] as Interaction["questions"] })] });
+    expect(hit(multi, "发送回答")).toBe(true);
   });
 
   it("covers an attachment's remove button", () => {
@@ -515,7 +520,7 @@ describe("QueuePanel (#5327, cindy's pending queue)", () => {
     expect(six).toContain('aria-expanded="false"');
   });
 
-  it("gives every own row a drag handle, Edit and Delete; a Claude's Send now too, other agents none (#6088)", () => {
+  it("gives own rows a drag handle, Edit and Delete, with Send now for Claude and pane Codex (#6088, #21916)", () => {
     const claude = panel({ session: { ...queued, agent: "claude" } });
     expect(claude.match(/data-queue-handle/g)).toHaveLength(2);
     expect(claude.match(/data-send-now/g)).toHaveLength(2);
@@ -528,8 +533,11 @@ describe("QueuePanel (#5327, cindy's pending queue)", () => {
     expect(claude).toContain('aria-label="立即将所有排队消息发送给 Claude，无需等待下一步"');
     expect(claude).toMatch(/title="立即将所有排队消息发送给 Claude，无需等待下一步\nClaude 将立即收到这些消息，无需等待下一步。/);
     const codex = panel({ session: { ...queued, agent: "codex" } });
-    expect(codex).not.toContain("data-send-now");
+    expect(codex.match(/data-send-now/g)).toHaveLength(2);
     expect(codex.match(/data-queue-edit/g)).toHaveLength(2);
+    const opencode = panel({ session: { ...queued, agent: "opencode" } });
+    expect(opencode.match(/data-queue-edit/g)).toHaveLength(2);
+    expect(opencode).not.toContain("data-send-now");
     // a lone message has nothing to move past
     expect(panel({ session: { ...queued, queued: ["只有一条"] } })).not.toContain("data-queue-handle");
     // a session this page can't send to shows them only

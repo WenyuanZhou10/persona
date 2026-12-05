@@ -1,6 +1,7 @@
 package persona.feature.agents
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -25,6 +26,7 @@ import persona.core.contracts.api.AgentStartRequest
 import persona.core.contracts.api.AgentStartResult
 import persona.core.designsystem.PlaceholderScreen
 import persona.core.navigation.AgentsRoute
+import persona.core.navigation.CompareRunsRoute
 import persona.core.navigation.ChatRoute
 import persona.core.navigation.ConnectionSettingsRoute
 import persona.core.navigation.Navigator
@@ -291,20 +293,28 @@ fun AgentsListHost(
         }
         val creationService = LocalAgentCreationService.current
         val starPrompt = persona.core.designsystem.LocalStarPrompt.current
+        val compareHost = persona.feature.agents.compareruns.LocalCompareRunsHost.current
         // New Agent's attachments go up through the chat's upload service of the machine's hub group (#2321).
         val uploads = rememberNewAgentUploads()
         val creationModel = creationService?.let { service ->
-            viewModel(viewModelStoreOwner = owner, key = "new-agent:${service.scope}:${System.identityHashCode(service)}") {
+            viewModel(viewModelStoreOwner = owner, key = "new-agent:${service.scope}:${System.identityHashCode(service)}:${compareHost?.runner != null}") {
                 NewAgentViewModel(service, wiring.creationPreferences?.let { AgentCreationPreferences(context, it) }
                     ?: AgentCreationPreferences(context), dependencies.sessions().machines,
                     sender = dependencies.sender(), adopt = dependencies.sessions()::adopt,
                     usage = dependencies.machines()?.let { m -> { id: String -> m.usageWindows(id) } },
-                    launched = { starPrompt?.launched() }, uploads = uploads)
+                    launched = { starPrompt?.launched() }, uploads = uploads,
+                    onStartCompare = compareHost?.runner?.let { r -> { input -> r.start(input) } })
             }
         }
         val groups by dependencies.groups().groups.collectAsStateWithLifecycle()
         val panes by terminalPanes.collectAsStateWithLifecycle(false)
-        AgentsScreen(model, navigator, metadata.copy(rows = rows), creationModel, onMachineSelected, groups, panes,
-            sidebar = sidebar, providedListState = providedListState)
+        CompositionLocalProvider(
+            persona.feature.agents.compareruns.LocalCompareRunsOpen provides { id ->
+                navigator.navigate(CompareRunsRoute(id))
+            },
+        ) {
+            AgentsScreen(model, navigator, metadata.copy(rows = rows), creationModel, onMachineSelected, groups, panes,
+                sidebar = sidebar, providedListState = providedListState)
+        }
     }
 }

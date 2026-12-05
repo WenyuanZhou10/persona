@@ -163,6 +163,7 @@ func (s *Service) acceptanceRoundsOf(ctx context.Context, includeReturned bool, 
 	b.mu.Lock()
 	if !s.loadAcceptLocked(ctx) {
 		b.mu.Unlock()
+		rejectTodoListCache(ctx)
 		return nil
 	}
 	asks := map[string]acceptAsk{}

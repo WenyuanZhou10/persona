@@ -113,6 +113,8 @@
     <string name="assistant_no_match">没有找到匹配的对话</string>
     <string name="assistant_no_match_detail">换个关键词再试试。</string>
     <string name="assistant_back_to_main">回到主对话</string>
+    <string name="assistant_identity_back_to_main">回主对话</string>
+    <string name="assistant_leader_composer_placeholder">发给 %1$s…</string>
     <string name="assistant_todos">待办</string>
     <string name="assistant_open_settings">设置</string>
     <string name="assistant_make_leader">设为常驻</string>
@@ -121,6 +123,8 @@
     <string name="assistant_make_leader_text">这个对话会移到常驻区，不再出现在「最近」。</string>
     <string name="assistant_end_leader_title">取消常驻？</string>
     <string name="assistant_end_leader_text">「%1$s」会回到「最近」；还在办的任务交还主对话督办，不会关闭或删除。</string>
+    <string name="assistant_archive_leader_title">归档这个常驻对话？</string>
+    <string name="assistant_archive_leader_text">归档「%1$s」会同时取消它的常驻方向身份，还在办的任务交还主对话督办，不会关闭或删除；后续取消归档也不会自动恢复常驻。</string>
     <string name="assistant_leader_needs_you">等你 %1$d</string>
     <string name="assistant_direction_todos_of">%1$s 的待办</string>
     <string name="assistant_direction_agents_of">%1$s 的 Agent</string>

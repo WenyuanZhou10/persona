@@ -1,6 +1,6 @@
 import { pasteboard } from '@kit.BasicServicesKit';
 import type { ToolInspectionStep, TranscriptItem } from '../core/Domain';
-import { accessibleToolState, activityKind, toolMotion, hasWorkArguments, inspectTool, InspectedTool, ToolInspectorView, workMetrics, workStatusFailed, workToolArguments, WorkDetail } from '../core/WorkPresentation';
+import { accessibleToolState, activityKind, toolMotion, hasWorkArguments, inspectTool, InspectedTool, ToolInspectorView, toolBaseName, workMetrics, workStatusFailed, workToolArguments, workToolName, WorkDetail } from '../core/WorkPresentation';
 import { agentEventDisplay, eventClock, recordedDuration } from '../core/AgentEvents';
 import { BoundRow } from '../models/RowBinding';
 import { Colors } from '../design/Colors';
@@ -9,6 +9,7 @@ import type { ToolGlyphName } from '../design/ToolGlyphPaths';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
 import { ToolDetailContent } from './ToolDetailContent';
+import { SecretRunToolDetail } from './SecretCardsForm';
 import { AgentEventLine } from './AgentEventLine';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 
@@ -32,8 +33,9 @@ export struct ToolDetailSheet {
   @Computed get reports(): TranscriptItem[] {
     return this.step.results.filter((r: TranscriptItem) => !!r.task).concat(this.step.reports).sort((a: TranscriptItem,b: TranscriptItem) => a.seq-b.seq);
   }
+  @Computed get isSecretRunDetail(): boolean { return !this.input && toolBaseName(workToolName(this.step.use)) === 'secret_run'; }
   @Computed get empty(): string {
-    if (this.input || this.view.status === 'working' || this.view.hasOutput || this.step.images.length || this.reports.length || this.view.fields.some(f =>
+    if (this.input || this.view.status === 'working' || this.view.hasOutput || this.step.images.length || this.reports.length || this.isSecretRunDetail && this.step.results.length > 0 || this.view.fields.some(f =>
       f.style === 'diff' || ['ev_answers','ev_git','ev_proposed_content','ev_output_file'].includes(f.key))) return '';
     return tr(this.step.result ? 'tool_inspect_empty' : 'work_no_result');
   }
@@ -135,10 +137,14 @@ export struct ToolDetailSheet {
       Divider().strokeWidth(0.5).color(Colors.divider)
       Scroll(this.scroller) {
         Column({space:16}) {
-          Repeat(this.sections).each((row: RepeatItem<WorkDetail>) => {
-            ToolDetailContent({field:row.item, fileResult:this.view.fileResult, fileSearch:this.view.fileSearch, failure:this.failed,
-              wrap:this.wrap,firstLine:this.view.firstLine,file:this.view.path,caption:this.caption(row.item)})
-          }).key((f: WorkDetail) => this.step.id + ':' + f.key)
+          if (this.isSecretRunDetail && this.step.results.length > 0) {
+            SecretRunToolDetail({ step: this.step, wrap: this.wrap })
+          } else {
+            Repeat(this.sections).each((row: RepeatItem<WorkDetail>) => {
+              ToolDetailContent({field:row.item, fileResult:this.view.fileResult, fileSearch:this.view.fileSearch, failure:this.failed,
+                wrap:this.wrap,firstLine:this.view.firstLine,file:this.view.path,caption:this.caption(row.item)})
+            }).key((f: WorkDetail) => this.step.id + ':' + f.key)
+          }
           if (!this.input) {
             if (this.step.images.length) this.images(this.step)
             ForEach(this.reports, (report: TranscriptItem) => {

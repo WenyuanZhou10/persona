@@ -178,7 +178,9 @@ func TestEveryInputGoesToTheBridgeAsWritten(t *testing.T) {
 
 func TestTypingIntoAField(t *testing.T) {
 	field := el("textField", "Title", 0, 100, 390, 40)
-	h := newHarness(t, Options{}, tree(exampleApp, field))
+	// Nothing here waits out a limit, so the limits are roomy: fastLimits' 150 ms step let a busy CI runner cut the
+	// third step short between its tap and its keys ("the step's time limit was reached").
+	h := newHarness(t, Options{Limits: Limits{Primitive: time.Minute, Action: time.Minute, Call: time.Hour, Settle: time.Millisecond}}, tree(exampleApp, field))
 	resp, r := h.do(`{"steps":[{"action":"type","text":"short","target":{"label":"Title"}}]}`)
 	if st := r.Steps[0]; st.Delivery != DeliverySent || st.At == nil {
 		t.Fatalf("%s", resp.Text)

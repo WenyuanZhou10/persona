@@ -26,7 +26,22 @@ export class NativeNotifications {
     catch (_) { this.granted = false; }
   }
   features(enabled: boolean): string[] {
-    const features: string[] = ['managers', 'extension_operations', 'extension_ui_stream_v1', 'elicitation', 'file_transfer'];
+    const features: string[] = [
+      'managers',
+      'extension_operations',
+      'extension_ui_stream_v1',
+      'elicitation',
+      'file_transfer',
+      'file_write',
+      'file_zip',
+      'terminal_panes',
+      'counts_view',
+      'todo_view',
+      'todo_places',
+      'todo_timeline',
+      'todo_asks',
+      'todo_seen'
+    ];
     if (enabled && this.granted) features.push('ws_notify');
     return features;
   }
@@ -42,7 +57,8 @@ export class NativeNotifications {
         if (!this.granted) { this.error = 'notifications_denied'; return; }
       }
       await model.setAlerts(enabled);
-      if (model.connected) model.repo().transport.hello(this.features(enabled));
+      const announced = typeof model.helloFeaturesList === 'function' ? model.helloFeaturesList(enabled) : this.features(enabled);
+      if (model.connected) model.repo().transport.hello(announced);
       if (!enabled) await this.clear();
     } catch (_) { this.error = 'notifications_unavailable'; }
     finally { this.changing = false; }

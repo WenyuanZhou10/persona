@@ -386,10 +386,42 @@ func (s *Service) saveFailureNoticesLocked(sc *schedule) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if cas, ok := st.(settingRevisionCAS); ok {
+		base := sc.persistedNotices
+		target := cloneFailureNoticeBook(sc.failureNotices)
+		cur := target
+		for range maxSettingCASAttempts {
+			newRev, saved, err := cas.CompareSettingRevision(ctx, failureNoticesKey, sc.noticesRev, cur)
+			if err != nil {
+				s.observeStoreWriteErr(err)
+				s.logf("save schedule failure notices: %v", err)
+				return
+			}
+			if saved {
+				sc.noticesRev = newRev
+				sc.failureNotices = cur
+				sc.persistedNotices = cloneFailureNoticeBook(cur)
+				return
+			}
+			var fresh failureNoticeBook
+			freshRev, _, err := cas.SettingWithRevision(ctx, failureNoticesKey, &fresh)
+			if err != nil {
+				s.logf("reload schedule failure notices after conflict: %v", err)
+				return
+			}
+			cur = mergeFailureNoticeBookDelta(base, target, fresh)
+			sc.noticesRev = freshRev
+		}
+		s.logf("save schedule failure notices: %v", errScheduleCASConflict)
+		return
+	}
 	if err := st.PutSetting(ctx, failureNoticesKey, sc.failureNotices); err != nil {
+		s.observeStoreWriteErr(err)
 		// Keep the in-memory state and try again on the next change or sweep: a later duplicate is better than silence.
 		s.logf("save schedule failure notices: %v", err)
+		return
 	}
+	sc.persistedNotices = cloneFailureNoticeBook(sc.failureNotices)
 }
 
 func (b *failureNoticeBook) sortOutcomesLocked(key string) {

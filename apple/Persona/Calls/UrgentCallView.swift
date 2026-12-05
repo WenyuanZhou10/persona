@@ -136,6 +136,15 @@ private struct UrgentCallCard: View {
                             .themedButton()
                         }
                     }
+                case .permission where card.requiresInput:
+                    if let summary = card.summary ?? card.toolDisplayName {
+                        Text(summary).font(Theme.Font.body).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("Open Persona to review and allow.").font(Theme.Font.caption).foregroundStyle(.secondary)
+                    Button { session.decide(allow: false) } label: {
+                        Text("Reject").lineLimit(1).frame(maxWidth: .infinity)
+                    }
+                    .themedButton()
                 case .permission, .plan:
                     if let summary = card.summary ?? card.toolDisplayName {
                         Text(summary).font(Theme.Font.body).fixedSize(horizontal: false, vertical: true)

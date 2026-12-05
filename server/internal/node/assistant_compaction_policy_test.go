@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // What a launcher declares is all Persona applies (#3066): nothing written for one that declares nothing (Claude Code
@@ -90,6 +91,7 @@ func TestAssistantProviderCapacity(t *testing.T) {
 }
 
 func TestAssistantCompactionRPCAndSpare(t *testing.T) {
+	testkit.Slow(t, "starts the assistant through a login shell in each case")
 	for _, main := range []bool{true, false} {
 		t.Run(strconv.FormatBool(main), func(t *testing.T) {
 			fakeClaudeHome(t, "read line\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")

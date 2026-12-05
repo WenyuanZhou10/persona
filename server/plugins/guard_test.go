@@ -311,12 +311,24 @@ func TestPluginsDependOnlyOnTheSDK(t *testing.T) {
 		fail(t, pt.rule+"; it depends on these, as the go tool resolves it", cases)
 	}
 	// Nor has another program a plugin among its dependencies: one reached through a published module, say, which none
-	// of the files read here imports.
+	// of the files read here imports. They are listed together first, one go list per build: what that lists is what
+	// each program's own list holds, put together, so when none of it is a plugin's no program depends on one. Only
+	// when some is (or that list fails) is each program listed on its own, to say which.
 	pluginDir := resolved(t, ".")
+	plugin := func(d pkg) bool { return within(d.path, plugins) || d.dir != "" && inside(d.dir, pluginDir) }
+	if len(others) > 0 {
+		progs := make([]string, len(others))
+		for i, name := range others {
+			progs[i] = "cmd/" + name
+		}
+		if all, err := listDeps(t, false, progs...); err == nil && !slices.ContainsFunc(all, plugin) {
+			others = nil
+		}
+	}
 	for _, name := range others {
 		var cases []string
 		for _, d := range deps(t, "cmd/"+name, false) {
-			if within(d.path, plugins) || d.dir != "" && inside(d.dir, pluginDir) {
+			if plugin(d) {
 				cases = append(cases, fmt.Sprintf("%s (%s, for %s)", d.path, d.dir, d.platform))
 			}
 		}
@@ -369,6 +381,16 @@ func noCgoFlags(goBin string) string {
 // they test (…/x_test, "…/x [….test]" and …/x.test are …/x).
 func deps(t *testing.T, dir string, tests bool) []pkg {
 	t.Helper()
+	pkgs, err := listDeps(t, tests, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pkgs
+}
+
+// listDeps is deps of the directories together, one go list per build for all of them, or why a go list failed.
+func listDeps(t *testing.T, tests bool, dirs ...string) ([]pkg, error) {
+	t.Helper()
 	goBin, err := exec.LookPath("go")
 	if err != nil {
 		t.Skip("no go tool:", err)
@@ -382,6 +404,10 @@ func deps(t *testing.T, dir string, tests bool) []pkg {
 		}
 	}
 	flags := noCgoFlags(goBin)
+	patterns := make([]string, len(dirs))
+	for i, dir := range dirs {
+		patterns[i] = "../" + dir + "/..."
+	}
 	outs, errs := make([][]byte, len(builds)), make([]error, len(builds))
 	var wg sync.WaitGroup
 	for i, b := range builds {
@@ -393,7 +419,7 @@ func deps(t *testing.T, dir string, tests bool) []pkg {
 				args = append(args, "-test")
 			}
 			goos, goarch, _ := strings.Cut(b.platform, "/")
-			cmd := exec.Command(goBin, append(args, "../"+dir+"/...")...)
+			cmd := exec.Command(goBin, append(args, patterns...)...)
 			// As the builds are made; without the flags that need cgo (GOFLAGS=-race, say), which go list would refuse so.
 			cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0", "GOFLAGS="+flags)
 			outs[i], errs[i] = cmd.Output()
@@ -412,7 +438,7 @@ func deps(t *testing.T, dir string, tests bool) []pkg {
 			if ee, ok := err.(*exec.ExitError); ok {
 				msg = string(ee.Stderr)
 			}
-			t.Fatalf("go list %s for %s: %v %s", dir, name, err, msg)
+			return nil, fmt.Errorf("go list %s for %s: %v %s", strings.Join(dirs, " "), name, err, msg)
 		}
 		for _, line := range strings.Split(strings.TrimSpace(string(outs[i])), "\n") {
 			path, loc, _ := strings.Cut(line, "\t")
@@ -427,7 +453,7 @@ func deps(t *testing.T, dir string, tests bool) []pkg {
 			}
 		}
 	}
-	return pkgs
+	return pkgs, nil
 }
 
 // The SDK is what a plugin may use of this repository, let through by its path: so it is read like a plugin, every

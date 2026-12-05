@@ -31,6 +31,56 @@ export interface SelectionCandidates {
   chats: { id: string; name: string; source: string }[];
 }
 
+/** One source of GET /api/v1/kb/selection/sources (the manager-advertised importable sources, K2b #16266). */
+export interface SelectionSource {
+  id: string;
+  history_anchors?: boolean;
+}
+
+/** The manager's advertisement of which chat sources the history import can read now. */
+export interface SelectionSources {
+  available: boolean;
+  reason?: string;
+  sources: SelectionSource[];
+}
+
+/** A connector row as the source selector needs it (the HubConnector shape is a superset). */
+export interface ChatSourceConnector {
+  id: string;
+  manager?: string;
+  capabilities?: string[];
+}
+
+/**
+ * The chat sources the Add-chat picker lists. The manager advertisement is authoritative when the hub
+ * sends it: it names exactly the sources the importer can read, and `available: false` empties the list
+ * so the picker says the import is unavailable instead of guessing from capabilities. An older hub does
+ * not send the advertisement (the call 404s); the caller passes `null` and the picker keeps the legacy
+ * check for connectors declaring the `history` capability, filtered to the selected manager.
+ */
+export function selectChatSources<T extends ChatSourceConnector>(
+  connectors: T[],
+  manager: string,
+  defaultManagerId: string,
+  advertised: SelectionSources | null,
+): T[] {
+  const owned = connectors.filter((c) => (c.manager ?? defaultManagerId) === manager);
+  if (advertised === null) {
+    return owned.filter((c) => c.capabilities?.includes("history"));
+  }
+  if (!advertised.available) return [];
+  const ids = new Set(advertised.sources.map((s) => s.id));
+  return owned.filter((c) => ids.has(c.id));
+}
+
+/** Whether an unknown JSON answer is the manager's sources advertisement (a newer/older shape otherwise). */
+export function isSelectionSources(value: unknown): value is SelectionSources {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Partial<SelectionSources>;
+  return typeof v.available === "boolean" && Array.isArray(v.sources)
+    && v.sources.every((s) => !!s && typeof s === "object" && typeof (s as SelectionSource).id === "string");
+}
+
 export const selectionItemKey = (item: Pick<SelectionItem, "source" | "kind" | "id">): string => JSON.stringify([item.source, item.kind, item.id]);
 const daysValid = (n: unknown): boolean => n === null || (typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 36500);
 

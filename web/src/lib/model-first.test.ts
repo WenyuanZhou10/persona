@@ -65,6 +65,30 @@ describe("modelFirstView", () => {
     expect(res.rows[0].setup).toMatchObject({ runtime: "codex", channel: "gateway", model: "gpt-6.2-sol" });
   });
 
+  it.each([
+    ["opus", "claude-opus-5-5"],
+    ["sonnet", "claude-sonnet-5-5"],
+    ["haiku", "claude-haiku-5-5"],
+    ["fable", "claude-fable-5-2"],
+  ])("uses the whole recommendation when %s resolves to its model", (alias, model) => {
+    const recommendation = rec(model, "high", "", "claude", "relay");
+    const native = { ...claude, models: [{ id: alias, resolved: model, name: model, efforts: ["low", "high"] }] };
+    const input = { state: { current: null, recommended: [] }, query: "", favorites: [], recent: [], overrides: {}, openFamilies: new Set<string>(), recommended: [recommendation] };
+    expect(modelFirstView({ ...input, providers: [native] }).rows[0].setup).toEqual({ provider: "claude", ...recommendation.spec });
+
+    const explicitNative = { ...native, runtime: "claude", channel: "native:claude" };
+    expect(modelFirstView({ ...input, providers: [explicitNative] }).rows[0].setup).toMatchObject({ channel: "native:claude", model: alias });
+    const current = { provider: "claude", model: alias, effort: "low", runtime: "claude", channel: "native:claude" };
+    expect(modelFirstView({ ...input, providers: [native], state: { current, recommended: [] } }).rows[0].setup).toEqual(current);
+  });
+
+  it("keeps the follow-default and plan aliases when their target has a recommendation", () => {
+    const model = "claude-opus-5-5";
+    const provider = { ...claude, models: ["default", "opusplan"].map((id) => ({ id, resolved: model, name: id, efforts: ["high"] })) };
+    const res = modelFirstView({ providers: [provider], state: { current: null, recommended: [] }, query: "", favorites: [], recent: [], overrides: {}, openFamilies: new Set(), recommended: [rec(model, "high", "", "claude", "relay")] });
+    expect(res.rows[0].setup).toEqual({ provider: "claude", model: "opusplan" });
+  });
+
   it("filters out unavailable providers, deduplicates shared models by route priority, and merges families", () => {
     const state: PanelState = {
       current: { provider: "codex", model: "gpt-6.2-sol", effort: "low" },

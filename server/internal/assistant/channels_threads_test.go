@@ -60,13 +60,9 @@ func (s *Service) setChannelTestClock(now func() time.Time) {
 
 func (s *Service) threadBindingForTest(ctx context.Context, id string, m channel.Message) (threadBindingRef, channel.View, error) {
 	v, _ := s.pluginChannel(ctx, id)
-	v2, err := s.integrationsV2On(ctx)
-	if err != nil {
-		return threadBindingRef{}, v, err
-	}
 	s.chans.mu.Lock()
 	defer s.chans.mu.Unlock()
-	binding, err := s.resolveThreadBindingLocked(ctx, id, m, v, v2, s.saveChannelsLocked)
+	binding, err := s.resolveThreadBindingLocked(ctx, id, m, v, s.saveChannelsLocked)
 	return binding, v, err
 }
 
@@ -129,12 +125,12 @@ func (s *Service) channelCommand(ctx context.Context, id string, m channel.Messa
 	return handled, rest
 }
 
-func (s *Service) storedThreadBindingForTest(id, key string, v2 bool) threadBindingRef {
+func (s *Service) storedThreadBindingForTest(id, key string) threadBindingRef {
 	s.chans.mu.Lock()
 	defer s.chans.mu.Unlock()
 	s.loadChannelsLocked(context.Background())
 	p := s.chans.prefsForUpdate(id)
-	ref := threadBindingRef{channel: id, channelGeneration: s.chans.bindings.generation(id), idleTTL: channelThreadIdleTTL(v2, &p)}
+	ref := threadBindingRef{channel: id, channelGeneration: s.chans.bindings.generation(id), idleTTL: channelThreadIdleTTL(p.ThreadIdleHours)}
 	if p.ThreadTopics != nil {
 		ref.topic = p.ThreadTopics.Aliases[key]
 		ref.generation = p.ThreadTopics.Entities[ref.topic].Generation
@@ -318,7 +314,7 @@ func TestChannelThreadsPruned(t *testing.T) {
 	for i := range channelThreadsKeep + 2 {
 		threads[fmt.Sprintf("t%d", i)] = &channelThread{SessionID: fmt.Sprintf("s%d", i), At: now.Add(time.Duration(i) * time.Minute)}
 	}
-	topics := restoreThreadTopics(threads)
+	topics := restoreThreadTopics(threads, newChannelTopicID())
 	staleID := topics.Aliases["stale"]
 	topics.prune(now, channelThreadsKeepFor, func(channelTopicID) bool { return false })
 	if len(topics.Entities) != channelThreadsKeep || topics.Aliases["stale"].present() || topics.Aliases["stale-alias"].present() ||

@@ -171,7 +171,7 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 		d.NodeMachines = m.Node.Machines
 		d.Form = nodeConfirmForm(l, form, m, d.Name)
 	}
-	for _, u := range ps.localizeUI(l, ps.uiPlaces("", "")) {
+	for _, u := range ps.localizeUI(l, ps.uiPlaces("", "", extwire.UIPlatform(principalOf(ctx).Client))) {
 		if u.Extension == p.Record.ID && extension.FullPage(u.Placement) {
 			d.UI = append(d.UI, u)
 		}
@@ -424,12 +424,8 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			return
 		}
 		reg := ps().reg
-		var revision string
-		if in.ExpectedRevision == nil {
-			// Older clients omit the draft revision during the rollout. Use the current revision to guard
-			// against changes while this request is checked and saved.
-			_, revision = reg.ConfigSnapshot(p)
-		} else if err := json.Unmarshal(in.ExpectedRevision, &revision); err != nil {
+		revision, err := extensionConfigExpectedRevision(reg, p, in.ExpectedRevision)
+		if err != nil {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", err)
 			return
 		}

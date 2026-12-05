@@ -900,6 +900,9 @@ data class Session(
      * waits. [launcher] stays the one it runs on until then. Summary rows leave it out.
      */
     @SerialName("pending_switch") val pendingSwitch: PendingSwitch? = null,
+    /** Active conversation switch and pending input reported by the hub for rewind/edit (#22457). */
+    val switching: Boolean = false,
+    @SerialName("pending_input") val pendingInput: Boolean = false,
     /** Earlier stretches of this conversation, oldest first, after a handoff to the other engine. */
     @SerialName("engine_history") val engineHistory: List<EngineLeg> = emptyList(),
     /** The manager's current queue. A complete session row without the field has no held messages. */
@@ -1479,6 +1482,30 @@ data class InteractionField(
     val optional: Boolean = false,
 )
 
+/**
+ * One selectable outbound sending identity on a permission card (`proto.SenderOption`) or `/senders` endpoint.
+ * Wire fields mirror the hub's JSON exactly; [available] and [isUserIdentity] are convenience accessors.
+ */
+@KeepGeneratedSerializer
+@Serializable(with = SenderOptionSerializer::class)
+data class SenderOption(
+    val key: String = "",
+    val label: String = "",
+    val detail: String? = null,
+    val connector: String = "",
+    /** `"bot"` or `"user"`. */
+    val identity: String = "",
+    /** `"group"`, `"owner_dm"`, `"bot_dm"`, or `"unknown"`. */
+    @SerialName("chat_scope") val chatScope: String? = null,
+    val disabled: Boolean = false,
+    @SerialName("unavailable_reason") val unavailableReason: String? = null,
+    val hint: String? = null,
+) {
+    val available: Boolean get() = !disabled
+    val isUserIdentity: Boolean get() = identity == "user"
+    val isBotIdentity: Boolean get() = identity == "bot"
+}
+
 /** The context the assistant filled in when it left a question to the user (`proto.Delegate`). */
 @KeepGeneratedSerializer
 @Serializable(with = DelegateSerializer::class)
@@ -1549,6 +1576,12 @@ data class Interaction(
     val reason: String? = null,
     /** Filled in before approving (adding a mail account's password); the hub refuses allow without the required ones. */
     val fields: List<InteractionField>? = null,
+    /** Editable outbound text on a permission card (`proto.Interaction.EditableText`); edited_text is only valid when non-empty. */
+    @SerialName("editable_text") val editableText: String? = null,
+    /** Selectable outbound sending identities on a permission card; when non-empty, "Always allow" is never offered. */
+    @SerialName("sender_options") val senderOptions: List<SenderOption>? = null,
+    /** Preferred sending identity key among [senderOptions]; empty/disabled means no silent fallback or auto-promotion. */
+    @SerialName("default_sender") val defaultSender: String? = null,
     /** Owning manager, including page permissions; older hubs omit it for the default manager. */
     @SerialName("manager") val manager: String? = null,
     /** The manager's name for the tool, including what this call does where it adds that ("Report to supervisor · Done"). */
@@ -1745,6 +1778,10 @@ data class Resolution(
     @SerialName("options") val options: List<String>? = null,
     /** A permission card's field values; only a password card's Run sends one ([SecretRunRequest.PASSWORD]). */
     @SerialName("values") val values: Map<String, String>? = null,
+    /** Modified outbound text for a permission card with [Interaction.editableText]; only set on plain allow when actually changed. */
+    @SerialName("edited_text") val editedText: String? = null,
+    /** Chosen outbound identity key for a permission card with [Interaction.senderOptions]; only set on plain allow. */
+    @SerialName("selected_sender") val selectedSender: String? = null,
     /** Who answered when it was not the user in the app (`assistant`); only in a resolution the hub hands back. */
     @SerialName("answered_by") val answeredBy: String? = null,
     /** Why the assistant answered so, beside [answeredBy]; only in a resolution the hub hands back. */
@@ -1826,3 +1863,4 @@ object ScreenDialogSerializer : WireSerializer<ScreenDialog>(ScreenDialog.genera
 object DelegateSerializer : WireSerializer<Delegate>(Delegate.generatedSerializer())
 object InteractionSerializer : WireSerializer<Interaction>(Interaction.generatedSerializer())
 object InteractionFieldSerializer : WireSerializer<InteractionField>(InteractionField.generatedSerializer())
+object SenderOptionSerializer : WireSerializer<SenderOption>(SenderOption.generatedSerializer())

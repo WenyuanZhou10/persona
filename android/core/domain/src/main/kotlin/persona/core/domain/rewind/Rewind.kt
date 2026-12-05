@@ -1,6 +1,5 @@
 package persona.core.domain.rewind
 
-import persona.core.contracts.AgentState
 import persona.core.contracts.Item
 import persona.core.contracts.Session
 import persona.core.contracts.api.DeliveryState
@@ -106,23 +105,37 @@ object Rewind {
      * Why "Rewind to here" is off for a session right now: [ClaudeOnly] where the node says nothing and it is no Claude in a
      * terminal, [Unsupported] where the node says it can't (capabilities.rewind false or Assistant without rewind=true).
      */
-    enum class Block { ClaudeOnly, Unsupported, Offline, NeedsYou, Working }
+    enum class Block(internal val editReason: EditBlockReason) {
+        ClaudeOnly(EditBlockReason.Unsupported),
+        Unsupported(EditBlockReason.Unsupported),
+        Offline(EditBlockReason.Offline),
+        Switching(EditBlockReason.Switching),
+        NeedsYou(EditBlockReason.NeedsYou),
+        Working(EditBlockReason.Working),
+        Queued(EditBlockReason.Queued),
+    }
 
     /** Whether any of these outbox messages is still on its way: a failed one (refused, rejected) waits for you, not the session (web `outgoing`). */
     fun outgoing(states: List<DeliveryState>): Boolean = states.any { it != DeliveryState.Rejected && it != DeliveryState.Refused }
 
     /**
-     * Why the session cannot rewind now, null when it can ([busy]: something of yours is on its way).
+     * Why the session cannot rewind now, null when it can ([busy]: a local send or rewind is in progress).
      * Assistant conversations are allowed only when `capabilities.rewind == true` (#18238).
      */
-    fun block(session: Session?, busy: Boolean): Block? {
+    fun block(
+        session: Session?,
+        busy: Boolean,
+        assistant: Boolean = session?.assistant == true,
+        localQueued: Boolean = false,
+    ): Block? {
         if (session == null) return Block.ClaudeOnly
-        if (session.archived || session.guest || session.origin == "guest" || session.space == "guest" ||
+        if (session.archived || session.readOnlyReason != null || session.capabilities?.send == false ||
+            session.guest || session.origin == "guest" || session.space == "guest" ||
             session.isSubagent || '@' in session.sessionId
         ) {
             return Block.Unsupported
         }
-        if (session.assistant) {
+        if (assistant) {
             if (session.capabilities?.rewind != true) return Block.Unsupported
         } else {
             when (session.capabilities?.rewind) {
@@ -131,13 +144,7 @@ object Rewind {
                 true -> Unit
             }
         }
-        val state = session.agentState
-        return when {
-            state == AgentState.Offline || session.starting -> Block.Offline
-            state == AgentState.NeedsYou || session.pendingInteractions > 0 -> Block.NeedsYou
-            busy || state == AgentState.Working || session.compaction?.state == "running" -> Block.Working
-            else -> null
-        }
+        return session.liveRewindBlock(assistant, busy, localQueued)
     }
 
     /**
@@ -168,6 +175,8 @@ object Rewind {
         switching: Boolean = false,
         hasImages: Boolean = false,
         imageOnly: Boolean = false,
+        assistant: Boolean = session?.assistant == true,
+        localQueued: Boolean = false,
     ): RewindEligibility = evaluateLiveEligibility(
         session = session,
         item = item,
@@ -177,5 +186,7 @@ object Rewind {
         switching = switching,
         hasImages = hasImages,
         imageOnly = imageOnly,
+        assistant = assistant,
+        localQueued = localQueued,
     )
 }

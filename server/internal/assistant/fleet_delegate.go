@@ -40,7 +40,7 @@ func (s *Service) delegable(ix proto.Interaction) (forget func()) {
 	if !hello.Agents.Delegate.On() {
 		return nil
 	}
-	if s.ownerKeepsAgentCard(ctx, ix) {
+	if s.agentCardsToOwner(ctx) && s.ownerKeepsAgentCard(ctx, ix) {
 		return nil // the owner answers their Agents' questions themselves (ask_owner.go, #20354)
 	}
 	if ownerAuthLinkQuestion(ix) {

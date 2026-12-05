@@ -8,6 +8,7 @@ import "github.com/nwverse/persona/server/internal/cliwire"
 type (
 	AuthStatus    = cliwire.AuthStatus
 	Chat          = cliwire.Chat
+	ChatGroupFlag = cliwire.ChatGroupFlag
 	ChatList      = cliwire.ChatList
 	Comment       = cliwire.Comment
 	CommentPage   = cliwire.CommentPage
@@ -33,6 +34,9 @@ type (
 )
 
 const (
+	ChatGroupUnspecified   = cliwire.ChatGroupUnspecified
+	ChatGroupTrue          = cliwire.ChatGroupTrue
+	ChatGroupFalse         = cliwire.ChatGroupFalse
 	ConnectorID            = cliwire.ConnectorID
 	Expired                = cliwire.Expired
 	KindExpired            = cliwire.KindExpired

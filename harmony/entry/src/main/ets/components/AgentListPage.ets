@@ -1,4 +1,22 @@
 import { LengthMetrics, SegmentButtonV2ItemOptions } from '@kit.ArkUI';
+import { unifiedDataChannel, uniformTypeDescriptor } from '@kit.ArkData';
+import { KeyCode } from '@kit.InputKit';
+import { extractCrossPanePayloads, RawDropRecord } from '../core/DragDropPayload';
+import type { CrossPaneDropPayload } from '../core/DragDropPayload';
+import {
+  clearBatchItems,
+  computeBatchEligibility,
+  createBatchSelectionState,
+  enterBatchSelection,
+  exitBatchSelection,
+  isBatchItemSelected,
+  reconcileBatchSelection,
+  selectAllBatchItems,
+  toggleBatchItem
+} from '../core/BatchSelection';
+import type { BatchDomainItemMeta, BatchSelectionState } from '../core/BatchSelection';
+import { BatchSelectionBar } from './BatchSelectionBar';
+import type { BatchActionDescriptor } from './BatchSelectionBar';
 import { PhoneGroupingGlyph } from './PhoneGroupingGlyph';
 import { agentBrand, agentBrandColor } from '../design/AgentBrand';
 import { IconActions } from '../design/IconActions';
@@ -11,11 +29,22 @@ import { AgentFamilyLine, FamilyDisclosureButton } from './AgentFamilyLine';
 import { AgentDirectoryRowContent } from './AgentDirectoryRowContent';
 import { AgentNeedsYouMark } from './AgentNeedsYouMark';
 import { NeedsYouPulseDot, SessionWorkingDot } from './StatusMotionMarks';
+import { PersonaEmptyState } from './PersonaEmptyState';
+import { PersonaSkeleton } from './PersonaSkeleton';
 import { recommendedOptionTitle, interactionToolName } from '../models/InteractionDecision';
 import { agentPaneSource } from '../core/AgentListAdapter';
 import { herdrTabName } from '../core/SessionNaming';
 import { fastTextHash } from '../core/StreamMarkdown';
-import { WorktreeChange } from '../models/WorktreeActions';
+import { WorktreeChange, WorktreeActions } from '../models/WorktreeActions';
+import type { AgentWorktreeStatus } from '../core/AgentWorktree';
+import {
+  agentWorktreeEngineKind,
+  isWorktreeCleanupReady,
+  isWorktreeForcePromptCode,
+  worktreeCleanupLoss,
+  worktreeCleanupOffered,
+  worktreeErrorKey
+} from '../core/AgentWorktree';
 import { AgentRepositoryRows } from './AgentRepositoryRows';
 import { AgentTaskGrouping, agentTaskSectionsFor } from '../models/AgentTaskGrouping';
 import { AgentTaskSection } from '../models/AgentTaskSections';
@@ -43,6 +72,7 @@ import { toastCenter } from '../models/ToastCenter';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { computePersonalAgentEntry, parsePersonalAgentSessionsPage, parsePersonalAgentSources, shouldShowPersonalAgentsHeading } from '../core/PersonalAgents';
 import { PersonalAgentsSheet } from './PersonalAgentsSheet';
+import { SideUnreadLine } from './SideSessionsViews';
 import {
   NeedsYouTimeModel,
   NeedsYouTimePart,
@@ -212,18 +242,33 @@ export struct AgentListPage {
   @Local refreshing: boolean = false;
   @Local environment: NativeEnvironment = nativeEnvironment;
   @Event onOpen: (row: ResourceRow) => void = () => {};
+  @Event onOpenUnreadSide: (parentRow: ResourceRow, sideKey: string) => void = () => {};
   @Event onOpenTodo: (row: ResourceRow) => void = () => {};
   @Event onRepositoryOpen: (kind:string,key:string) => void = () => {};
   @Event onRepositoryChanged: (tree:ProjectWorktree,change:WorktreeChange) => void = () => {};
   @Event onSearchMode: (editing: boolean) => void = () => {};
+  @Event onOpenHubUpdate: () => void = () => {};
   @Param dismissSearchRevision: number = 0;
   @Param closeSpaceDismissRevision: number = 0;
+  @Param keyboardCommand: string = '';
+  @Param keyboardSeq: number = 0;
   @Event onCloseSpaceOpenChange: (open: boolean) => void = () => {};
+  @Event onOpenTerminals: () => void = () => {};
+  @Event onDropPayloadOnAgent: (row: ResourceRow, payload: CrossPaneDropPayload) => void = () => {};
   @Event onVisible: (row: ResourceRow, ratio: number) => void = () => {};
   @Param workspace: AgentWorkspace = new AgentWorkspace();
   @Param projectCatalog: ProjectCatalog = new ProjectCatalog();
   @Param taskGrouping: AgentTaskGrouping = new AgentTaskGrouping();
   @Param externalSearchControls:boolean = false;
+  @Local private dropTargetAgentKey: string = '';
+  @Local private batchSelection: BatchSelectionState = createBatchSelectionState();
+  @Local private batchBusy: boolean = false;
+  @Local private pinnedReordering: boolean = false;
+  @Local private shiftHeld: boolean = false;
+  @Local private focusedRowIndex: number = -1;
+  private searchInputFocused: boolean = false;
+  private renameTitleInputFocused: boolean = false;
+  private renameTabInputFocused: boolean = false;
   private boundFamilies: Set<string> = new Set<string>();
   private familyGroups: Map<string, BoundAgentFamily[]> = new Map();
   @Local taskRowsByKey: Map<string,BoundAgentRow> = new Map();
@@ -301,6 +346,16 @@ export struct AgentListPage {
   @Local private closeSpaceClosing: boolean = false;
   @Local private closeSpaceError: string = '';
   private closeSpaceEpoch: number = 0;
+  @Local private wtCleanupOpen: boolean = false;
+  @Local private wtCleanupRow: ResourceRow | undefined = undefined;
+  @Local private wtCleanupAction: 'close' | 'delete' = 'close';
+  @Local private wtCleanupStatus: AgentWorktreeStatus | undefined = undefined;
+  @Local private wtCleanupRemove: boolean = false;
+  @Local private wtCleanupDeleteBranch: boolean = false;
+  @Local private wtCleanupConfirmedLoss: boolean = false;
+  @Local private wtCleanupBusy: boolean = false;
+  @Local private wtCleanupError: string = '';
+  @Local private wtCleanupSessionEnded: boolean = false;
   private personalAgentSerial: number = 0;
   private filterReady: boolean = false;
   private filterNodeId: string = 'agents.filters.' + util.generateRandomUUID();
@@ -326,7 +381,17 @@ export struct AgentListPage {
       this.needsTickTimer = setInterval(() => { this.needsTimeNow = Date.now(); }, 60000);
     }
   }
-  aboutToDisappear(): void { if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; } this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
+  private setAgentInputFocus(kind: 'search' | 'rename_title' | 'rename_tab', focused: boolean): void {
+    const prev = kind === 'search' ? this.searchInputFocused : kind === 'rename_title' ? this.renameTitleInputFocused : this.renameTabInputFocused;
+    if (prev === focused) return;
+    if (kind === 'search') this.searchInputFocused = focused;
+    else if (kind === 'rename_title') this.renameTitleInputFocused = focused;
+    else this.renameTabInputFocused = focused;
+    if (focused) this.environment.enterTextInput();
+    else this.environment.leaveTextInput();
+  }
+
+  aboutToDisappear(): void { this.pinnedReordering = false; this.setAgentInputFocus('search', false); this.setAgentInputFocus('rename_title', false); this.setAgentInputFocus('rename_tab', false); this.shiftHeld = false; if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; } this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
 
   private startClock(): void {
     this.clock = Date.now();
@@ -334,9 +399,9 @@ export struct AgentListPage {
   }
   private stopClock(): void { if (this.clockTimer !== -1) { clearInterval(this.clockTimer); this.clockTimer = -1; } }
 
-  @Monitor('active') visibleChanged(): void { if (!this.active) { this.listMoving=false; this.directoryPending=false; this.bindingsPending=false; } if (this.active) this.startClock(); else this.stopClock(); if (this.active) { this.reloadDecisions(); this.refreshPersonalAgents().catch(() => undefined); } else this.retireDecisions(); if (!this.active) { this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.editingRow = undefined; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); } else this.activateWorkspace(); }
+  @Monitor('active') visibleChanged(): void { if (!this.active) { this.pinnedReordering = false; this.listMoving=false; this.directoryPending=false; this.bindingsPending=false; } if (this.active) this.startClock(); else this.stopClock(); if (this.active) { this.reloadDecisions(); this.refreshPersonalAgents().catch(() => undefined); } else this.retireDecisions(); if (!this.active) { this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.editingRow = undefined; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); } else this.activateWorkspace(); }
   @Monitor('model.forgottenEpoch') forgottenChanged(): void { this.retireDecisions(); this.reloadDecisions(); this.workspace.forgetHub(this.model.forgottenProfile); if (this.editingRow?.group === this.model.forgottenProfile) { this.editorOpen = false; this.editingRow = undefined; this.editingAdmission = undefined; } }
-  @Monitor('model.profile') profileChanged(): void { this.taskGrouping.clear(); this.retireDecisions(); this.reloadDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.personalAgentsSheetOpen = false; this.personalAgentCount = 0; this.editingAdmission = undefined; this.syncRowBindings(); if (!this.active) return; this.activateWorkspace(); this.refreshPersonalAgents().catch(() => undefined); }
+  @Monitor('model.profile') profileChanged(): void { this.pinnedReordering = false; this.taskGrouping.clear(); this.retireDecisions(); this.reloadDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.personalAgentsSheetOpen = false; this.personalAgentCount = 0; this.editingAdmission = undefined; this.syncRowBindings(); if (!this.active) return; this.activateWorkspace(); this.refreshPersonalAgents().catch(() => undefined); }
   @Monitor('selectedRow') externalSelectionChanged(): void { this.workspace.selectExternal(this.selectedRow); }
   @Monitor('model.directorySessions', 'model.directoryReady') directoryChanged(): void { if (this.active && !this.listMoving) this.reloadDecisions(); }
   @Computed get machineRosterKey(): string {
@@ -549,6 +614,9 @@ export struct AgentListPage {
       this.taskRowsByKey = mapped;
     } else if (this.taskRowsByKey?.size) this.taskRowsByKey = new Map();
     this.rowBindingOwner = this.model; this.rowBindingScope = scope;
+    if (this.batchSelection?.active) {
+      this.batchSelection = reconcileBatchSelection(this.batchSelection, this.visibleAgentIds());
+    }
   }
 
   private bindAgentRows(current: BoundAgentRow[], rows: BoundRow<ResourceRow>[], project: boolean): BoundAgentRow[] {
@@ -712,8 +780,9 @@ export struct AgentListPage {
   }
 
   private openRow(row: ResourceRow): void {
+    const resolved = this.workspace.resolveEngineHome(this.workspace.sideFoldHome(row));
     if (this.compactRoot) { this.searchField.stopEditing(); this.resetSearchReveal(); }
-    this.workspace.selectRow(row); this.onOpen(row);
+    this.workspace.selectRow(resolved); this.onOpen(resolved);
   }
 
   private openRename(row: ResourceRow): void {
@@ -732,24 +801,256 @@ export struct AgentListPage {
 
   private confirmClose(row: ResourceRow): void {
     if (!this.workspace.canClose(row) || this.workspace.busy) return;
-    const scope = this.model.scope(), generation = this.model.connectionGeneration(), key = row.key(), admitted = this.workspace.actionTicket(row);
+    const data = row.data();
+    const wtPath = Wire.text(data, 'worktree') || row.path || Wire.text(data, 'cwd');
+    const machine = row.machine || Wire.text(data, 'machine_id');
+    const owner = this.model.directoryOwnerFor(row) || this.model;
+    if (this.wtCleanupOpen === false && wtPath && machine && owner.connected && !Wire.bool(data, 'assistant')) {
+      void this.beginSessionEndWithWorktreeCheck(row, 'close');
+      return;
+    }
+    const admitted = this.workspace.actionTicket(row), key = row.key();
     this.getUIContext().showAlertDialog({ title: tr('close'), message: row.title || row.id,
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('close'), action: () => {
-        if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
+        if (!this.active || !admitted() || row.key() !== key) return;
         this.workspace.close(row).catch(() => undefined);
       } } });
   }
 
   private confirmDelete(row: ResourceRow): void {
     if (!this.workspace.canDelete(row) || this.workspace.busy) return;
-    const scope = this.model.scope(), generation = this.model.connectionGeneration(), key = row.key(), admitted = this.workspace.actionTicket(row);
+    const data = row.data();
+    const wtPath = Wire.text(data, 'worktree') || row.path || Wire.text(data, 'cwd');
+    const machine = row.machine || Wire.text(data, 'machine_id');
+    const owner = this.model.directoryOwnerFor(row) || this.model;
+    if (this.wtCleanupOpen === false && wtPath && machine && owner.connected && !Wire.bool(data, 'assistant')) {
+      void this.beginSessionEndWithWorktreeCheck(row, 'delete');
+      return;
+    }
+    const admitted = this.workspace.actionTicket(row), key = row.key();
     this.getUIContext().showAlertDialog({ title: tr('delete'), message: row.title || row.id,
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('delete'), action: () => {
-        if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
+        if (!this.active || !admitted() || row.key() !== key) return;
         this.workspace.delete(row).catch(() => undefined);
       } } });
+  }
+
+  private async beginSessionEndWithWorktreeCheck(row: ResourceRow, action: 'close' | 'delete'): Promise<void> {
+    const scope = this.model.scope(), generation = this.model.connectionGeneration(), key = row.key();
+    const admitted = this.workspace.actionTicket(row);
+    const data = row.data();
+    const wtPath = Wire.text(data, 'worktree') || row.path || Wire.text(data, 'cwd');
+    const machine = row.machine || Wire.text(data, 'machine_id');
+    const owner = this.model.directoryOwnerFor(row) || this.model;
+    if (wtPath && machine && owner.connected && !Wire.bool(data, 'assistant')) {
+      try {
+        const status = await WorktreeActions.queryAgentWorktreeStatus(owner, machine, wtPath, agentWorktreeEngineKind(data));
+        if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
+        const offered = worktreeCleanupOffered(status);
+        if (offered) {
+          this.wtCleanupRow = row;
+          this.wtCleanupAction = action;
+          this.wtCleanupStatus = offered;
+          this.wtCleanupRemove = false;
+          this.wtCleanupDeleteBranch = false;
+          this.wtCleanupConfirmedLoss = false;
+          this.wtCleanupError = '';
+          this.wtCleanupBusy = false;
+          this.wtCleanupSessionEnded = false;
+          this.wtCleanupOpen = true;
+          return;
+        }
+      } catch (_) { /* Fallback to standard close/delete prompt when status is unavailable */ }
+    }
+    if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
+    this.getUIContext().showAlertDialog({ title: tr(action), message: row.title || row.id,
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: { value: tr(action), action: () => {
+        if (!this.active || !admitted() || !this.model.owns(generation, scope) || row.key() !== key) return;
+        if (action === 'close') this.workspace.close(row).catch(() => undefined);
+        else this.workspace.delete(row).catch(() => undefined);
+      } } });
+  }
+
+  private async submitWorktreeCleanup(): Promise<void> {
+    const row = this.wtCleanupRow, status = this.wtCleanupStatus;
+    if (!row || !status || this.wtCleanupBusy) return;
+    const owner = this.model.directoryOwnerFor(row) || this.model;
+    const machine = row.machine || Wire.text(row.data(), 'machine_id');
+    const engineKind = agentWorktreeEngineKind(row.data());
+    this.wtCleanupBusy = true;
+    this.wtCleanupError = '';
+    try {
+      if (!this.wtCleanupSessionEnded) {
+        const done = this.wtCleanupAction === 'close'
+          ? await this.workspace.close(row)
+          : await this.workspace.delete(row);
+        if (!done) {
+          this.wtCleanupError = trError(this.workspace.error || 'failed');
+          return;
+        }
+        this.wtCleanupSessionEnded = true;
+      }
+      if (!this.wtCleanupRemove) {
+        this.wtCleanupOpen = false;
+        return;
+      }
+      try {
+        const res = await WorktreeActions.removeAgentWorktree(
+          owner,
+          machine,
+          status.path,
+          engineKind,
+          this.wtCleanupDeleteBranch,
+          this.wtCleanupConfirmedLoss
+        );
+        this.wtCleanupOpen = false;
+        Haptics.success();
+        toastCenter.success(tr(res.branch_deleted ? 'worktree_removed_branch_toast' : 'worktree_removed_toast'));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'failed';
+        if (isWorktreeForcePromptCode(msg)) {
+          this.getUIContext().showAlertDialog({
+            title: tr('worktree_force_title'),
+            message: tr(worktreeErrorKey(msg)),
+            primaryButton: { value: tr('cancel'), action: () => {} },
+            secondaryButton: {
+              value: tr('worktree_force_remove'),
+              action: () => { void this.forceRemoveWorktree(owner, machine, status.path, engineKind); }
+            }
+          });
+        } else {
+          this.wtCleanupError = tr(worktreeErrorKey(msg));
+        }
+      }
+    } finally {
+      this.wtCleanupBusy = false;
+    }
+  }
+
+  private async forceRemoveWorktree(owner: ClientModel, machine: string, path: string, kind: string): Promise<void> {
+    this.wtCleanupBusy = true;
+    try {
+      const res = await WorktreeActions.removeAgentWorktree(owner, machine, path, kind, this.wtCleanupDeleteBranch, true);
+      this.wtCleanupOpen = false;
+      Haptics.success();
+      toastCenter.success(tr(res.branch_deleted ? 'worktree_removed_branch_toast' : 'worktree_removed_toast'));
+    } catch (err) {
+      this.wtCleanupError = tr(worktreeErrorKey(err instanceof Error ? err.message : 'failed'));
+    } finally {
+      this.wtCleanupBusy = false;
+    }
+  }
+
+  @Builder worktreeCleanupSheetBuilder() {
+    Column({ space: 0 }) {
+      PersonaSheetHeader({
+        title: tr('worktree_cleanup_title'),
+        subtitle: this.wtCleanupRow ? (this.wtCleanupRow.title || this.wtCleanupRow.id) : '',
+        closeIdentity: 'agents.worktree_cleanup.close',
+        showDivider: true,
+        onClose: () => { if (!this.wtCleanupBusy) this.wtCleanupOpen = false; }
+      })
+      if (this.wtCleanupStatus) {
+        Scroll() {
+          Column({ space: Tokens.spaceM }) {
+            Text(tr('worktree_cleanup_message')
+              .replace('{branch}', this.wtCleanupStatus.branch || 'worktree')
+              .replace('{path}', this.wtCleanupStatus.path))
+              .fontSize(Tokens.typeSize('secondary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.ink)
+              .width('100%')
+            Row({ space: Tokens.spaceM }) {
+              Text(tr('worktree_remove'))
+                .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontColor(Colors.ink)
+                .layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupRemove })
+                .selectedColor(Colors.positive)
+                .onChange((v: boolean) => { this.wtCleanupRemove = v; })
+                .id('agents.worktree_cleanup.remove')
+            }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusCard)
+
+            if (this.wtCleanupRemove) {
+              Row({ space: Tokens.spaceM }) {
+                Text(tr('worktree_delete_branch').replace('{branch}', this.wtCleanupStatus.branch || 'branch'))
+                  .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('bodyUi'))
+                  .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                  .fontColor(Colors.ink)
+                  .layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupDeleteBranch })
+                  .selectedColor(Colors.danger)
+                  .onChange((v: boolean) => { this.wtCleanupDeleteBranch = v; })
+                  .id('agents.worktree_cleanup.delete_branch')
+              }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.sheetCard).borderRadius(Tokens.radiusCard)
+
+              if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).dirty > 0) {
+                Text(tr('worktree_dirty_warning').replace('{count}', String(this.wtCleanupStatus.dirty)))
+                  .fontSize(Tokens.typeSize('caption', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.danger)
+                  .width('100%')
+              }
+              if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).unmerged > 0) {
+                Text(tr('worktree_unmerged_warning')
+                  .replace('{count}', String(this.wtCleanupStatus.unmerged))
+                  .replace('{main}', this.wtCleanupStatus.main_branch || 'main'))
+                  .fontSize(Tokens.typeSize('caption', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.danger)
+                  .width('100%')
+              }
+              if (worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).dirty > 0 ||
+                worktreeCleanupLoss(this.wtCleanupStatus, this.wtCleanupDeleteBranch).unmerged > 0) {
+                Row({ space: Tokens.spaceM }) {
+                  Text(tr('worktree_confirm_loss'))
+                    .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontColor(Colors.danger)
+                    .layoutWeight(1)
+                  Toggle({ type: ToggleType.Switch, isOn: this.wtCleanupConfirmedLoss })
+                    .selectedColor(Colors.danger)
+                    .onChange((v: boolean) => { this.wtCleanupConfirmedLoss = v; })
+                    .id('agents.worktree_cleanup.confirm_loss')
+                }.width('100%').padding(Tokens.spaceM).backgroundColor(Colors.dangerWash).borderRadius(Tokens.radiusCard)
+              }
+            }
+
+            if (this.wtCleanupError) {
+              Text(this.wtCleanupError)
+                .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.danger)
+                .width('100%')
+            }
+
+            Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+              Button(tr('cancel')).attributeModifier(ButtonStyles.secondary)
+                .enabled(!this.wtCleanupBusy)
+                .onClick(() => { this.wtCleanupOpen = false; })
+              Button(tr(this.wtCleanupAction)).attributeModifier(ButtonStyles.primary)
+                .enabled(!this.wtCleanupBusy && isWorktreeCleanupReady(
+                  this.wtCleanupStatus,
+                  { remove: this.wtCleanupRemove, deleteBranch: this.wtCleanupDeleteBranch, confirmed: this.wtCleanupConfirmedLoss }
+                ))
+                .onClick(() => { void this.submitWorktreeCleanup(); })
+                .id('agents.worktree_cleanup.confirm')
+            }.width('100%')
+          }.width('100%').padding(Tokens.spaceL).alignItems(HorizontalAlign.Start)
+        }.layoutWeight(1).width('100%')
+      }
+    }.width('100%').height('100%').backgroundColor(Colors.sheetBackground)
   }
 
   private needsTimeStrings(): NeedsYouTimeStrings {
@@ -890,12 +1191,364 @@ export struct AgentListPage {
     }
   }
 
+  private extractAgentDropRecords(data: unifiedDataChannel.UnifiedData | undefined): RawDropRecord[] {
+    if (!data) return [];
+    let records: unifiedDataChannel.UnifiedRecord[] = [];
+    try {
+      records = data.getRecords() || [];
+    } catch (_) {
+      return [];
+    }
+    const extracted: RawDropRecord[] = [];
+    for (const record of records) {
+      const typeId = record.getType();
+      if (typeId === uniformTypeDescriptor.UniformDataType.PLAIN_TEXT || typeId === uniformTypeDescriptor.UniformDataType.TEXT) {
+        const plain = record as unifiedDataChannel.PlainText;
+        const textVal = plain.textContent || plain.abstract || '';
+        if (textVal) extracted.push({ kind: 'text', text: textVal });
+        continue;
+      }
+      try {
+        const textEntry = record.getEntry(uniformTypeDescriptor.UniformDataType.PLAIN_TEXT);
+        if (typeof textEntry === 'string' && textEntry) {
+          extracted.push({ kind: 'text', text: textEntry });
+        }
+      } catch (_) {}
+    }
+    return extracted;
+  }
+
+  private handleAgentRowDrop(row: ResourceRow, event: DragEvent): void {
+    this.dropTargetAgentKey = '';
+    let rawRecords: RawDropRecord[] = [];
+    try {
+      rawRecords = this.extractAgentDropRecords(event.getData());
+    } catch (_) {
+      rawRecords = [];
+    }
+    const split = extractCrossPanePayloads(rawRecords);
+    if (split.structured.length === 0) {
+      event.setResult(DragResult.DRAG_FAILED);
+      return;
+    }
+    Haptics.tick();
+    this.onDropPayloadOnAgent(row, split.structured[0]);
+    event.setResult(DragResult.DRAG_SUCCESSFUL);
+  }
+
+  private visibleAgentRows(): ResourceRow[] {
+    const out: ResourceRow[] = [];
+    const seen = new Set<string>();
+    const addRow = (row: ResourceRow): void => {
+      if (!row || row.kind !== 'session') return;
+      const key = row.key();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(row);
+      }
+    };
+    for (const group of this.groupBindings) {
+      for (const rowBinding of this.displayRows(group)) {
+        addRow(rowBinding.bound.value);
+      }
+    }
+    if (this.workspace.groupingMode === 'todo' || this.workspace.groupingMode === 'direction') {
+      for (const section of this.taskSections) {
+        if (section.folded) continue;
+        for (const line of section.lines) {
+          if (line.row) addRow(line.row);
+        }
+      }
+    } else if (this.workspace.groupingMode === 'repo') {
+      for (const row of this.workspace.unpinnedRows) {
+        addRow(row);
+      }
+    }
+    return out;
+  }
+
+  private visibleAgentIds(): string[] {
+    return this.visibleAgentRows().map((row: ResourceRow) => row.key());
+  }
+
+  private focusedAgentKey(): string {
+    const rows = this.visibleAgentRows();
+    if (this.focusedRowIndex < 0 || this.focusedRowIndex >= rows.length) return '';
+    return rows[this.focusedRowIndex].key();
+  }
+
+  private toggleAgentBatchMode(): void {
+    Haptics.selection();
+    if (this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
+    } else {
+      this.batchSelection = enterBatchSelection();
+    }
+  }
+
+  private shiftFromClick(event?: ClickEvent): boolean {
+    let fromClick = false;
+    try {
+      fromClick = event?.getModifierKeyState ? (event.getModifierKeyState(['Shift']) === true) : false;
+    } catch (_) {
+      fromClick = false;
+    }
+    return fromClick || this.shiftHeld;
+  }
+
+  private toggleAgentSelected(row: ResourceRow, event?: ClickEvent): void {
+    Haptics.selection();
+    this.batchSelection = toggleBatchItem(this.batchSelection, row.key(), this.visibleAgentIds(), this.shiftFromClick(event));
+  }
+
+  private agentGroupKey(binding: BoundAgentGroup): string {
+    const rows = this.displayRows(binding);
+    const selectedCount = this.batchSelection.active
+      ? rows.filter((r: BoundAgentRow) => isBatchItemSelected(this.batchSelection, r.bound.value.key())).length
+      : 0;
+    const hasDrop = !!this.dropTargetAgentKey && rows.some((r: BoundAgentRow) => r.bound.value.key() === this.dropTargetAgentKey);
+    const focusKey = this.focusedAgentKey();
+    const hasFocus = !!focusKey && rows.some((r: BoundAgentRow) => r.bound.value.key() === focusKey);
+    const pinSuffix = binding.value.id === 'pinned'
+      ? ':' + (this.pinnedReordering ? 'r' : 'v') + ':' + binding.rows.map((r: BoundAgentRow) => r.bound.value.key()).join(',')
+      : '';
+    return binding.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + String(selectedCount) + ':' + (hasDrop ? this.dropTargetAgentKey : '0') + ':' + (hasFocus ? focusKey : '0') + pinSuffix;
+  }
+
+  private taskSectionKey(section: AgentTaskSection): string {
+    const selectedCount = this.batchSelection.active
+      ? section.lines.filter((line) => isBatchItemSelected(this.batchSelection, line.row.key())).length
+      : 0;
+    const hasDrop = !!this.dropTargetAgentKey && section.lines.some((line) => line.row.key() === this.dropTargetAgentKey);
+    const focusKey = this.focusedAgentKey();
+    const hasFocus = !!focusKey && section.lines.some((line) => line.row.key() === focusKey);
+    return section.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + String(selectedCount) + ':' + (hasDrop ? this.dropTargetAgentKey : '0') + ':' + (hasFocus ? focusKey : '0');
+  }
+
+  private selectedAgentRows(): ResourceRow[] {
+    const picked = new Set<string>(this.batchSelection.selectedIds);
+    return this.visibleAgentRows().filter((row: ResourceRow) => picked.has(row.key()));
+  }
+
+  private agentBatchActions(): BatchActionDescriptor[] {
+    const rows = this.visibleAgentRows();
+    const meta: BatchDomainItemMeta[] = rows.map((row: ResourceRow): BatchDomainItemMeta => ({
+      id: row.key(),
+      unread: row.state === 'unread',
+      working: row.state === 'working' || row.state === 'needs_you',
+      canMarkSeen: this.workspace.canMarkSeen(row),
+      canArchive: this.workspace.canClose(row),
+      canInterrupt: this.workspace.canInterrupt(row)
+    }));
+    const eligibility = computeBatchEligibility('agents', this.batchSelection.selectedIds, meta);
+    return [
+      {
+        id: 'mark_seen',
+        label: tr('batch_action_mark_seen'),
+        symbol: Symbols.check,
+        enabled: eligibility.canMarkSeen,
+        primary: true
+      },
+      {
+        id: 'archive',
+        label: tr('batch_action_archive'),
+        symbol: $r('sys.symbol.archivebox'),
+        enabled: eligibility.canArchive
+      },
+      {
+        id: 'interrupt',
+        label: tr('batch_action_interrupt'),
+        symbol: Symbols.stop,
+        enabled: eligibility.canInterrupt,
+        destructive: true
+      }
+    ];
+  }
+
+  private async runAgentBatchMarkSeen(): Promise<void> {
+    const targets = this.selectedAgentRows().filter((row: ResourceRow) => this.workspace.canMarkSeen(row));
+    if (!targets.length || this.batchBusy) return;
+    this.batchBusy = true;
+    let marked = 0;
+    try {
+      for (const row of targets) {
+        const ok = await this.workspace.markSeen(row);
+        if (ok) marked++;
+      }
+      if (marked > 0) {
+        Haptics.success();
+        toastCenter.success(tr('batch_toast_agents_seen').replace('{count}', String(marked)));
+        this.batchSelection = exitBatchSelection();
+      }
+    } finally {
+      this.batchBusy = false;
+    }
+  }
+
+  private confirmAgentBatchArchive(): void {
+    const targets = this.selectedAgentRows().filter((row: ResourceRow) => this.workspace.canClose(row));
+    if (!targets.length || this.batchBusy) return;
+    this.getUIContext().showAlertDialog({
+      title: tr('batch_confirm_archive_agents_title').replace('{count}', String(targets.length)),
+      message: tr('batch_confirm_archive_agents_message'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('batch_action_archive'),
+        action: () => {
+          void this.runAgentBatchArchive(targets);
+        }
+      }
+    });
+  }
+
+  private async runAgentBatchArchive(targets: ResourceRow[]): Promise<void> {
+    if (!targets.length || this.batchBusy) return;
+    this.batchBusy = true;
+    let archived = 0;
+    try {
+      for (const row of targets) {
+        const ok = await this.workspace.close(row);
+        if (ok) archived++;
+      }
+      if (archived > 0) {
+        Haptics.success();
+        toastCenter.success(tr('batch_toast_agents_archived').replace('{count}', String(archived)));
+        this.batchSelection = exitBatchSelection();
+      }
+    } finally {
+      this.batchBusy = false;
+    }
+  }
+
+  private confirmAgentBatchInterrupt(): void {
+    const targets = this.selectedAgentRows().filter((row: ResourceRow) => this.workspace.canInterrupt(row));
+    if (!targets.length || this.batchBusy) return;
+    this.getUIContext().showAlertDialog({
+      title: tr('batch_confirm_interrupt_title').replace('{count}', String(targets.length)),
+      message: tr('batch_confirm_interrupt_message'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('batch_action_interrupt'),
+        fontColor: Colors.danger,
+        action: () => {
+          void this.runAgentBatchInterrupt(targets);
+        }
+      }
+    });
+  }
+
+  private async runAgentBatchInterrupt(targets: ResourceRow[]): Promise<void> {
+    if (!targets.length || this.batchBusy) return;
+    this.batchBusy = true;
+    let interrupted = 0;
+    try {
+      for (const row of targets) {
+        const ok = await this.workspace.interrupt(row);
+        if (ok) interrupted++;
+      }
+      if (interrupted > 0) {
+        Haptics.warning();
+        toastCenter.success(tr('batch_toast_agents_interrupted').replace('{count}', String(interrupted)));
+        this.batchSelection = exitBatchSelection();
+      }
+    } finally {
+      this.batchBusy = false;
+    }
+  }
+
+  private handleAgentBatchAction(actionId: string): void {
+    if (actionId === 'mark_seen') {
+      void this.runAgentBatchMarkSeen();
+    } else if (actionId === 'archive') {
+      this.confirmAgentBatchArchive();
+    } else if (actionId === 'interrupt') {
+      this.confirmAgentBatchInterrupt();
+    }
+  }
+
+  @Monitor('keyboardSeq')
+  onAgentKeyboardCommand(): void {
+    if (!this.active || this.rail || !this.keyboardCommand) return;
+    const rows = this.visibleAgentRows();
+    if (this.keyboardCommand === 'next' && rows.length > 0) {
+      this.focusedRowIndex = (this.focusedRowIndex + 1) % rows.length;
+      Haptics.tick();
+    } else if (this.keyboardCommand === 'prev' && rows.length > 0) {
+      this.focusedRowIndex = this.focusedRowIndex <= 0 ? rows.length - 1 : this.focusedRowIndex - 1;
+      Haptics.tick();
+    } else if (this.keyboardCommand === 'done' && this.focusedRowIndex >= 0 && rows[this.focusedRowIndex]) {
+      const target = rows[this.focusedRowIndex];
+      if (this.workspace.canMarkSeen(target)) {
+        Haptics.success();
+        this.workspace.markSeen(target).catch(() => undefined);
+      }
+    } else if (this.keyboardCommand === 'primary' && this.focusedRowIndex >= 0 && rows[this.focusedRowIndex]) {
+      Haptics.selection();
+      this.openRow(rows[this.focusedRowIndex]);
+    } else if (this.keyboardCommand === 'select_all' && rows.length > 0) {
+      Haptics.selection();
+      this.batchSelection = selectAllBatchItems(this.visibleAgentIds());
+    } else if (this.keyboardCommand === 'search') {
+      if (this.compactRoot) {
+        this.activateSearch();
+      } else {
+        try { this.getUIContext().getFocusController().requestFocus('agents.search'); } catch (_) {}
+      }
+    } else if (this.keyboardCommand === 'escape' && this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
+    }
+  }
+
+  private handleAgentListKey(event: KeyEvent): void {
+    if (event.keyCode === KeyCode.KEYCODE_SHIFT_LEFT || event.keyCode === KeyCode.KEYCODE_SHIFT_RIGHT) {
+      this.shiftHeld = event.type === KeyType.Down;
+      return;
+    }
+    if (event.type !== KeyType.Down) return;
+    let ctrlOrMeta = event.metaKey > 0;
+    if (!ctrlOrMeta) {
+      try {
+        ctrlOrMeta = event.getModifierKeyState ? (event.getModifierKeyState(['Ctrl']) === true) : false;
+      } catch (_) {
+        ctrlOrMeta = false;
+      }
+    }
+    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A && !this.rail && !this.environment.hasActiveTextInput && !this.searchInputFocused && !this.renameTitleInputFocused && !this.renameTabInputFocused) {
+      this.batchSelection = selectAllBatchItems(this.visibleAgentIds());
+      Haptics.selection();
+      event.stopPropagation();
+    } else if (event.keyCode === KeyCode.KEYCODE_ESCAPE && this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
+      event.stopPropagation();
+    }
+  }
+
   @Builder rowMenu(binding:BoundAgentRow) { this.sessionMenu(binding.bound.value,binding.presentation.spaceName) }
   @Builder sessionMenu(row:ResourceRow,spaceName:string) {
     Menu() {
+      MenuItem({ content: tr('batch_select_row') })
+        .onClick(() => {
+          Haptics.selection();
+          if (!this.batchSelection.active) this.batchSelection = enterBatchSelection(row.key());
+          else this.toggleAgentSelected(row);
+        })
+        .id('agents.menu.select')
       MenuItem({ content: tr(this.workspace.isPinned(row) ? 'agent_unpin' : 'agent_pin') })
         .enabled(this.workspace.rowOnline(row) && !this.workspace.busy)
         .onClick(() => this.workspace.togglePin(row).catch(() => undefined))
+      if (this.workspace.isPinned(row)) {
+        MenuItem({ content: tr('pin_move_up') })
+          .enabled(this.workspace.canMovePin(row, 'up'))
+          .onClick(() => this.workspace.movePin(row, 'up').catch(() => undefined))
+          .id('agents.menu.pin_up')
+        MenuItem({ content: tr('pin_move_down') })
+          .enabled(this.workspace.canMovePin(row, 'down'))
+          .onClick(() => this.workspace.movePin(row, 'down').catch(() => undefined))
+          .id('agents.menu.pin_down')
+      }
       if (this.workspace.canInterrupt(row)) {
         MenuItem({ content: tr('agent_interrupt') }).enabled(!this.workspace.busy).onClick(() => this.interruptRow(row))
       }
@@ -1017,19 +1670,38 @@ export struct AgentListPage {
       this.needsYouHeader(binding)
     }.width('100%').padding({left:this.floatingStatusCards?16:4,right:this.floatingStatusCards?16:4,top:20})
     else Column({ space: 4 }) {
-      Button({ type: ButtonType.Normal }) {
-        Row({ space: 6 }) {
-          Text(this.groupTitle(binding.value))
-            .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium).fontColor(Colors.ink).flexShrink(1).maxLines(this.narrowRow() ? 4 : 2)
-          Text(String(this.groupHeaderCount(binding.value))).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
-          Blank().layoutWeight(1)
-          SymbolGlyph(Symbols.down).fontSize('12vp').fontColor([Colors.secondary])
-            .rotate({ angle: binding.value.folded ? -90 : 0 }).animation(Motion.state(this.environment.reduceMotion))
-        }.width('100%').constraintSize({ minHeight: 44 })
-      }.width('100%').padding({ left: 4, right: 5 }).backgroundColor(Color.Transparent)
-        .accessibilityText(this.groupTitle(binding.value) + ' · ' +
-          String(this.groupHeaderCount(binding.value)) + ' · ' + tr(binding.value.folded ? 'agent_expand' : 'agent_collapse'))
-        .onClick(() => this.toggleGroup(binding.value.id)).id('agents.group.toggle.' + binding.value.id)
+      Row({ space: 6 }) {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 6 }) {
+            Text(this.groupTitle(binding.value))
+              .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium).fontColor(Colors.ink).flexShrink(1).maxLines(this.narrowRow() ? 4 : 2)
+            Text(String(this.groupHeaderCount(binding.value))).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
+            Blank().layoutWeight(1)
+            SymbolGlyph(Symbols.down).fontSize('12vp').fontColor([Colors.secondary])
+              .rotate({ angle: binding.value.folded ? -90 : 0 }).animation(Motion.state(this.environment.reduceMotion))
+          }.width('100%').constraintSize({ minHeight: 44 })
+        }.layoutWeight(1).padding({ left: 4, right: 5 }).backgroundColor(Color.Transparent)
+          .accessibilityText(this.groupTitle(binding.value) + ' · ' +
+            String(this.groupHeaderCount(binding.value)) + ' · ' + tr(binding.value.folded ? 'agent_expand' : 'agent_collapse'))
+          .onClick(() => this.toggleGroup(binding.value.id)).id('agents.group.toggle.' + binding.value.id)
+        if (binding.value.id === 'pinned' && binding.value.totalRowCount > 1 && !this.rail && !binding.value.folded) {
+          Button(tr(this.pinnedReordering ? 'pin_reorder_done' : 'pin_reorder_toggle'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 30 })
+            .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+            .responseRegion(ButtonStyles.barTouchRegion(30))
+            .fontSize(Tokens.typeSize('label', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.pinnedReordering ? Colors.onAction : Colors.link)
+            .backgroundColor(this.pinnedReordering ? Colors.action : Colors.control)
+            .onClick(() => {
+              Haptics.selection();
+              this.pinnedReordering = !this.pinnedReordering;
+            })
+            .id('agents.pinned.reorder')
+        }
+      }.width('100%').alignItems(VerticalAlign.Center)
     }.width('100%').padding({ top: 6 }).alignItems(HorizontalAlign.Start)
   }
   private groupHeaderCount(group: AgentWorkspaceGroup): number {
@@ -1340,19 +2012,100 @@ export struct AgentListPage {
     const place=[value.spaceName,agent.tab !== value.spaceName ? agent.tab : ''].filter((part:string)=>!!part).join(' › ');
     return [place,this.mixedMachines ? value.metadata[1] : ''].filter((part:string)=>!!part).join(' · ');
   }
+  private unreadSideSpoken(row: ResourceRow): string {
+    const summary = this.workspace.sideUnreadSummary(row);
+    if (!summary || !summary.latestTitle) return '';
+    const countPart = summary.count === 1
+      ? tr('side_unread_count_one')
+      : tr('side_unread_count_other').replace('{count}', String(summary.count));
+    return countPart + ' · ' + tr('side_unread_reply').replace('{title}', summary.latestTitle);
+  }
+  @Builder pinReorderControls(row: ResourceRow) {
+    Row({ space: Tokens.spaceXs }) {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.chevron_up'))
+          .fontSize('13vp')
+          .fontColor([this.workspace.canMovePin(row, 'up') ? Colors.ink : Colors.tertiary])
+      }
+      .width(30)
+      .height(30)
+      .padding(0)
+      .responseRegion(ButtonStyles.touchRegion(30))
+      .backgroundColor(Colors.control)
+      .enabled(this.workspace.canMovePin(row, 'up'))
+      .accessibilityText(tr('pin_move_up'))
+      .onClick(() => {
+        Haptics.selection();
+        this.workspace.movePin(row, 'up').catch(() => undefined);
+      })
+      .id('agents.pin.up.' + row.id)
+
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.chevron_down'))
+          .fontSize('13vp')
+          .fontColor([this.workspace.canMovePin(row, 'down') ? Colors.ink : Colors.tertiary])
+      }
+      .width(30)
+      .height(30)
+      .padding(0)
+      .responseRegion(ButtonStyles.touchRegion(30))
+      .backgroundColor(Colors.control)
+      .enabled(this.workspace.canMovePin(row, 'down'))
+      .accessibilityText(tr('pin_move_down'))
+      .onClick(() => {
+        Haptics.selection();
+        this.workspace.movePin(row, 'down').catch(() => undefined);
+      })
+      .id('agents.pin.down.' + row.id)
+    }
+    .padding({ right: Tokens.spaceS })
+    .flexShrink(0)
+  }
+
   @Builder activitySession(binding:BoundAgentRow,groupId:string,depth:number,hasDisclosure:boolean) {
-    Column() {
-      AgentDirectoryRowContent({agent:binding.presentation.activity!,display:this.displayedAgentStyle,hasFamilyControl:hasDisclosure,muted:binding.presentation.muted,
-        hideState:groupId.startsWith('state/') && groupId!=='state/muted',age:this.rowTime(binding.presentation),place:this.activityPlace(binding,groupId),
-        showsSource:!!binding.presentation.activitySource,sourceTitle:binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
-        narrow:this.listWidth>0 && this.listWidth<296,leftInset:(groupId.includes('/project/') ? 36 : 20)+16*Math.max(depth,binding.presentation.indented ? 1 : 0),
-        controlScale:Math.max(1,Math.min(this.environment.fontScale,67/51)),fontScale:this.environment.fontScale,
-        tint:this.rowStatusColor(binding.presentation),activityList:true,active:this.active,nestedSession:binding.presentation.indented,renaming:!!(this.model.namingAgentKeys && this.model.namingAgentKeys.length > 0 && this.model.isAutoRenamingRow(binding.bound.value)),useHerdrTabName:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName})
-    }.width('100%').accessibilityGroup(true)
+    Row({ space: Tokens.spaceS }) {
+      if (this.batchSelection.active) {
+        Stack() {
+          Circle()
+            .width(22)
+            .height(22)
+            .fill(isBatchItemSelected(this.batchSelection, binding.bound.value.key()) ? Colors.action : Color.Transparent)
+            .stroke(isBatchItemSelected(this.batchSelection, binding.bound.value.key()) ? Colors.action : Colors.secondary)
+            .strokeWidth(1.5)
+          if (isBatchItemSelected(this.batchSelection, binding.bound.value.key())) {
+            SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.onAction])
+          }
+        }
+        .width(24)
+        .height(24)
+        .margin({ left: Tokens.spaceM })
+        .flexShrink(0)
+        .id('agents.row.check.' + binding.bound.value.id)
+      }
+      Column() {
+        AgentDirectoryRowContent({agent:binding.presentation.activity!,display:this.displayedAgentStyle,hasFamilyControl:hasDisclosure,muted:binding.presentation.muted,
+          hideState:groupId.startsWith('state/') && groupId!=='state/muted',age:this.rowTime(binding.presentation),place:this.activityPlace(binding,groupId),
+          showsSource:!!binding.presentation.activitySource,sourceTitle:binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
+          narrow:this.listWidth>0 && this.listWidth<296,leftInset:(groupId.includes('/project/') ? 36 : 20)+16*Math.max(depth,binding.presentation.indented ? 1 : 0),
+          controlScale:Math.max(1,Math.min(this.environment.fontScale,67/51)),fontScale:this.environment.fontScale,
+          tint:this.rowStatusColor(binding.presentation),activityList:true,active:this.active,nestedSession:binding.presentation.indented,renaming:!!(this.model.namingAgentKeys && this.model.namingAgentKeys.length > 0 && this.model.isAutoRenamingRow(binding.bound.value)),useHerdrTabName:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName,
+          sideUnread:this.workspace.sideUnreadSummary(binding.bound.value),
+          onOpenUnreadSide:(sideKey: string) => this.onOpenUnreadSide(binding.bound.value, sideKey)})
+      }.layoutWeight(1)
+      if (groupId === 'pinned' && !this.rail && this.pinnedReordering) {
+        this.pinReorderControls(binding.bound.value)
+      }
+    }.width('100%').alignItems(VerticalAlign.Center).accessibilityGroup(!(groupId === 'pinned' && !this.rail && this.pinnedReordering))
       .accessibilityText([binding.presentation.provider,this.rowStatus(binding.presentation),this.rowTitle(binding),binding.presentation.rootTitle,
-        this.rowTime(binding.presentation),binding.presentation.recentContent,binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
+        this.rowTime(binding.presentation),this.unreadSideSpoken(binding.bound.value),binding.presentation.recentContent,binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
         this.activityPlace(binding,groupId),binding.presentation.activity?.model || '',binding.presentation.activity?.todoTitle || ''].filter((part:string)=>!!part).join(' · '))
-      .onClick(()=>this.openRow(binding.bound.value)).bindContextMenu(this.rowMenu(binding),ResponseType.LongPress)
+      .onClick((event: ClickEvent) => {
+        if (this.batchSelection.active) {
+          this.toggleAgentSelected(binding.bound.value, event);
+          return;
+        }
+        this.openRow(binding.bound.value);
+      }).bindContextMenu(this.rowMenu(binding),ResponseType.LongPress)
       .id('agent.'+binding.bound.value.group+'.'+binding.bound.value.manager+'.'+binding.bound.value.machine+'.'+binding.bound.value.id)
   }
 
@@ -1369,10 +2122,27 @@ export struct AgentListPage {
         } else {
           this.activitySession(binding,groupId,depth,false)
         }
-      }.width('100%').backgroundColor(this.isRowSelected(binding) ? Colors.selection : this.displayedAgentStyle==='cards'?Colors.grouped:Colors.surface)
+      }.width('100%').backgroundColor(
+        this.dropTargetAgentKey === binding.bound.value.key() || isBatchItemSelected(this.batchSelection, binding.bound.value.key()) || this.isRowSelected(binding)
+          ? Colors.selection
+          : this.focusedAgentKey() === binding.bound.value.key()
+            ? Colors.needsWash
+            : this.displayedAgentStyle==='cards'?Colors.grouped:Colors.surface
+      )
+       .border(
+         this.dropTargetAgentKey === binding.bound.value.key()
+           ? { width: 2, color: Colors.link, radius: PhoneStyle.cardRadius }
+           : isBatchItemSelected(this.batchSelection, binding.bound.value.key()) || this.focusedAgentKey() === binding.bound.value.key()
+             ? { width: 1.5, color: Colors.link, radius: PhoneStyle.cardRadius }
+             : { width: 0, color: Color.Transparent }
+       )
        .borderRadius({topLeft:!underProject && this.startsSurface(binding,groupId) && !groupId.includes('/project/') ? 26:0,topRight:!underProject && this.startsSurface(binding,groupId) && !groupId.includes('/project/') ? 26:0,
          bottomLeft:this.endsSurface(binding,groupId) && endOfSurface ? 26:0,bottomRight:this.endsSurface(binding,groupId) && endOfSurface ? 26:0})
     }.margin({left:this.floatingStatusCards && !underProject ? 0 : 4,right:this.floatingStatusCards && !underProject ? 0 : 4}).selectable(true).selected(this.isRowSelected(binding))
+      .allowDrop([uniformTypeDescriptor.UniformDataType.PLAIN_TEXT, uniformTypeDescriptor.UniformDataType.TEXT])
+      .onDragEnter(() => { this.dropTargetAgentKey = binding.bound.value.key(); Haptics.tick(); })
+      .onDragLeave(() => { if (this.dropTargetAgentKey === binding.bound.value.key()) this.dropTargetAgentKey = ''; })
+      .onDrop((event: DragEvent) => { this.handleAgentRowDrop(binding.bound.value, event); })
       .onVisibleAreaChange([0,1],(visible:boolean,ratio:number)=>this.onVisible(binding.bound.value,visible ? ratio : 0))
       .onDisAppear(()=>this.onVisible(binding.bound.value,0))
   }
@@ -1450,6 +2220,23 @@ export struct AgentListPage {
     ListItem() {
       Column() {
         Row({ space: 12 }) {
+          if (this.batchSelection.active && !this.rail) {
+            Stack() {
+              Circle()
+                .width(22)
+                .height(22)
+                .fill(isBatchItemSelected(this.batchSelection, binding.bound.value.key()) ? Colors.action : Color.Transparent)
+                .stroke(isBatchItemSelected(this.batchSelection, binding.bound.value.key()) ? Colors.action : Colors.secondary)
+                .strokeWidth(1.5)
+              if (isBatchItemSelected(this.batchSelection, binding.bound.value.key())) {
+                SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.onAction])
+              }
+            }
+            .width(24)
+            .height(24)
+            .flexShrink(0)
+            .id('agents.row.check.' + binding.bound.value.id)
+          }
           Stack({ alignContent: Alignment.BottomEnd }) {
             Stack() {
               if (binding.presentation.brand === 'codex') {
@@ -1476,7 +2263,14 @@ export struct AgentListPage {
               if (binding.presentation.muted) { SymbolGlyph(Symbols.muted).fontSize('12vp').fontColor([Colors.secondary]) }
               if (!this.narrowRow() && this.rowTime(binding.presentation)) Text(this.rowTime(binding.presentation)).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
             }.width('100%').alignItems(VerticalAlign.Center)
-            if (binding.presentation.recentContent) {
+            if (this.workspace.sideUnreadSummary(binding.bound.value)) {
+              SideUnreadLine({
+                summary: this.workspace.sideUnreadSummary(binding.bound.value)!,
+                fontScale: this.environment.fontScale,
+                onOpenSide: (sideKey: string) => this.onOpenUnreadSide(binding.bound.value, sideKey)
+              })
+            }
+            if (binding.presentation.recentContent && !(this.workspace.sideUnreadSummary(binding.bound.value)?.replacesPreview)) {
               Row({ space: 6 }) {
                 Text(binding.presentation.recentContent).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).layoutWeight(1)
                   .maxLines(this.narrowRow() ? 4 : this.look.density === 'compact' ? 1 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1513,7 +2307,11 @@ export struct AgentListPage {
               Text(this.rowTime(binding.presentation)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
             }
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          if (!this.rail && binding.presentation.familySummary) {
+          if (!this.rail && groupId === 'pinned' && this.pinnedReordering) {
+            this.pinReorderControls(binding.bound.value)
+          } else if (!this.rail && this.dropTargetAgentKey === binding.bound.value.key()) {
+            PersonaStatusPill({ tone: 'needs', label: tr('dnd_drop_hint_agent') })
+          } else if (!this.rail && binding.presentation.familySummary) {
             Column() {
               FamilyDisclosureButton({ label:tr(binding.presentation.familyKind), count:binding.presentation.familyCount, summary:binding.presentation.familySummary, expanded:this.workspace.familyExpanded(binding.bound.value),
                 identity:binding.bound.value.key(), owner:this.rowTitle(binding), toggle:() => this.toggleFamilyRow(binding.bound.value) })
@@ -1525,28 +2323,44 @@ export struct AgentListPage {
 
         if (!this.endsSurface(binding,groupId) && !this.rail) Divider().strokeWidth(0.5).color(Colors.divider).margin({ left: 57 })
       }.width('100%')
-    }.accessibilityGroup(true).accessibilityText(this.rowSpoken(binding))
+    }.accessibilityGroup(!(groupId === 'pinned' && !this.rail && this.pinnedReordering)).accessibilityText(this.rowSpoken(binding))
       .selectable(true).selected(this.isRowSelected(binding)).padding({left:18*Math.min(3,Math.max(0,depth))})
-      .backgroundColor(this.isRowSelected(binding) ? Colors.selection : Colors.surface)
-      .border({
-        width: {
-          top: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
-          bottom: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
-          left: PhoneStyle.surfaceEdgeWidth(0.5),
-          right: PhoneStyle.surfaceEdgeWidth(0.5)
-        },
-        color: PhoneStyle.cardBorder(this.environment.dark),
-        radius: {
-          topLeft: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
-          topRight: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
-          bottomLeft: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
-          bottomRight: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0
-        }
-      })
+      .backgroundColor(
+        this.dropTargetAgentKey === binding.bound.value.key() || isBatchItemSelected(this.batchSelection, binding.bound.value.key()) || this.isRowSelected(binding)
+          ? Colors.selection
+          : this.focusedAgentKey() === binding.bound.value.key()
+            ? Colors.needsWash
+            : Colors.surface
+      )
+      .border(
+        this.dropTargetAgentKey === binding.bound.value.key()
+          ? { width: 2, color: Colors.link, radius: PhoneStyle.cardRadius }
+          : isBatchItemSelected(this.batchSelection, binding.bound.value.key()) || this.focusedAgentKey() === binding.bound.value.key()
+            ? { width: 1.5, color: Colors.link, radius: PhoneStyle.cardRadius }
+            : {
+                width: {
+                  top: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
+                  bottom: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
+                  left: PhoneStyle.surfaceEdgeWidth(0.5),
+                  right: PhoneStyle.surfaceEdgeWidth(0.5)
+                },
+                color: PhoneStyle.cardBorder(this.environment.dark),
+                radius: {
+                  topLeft: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
+                  topRight: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
+                  bottomLeft: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
+                  bottomRight: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0
+                }
+              }
+      )
       .borderRadius({ topLeft: !underProject && this.startsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0, topRight: !underProject && this.startsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0,
         bottomLeft: endOfSurface && this.endsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0, bottomRight: endOfSurface && this.endsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0 })
       .shadow(endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardElevation(this.environment.dark) : { radius: 0, color: Color.Transparent })
-      .swipeAction({
+      .allowDrop([uniformTypeDescriptor.UniformDataType.PLAIN_TEXT, uniformTypeDescriptor.UniformDataType.TEXT])
+      .onDragEnter(() => { this.dropTargetAgentKey = binding.bound.value.key(); Haptics.tick(); })
+      .onDragLeave(() => { if (this.dropTargetAgentKey === binding.bound.value.key()) this.dropTargetAgentKey = ''; })
+      .onDrop((event: DragEvent) => { this.handleAgentRowDrop(binding.bound.value, event); })
+      .swipeAction(!this.batchSelection.active ? {
         start: {
           builder: () => this.agentSwipeStart(binding.bound.value),
           actionAreaDistance: 56,
@@ -1572,8 +2386,14 @@ export struct AgentListPage {
           }
         } : undefined,
         edgeEffect: SwipeEdgeEffect.Spring
+      } : undefined)
+      .onClick((event: ClickEvent) => {
+        if (this.batchSelection.active) {
+          this.toggleAgentSelected(binding.bound.value, event);
+          return;
+        }
+        this.openRow(binding.bound.value);
       })
-      .onClick(() => this.openRow(binding.bound.value))
       .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.reportVisible(binding.bound.value, groupId === NEEDS_GROUP ? NEEDS_GROUP : 'list', visible ? ratio : 0))
       .onDisAppear(() => this.reportVisible(binding.bound.value, groupId === NEEDS_GROUP ? NEEDS_GROUP : 'list', 0))
       .bindContextMenu(this.rowMenu(binding), ResponseType.LongPress)
@@ -1796,8 +2616,8 @@ export struct AgentListPage {
       .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).constraintSize({ minHeight: 44 }).margin(0)
       .cancelButton({style:this.workspace.search ? CancelButtonStyle.INPUT : CancelButtonStyle.INVISIBLE})
       .textFont({size:Tokens.interfaceFontVp(17,this.environment.fontScale)}).placeholderFont({size:Tokens.interfaceFontVp(17,this.environment.fontScale)}).caretStyle({color:Colors.action})
-      .onFocus(() => { if (this.compactRoot) { this.focusSearch = false; this.searchOpen = true; this.setSearchEditing(true); } })
-      .onBlur(() => { if (!this.workspace.search) this.setSearchEditing(false); })
+      .onFocus(() => { this.setAgentInputFocus('search', true); if (this.compactRoot) { this.focusSearch = false; this.searchOpen = true; this.setSearchEditing(true); } })
+      .onBlur(() => { this.setAgentInputFocus('search', false); if (!this.workspace.search) this.setSearchEditing(false); })
       .onChange((value: string) => { if (this.compactRoot) this.searchOpen = true; this.workspace.setSearch(value); })
       .onAppear(() => this.focusMountedSearch()).id('agents.search')
   }
@@ -1817,6 +2637,9 @@ export struct AgentListPage {
       },(key:string)=>key)
       MenuItem({content:tr('phone_agent_display_title'),builder:()=>{this.displayChoices();}}).id('agents.display')
       MenuItem({content:tr('search_sessions')}).onClick(()=>this.activateSearch()).id('agents.search_reveal')
+      if (this.model.features.includes('terminal_panes')) {
+        MenuItem({content:tr('terminals_title')}).onClick(()=>{ Haptics.tap(); this.onOpenTerminals(); }).id('agents.grouping.terminals')
+      }
       MenuItem({content:tr('agent_filters_title')}).onClick(()=>this.filterSheetOpen=true).id('agents.grouping.filters')
     }
   }
@@ -1830,8 +2653,14 @@ export struct AgentListPage {
         .accessibilityCustomActions([{name:tr('search_sessions'),onAction:()=>this.activateSearch()}])
         .bindMenu(this.groupingMenu).id('agents.grouping.quick')
     } else {
-      Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.filter).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('agent_filter_button'))
-        .onClick(() => this.filterSheetOpen = true).id('agents.filter')
+      Row({ space: Tokens.spaceXs }) {
+        if (this.model.features.includes('terminal_panes')) {
+          Button({ type: ButtonType.Circle }) { SymbolGlyph($r('sys.symbol.code')).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('terminals_title')).bindTips(tr('terminals_title'))
+            .onClick(() => { Haptics.tap(); this.onOpenTerminals(); }).id('agents.terminals')
+        }
+        Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.filter).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('agent_filter_button'))
+          .onClick(() => this.filterSheetOpen = true).id('agents.filter')
+      }
     }
   }
   private revealQuickFilter(key: string): void {
@@ -2147,6 +2976,23 @@ export struct AgentListPage {
         .onSizeChange((_:SizeOptions,size:SizeOptions) => { this.quickViewportWidth = Number(size.width); })
         .id('agents.quick')
         if (this.compactRoot) Divider().vertical(true).strokeWidth(0.5).height(22*this.quickHeight()/44).color(Colors.divider)
+        if (!this.rail) {
+          Button({ type: ButtonType.Capsule }) {
+            Text(tr(this.batchSelection.active ? 'done' : 'batch_select_toggle'))
+              .fontSize(Tokens.typeSize('caption', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.batchSelection.active ? Colors.onAction : Colors.link)
+              .maxLines(1)
+          }
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
+          .backgroundColor(this.batchSelection.active ? Colors.action : Color.Transparent)
+          .accessibilityText(tr('batch_select_toggle'))
+          .onClick(() => this.toggleAgentBatchMode())
+          .id('agents.toolbar.select')
+        }
         this.filterControl()
       }.width('100%').height(this.quickHeight()).borderRadius(this.compactRoot ? Tokens.radiusCapsule : 0).clip(this.compactRoot)
         .backgroundColor(this.compactRoot ? Colors.surface : Color.Transparent)
@@ -2167,10 +3013,14 @@ export struct AgentListPage {
   @Builder renameForm() {
     Column({ space: Tokens.gap }) {
       TextInput({ text: this.renameTitle, placeholder: tr('agent_title') }).onChange((value: string) => this.renameTitle = value)
+        .onFocus(() => this.setAgentInputFocus('rename_title', true))
+        .onBlur(() => this.setAgentInputFocus('rename_title', false))
         .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .constraintSize({ minHeight: Tokens.controlBar })
         .id('agents.rename_title')
       TextInput({ text: this.renameTab, placeholder: tr('agent_tab_name') }).onChange((value: string) => this.renameTab = value)
+        .onFocus(() => this.setAgentInputFocus('rename_tab', true))
+        .onBlur(() => this.setAgentInputFocus('rename_tab', false))
         .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .constraintSize({ minHeight: Tokens.controlBar })
         .id('agents.rename_tab')
@@ -2201,11 +3051,11 @@ export struct AgentListPage {
           }
           .width(40)
           .height(40)
-          .backgroundColor(this.isRowSelected(binding) ? Colors.selection : Colors.surface)
+          .backgroundColor(this.dropTargetAgentKey === binding.bound.value.key() || this.isRowSelected(binding) ? Colors.selection : Colors.surface)
           .borderRadius(Tokens.radiusCapsule)
           .border({
-            width: this.isRowSelected(binding) ? 2 : PhoneStyle.surfaceEdgeWidth(0.5),
-            color: this.isRowSelected(binding) ? Colors.link : Colors.divider,
+            width: this.dropTargetAgentKey === binding.bound.value.key() || this.isRowSelected(binding) ? 2 : PhoneStyle.surfaceEdgeWidth(0.5),
+            color: this.dropTargetAgentKey === binding.bound.value.key() || this.isRowSelected(binding) ? Colors.link : Colors.divider,
             radius: Tokens.radiusCapsule
           })
           .shadow(PhoneStyle.cardElevation(this.environment.dark))
@@ -2230,6 +3080,10 @@ export struct AgentListPage {
         Haptics.selection();
         this.openRow(binding.bound.value);
       })
+      .allowDrop([uniformTypeDescriptor.UniformDataType.PLAIN_TEXT, uniformTypeDescriptor.UniformDataType.TEXT])
+      .onDragEnter(() => { this.dropTargetAgentKey = binding.bound.value.key(); Haptics.tick(); })
+      .onDragLeave(() => { if (this.dropTargetAgentKey === binding.bound.value.key()) this.dropTargetAgentKey = ''; })
+      .onDrop((event: DragEvent) => { this.handleAgentRowDrop(binding.bound.value, event); })
       .bindContextMenu(this.rowMenu(binding), ResponseType.LongPress)
       .id('agent.rail.' + binding.bound.value.id)
     }
@@ -2338,11 +3192,10 @@ export struct AgentListPage {
       List({ scroller: this.agentScroller }) {
         if (this.workspace.loading && !this.railBindings.length) {
           ListItem() {
-            Row() { LoadingProgress().width(24).height(24) }
-              .width('100%').justifyContent(FlexAlign.Center).padding({ top: 12, bottom: 12 })
+            PersonaSkeleton({ variant: 'rail_avatar', rows: 4, compact: true, identity: 'agents.rail.skeleton' })
           }
         }
-        ForEach(this.railBindings, (rowBinding: BoundAgentRow) => this.railAvatar(rowBinding), (rowBinding: BoundAgentRow) => rowBinding.key)
+        ForEach(this.railBindings, (rowBinding: BoundAgentRow) => this.railAvatar(rowBinding), (rowBinding: BoundAgentRow) => rowBinding.key + ':' + (this.dropTargetAgentKey === rowBinding.bound.value.key() ? 'd' : '0'))
       }.cachedCount(5)
       .width('100%')
       .height('100%')
@@ -2355,7 +3208,9 @@ export struct AgentListPage {
       List({scroller:this.agentScroller}) {
         if (!this.workspace.hasRows() && !this.workspace.loading && this.workspace.sourceProblem()) {
           ListItem() { Text(tr(this.workspace.sourceProblem())).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).padding(Tokens.page) }.id('agents.unavailable')
-        } else if ((this.workspace.loading || this.workspace.awaitingSource()) && !this.workspace.hasRows()) ListItem() { LoadingProgress().height(Tokens.touch).width(Tokens.touch).padding(Tokens.page) }
+        } else if ((this.workspace.loading || this.workspace.awaitingSource()) && !this.workspace.hasRows()) ListItem() {
+          PersonaSkeleton({ variant: 'list_row', rows: 4, identity: 'agents.skeleton' })
+        }
         if (!this.externalSearchControls && shouldShowPersonalAgentsHeading(this.workspace.quickFilter, this.workspace.search, this.personalAgentCount)) this.personalAgentsHeadingRow()
         if (this.workspace.quickFilter === 'unread' && this.workspace.agentIntroducedUnreadCount > 0) this.agentIntroducedUnreadRow()
         if (this.workspace.quickFilter === 'unread' && this.workspace.unreadToMark().length > 0) this.markAllSeenRow()
@@ -2363,15 +3218,46 @@ export struct AgentListPage {
         if (this.workspace.groupingMode === 'space') {
           Repeat<SpaceListLine>(this.spaceListLines).each((entry: RepeatItem<SpaceListLine>) => {
             this.spaceListItem(entry.item)
-          }).key((line: SpaceListLine) => line.key).virtualScroll({totalCount:this.spaceListLines.length,reusable:false})
+          }).key((line: SpaceListLine) =>
+            line.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' +
+            (line.row && isBatchItemSelected(this.batchSelection, line.row.bound.value.key()) ? '1' : '0') + ':' +
+            (line.row && this.dropTargetAgentKey === line.row.bound.value.key() ? 'd' : '0') + ':' +
+            (line.row && this.focusedAgentKey() === line.row.bound.value.key() ? 'f' : '0') +
+            (line.group.value.id === 'pinned'
+              ? ':' + (this.pinnedReordering ? 'r' : 'v') + ':' +
+                (line.row
+                  ? (this.workspace.canMovePin(line.row.bound.value, 'up') ? 'u' : '0') +
+                    (this.workspace.canMovePin(line.row.bound.value, 'down') ? 'd' : '0')
+                  : String(line.group.rows.findIndex((r: BoundAgentRow) => r.key === line.key)))
+              : '')
+          ).virtualScroll({
+            totalCount: this.spaceListLines.length,
+            reusable: false,
+            memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+          })
         } else ForEach(this.groupBindings, (binding: BoundAgentGroup) => {
             ListItemGroup({ header: () => this.groupHeader(binding) }) {
               Repeat<BoundAgentRow>(this.displayRows(binding)).each((entry: RepeatItem<BoundAgentRow>) => {
                 this.groupRow(entry.item, binding.value.id, binding.value.presentation !== 'app-project' || binding.value.lastProject)
-              }).key((row: BoundAgentRow) => row.key).virtualScroll({totalCount:this.displayRows(binding).length,reusable:false})
+              }).key((row: BoundAgentRow) =>
+                row.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' +
+                (isBatchItemSelected(this.batchSelection, row.bound.value.key()) ? '1' : '0') + ':' +
+                (this.dropTargetAgentKey === row.bound.value.key() ? 'd' : '0') + ':' +
+                (this.focusedAgentKey() === row.bound.value.key() ? 'f' : '0') +
+                (binding.value.id === 'pinned'
+                  ? ':' + (this.pinnedReordering ? 'r' : 'v') + ':' +
+                    String(binding.rows.findIndex((r: BoundAgentRow) => r.key === row.key)) + ':' +
+                    (this.workspace.canMovePin(row.bound.value, 'up') ? 'u' : '0') +
+                    (this.workspace.canMovePin(row.bound.value, 'down') ? 'd' : '0')
+                  : '')
+              ).virtualScroll({
+                totalCount: this.displayRows(binding).length,
+                reusable: false,
+                memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+              })
             }.id('agents.group.' + binding.value.id)
             if (this.hasGroupOverflow(binding)) this.groupOverflow(binding)
-          }, (binding: BoundAgentGroup) => binding.key)
+          }, (binding: BoundAgentGroup) => this.agentGroupKey(binding))
         if (this.workspace.groupingMode === 'repo') {
           AgentRepositoryRows({model:this.model,workspace:this.workspace,catalog:this.projectCatalog,rows:this.workspace.unpinnedRows,
             rowActions:(row:ResourceRow,spaceName:string)=>{this.sessionMenu(row,spaceName);},
@@ -2381,21 +3267,85 @@ export struct AgentListPage {
           Repeat<AgentTaskSection>(this.taskSections).each((entry:RepeatItem<AgentTaskSection>) => {
             AgentTaskGroupRows({section:entry.item,workspace:this.workspace,phone:this.compactRoot && !this.rail,onOpen:(row:ResourceRow)=>this.openRow(row),
               onOpenTodo:(row:ResourceRow)=>this.onOpenTodo(row),
+              hasSessionRow:(key:string):boolean=>this.taskRowsByKey.has(key),
               rowContent:(row:ResourceRow,depth:number):void=>this.taskRow(row,depth)})
-          }).key((section:AgentTaskSection)=>section.key)
+          }).key((section:AgentTaskSection)=>this.taskSectionKey(section))
         } else if (!this.workspace.hasRows() && !this.workspace.loading && !this.workspace.awaitingSource()) ListItem() {
-          Text(tr(this.workspace.search ? 'no_results' : 'empty')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).padding(Tokens.page).width('100%')
+          PersonaEmptyState({
+            symbol: this.workspace.search ? Symbols.search : Symbols.agents,
+            title: this.workspace.search ? tr('craft_empty_search_title') : tr('craft_empty_agents_title'),
+            message: this.workspace.search ? tr('craft_empty_search_hint') : tr('craft_empty_agents_hint'),
+            actionLabel: this.workspace.search ? tr('craft_empty_clear_search') : tr('refresh'),
+            identity: 'agents.empty.state',
+            onAction: () => {
+              if (this.workspace.search) {
+                this.workspace.setSearch('');
+              } else {
+                void this.workspace.refresh(this.model);
+              }
+            }
+          })
         }.id('agents.empty')
-      }.cachedCount(5).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: Tokens.listTail }).backgroundColor(Colors.grouped)
+      }.cachedCount(5).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: this.batchSelection.active ? 132 : Tokens.listTail }).backgroundColor(Colors.grouped)
         .onScrollStart(() => { this.listMoving = true; })
         .onScrollStop(() => this.finishListScroll())
         .onTouch((event: TouchEvent) => this.trackPull(event)).id('agents.list.'+this.workspace.groupingMode)
     }
   }
 
+  @Builder hubCompatBanner() {
+    Row({ space: Tokens.spaceS }) {
+      SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
+        .fontSize('15vp')
+        .fontColor([this.model.hubCompat === 'appTooOld' ? Colors.danger : Colors.working])
+        .accessibilityLevel('no')
+      Text(tr(this.model.hubCompat === 'appTooOld' ? 'hub_compat_app_too_old' : 'hub_compat_hub_too_old'))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.ink)
+        .layoutWeight(1)
+        .id('agents.hub_compat.message')
+      if (this.model.hubCompat === 'appTooOld') {
+        Button(tr('retry'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .fontSize(Tokens.typeSize('label', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.link)
+          .onClick(() => { Haptics.tap(); void this.model.foregrounded(); })
+          .id('agents.hub_compat.retry')
+      } else {
+        Button(tr('hub_compat_update_hub'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .fontSize(Tokens.typeSize('label', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.link)
+          .onClick(() => { Haptics.tap(); this.onOpenHubUpdate(); })
+          .id('agents.hub_compat.update')
+        Button(tr('hub_compat_dismiss'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .fontSize(Tokens.typeSize('label', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.secondary)
+          .onClick(() => { Haptics.tap(); this.model.dismissHubCompatNotice(); })
+          .id('agents.hub_compat.dismiss')
+      }
+    }
+    .width('100%')
+    .padding({ left: Tokens.page, right: Tokens.inset, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+    .backgroundColor(this.model.hubCompat === 'appTooOld' ? Colors.dangerWash : Colors.workingWash)
+    .alignItems(VerticalAlign.Center)
+    .id('agents.hub_compat.banner')
+  }
+
   build() {
+    Stack({ alignContent: Alignment.Bottom }) {
     Column() {
       if (!this.externalSearchControls) this.filters()
+      if (!this.externalSearchControls && this.model.showHubCompatBanner()) this.hubCompatBanner()
       if (!this.rail && this.model.directoryUnavailable > 0) Text(tr('directory_partly_unavailable')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary')).padding(Tokens.inset).width('100%')
       if (!this.rail && this.decisions.error) Text(tr(this.decisions.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.danger).padding(Tokens.inset).width('100%')
       if (!this.rail && this.workspace.error && !this.editorOpen) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -2411,15 +3361,51 @@ export struct AgentListPage {
         title: { title: tr('agent_filters_title') }, height: SheetSize.FIT_CONTENT, showClose: true,
         onAppear: () => { this.filterReady = true; this.measureFilters(); }, onDisappear: () => this.filterReady = false
       })
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.editorOpen, this.renameForm(), { title: { title: tr('rename') }, height: SheetSize.MEDIUM, showClose: true })
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.personalAgentsSheetOpen, this.personalAgentsSheetBuilder(), { height: SheetSize.LARGE, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground })
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.closeSpaceOpen, this.closeSpaceSheetBuilder(), { height: SheetSize.MEDIUM, detents: [SheetSize.MEDIUM, SheetSize.LARGE], showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground,
+          onWillDismiss: (action: DismissSheetAction) => { if (!this.closeSpaceClosing) action.dismiss(); },
+          onDisappear: () => { this.setCloseSpaceOpen(false); this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; } })
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.wtCleanupOpen, this.worktreeCleanupSheetBuilder(), {
+          height: SheetSize.MEDIUM,
+          showClose: false,
+          backgroundColor: Colors.sheetBackground,
+          onWillDismiss: (action: DismissSheetAction) => { if (!this.wtCleanupBusy) action.dismiss(); }
+        })
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
       .onAreaChange((_previous:Area,area:Area) => {
         const y=Number(area.globalPosition.y);
         if (this.compactRoot && Math.abs(y-this.pageOriginY)>0.2) this.pageOriginY=y;
       })
-      .bindSheet($$this.editorOpen, this.renameForm(), { title: { title: tr('rename') }, height: SheetSize.MEDIUM, showClose: true })
-      .bindSheet($$this.personalAgentsSheetOpen, this.personalAgentsSheetBuilder(), { height: SheetSize.LARGE, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground })
-      .bindSheet($$this.closeSpaceOpen, this.closeSpaceSheetBuilder(), { height: SheetSize.MEDIUM, detents: [SheetSize.MEDIUM, SheetSize.LARGE], showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground,
-        onWillDismiss: (action: DismissSheetAction) => { if (!this.closeSpaceClosing) action.dismiss(); },
-        onDisappear: () => { this.setCloseSpaceOpen(false); this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; } })
+      .onBlur(() => { this.shiftHeld = false; })
+      .onKeyEvent((event: KeyEvent) => this.handleAgentListKey(event))
+
+    if (this.batchSelection.active && !this.rail) {
+      Column() {
+        BatchSelectionBar({
+          selectedCount: this.batchSelection.selectedIds.length,
+          totalCount: this.visibleAgentIds().length,
+          busy: this.batchBusy || this.workspace.busy,
+          actions: this.agentBatchActions(),
+          barIdentity: 'agents.batch.bar',
+          onSelectAll: () => { this.batchSelection = selectAllBatchItems(this.visibleAgentIds()); },
+          onClearAll: () => { this.batchSelection = clearBatchItems(this.batchSelection); },
+          onCancel: () => { this.batchSelection = exitBatchSelection(); this.shiftHeld = false; },
+          onAction: (actionId: string) => { this.handleAgentBatchAction(actionId); }
+        })
+      }
+      .width('100%')
+      .padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.spaceM })
+      .alignItems(HorizontalAlign.Center)
+    }
+    }.width('100%').height('100%')
   }
 }

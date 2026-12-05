@@ -118,6 +118,7 @@ nonisolated enum IntentFailure: LocalizedError {
     /// Maps anything thrown while talking to the hub onto a sentence Siri can read out.
     static func sentence(for error: Error, host: String? = nil) -> String {
         if let failure = error as? IntentFailure { return failure.sentence }
+        if let senderMessage = OutboundSenderError.localizedMessage(for: error) { return senderMessage }
         if let api = error as? APIError {
             switch api.status {
             case 401, 403: return String(localized: "The pairing has expired. Open Persona to pair again.")

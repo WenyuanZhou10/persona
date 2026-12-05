@@ -36,7 +36,7 @@ func TestTemporaryFailuresRespectConfiguredBudget(t *testing.T) {
 		failAgain(t, s, f, continuation, errText)
 	}
 
-	if e := entryOf(t, s, "s1"); e.WakeAt != nil || e.Work.WakeAt != nil || e.Work.Attempts != budget || e.Work.Max != budget {
+	if e := entryOf(t, s, "s1"); e.WakeAt != nil || !e.Work.WakeAt.IsZero() || e.Work.Attempts != budget || e.Work.Max != budget {
 		t.Fatalf("the configured retry budget did not stop the session: %+v", e)
 	}
 }

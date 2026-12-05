@@ -525,7 +525,7 @@ func installBuiltins(dir string, mine []string, selection Selection) error {
 			return err
 		}
 		if name == viewsGuideName {
-			if err := os.WriteFile(filepath.Join(tmp, viewsGuideOwnershipFile), []byte("managed by Persona\n"), 0o644); err != nil {
+			if err := writeFileMode(filepath.Join(tmp, viewsGuideOwnershipFile), []byte("managed by Persona\n"), 0o644); err != nil {
 				return err
 			}
 		}
@@ -600,7 +600,7 @@ func copyBuiltin(name, dir string, features nodeproto.WorkGuideFeatures) error {
 		if strings.HasSuffix(p, ".sh") {
 			mode = 0o755
 		}
-		return os.WriteFile(out, b, mode)
+		return writeFileMode(out, b, mode)
 	})
 }
 

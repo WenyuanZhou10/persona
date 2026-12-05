@@ -36,8 +36,10 @@ class ExtensionUIStreamControllerTest {
         session.visibility(true,true)
         val open = connection.sent.single().getValue("request").jsonObject
         assertEquals(JsonPrimitive(""),open["state"])
-        // UI version 10 (#9727): streams use the pages' version while the hub still downgrades graphs to rows.
-        assertEquals(JsonPrimitive(10),open.getValue("context").jsonObject["ui_version"])
+        // The open frame advertises the client's current native UI version (12 since #15019 added MapComponent);
+        // the controller sends HttpExtensionManagement.UI_VERSION rather than a hard-coded number.
+        assertEquals(JsonPrimitive(persona.core.hub.HttpExtensionManagement.UI_VERSION),
+            open.getValue("context").jsonObject["ui_version"])
         assertEquals(JsonPrimitive("manager-a"),connection.sent.single()["manager"])
         connection.frame("""{"type":"extension_ui_stream","kind":"snapshot","manager":"manager-a","request_id":${open.getValue("request_id")},"snapshot":$snapshot}""")
         runCurrent()

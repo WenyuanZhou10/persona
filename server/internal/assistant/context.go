@@ -54,6 +54,9 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 				// owner's general ones, never a sensitive one from elsewhere): read-only, nothing of the space goes back.
 				if text != "" {
 					text = s.withStandingMemory(ctx, p.MachineID, p.SessionID, text)
+					if section := s.conversationTopicsSection(ctx, p.MachineID, p.SessionID, track); section != "" {
+						text = appendSnapshotSection(text, section)
+					}
 				}
 			}
 			return s.contextResult(ctx, p, text, "", false)
@@ -69,6 +72,12 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		}
 		// Leader sessions: attach bound-project extension memory and active scoped user decisions on start/resume/compaction.
 		snapshot = s.withLeaderMemory(ctx, p.MachineID, p.SessionID, snapshot)
+		// Current logical conversation's own bounded Conversation Topics summary (empty-state zero cost, fail-open).
+		if !background && mainKnown {
+			if section := s.conversationTopicsSection(ctx, p.MachineID, p.SessionID, ""); section != "" {
+				snapshot = appendSnapshotSection(snapshot, section)
+			}
+		}
 	}
 	modelLed := s.modelLedOrchestration(ctx)
 	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).workGuideOn(), ModelLed: modelLed, Snapshot: snapshot, Owner: s.owner(ctx),
@@ -121,9 +130,6 @@ func (s *Service) directionClearSnapshot(ctx context.Context, machine, session s
 // background supervisor's announcement (backgroundStarted, "" for none) to confirm, the compaction instructions and,
 // unless this is a clean round, the compaction recovery.
 func (s *Service) contextResult(ctx context.Context, p ContextParams, text, backgroundStarted string, cleanRound bool) ContextResult {
-	if reminder := s.conversationReplyReminder(p.MachineID, p.SessionID, string(s.lang(ctx))); reminder != "" {
-		text = appendSnapshotSection(text, reminder)
-	}
 	errs, receipts := s.viewErrors(ctx, p)
 	if backgroundStarted != "" {
 		receipts = append(receipts, assistantwire.ViewErrorReceipt{ItemID: backgroundAnnounceReceipt, Digest: backgroundStarted})
@@ -482,7 +488,7 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	snap.Unaccepted, snap.UnacceptedTotal = s.snapshotUnaccepted(ctx, loc)
 	snap.Plans, snap.PlansTotal = s.snapshotPlans(ctx, loc, now)
 	snap.Asked = s.snapshotAsked(ctx)
-	if e, err := s.kbGet(ctx); err == nil {
+	if e, err := s.knowledge.Get(ctx); err == nil {
 		snap.KB = e.Prompt(6, 8)
 	}
 	snap.FollowingEnabled = s.inboxConfig(ctx).Agent.Enabled && s.inboxReady(ctx) == nil
@@ -528,7 +534,7 @@ func (s *Service) snapshotOld() {
 // ProfileChanged makes the next message take a new snapshot (the time zone changed), and the settings be read again
 // (the hub's defaults for them changed, or someone changed them behind the assistant's back).
 func (s *Service) ProfileChanged(context.Context) {
-	s.mcpChanges.notify() // language/settings changes invalidate the model's tool descriptions too
+	s.mcpChanges.Notify() // language/settings changes invalidate the model's tool descriptions too
 	cs := &s.live
 	cs.mu.Lock()
 	cs.snap, cs.at = nil, time.Time{}
@@ -867,7 +873,11 @@ func (s *Service) snapshotPlans(ctx context.Context, loc *time.Location, now tim
 			if len(sp.Titles) == 3 {
 				break
 			}
-			sp.Titles = append(sp.Titles, clip(oneLine(t.Title), 30))
+			title := clip(oneLine(t.Title), 30)
+			if t.AgyMode != nil && *t.AgyMode != "" {
+				title += " [agy:" + *t.AgyMode + "]"
+			}
+			sp.Titles = append(sp.Titles, title)
 		}
 		out = append(out, sp)
 	}

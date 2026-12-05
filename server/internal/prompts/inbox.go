@@ -131,6 +131,9 @@ type InboxDraft struct {
 	// owner style samples in the user input (e.g. "owner-style-samples-<nonce>"). Empty leaves
 	// the rendered prompt byte-identical when no samples are injected.
 	OwnerStyleTag string
+	// OwnerStyleProfileTag, when non-empty, names the isolated delimiter tag wrapping a cold-start
+	// KB entity communication_style profile (used only when fewer than 3 pure human samples exist).
+	OwnerStyleProfileTag string
 }
 
 func RenderInboxDraft(d InboxDraft) string { return render("inbox/draft", d) }
@@ -146,11 +149,20 @@ type InboxDraftInput struct {
 	// OwnerStyleTag is the matching delimiter tag name (defaults to "owner-style-samples"
 	// when OwnerStyleSamples is non-empty and OwnerStyleTag is unset).
 	OwnerStyleTag string
+	// OwnerStyleProfile is a cold-start KB entity communication_style note used only when
+	// fewer than 3 pure human historical samples exist, wrapped inside <OwnerStyleProfileTag>.
+	OwnerStyleProfile string
+	// OwnerStyleProfileTag is the matching delimiter tag name (defaults to "owner-style-profile"
+	// when OwnerStyleProfile is non-empty and OwnerStyleProfileTag is unset).
+	OwnerStyleProfileTag string
 }
 
 func RenderInboxDraftInput(in InboxDraftInput) string {
 	if len(in.OwnerStyleSamples) > 0 && in.OwnerStyleTag == "" {
 		in.OwnerStyleTag = "owner-style-samples"
+	}
+	if in.OwnerStyleProfile != "" && in.OwnerStyleProfileTag == "" {
+		in.OwnerStyleProfileTag = "owner-style-profile"
 	}
 	return render("inbox/draft_input", in)
 }
@@ -221,6 +233,12 @@ type InboxAgent struct {
 	// OwnerStyleTag is the per-request delimiter tag wrapping OwnerStyleSamples (defaults to
 	// "owner-style-samples" when OwnerStyleSamples is non-empty and OwnerStyleTag is unset).
 	OwnerStyleTag string
+	// OwnerStyleProfile is a cold-start KB entity communication_style note used only when fewer
+	// than 3 pure human historical samples exist, wrapped inside <OwnerStyleProfileTag>.
+	OwnerStyleProfile string
+	// OwnerStyleProfileTag is the per-request delimiter tag wrapping OwnerStyleProfile (defaults
+	// to "owner-style-profile" when OwnerStyleProfile is non-empty and OwnerStyleProfileTag is unset).
+	OwnerStyleProfileTag string
 }
 
 // InboxHandoffTarget is an eligible existing conversation on this manager listed in inbox/agent (#13562).
@@ -265,6 +283,9 @@ type InboxAgentMail struct {
 func RenderInboxAgent(a InboxAgent) string {
 	if len(a.OwnerStyleSamples) > 0 && a.OwnerStyleTag == "" {
 		a.OwnerStyleTag = "owner-style-samples"
+	}
+	if a.OwnerStyleProfile != "" && a.OwnerStyleProfileTag == "" {
+		a.OwnerStyleProfileTag = "owner-style-profile"
 	}
 	return render("inbox/agent", a)
 }

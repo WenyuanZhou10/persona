@@ -353,12 +353,12 @@ func (s *Service) finishUnknownScheduledDispatch(ctx context.Context, id, token 
 
 // markScheduledDispatchWatching records the delivered run identity on the claimed dispatch wait so a restart
 // rebuilds its watcher instead of treating the claim as delivery_unknown or sending again.
-func (s *Service) markScheduledDispatchWatching(ctx context.Context, id, token string, run ScheduleRun, machineName, promptRunID string, quietOK bool) error {
+func (s *Service) markScheduledDispatchWatching(ctx context.Context, id, token string, run ScheduleRun, machineName, promptRunID string, quietOK bool, stateRunKey string, stateRevision uint64) error {
 	return s.updateDelayedWaits(ctx, func(doc *delayedWaitDoc) (bool, error) {
 		for i := range doc.Waits {
 			w := &doc.Waits[i]
 			if w.Kind == delayedScheduledDispatch && w.ID == id && w.Claim == token && !w.Unknown && w.Dispatch != nil {
-				w.Dispatch.setWatching(run, machineName, promptRunID, quietOK)
+				w.Dispatch.setWatching(run, machineName, promptRunID, quietOK, stateRunKey, stateRevision)
 				return true, nil
 			}
 		}
@@ -374,7 +374,7 @@ func (s *Service) upgradeClaimedScheduledDispatchToWatching(ctx context.Context,
 		for i := range doc.Waits {
 			w := &doc.Waits[i]
 			if w.Kind == delayedScheduledDispatch && w.ID == id && w.Claim == token && !w.Unknown && w.Dispatch != nil {
-				w.Dispatch.setWatching(run, machineName, w.Dispatch.PromptRunID, w.Dispatch.QuietOK)
+				w.Dispatch.setWatching(run, machineName, w.Dispatch.PromptRunID, w.Dispatch.QuietOK, w.Dispatch.StateRunKey, w.Dispatch.StateRevision)
 				updated, ok = *w, true
 				return true, nil
 			}
@@ -425,7 +425,7 @@ func (s *Service) persistFanoutWake(ctx context.Context, sender, target, machine
 				return false, nil
 			}
 		}
-		at := nextFanoutSlot(s.sendFanout.senderWindow(sender, now), doc.Waits, sender, "", time.Time{}, now)
+		at := nextFanoutSlot(s.sendFanout.SenderWindow(sender, now), doc.Waits, sender, "", time.Time{}, now)
 		selected = delayedWait{
 			ID:     "fanout_" + randomHex(12),
 			Kind:   delayedFanoutWake,
@@ -470,7 +470,7 @@ func (s *Service) releaseFanoutWakeWait(ctx context.Context, w delayedWait, toke
 				targetAt := minAt.UTC()
 				if useQueue && cur.Fanout != nil {
 					now := time.Now().UTC()
-					slot := nextFanoutSlot(s.sendFanout.senderWindow(cur.Fanout.Sender, now), doc.Waits, cur.Fanout.Sender, cur.ID, cur.At, now)
+					slot := nextFanoutSlot(s.sendFanout.SenderWindow(cur.Fanout.Sender, now), doc.Waits, cur.Fanout.Sender, cur.ID, cur.At, now)
 					if slot.After(targetAt) {
 						targetAt = slot
 					}

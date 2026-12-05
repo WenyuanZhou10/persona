@@ -2,10 +2,15 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { InboxItem } from "../../lib/inbox";
+import { initI18n } from "../../i18n";
+import { loadRoutedItem, resetInboxForTests, useInbox, type InboxItem } from "../../lib/inbox";
 import type { Todo } from "../../lib/todos";
 import { settleRosterDefault } from "../../lib/manager-choice";
+import { setRoster } from "../../lib/managers";
+import { taskID } from "../../lib/task-core-wire";
+import { inboxWorkRoster, publishInboxWorkRoster } from "../../test/inbox-work-fixture";
 import { InboxDetail } from "./InboxDetail";
+import { InboxTaskLinks } from "./InboxTaskLinks";
 
 let todos: Todo[] = [];
 vi.mock("../../lib/store", async (original) => {
@@ -30,7 +35,13 @@ beforeEach(() => {
   history.replaceState(null, "", "/inbox/example%3Aevent");
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
-afterEach(() => { act(() => root.unmount()); host.remove(); });
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  setRoster(null);
+  resetInboxForTests();
+  vi.unstubAllGlobals();
+});
 const draw = (value = item) => act(() => root.render(<InboxDetail item={value} loaded />));
 
 it("shows the linked task and current business Agent, and both links actually navigate", () => {
@@ -134,4 +145,122 @@ it("renders compact auto-forward badge, linked to-do fallback title, and fallbac
   expect(links).toHaveLength(1);
   expect(links[0].getAttribute("href")).toBe("/todos?id=todo_fwd_1");
   expect(links[0].textContent).toContain("Fix PR #42");
+});
+
+it.each([
+  ["en", "Routed to supervisor", "Forward failed", "The task is on hold", "No Agent is linked to this task", "No linked Agent is available", "The linked Agent has stopped", "The Agent's computer is offline"],
+  ["zh-Hans", "已转给督办对话", "自动转发失败", "任务搁置等待中", "此任务尚未关联 Agent", "没有可用的关联 Agent", "关联的 Agent 已停止", "Agent 所在的电脑已离线"],
+  ["ja", "監督チャットに転送", "自動転送に失敗", "タスクは保留中です", "このタスクにエージェントが紐づいていません", "利用できるエージェントがいません", "紐づいているエージェントが停止しています", "エージェントのコンピューターがオフラインです"],
+] as const)("renders routing feedback in %s and keeps diagnostics legible", async (lang, fallback, failed, parked, unlinked, unavailable, stopped, offline) => {
+  await initI18n(lang);
+  const renderForward = (status: "fallback" | "failed", reason: string) => {
+    draw({ ...item, todo_forward: { status, reason, todo_id: todo.id } });
+    return host.querySelector(`[data-inbox-todo-forward="${status}"]`)!;
+  };
+  try {
+    for (const [reason, label] of [
+      ["parked", parked], ["no bound agent on to-do", unlinked], ["no usable bound agent", unavailable],
+      ["no_live_agent", unavailable], ["the bound Agent is stopped", stopped], ["stopped", stopped], ["offline", offline],
+    ]) {
+      const [badge, detail] = renderForward("fallback", reason).children;
+      expect(badge.textContent).toBe(fallback);
+      expect(badge.classList.contains("text-ink-2")).toBe(true);
+      expect(badge.classList.contains("text-red")).toBe(false);
+      expect(detail.textContent).toBe(label);
+      expect(detail.getAttribute("title")).toBe(label);
+    }
+    const diagnostic = "parked (supervisor delivery failed)";
+    const [badge, detail] = renderForward("failed", diagnostic).children;
+    expect(badge.textContent).toBe(failed);
+    expect(badge.classList.contains("text-red")).toBe(true);
+    expect(detail.textContent).toBe(diagnostic);
+    expect(renderForward("failed", "managed_<unknown>").lastElementChild?.textContent).toBe("managed_<unknown>");
+  } finally {
+    await initI18n("zh-Hans");
+  }
+});
+
+it("prefers the manager's projection and distinguishes task links, following and personal to-dos", () => {
+  publishInboxWorkRoster();
+  draw({
+    ...item,
+    linked_tasks: [
+      { id: taskID("task-followed"), title: "Follow the release", phase: "working", via: "entity", binding_id: "binding", following: true },
+      { id: taskID("task-reported"), title: "Review the report", phase: "idle", via: "forward" },
+    ],
+    linked_personal_todos: [{ id: "todo-personal", title: "Save the notes", done: false }],
+  });
+
+  const section = host.querySelector("[data-inbox-task-links]")!;
+  expect([...section.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")])).toEqual([
+    ["关联任务Follow the release", "/tasks/task-followed?manager=assistant"],
+    ["关联任务Review the report", "/tasks/task-reported?manager=assistant"],
+    ["已加入待办Save the notes", "/personal-todos/items/todo-personal?manager=assistant"],
+  ]);
+  expect(section.textContent).toContain("持续跟进中");
+  expect([...section.querySelectorAll("button")].map((x) => x.textContent)).toEqual(["停止跟进"]);
+  expect(section.textContent).not.toMatch(/Current investigation|Investigate the report/);
+});
+
+it("keeps an existing personal to-do readable when its assistant disables the module", () => {
+  publishInboxWorkRoster();
+  draw({ ...item, manager: "work", linked_personal_todos: [{ id: "todo-personal", title: "Save the notes", done: true }] });
+  const section = host.querySelector("[data-inbox-task-links]")!;
+  expect(section.textContent).toBe("已加入待办Save the notes");
+  expect(section.querySelector("a")).toBeNull();
+});
+
+it("routes legacy agent and forwarding links to Tasks when the older manager advertises the Task Kernel", () => {
+  publishInboxWorkRoster();
+  draw({ ...item, manager: "older", todo_forward: { todo_id: "forwarded", todo_title: "A forwarded task", status: "forwarded" } });
+  expect([...host.querySelectorAll("[data-inbox-task-links] a")].map((a) => a.getAttribute("href"))).toEqual([
+    "/tasks/todo_linked?manager=older", "/tasks/forwarded?manager=older",
+  ]);
+  draw({ ...item, manager: "older", linked_tasks: [] });
+  expect(host.querySelector("[data-inbox-task-links]")).toBeNull();
+});
+
+it("unlinks static and entity associations on the owning assistant and refreshes a history item", async () => {
+  const current: InboxItem = {
+    ...item, manager: "work", agent: undefined, done_at: "2026-01-01T00:00:00Z",
+    linked_tasks: [
+      { id: taskID("static"), title: "Static association", phase: "idle", via: "link" },
+      { id: taskID("entity"), title: "Entity association", phase: "working", via: "entity", binding_id: "binding/2", following: true },
+    ],
+  };
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+    const path = new URL(input, location.origin).pathname;
+    if (path === "/api/v1/managers") return Response.json(inboxWorkRoster);
+    requests.push(`${init?.method ?? "GET"} ${path} ${new Headers(init?.headers).get("X-Persona-Manager")}`);
+    if (init?.method === "DELETE") {
+      if (path.includes("/tasks/")) current.linked_tasks = current.linked_tasks?.filter((link) => !path.includes(`/tasks/${link.id}/`));
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ ...current, manager: undefined, linked_tasks: current.linked_tasks?.length ? current.linked_tasks : undefined });
+  }));
+  publishInboxWorkRoster();
+  function HistoricalLinks() {
+    const row = useInbox((s) => s.history[0]);
+    return row ? <InboxTaskLinks item={row} /> : null;
+  }
+  await act(async () => loadRoutedItem(current.id, current.manager));
+  await act(async () => root.render(<HistoricalLinks />));
+  const press = async (label: string) => {
+    const button = [...host.querySelectorAll("button")].find((b) => b.textContent === label)!;
+    await act(async () => button.click());
+  };
+  requests.length = 0;
+  await press("解除关联");
+  expect(host.textContent).not.toContain("Static association");
+  expect(host.textContent).toContain("Entity association");
+  await press("停止跟进");
+  expect(host.querySelector("[data-inbox-task-links]")).toBeNull();
+  expect(requests).toEqual([
+    "DELETE /api/v1/tasks/static/inbox-items/example%3Aevent work",
+    "GET /api/v1/inbox/example:event work",
+    "DELETE /api/v1/assistant/external-source-bindings/binding%2F2 work",
+    "DELETE /api/v1/tasks/entity/inbox-items/example%3Aevent work",
+    "GET /api/v1/inbox/example:event work",
+  ]);
 });

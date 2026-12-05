@@ -17,7 +17,7 @@ import { currentLanguage, t } from "../../i18n";
 import { tRich } from "../../i18n/rich";
 import { BASE } from "../../lib/base";
 import { navigate } from "../../lib/router";
-import { settingsHref } from "../../lib/settings-href";
+import { integrationHref } from "../../lib/settings-href";
 import {
   choosePersona, patchPersonaStore, PersonaAvatar, personaChoiceMark, PersonaDot, personaSnapshot, readPersonasAgain,
   recordPersonaEdit, refreshPersonas, takePersonaChoice, usePersona, usePersonaStore,
@@ -94,7 +94,7 @@ function Swatches({ p }: { p: PersonaInfo }) {
  * (#3597). onExtensions opens it in place (Settings keeps its own tab state); without it the link goes to the page.
  */
 export function NoOtherLooks({ onExtensions }: { onExtensions?: () => void }) {
-  const to = settingsHref("extensions", null, false);
+  const to = integrationHref({ kind: "list" });
   const open = (e: React.MouseEvent) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
     e.preventDefault();

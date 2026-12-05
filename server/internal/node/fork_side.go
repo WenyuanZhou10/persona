@@ -130,15 +130,17 @@ func (n *Node) markSide(id, parent string) {
 	if id == "" || id == parent {
 		return
 	}
-	if !n.state.update(id, func(st *sessionState) bool {
+	cwd := ""
+	if _, ok := n.state.get(id); !ok {
+		cwd = n.sessionCwd(id)
+	}
+	n.state.updateOrCreate(id, sessionState{Cwd: cwd, StartedAt: time.Now().UTC()}, func(st *sessionState) bool {
 		if st.SideOf == parent {
 			return false
 		}
 		st.SideOf = parent
 		return true
-	}) {
-		n.state.put(id, sessionState{SideOf: parent, StartedAt: time.Now().UTC()})
-	}
+	})
 	n.notifySessions()
 }
 

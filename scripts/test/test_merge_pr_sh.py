@@ -7,9 +7,11 @@ records `<title> (#7)` and the body as they are at merge time (`at_merge`: an ed
 the merge passes --subject / --body-file. The real gh never runs. The clone carries this checkout's copies of the scripts
 merge-pr.sh runs: privacy_check.py and scripts/ci/changed_ratchets.py with the ratchets it loads (#7977) and the
 ratchet_base.py they import. Its main has no ratchet baselines unless a test commits them, so only that test's PRs are
-checked against them.
+checked against them. The fake answers `repo view` with example/persona, so bodies link that repository's issues.
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -32,8 +34,10 @@ sys.path.insert(0, str(SCRIPTS / "operations"))
 import pr_watch_merge  # noqa: E402
 sys.path.insert(0, str(SCRIPTS / "test"))
 from fake_gh import FAKE_GH, rows  # noqa: E402
+sys.path.insert(0, str(SCRIPTS / "hooks"))
+import pr_text_check  # noqa: E402
 
-RATCHET_SCRIPTS = ("changed_ratchets.py", "sleep_ratchet.py", "web_font_ratchet.py", "everyday_copy_ratchet.py", "wire_types_ratchet.py", "merge_wire_types.py", "ratchet_base.py")  # scripts/ci
+RATCHET_SCRIPTS = ("changed_ratchets.py", "sleep_ratchet.py", "web_font_ratchet.py", "everyday_copy_ratchet.py", "wire_types_ratchet.py", "merge_wire_types.py", "merge_assistant_root.py", "ratchet_base.py")  # scripts/ci
 GO_TEST = "server/internal/demo/demo_test.go"
 
 class MergePrTests(unittest.TestCase):
@@ -301,6 +305,84 @@ class MergePrTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(self.merges(calls)), 1)
 
+    def test_a_description_that_links_no_issue_is_refused(self):
+        """#22564: the PR links an issue, as pr-needs-issue.yml asks; the workflow only runs when dispatched by hand."""
+        head = self.open_pr()
+        for body in ("Adds notes.", "Adds notes.\n\n`Fixes #6`", "Adds notes.\n\n<!-- Fixes #6 -->",
+                     "Adds notes.\n\n```\nFixes #6\n```", "Fixes other/repo#6"):
+            with self.subTest(body):
+                self.log.unlink(missing_ok=True)
+                result, calls = self.merge_pr(self.view(head, body=body))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("links no issue", result.stderr)
+                self.assertIn("not merged: edit the PR title or description", result.stderr)
+                self.assertEqual(self.merges(calls), [])
+        for body in ("refs: #6", "Closes example/persona#6", "See https://github.com/example/persona/issues/6.",
+                     "RESOLVED #6"):
+            with self.subTest(body):
+                self.log.unlink(missing_ok=True)
+                result, calls = self.merge_pr(self.view(head, body=body))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(len(self.merges(calls)), 1)
+
+    def test_a_bot_or_release_pr_needs_no_issue(self):
+        head = self.open_pr()
+        for author in ({"login": "dependabot[bot]"}, {"login": "renovate", "is_bot": True}):
+            with self.subTest(author):
+                self.log.unlink(missing_ok=True)
+                result, calls = self.merge_pr(self.view(head, body="Bumps a dependency.", author=author))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(len(self.merges(calls)), 1)
+        self.release_gate(0)
+        self.log.unlink(missing_ok=True)
+        result, calls = self.merge_pr(self.view(head, title="release: v1.4.0", body="Release candidate.",
+                                                author={"login": "someone", "is_bot": False}))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.merges(calls)), 1)
+
+    def test_a_title_or_description_that_is_not_english_is_refused(self):
+        """English only; CJK text may stand only as quoted data: code, a fenced block, a comment or quotes."""
+        head = self.open_pr()
+        for fields, where in (({"title": "fix: \u4fee\u590d\u901a\u77e5"}, "the title is not English"),
+                              ({"body": "## \u6539\u4e86\u4ec0\u4e48\n\nFixes #6"}, "the description is not English (line 1)"),
+                              ({"body": "So \u5168\u90e8\u673a\u5668 is hidden.\n\nFixes #6"}, "(line 1)"),
+                              ({"body": "Fixes #6\n\n\u30bf\u30b9\u30af and \ud0dc\uc2a4\ud06c"}, "(line 3)")):
+            with self.subTest(fields):
+                self.log.unlink(missing_ok=True)
+                result, calls = self.merge_pr(self.view(head, **fields))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(where, result.stderr)
+                self.assertIn("quote data in `code`", result.stderr)
+                self.assertEqual(self.merges(calls), [])
+        quoted = ("The label `\u4efb\u52a1` and \"\u4e3b\u5bf9\u8bdd\" and \u201c\u5f85\u529e\u201d and "
+                  "\u300c\u5c55\u5f00\u300d stay.\n\n```text\n\u6d4b\u8bd5 hub \u5df2\u90e8\u7f72\n```\n"
+                  "<!-- \u6ce8\u91ca -->\n\nFixes #6 \u2014 punctuation like \u2192 and \u00d7 is fine.")
+        self.log.unlink(missing_ok=True)
+        result, calls = self.merge_pr(self.view(head, title="fix(web): rename `\u4efb\u52a1`", body=quoted))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.merges(calls)), 1)
+
+    def test_a_raised_baseline_blocks_the_merge(self):
+        """changed_ratchets.py refuses a PR that raises any ratchet baseline (#22564); lowering one merges."""
+        tokens = "apple/PersonaTests/TokenBaseline.json"
+        self.git("checkout", "-q", "main")
+        (self.repo / tokens).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / tokens).write_text(json.dumps({"Persona/App/A.swift": {"padding": 2}}) + "\n")
+        self.git("add", tokens)
+        self.git("commit", "-q", "-m", "Token baseline")
+        self.git("push", "-q", "origin", "main")
+        result, calls = self.merge_pr(self.view(self.open_pr(files={tokens: json.dumps(
+            {"Persona/App/A.swift": {"padding": 3}}) + "\n"})))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(tokens + ": Persona/App/A.swift/padding: 2 -> 3", result.stderr)
+        self.assertIn("baselines only go down", result.stderr)
+        self.assertEqual(self.merges(calls), [])
+        self.log.unlink()
+        result, calls = self.merge_pr(self.view(self.open_pr(files={tokens: json.dumps(
+            {"Persona/App/A.swift": {"padding": 1}}) + "\n"})))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.merges(calls)), 1)
+
     def test_a_moved_head_is_refused(self):
         self.open_pr()
         result, calls = self.merge_pr(self.view(self.git("rev-parse", "main")))
@@ -431,6 +513,113 @@ class MergePrTests(unittest.TestCase):
         result, calls = self.merge_pr(self.view("0" * 40), arg="7a")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(calls, [])
+
+    def test_antigravity_ts_manifest_gate_refuses_stale_and_merges_synced(self):
+        import hashlib
+        def h(text):
+            return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+        ts = "export const v = 1;\n"
+        js = "export const v=1;\n"
+        tsconfig = '{"compilerOptions":{"strict":true}}\n'
+        build_js = "console.log('build');\n"
+        manifest = json.dumps({
+            "version": 1,
+            "esbuildVersion": "0.28.2",
+            "tsconfigSha256": h(tsconfig),
+            "buildScriptSha256": h(build_js),
+            "typeDeclarations": {},
+            "files": {
+                "src/mod.ts": {
+                    "srcSha256": h(ts),
+                    "out": "lib/mod.js",
+                    "outSha256": h(js),
+                },
+            },
+        }, indent=2) + "\n"
+
+        # Stale lib/mod.js (without Node on PATH): refused before gh merge runs.
+        stale_files = {
+            "integrations/antigravity/tsconfig.json": tsconfig,
+            "integrations/antigravity/scripts/build.mjs": build_js,
+            "integrations/antigravity/src/mod.ts": ts,
+            "integrations/antigravity/lib/mod.js": "export const v=999;\n",
+            "integrations/antigravity/.build-manifest.json": manifest,
+        }
+        stale_head = self.open_pr(files=stale_files)
+        no_node_env = dict(self.env, PATH=os.pathsep.join([str(Path(self.env["PATH"].split(os.pathsep)[0])),
+                                                           str(Path(sys.executable).parent), "/usr/bin", "/bin"]))
+        self.state.write_text(json.dumps({"pr": self.view(stale_head), "at_merge": None}))
+        stale_res = subprocess.run(["bash", str(self.repo / "scripts/hooks/merge-pr.sh"), "7"],
+                                   cwd=self.repo, env=no_node_env, capture_output=True, text=True, timeout=60)
+        stale_calls = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+        self.assertNotEqual(stale_res.returncode, 0)
+        self.assertEqual(self.merges(stale_calls), [])
+        self.assertIn("antigravity build manifest:", stale_res.stderr)
+
+        # Synced build outputs (without Node on PATH): merges cleanly.
+        self.log.unlink(missing_ok=True)
+        synced_head = self.open_pr(files={**stale_files, "integrations/antigravity/lib/mod.js": js})
+        self.state.write_text(json.dumps({"pr": self.view(synced_head), "at_merge": None}))
+        ok_res = subprocess.run(["bash", str(self.repo / "scripts/hooks/merge-pr.sh"), "7"],
+                                cwd=self.repo, env=no_node_env, capture_output=True, text=True, timeout=60)
+        ok_calls = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+        self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+        self.assertEqual(len(self.merges(ok_calls)), 1)
+
+
+
+
+ISSUE_BODIES = (
+    "Fixes #6", "fixes: #6", "Refs #6, refs #7", "Closes example/persona#8", "Closes other/repo#8", "fix #9!",
+    "`Fixes #6`", "``Fixes #6``", "```\nFixes #6\n```", "~~~\nFixes #6\n", "> ```\n> Fixes #6\n> ```\nRefs #3",
+    "```js `x`\nFixes #6", "<!-- Fixes #6 -->", "https://github.com/example/persona/issues/12",
+    "https://www.github.com/EXAMPLE/persona/issues/13x", "http://github.com/example/persona/pull/14",
+    "Prefixes #6", "Refs#6", "Refs  #6", "Fixes #6abc", "`a\n\nFixes #6`", "Resolves #1\r\nCloses #2",
+)
+
+
+class PrTextCheckTests(unittest.TestCase):
+    """scripts/hooks/pr_text_check.py, the PR text rules merge-pr.sh holds a PR to (#22564)."""
+
+    def test_issue_links_match_the_workflow_parser(self):
+        """The Python port and the JavaScript of .github/workflows/pr-needs-issue.yml read the same links."""
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not on PATH")
+        workflow = (SCRIPTS.parent / ".github/workflows/pr-needs-issue.yml").read_text(encoding="utf-8")
+        start, end = workflow.index("function stripCode"), workflow.index("const { owner, repo } = context.repo")
+        program = workflow[start:end] + (
+            "\nconst cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+            "\nprocess.stdout.write(JSON.stringify(cases.map((b) => linkedIssues(b, 'example', 'persona'))));\n")
+        result = subprocess.run([node, "-e", program], input=json.dumps(ISSUE_BODIES), capture_output=True, text=True,
+                                timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = json.loads(result.stdout)
+        self.assertEqual([pr_text_check.linked_issues(b, "example", "persona") for b in ISSUE_BODIES], expected)
+        self.assertIn([], expected)
+        self.assertIn([6], expected)
+
+    def test_cjk_lines_report_the_line_and_skip_quoted_data(self):
+        text = "Plain.\nSo \u5168\u90e8 is hidden.\n`\u4efb\u52a1` \"\u4e3b\" \u300c\u5c55\u300d\n```\n\u4e2d\u6587\n```\n\u3042"
+        self.assertEqual(pr_text_check.cjk_lines(text), [(2, "So \u5168\u90e8 is hidden."), (7, "\u3042")])
+        self.assertEqual(pr_text_check.cjk_lines("Arrows \u2192, dashes \u2014, \u00e9, \u00d7 and emoji \U0001f600"), [])
+
+    def test_exit_codes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            title, body = Path(temp) / "title", Path(temp) / "body"
+            title.write_text("fix: notes", encoding="utf-8")
+            body.write_text("Refs #4", encoding="utf-8")
+            args = ["--repo", "example/persona", "--title-file", str(title), "--body-file", str(body)]
+            self.assertEqual(pr_text_check.main(args), 0)
+            body.write_text("No link.", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(pr_text_check.main(args), 1)
+            self.assertIn("links no issue", err.getvalue())
+            self.assertEqual(pr_text_check.main(args + ["--bot"]), 0)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit_:
+                pr_text_check.main(["--repo", "bad", "--title-file", str(title), "--body-file", str(body)])
+            self.assertEqual(exit_.exception.code, 2)
 
 
 if __name__ == "__main__":

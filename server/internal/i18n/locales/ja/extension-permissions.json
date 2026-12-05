@@ -111,6 +111,7 @@
   "scope_transcription": "自分の音声を、会議用に選んだ文字起こしで文字にする（キーには触れず、ほかの音声は受け取らない）",
   "scope_market_refresh_own": "自身のインストール元の拡張機能マーケットを再読み込み",
   "scope_assistant_events": "観測した出来事を Persona のメイン会話に知らせる（伝えるかはアシスタントが判断。会話の作成や変更はできません）",
+  "scope_conversations_quiet_write": "Persona の会話にモデルを起こさず静かな記録メモを残す（会話の開始・読み取りや非公開スペースへのアクセスは不可）",
   "scope_lark_messages_read": "Lark 同期で取得した新着メッセージのメタデータ通知を受け取る（バインディング、チャット ID、メッセージ ID、送信者 open_id、時刻、種類。本文は含みません）",
   "scope_call": "拡張機能「{id}」の API を呼び出し",
   "slot_nav_page": "メインナビゲーションの項目",
@@ -162,5 +163,18 @@
   "web_shells_detail": "{names} を選択式の Web / デスクトップ画面シェルとして提供します。インストールだけでは切り替わらず、選択した場合のみ hub と同一オリジンで動作します。いつでも ?shell=builtin で組み込み画面に戻せます",
   "skills_agents_title": "すべてのコンピュータの Agent にスキルを渡す",
   "skills_agents_more_title": "すべてのコンピュータの Agent にさらにスキルを渡す",
-  "skills_agents_detail": "Persona が各コンピュータで起動する Agent にも、Persona 自身のスキルと並べて {names} を渡します。公式マーケットのパッケージだけが対象です"
+  "skills_agents_detail": "Persona が各コンピュータで起動する Agent にも、Persona 自身のスキルと並べて {names} を渡します。公式マーケットのパッケージだけが対象です",
+  "mcp_tools_title": "アシスタントにツールを追加",
+  "mcp_tools_more_title": "アシスタントにツールをさらに追加",
+  "mcp_tools_detail": "{tools}",
+  "mcp_tools_write_detail": "{tools}。このうち、あなたの代わりに操作するもの（使うたびに事前に確認します）：{writes}",
+  "mcp_tools_agents_title": "コンピュータの Agent にもツールを使わせる",
+  "mcp_tools_agents_more_title": "コンピュータの Agent が使えるツールを追加",
+  "mcp_tools_agents_detail": "{tools}。Agent にツールを渡すのは公式マーケットのパッケージだけです",
+  "prompt_sections_title": "アシスタントの指示に追加",
+  "prompt_sections_detail": "オンの間、短いメモがいくつかアシスタントの読む内容に加わります",
+  "schedules_title": "スケジュールに沿って自動実行",
+  "schedules_more_title": "新しいスケジュールで自動実行",
+  "schedule_item": "{title}（{rule}）",
+  "notification_categories_title": "次の種類の通知を送信"
 }

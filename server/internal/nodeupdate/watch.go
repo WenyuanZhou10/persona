@@ -555,7 +555,7 @@ func aliveIsWith(pid int, start, precise string, identify func(int) (osproc.Proc
 			return false
 		}
 		if precise != "" {
-			return id.Start == precise
+			return id.Matches(osproc.ProcIdentity{Start: precise})
 		}
 	}
 	birth, err := birthOf(pid)

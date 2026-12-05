@@ -89,6 +89,15 @@ func (s *Service) otherKindPick(ctx context.Context, machine, sid, launcher stri
 // launcherAgent is the agent launcher name runs on machine: plain claude, a managed launcher's type, or the machine's
 // picker entry; "" when it can't tell.
 func (s *Service) launcherAgent(ctx context.Context, machine, name string) string {
+	if memo := taskViewMemoFrom(ctx); memo != nil {
+		return memo.agents.read(taskViewLauncherKey{machine, name}, func() string {
+			return s.readLauncherAgent(ctx, machine, name)
+		})
+	}
+	return s.readLauncherAgent(ctx, machine, name)
+}
+
+func (s *Service) readLauncherAgent(ctx context.Context, machine, name string) string {
 	if proto.IsExternalLauncher(name) {
 		agent, _ := s.externalLauncherAgent(ctx, machine, name)
 		return agent

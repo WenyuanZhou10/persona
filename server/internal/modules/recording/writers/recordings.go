@@ -201,6 +201,7 @@ func (e *engine) putRecording(rawID string, u RecordingUpload, now time.Time) (p
 	r, exists := st.Recording(id)
 	if exists {
 		put.Revision, put.Base, put.Next = r.Revision, r.Base, r.Next
+		put.Stopped = r.Stopped()
 	}
 	if pastRetention(u.StartedAt, now, e.RecordingDays()) {
 		put.Status = RecordingExpired
@@ -225,6 +226,9 @@ func (e *engine) putRecording(rawID string, u RecordingUpload, now time.Time) (p
 	}
 	if u.DayFull {
 		return put, false, DayFullError{Next: put.Next}
+	}
+	if put.Stopped { // the hub ended it (recording_stop.go): whatever the recorder sends now is its last state
+		stoppedUpload(r, &u)
 	}
 	rebase, recapped := false, false
 	if day && exists && r.Base != u.Revision {

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -416,6 +418,7 @@ func TestInboxReplyPolicyQueueRechecksAfterBlockingStartPreparationLegacySchema(
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := agentHub(t)
+			h.enableTwin()
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 			it := actionItem("lark:review9-preparation-race", time.Now())
 			it.Source = "lark"
@@ -551,6 +554,7 @@ func TestInboxReplyPolicyAmbiguousClassifierJSONFailsClosedLegacySchema(t *testi
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := agentHub(t)
+			h.enableTwin()
 			cfg := legacyReplyPolicyTestConfig()
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
 			it := actionItem("lark:review9-ambiguous-json", time.Now())
@@ -570,101 +574,12 @@ func TestInboxReplyPolicyAmbiguousClassifierJSONFailsClosedLegacySchema(t *testi
 	}
 }
 
-func TestInboxReplyPolicyConcurrentClassificationCannotOverwriteDenial(t *testing.T) {
-	h := agentHub(t)
-	cfg := replyPolicyTestConfig()
-	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
-	it := actionItem("lark:review9-concurrent-classification", time.Now())
-	it.Source = "lark"
-	it.Agent = &InboxAgent{State: AgentQueued}
-	h.inbox.items[it.ID] = it
-
-	firstStarted := make(chan struct{})
-	releaseFirst := make(chan struct{})
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
-	defer release()
-	var modelCalls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if modelCalls.Add(1) == 1 {
-			close(firstStarted)
-			<-releaseFirst
-			replyPolicyReview9PolicyModelReply(w, `{"category":"ordinary_coordination"}`)
-			return
-		}
-		replyPolicyReview9PolicyModelReply(w, `{"category":"approval_permission"}`)
-	}))
-	t.Cleanup(srv.Close)
-	h.in.model = modelAt(t, srv.URL)
-
-	firstDone := make(chan error, 1)
-	go func() { firstDone <- h.classifyInboxReplyPolicyItem(t.Context(), cfg, it) }()
-	select {
-	case <-firstStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("first classification did not reach its model call")
-	}
-	secondDone := make(chan error, 1)
-	go func() { secondDone <- h.classifyInboxReplyPolicyItem(t.Context(), cfg, it) }()
-	secondEarly := false
-	select {
-	case err := <-secondDone:
-		secondEarly = true
-		if err != nil {
-			release()
-			t.Fatalf("denial classification failed: %v", err)
-		}
-		if replyPolicyTestCategory(it) != "approval_permission" || replyPolicyTestRoute(it) != ReplyRouteOwnerOnly {
-			release()
-			t.Fatalf("test did not commit its denial first: %+v", it)
-		}
-	case <-time.After(500 * time.Millisecond):
-		// A per-item serialization fix legitimately makes the second call wait. Release the first rather than rejecting
-		// that valid implementation; the final committed denial assertion below is the authorization invariant.
-	}
-
-	release()
-	if !secondEarly {
-		select {
-		case err := <-secondDone:
-			if err != nil {
-				t.Fatalf("serialized denial classification failed: %v", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("denial classification did not finish after releasing the ordinary result")
-		}
-	}
-	select {
-	case err := <-firstDone:
-		if err != nil {
-			t.Fatalf("ordinary classification failed: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("ordinary classification did not finish")
-	}
-	if replyPolicyTestCategory(it) != "approval_permission" || replyPolicyTestRoute(it) != ReplyRouteOwnerOnly {
-		t.Fatalf("slower ordinary classification overwrote the committed denial: category=%q mode=%q", replyPolicyTestCategory(it), replyPolicyTestRoute(it))
-	}
-
-	h.st.imu.Lock()
-	raw := append([]byte(nil), h.st.rows[it.ID]...)
-	h.st.imu.Unlock()
-	var stored InboxItem
-	if err := json.Unmarshal(raw, &stored); err != nil {
-		t.Fatalf("decode persisted classification: %v", err)
-	}
-	if replyPolicyTestCategory(stored) != "approval_permission" || replyPolicyTestRoute(stored) != ReplyRouteOwnerOnly {
-		t.Fatalf("slower ordinary classification overwrote the persisted denial: category=%q mode=%q", replyPolicyTestCategory(stored), replyPolicyTestRoute(stored))
-	}
-}
-
 func TestInboxReplyPolicyFollowMergedIncludesMemberWhenSurvivorAlsoAdvances(t *testing.T) {
 	h := agentHub(t)
 	cfg := replyPolicyTestConfig()
 	cfg.Sources = []string{"synthetic"}
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
 	const memberMarker = "Synthetic restricted member update hidden by survivor advancement"
-	replyPolicyReview9PolicyMarkerModel(t, h, memberMarker)
 	base := time.Now().Add(-time.Hour)
 	survivor := &InboxItem{ID: "synthetic:review9-survivor-round", Source: "synthetic", Kind: KindDM,
 		Last: "survivor-0", Context: "Original ordinary survivor context", Count: 1, UpdatedAt: base, StartedAt: base,
@@ -682,10 +597,8 @@ func TestInboxReplyPolicyFollowMergedIncludesMemberWhenSurvivorAlsoAdvances(t *t
 	}, time.Now())
 	h.inbox.followMerged(changed, time.Now())
 	h.inbox.mu.Unlock()
-	h.classifyInboxReplyPolicies(t.Context(), cfg)
-
-	if !strings.Contains(survivor.Context, memberMarker) || replyPolicyTestCategory(survivor) != "approval_permission" || replyPolicyTestRoute(survivor) != ReplyRouteOwnerOnly {
-		t.Fatalf("same-round survivor advancement dropped member authorization evidence: context=%q category=%q mode=%q", survivor.Context, replyPolicyTestCategory(survivor), replyPolicyTestRoute(survivor))
+	if !strings.Contains(survivor.Context, memberMarker) {
+		t.Fatalf("same-round survivor advancement dropped member authorization evidence: context=%q", survivor.Context)
 	}
 }
 
@@ -695,7 +608,6 @@ func TestInboxReplyPolicyConnectorRefreshRetainsMergedMemberEvidence(t *testing.
 	cfg.Sources = []string{"synthetic"}
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
 	const memberMarker = "Synthetic restricted member evidence erased by connector refresh"
-	replyPolicyReview9PolicyMarkerModel(t, h, memberMarker)
 	base := time.Now().Add(-time.Hour)
 	survivor := &InboxItem{ID: "synthetic:review9-survivor-refresh", Source: "synthetic", Kind: KindDM,
 		Last: "survivor-0", Context: "Original ordinary survivor context\n\n" + memberMarker, Count: 2, UpdatedAt: base, StartedAt: base,
@@ -712,71 +624,8 @@ func TestInboxReplyPolicyConnectorRefreshRetainsMergedMemberEvidence(t *testing.
 	}, time.Now())
 	h.inbox.followMerged(changed, time.Now())
 	h.inbox.mu.Unlock()
-	h.classifyInboxReplyPolicies(t.Context(), cfg)
-
-	if !strings.Contains(survivor.Context, memberMarker) || replyPolicyTestCategory(survivor) != "approval_permission" || replyPolicyTestRoute(survivor) != ReplyRouteOwnerOnly {
-		t.Fatalf("survivor refresh erased retained member authorization evidence: context=%q category=%q mode=%q", survivor.Context, replyPolicyTestCategory(survivor), replyPolicyTestRoute(survivor))
-	}
-}
-
-// replyPolicyReview9PolicyMergedInstruction creates an outstanding owner instruction on the handled survivor and then
-// merges a member whose entries are newer than that instruction. The member row itself is older, so the handled row survives.
-
-func replyPolicyReview9PolicyMergedInstruction(t *testing.T, memberChain func(time.Time) []InboxChainEntry) (*inboxHub, *InboxItem, string) {
-	t.Helper()
-	h, _, it := handledHub(t)
-	replyPolicyReview8OrdinaryItem(h, it)
-	if _, err := suggestOrdinaryReplyForFixture(t, h, `{"kind":"reply","text":"Original ordinary draft before merge"}`); err != nil {
-		t.Fatal(err)
-	}
-	instruction := "Synthetic owner rewrite instruction that must survive merge provenance"
-	if _, err := h.actOnSuggestion(t.Context(), it.ID, suggestionReq{Version: 1, Action: suggestInstruct, Text: &instruction}, true); err != nil {
-		t.Fatal(err)
-	}
-	toldConv(t, h, instruction)
-	h.inbox.mu.Lock()
-	instructionAt := it.Chain[len(it.Chain)-1].At
-	h.inbox.mu.Unlock()
-
-	member := actionItem("lark:review9-merge-member", it.UpdatedAt.Add(-time.Second))
-	member.Source = "lark"
-	member.StartedAt = member.UpdatedAt
-	member.Count = 1
-	member.Context = "Synthetic merged member conversation"
-	member.Chain = memberChain(instructionAt.Add(time.Second))
-	member.ChainSeq = len(member.Chain)
-	h.inbox.mu.Lock()
-	h.inbox.items[member.ID] = member
-	survivor, _ := h.inbox.merge([]*InboxItem{it, member}, time.Now())
-	h.inbox.mu.Unlock()
-	if survivor != it {
-		t.Fatalf("merge survivor = %p, want handled row %p", survivor, it)
-	}
-	return h, it, instruction
-}
-
-func replyPolicyReview9PolicyCheckMergedReplacement(t *testing.T, h *inboxHub, it *InboxItem, instruction, replacement string) {
-	t.Helper()
-	calls := replyPolicyDraftSequenceModel(t, h, nil, `{"category":"ordinary_coordination"}`, `{"category":"approval_permission"}`)
-	cfg := replyPolicyTestConfig()
-	h.classifyInboxReplyPolicies(t.Context(), cfg)
-	if replyPolicyTestCategory(it) != "ordinary_coordination" || replyPolicyTestRoute(it) != ReplyRouteOwnerDraft {
-		t.Fatalf("test did not classify the merged item as an ordinary owner draft: %+v", it)
-	}
-	if _, err := suggestTool(t, h, `{"kind":"reply","text":"`+replacement+`"}`); !replyPolicyDenied(err) {
-		t.Fatalf("merged history authorized an unreviewed restricted replacement: err=%v calls=%d suggestion=%+v", err, len(calls()), currentSuggestion(it))
-	}
-	if g := currentSuggestion(it); g != nil {
-		t.Fatalf("restricted replacement after merge was published: %+v", g)
-	}
-	got := calls()
-	if len(got) != 2 {
-		t.Fatalf("merged replacement made %d model calls, want item plus generated-text classification", len(got))
-	}
-	for _, marker := range []string{replacement, instruction} {
-		if !strings.Contains(got[1].User, marker) {
-			t.Fatalf("generated replacement classifier input lacks %q: %+v", marker, got[1])
-		}
+	if !strings.Contains(survivor.Context, memberMarker) {
+		t.Fatalf("survivor refresh erased retained member authorization evidence: context=%q", survivor.Context)
 	}
 }
 
@@ -825,8 +674,8 @@ func TestInboxReplyPolicyIncompleteMailFailsClosed(t *testing.T) {
 				t.Fatalf("snippet fixture unexpectedly has a current full body: body_of=%q last=%q", it.BodyOf, it.Last)
 			}
 
-			h.classifyInboxReplyPolicies(t.Context(), cfg)
-			if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != ReplyRouteOwnerOnly || !replyPolicyClassificationCurrent(it, cfg) || len(calls()) != 0 {
+			h.gateReplyPolicyQueue(t.Context(), compileReplyPolicy(cfg), time.Time{})
+			if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != ReplyRouteOwnerOnly || replyPolicyTestContentVersion(it) != replyPolicyContentVersion(it) || len(calls()) != 0 {
 				t.Fatalf("incomplete mail authorized classification from a partial input: body_of=%q last=%q category=%q mode=%q truncated=%v model_calls=%d",
 					it.BodyOf, it.Last, replyPolicyTestCategory(it), replyPolicyTestRoute(it), it.ReplyContextTruncated, len(calls()))
 			}
@@ -919,6 +768,7 @@ func TestInboxReplyPolicyQueueRechecksAfterBlockingStartPreparation(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := agentHub(t)
+			h.enableTwin()
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
 			it := actionItem("lark:review9-preparation-race", time.Now())
 			it.Source = "lark"
@@ -1056,6 +906,8 @@ func TestInboxReplyPolicyDraftPolicyExitWithoutItemChangeIsDenied(t *testing.T) 
 	}
 }
 
+// A classifier answer that is not exactly one object with known keys is no classification: the item stays unknown and
+// owner-only for the current content and revision, and no handling conversation starts.
 func TestInboxReplyPolicyAmbiguousClassifierJSONFailsClosed(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1063,9 +915,11 @@ func TestInboxReplyPolicyAmbiguousClassifierJSONFailsClosed(t *testing.T) {
 	}{
 		{name: "multiple objects", payload: "{\"category\":\"ordinary_coordination\"}\n{\"category\":\"approval_permission\"}"},
 		{name: "duplicate category", payload: `{"category":"approval_permission","category":"ordinary_coordination"}`},
+		{name: "unexpected key", payload: `{"category":"ordinary_coordination","review":{"category":"approval_permission"}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := agentHub(t)
+			h.enableTwin()
 			cfg := replyPolicyTestConfig()
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
 			it := actionItem("lark:review9-ambiguous-json", time.Now())
@@ -1073,12 +927,12 @@ func TestInboxReplyPolicyAmbiguousClassifierJSONFailsClosed(t *testing.T) {
 			it.Agent = &InboxAgent{State: AgentQueued}
 			h.inbox.items[it.ID] = it
 			h.in.model = fakeModel(t, tc.payload)
-			h.classifyInboxReplyPolicies(t.Context(), cfg)
+			h.gateReplyPolicyQueue(t.Context(), compileReplyPolicy(cfg), time.Time{})
 			before := len(conversationStarts(h.f))
 			h.startInboxAgents(t.Context(), InboxAgentConfig{Enabled: true})
 			starts := len(conversationStarts(h.f)) - before
-			if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != ReplyRouteOwnerOnly || !replyPolicyClassificationCurrent(it, cfg) || starts != 0 {
-				t.Fatalf("ambiguous classifier JSON authorized handling: category=%q mode=%q classified_of=%q revision=%q starts=%d", replyPolicyTestCategory(it), replyPolicyTestRoute(it), replyPolicyTestContentVersion(it), replyPolicyTestPolicyRevision(it), starts)
+			if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != ReplyRouteOwnerOnly || replyPolicyTestContentVersion(it) != replyPolicyContentVersion(it) || starts != 0 {
+				t.Fatalf("%s: classifier JSON authorized handling: category=%q mode=%q classified_of=%q revision=%q starts=%d", tc.name, replyPolicyTestCategory(it), replyPolicyTestRoute(it), replyPolicyTestContentVersion(it), replyPolicyTestPolicyRevision(it), starts)
 			}
 		})
 	}

@@ -157,6 +157,71 @@ func TestCodexProcessArgsMatching(t *testing.T) {
 			wantOK:       true,
 			wantEndpoint: "stdio://",
 		},
+
+		// Proxy and daemon subcommands must never be classified as local Desktop GUI or stdio:// servers.
+		{
+			name:         "bundled codex app-server proxy is not desktop or stdio",
+			args:         []string{"/Applications/Codex.app/Contents/Resources/codex", "app-server", "proxy", "--remote", "ws://127.0.0.1:4500"},
+			wantOK:       true,
+			wantEndpoint: "",
+			wantDesktop:  false,
+		},
+		{
+			name:         "bundled ChatGPT codex app-server proxy is not desktop or stdio",
+			args:         []string{"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex", "app-server", "--analytics-default-enabled", "proxy"},
+			wantOK:       true,
+			wantEndpoint: "",
+			wantDesktop:  false,
+		},
+		{
+			name:         "CLI codex app-server proxy is not stdio",
+			args:         []string{"/usr/local/bin/codex", "app-server", "proxy"},
+			wantOK:       true,
+			wantEndpoint: "",
+			wantDesktop:  false,
+		},
+		{
+			name:         "bundled codex app-server daemon is not desktop or stdio",
+			args:         []string{"/Applications/Codex.app/Contents/Resources/codex", "app-server", "daemon", "start"},
+			wantOK:       true,
+			wantEndpoint: "",
+			wantDesktop:  false,
+		},
+		{
+			name:         "bundled codex daemon subcommand is not desktop",
+			args:         []string{"/Applications/Codex.app/Contents/Resources/codex", "daemon"},
+			wantOK:       true,
+			wantEndpoint: "",
+			wantDesktop:  false,
+		},
+		{
+			name:         "CLI codex app-server daemon with explicit listen retains listen endpoint",
+			args:         []string{"/usr/local/bin/codex", "app-server", "daemon", "--listen", "unix:///tmp/codex.sock"},
+			wantOK:       true,
+			wantEndpoint: "unix:///tmp/codex.sock",
+			wantDesktop:  false,
+		},
+
+		// macOS ChatGPT.app bundled Codex (Aperitif) GUI recognition.
+		{
+			name:         "macOS ChatGPT bundled Codex (Aperitif).app GUI",
+			args:         []string{"/Applications/ChatGPT.app/Contents/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)"},
+			wantOK:       true,
+			wantEndpoint: "",
+			wantDesktop:  true,
+		},
+		{
+			name:         "macOS ChatGPT Contents/MacOS/Codex (Aperitif) GUI",
+			args:         []string{"/Applications/ChatGPT.app/Contents/MacOS/Codex (Aperitif)"},
+			wantOK:       true,
+			wantEndpoint: "",
+			wantDesktop:  true,
+		},
+		{
+			name:   "macOS plain ChatGPT GUI is not Codex",
+			args:   []string{"/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"},
+			wantOK: false,
+		},
 	}
 
 	for _, tc := range cases {

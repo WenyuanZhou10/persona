@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	neturl "net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -60,6 +61,8 @@ type DB struct {
 	closeDone chan struct{}
 	// pids are the server processes of this pool's connections (OtherManagers tells them from another process's).
 	pids *pidSet
+	// writerLease, when set on a manager pool, fences all setting writes against the active epoch (writer_lease.go).
+	writerLease atomic.Pointer[ManagerWriterLease]
 }
 
 // QueryRow runs one ordinary read on the existing pool. It carries no manager-owned types.
@@ -149,6 +152,19 @@ func Open(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, 
 // another build owns: assistant drop-shared-tables).
 func Attach(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, error) {
 	return attach(ctx, url, sets, opts)
+}
+
+// AttachReadOnly attaches to the database at raw with every transaction read-only (Postgres refuses any write): the
+// readouts and dry runs of the assistant's commands (north-star, owner-utterances backfill --dry-run).
+func AttachReadOnly(ctx context.Context, raw string, sets Sets) (*DB, error) {
+	u, err := neturl.Parse(raw)
+	if err != nil {
+		return nil, errors.New("not a postgres:// URL")
+	}
+	q := u.Query()
+	q.Set("default_transaction_read_only", "on")
+	u.RawQuery = q.Encode()
+	return attach(ctx, u.String(), sets, nil)
 }
 
 func attach(ctx context.Context, url string, sets Sets, opts []OpenOption) (*DB, error) {

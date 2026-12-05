@@ -33,6 +33,27 @@ var inboxReadOnlyPhoneTools = map[string]bool{
 	"phone_notifications_list": true, "phone_write_queue_list": true,
 }
 
+// inboxHasAgentSession reports whether session is an Inbox handling agent session.
+// An unreadable Inbox store returns an error so callers fail closed.
+func (s *Service) inboxHasAgentSession(ctx context.Context, session string) (bool, error) {
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return false, nil
+	}
+	if err := s.inboxReady(ctx); err != nil {
+		return false, err
+	}
+	b := &s.inbox
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, it := range b.items {
+		if it != nil && it.Agent != nil && it.Agent.SessionID == session {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // isInboxModelCall uses the node's attested origin first, covering the window before assistant.send returns and the
 // manager records it. The manager's own origin book covers older nodes and direct Tool calls. A recorded Inbox origin
 // wins over a missing or different hint, so a downgrade cannot turn an existing handling chat into an ordinary one.
@@ -135,9 +156,14 @@ func (s *Service) inboxModelRefusal(ctx context.Context, machine, session, origi
 		}
 		if agentCfg.ReadProfile == "source_only" {
 			if name == "lark_search" || name == "larkcli_search" || s.ext != nil && s.ext.ConnectorTool(name) && strings.HasSuffix(name, "_search") {
-				// An explicit read-only marker cannot prove that global search results omitted excluded bodies. Keep search
-				// unavailable in this profile even if a configuration accidentally allowlists it.
-				return proto.TextResult("This Inbox read profile does not allow global search; read a named source chat instead.", true), true
+				// Global search becomes allowlistable only for a selected source with an active visibility boundary, where
+				// the provider declaration and the manager's post-result filter apply. Preserve the legacy refusal otherwise.
+				source, kind, _, known := s.inboxVisibilityTool(name)
+				visibility := fullCfg.Visibility
+				if !known || kind != "search" || visibility == nil || !visibility.DirectChats && len(visibility.Chats) == 0 ||
+					!inboxVisibilitySource(visibility, source) {
+					return proto.TextResult("This Inbox read profile does not allow global search; read a named source chat instead.", true), true
+				}
 			}
 			for _, allowed := range agentCfg.ConnectorTools {
 				if name != allowed {

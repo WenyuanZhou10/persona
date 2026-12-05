@@ -17,6 +17,8 @@
   "investigation_review_required": "Review the current investigation findings before parking or closing this task.",
   "investigation_review_required_by_supervisor": "Review the current investigation findings in “{supervisor}” before parking or closing this task.",
   "native_loop_noop": "At least six scheduled checks reported no change over at least three hours. Check what the Agent is waiting for and decide whether to keep, change or end the loop.",
+  "placeholder_reply_stall": "Its Agent ended {turns} turns in a row with only a placeholder reply (such as \"No response requested.\") while the task is still open, and Persona's automatic resumes did not get it going. Read where it stopped, then send it on, hand the task over or decide what it needs.",
+  "placeholder_reply_unresumable": "Its Agent ended {turns} turn(s) with only a placeholder reply (such as \"No response requested.\") while the task is still open, and Persona could not resume or reach it automatically. Read where it stopped, then resume it, hand the task over or decide what it needs.",
   "investigation_findings_open": "Give these investigation findings a follow-up, owner decision, or completion evidence first: {findings}",
   "investigation_findings_open_by_supervisor": "In “{supervisor}”, give these investigation findings a follow-up, an owner decision, or evidence of completion: {findings}",
   "handoff_wait": "Waiting for {task} to check {check}",
@@ -141,6 +143,10 @@
   "waiting_for_linked_task": "Waiting for a related task",
   "request_unconfirmed": "The launch has not been confirmed. If no agent appears, check the computer before starting this work elsewhere. Persona will not repeat this launch automatically.",
   "admission_queue_timeout": "Still queued after {limit} of waiting, so the start is given up. Last reason: {reason}",
+  "waiting_for_computer": "Waiting for the computer to come online. The task will start automatically.",
+  "start_reconnect_expired": "The wait for this computer ended. Check the computer before retrying.",
+  "start_replay_requires_update": "Update the computer to safely retry this Agent start.",
+  "start_outcome_unknown": "The computer could not confirm the previous Agent start. Check the computer first.",
   "start_link_lost": "The connection to “{machine}” dropped, and after it reconnected the task had not started: {reason}",
   "start_machine_busy": "“{machine}” stayed connected but did not answer in time (it may be too busy): {reason}",
   "start_link_down": "The connection to “{machine}” dropped and did not come back in time: {reason}",
@@ -167,5 +173,8 @@
   "placement_hit_no_resources": "resource metrics unavailable",
   "inbox_link_removed": "The Inbox topic changed. Its automatic link was removed; the task can still start.",
   "inbox_candidates": "Possible Inbox items: {items}. No automatic link was made; confirm the source before linking.",
-  "placement_hit_scratch_unsupported": "managed scratch workspace not supported (upgrade Persona Node)"
+  "placement_hit_scratch_unsupported": "managed scratch workspace not supported (upgrade Persona Node)",
+  "admission_disk_full": "The disk at {mount} has only {free} free.",
+  "admission_out_of_processes": "The computer's processes are at their limit ({used} of {limit}).",
+  "admission_out_of_files": "Persona on the computer has {used} files open, at its limit of {limit}."
 }

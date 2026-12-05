@@ -433,6 +433,29 @@ func (s *Service) allOwnSettings() []ownSetting {
 			Value: "a whole number from 1 to 10"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.maxReworkRounds(ctx)), nil },
 			set: s.setMaxReworkRounds},
+		{Setting: Setting{Key: autopullIdleDirectionsKey, Title: "Idle direction autopull", Actions: getSet,
+			About: "off by default (false). Active only when assistant.orchestration_policy is model_led: periodically scans " +
+				"active directions with open capacity and quietly wakes idle direction leaders that have unattended-eligible " +
+				"ready to-dos. Skips during usage-limit cooldowns or when execution nodes lack headroom, stays quiet during " +
+				"todos_v2_quiet_hours, and never bypasses P0 owner-approval gates",
+			Value: "true or false"},
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(autopullIdleDirectionsOf(s.settings(ctx))), nil
+			},
+			set: s.setAutopullIdleDirections},
+		{Setting: Setting{Key: autopullReplenishIdleDirectionsKey, Title: "Idle direction autopull replenishment", Actions: getSet,
+			About: "off by default (false). Active only when assistant.orchestration_policy is model_led, " +
+				"auto_supervision_mode is all, and assistant.autopull_idle_directions is true: quietly wakes " +
+				"idle repo-bound direction leaders with zero active agents and zero unattended-eligible ready to-dos " +
+				"(at most once per 24h per direction, with exponential quality backoff) to run a read-only repo scan " +
+				"and create 2-3 strictly internal ready engineering to-dos. Never triggers for non-repo directions, " +
+				"stays quiet during todos_v2_quiet_hours, and never permits outbound messages, production releases, " +
+				"spending, or P0 approval bypass",
+			Value: "true or false"},
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(autopullReplenishIdleDirectionsOf(s.settings(ctx))), nil
+			},
+			set: s.setAutopullReplenishIdleDirections},
 		{Setting: Setting{Key: "assistant.task_workspace_preference", Title: "Task workspace preference", Actions: getSet,
 			About: "prefer-existing (default) reuses a free task directory. prefer-new isolates writable Git tasks. Read-only tasks use their original directory. Busy Git directories use a new workspace. Explicit choices take precedence. New workspaces follow naming rules on supported computers",
 			Value: "prefer-existing or prefer-new"},
@@ -646,14 +669,26 @@ func (s *Service) allOwnSettings() []ownSetting {
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.closeEndedTerminals(ctx)), nil },
 			set: s.setCloseEndedTerminals},
+		{Setting: Setting{Key: "assistant.agent_card_supervision", Title: "Which Agents go to a supervisor first", Actions: getSet,
+			About: "controls which ordinary Agents' questions, tool permissions, plans and terminal dialogs go to a supervising " +
+				"conversation first before reaching the user. main_only (the default): only ordinary Agents on an open supervised " +
+				"to-do originated by Persona's main conversation go to a supervisor first; manual standalone Agents and Agents " +
+				"started by other conversations go straight to the user. supervised: any ordinary Agent on an open supervised " +
+				"to-do (main, direction leads, live side conversations) goes to its supervisor first; standalone Agents go " +
+				"straight to the user. all: every ordinary Agent goes to a supervisor first (supervised tasks via their " +
+				"supervisor, standalone Agents' ordinary permissions/questions via the main conversation). off: no ordinary " +
+				"Agent goes to a supervisor first (every ordinary Agent's card goes straight to the user; also skips question " +
+				"delegation). Narrowing the scope hands over cards a supervisor is currently holding outside the new scope. " +
+				"Unchanged in every scope: the assistant's own conversations' internal cards keep their reviewer, and owner-only " +
+				"cards always reach the user. Applies from the next card",
+			Value: "off, main_only, supervised or all"},
+			get: func(ctx context.Context) (string, error) { return s.agentCardSupervision(ctx), nil },
+			set: s.setAgentCardSupervision},
 		{Setting: Setting{Key: "assistant.agent_cards_to_owner", Title: "Agents' cards come straight to me", Actions: getSet,
-			About: "off (the default): a question, tool permission, plan or terminal dialog an Agent raises goes to a supervising " +
-				"conversation first: its task's supervisor (the main conversation, a direction's lead or a task leader), or the " +
-				"main conversation as a reviewer for an Agent on no task, and reaches the user only when that conversation passes " +
-				"it up or does not handle it in time. on: every such card of an ordinary Agent goes to the user at once, pushed as " +
-				"any card is; cards a supervisor holds when it is turned on are handed over too. Unchanged either way: the " +
-				"assistant's own conversations' internal cards keep their reviewer, and owner-only cards always reach the user. " +
-				"Applies to the next card",
+			About: "older on/off form of assistant.agent_card_supervision: reads true only when the scope is off; true sets the " +
+				"scope to off (every ordinary Agent's card goes straight to the user, releasing held cards), false sets it to " +
+				"main_only (the default). Prefer assistant.agent_card_supervision (off / main_only / supervised / all). " +
+				"Applies from the next card",
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.agentCardsToOwner(ctx)), nil },
 			set: s.setAgentCardsToOwner},
@@ -728,6 +763,20 @@ func (s *Service) allOwnSettings() []ownSetting {
 				return fmt.Sprint(supervisionBatchMinutesOf(s.settings(ctx))), nil
 			},
 			set: s.setSupervisionBatchMinutes},
+		{Setting: Setting{Key: "assistant.question_timeout_minutes", Title: "Agents go on when nobody answers a question", Actions: getSet,
+			About: "0 (the default): an Agent's question waits until someone answers it, as before. A number of minutes: an " +
+				"Agent's question (Claude Code's AskUserQuestion, Codex's request_user_input) that nobody has answered after that " +
+				"long, or one minute before its card would go back to the terminal when that comes first, is answered for the " +
+				"user: nobody answered, do not wait, go on with your best judgment and state the assumption you made. The card " +
+				"closes as answered by the timeout, never as the user's answer or decision. Never applies to tool approvals, plans, " +
+				"terminal dialogs, forms or passwords, the assistant's own questions, a question in a turn the user started, " +
+				"or one of the user's six decisions (escalated to them, or classified so). Costs the Agent's turn going on. " +
+				"Applies from the next check (every 30 seconds), to questions already waiting too",
+			Value: "a whole number from 0 to 1440 minutes"},
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(questionTimeoutMinutesOf(s.settings(ctx))), nil
+			},
+			set: s.setQuestionTimeoutMinutes},
 		{Setting: Setting{Key: "assistant.background_supervisor_keeps_context", Title: "The background supervisor keeps every round in context", Actions: getSet,
 			About: "off (the default): each round of the background supervisor starts from its first turn, in the same conversation: " +
 				"it reads its start brief and that round's supervision message, with only the tools supervision uses; what " +
@@ -1216,12 +1265,14 @@ var settingTitles = map[string]string{modulesKey: "title_modules", standingAutho
 	leaderAcceptancePromptKey:             "title_leader_acceptance_prompt",
 	autoReviewFocusPromptKey:              "title_auto_review_focus_prompt",
 	maxReworkRoundsKey:                    "title_max_rework_rounds",
+	autopullIdleDirectionsKey:             "title_autopull_idle_directions",
+	autopullReplenishIdleDirectionsKey:    "title_autopull_replenish_idle_directions",
 	"assistant.task_workspace_preference": "title_task_workspace_preference",
 	"assistant.start_requested_tasks":     "title_start_requested_tasks", "assistant.launcher": "title_launcher", "assistant.limit_fallbacks": "title_limit_fallbacks", "assistant.rulebooks": "title_rulebooks",
 	"assistant.machine_fallbacks": "title_machine_fallbacks", "assistant.machine_fallback_minutes": "title_machine_fallback_minutes",
 	"assistant.recording_days": "title_recording_days", "assistant.recording_audio_days": "title_recording_audio_days", "assistant.recording_text_days": "title_recording_text_days", "assistant.delivery_gate": "title_delivery_gate", "assistant.done_needs_delivery": "title_done_needs_delivery",
 	"assistant.review_sample_percent": "title_review_sample_percent", "assistant.leaders": "title_leaders", "assistant.briefing_waits": "title_briefing_waits", "assistant.background_supervisor_keeps_context": "title_background_supervisor_keeps_context", "assistant.main_handoff_skips_background": "title_main_handoff_skips_background", "assistant.chat_reply_relay": "title_chat_reply_relay", chatReplyMutedChatsKey: "title_chat_reply_relay_muted_chats",
-	"assistant.interject_background": "title_interject_background", "assistant.claude_interactive": "title_claude_interactive", "assistant.agent_tasks": "title_agent_tasks", "assistant.task_lessons": "title_task_lessons", "assistant.memory_dreaming": "title_memory_dreaming", "assistant.close_ended_terminals": "title_close_ended_terminals", "assistant.agent_cards_to_owner": "title_agent_cards_to_owner", "assistant.inbox_signals": "title_inbox_signals", "assistant.auto_supervision_messages": "title_auto_supervision_messages", "assistant.auto_supervision_mode": "title_auto_supervision_mode", "inbox.todo_forward.enabled": "title_inbox_todo_forward", "assistant.pr_events_route_to_agent": "title_pr_events_route_to_agent", "assistant.main_supervises_own_tasks": "title_main_supervises_own_tasks", "assistant.supervision_batch_minutes": "title_supervision_batch_minutes", modelProfileBindingsKey: "title_model_bindings", "model_profiles.tiers": "title_model_tiers",
+	"assistant.interject_background": "title_interject_background", "assistant.claude_interactive": "title_claude_interactive", "assistant.agent_tasks": "title_agent_tasks", "assistant.task_lessons": "title_task_lessons", "assistant.memory_dreaming": "title_memory_dreaming", "assistant.close_ended_terminals": "title_close_ended_terminals", "assistant.agent_card_supervision": "title_agent_card_supervision", "assistant.agent_cards_to_owner": "title_agent_cards_to_owner", "assistant.inbox_signals": "title_inbox_signals", "assistant.auto_supervision_messages": "title_auto_supervision_messages", "assistant.auto_supervision_mode": "title_auto_supervision_mode", "inbox.todo_forward.enabled": "title_inbox_todo_forward", "assistant.pr_events_route_to_agent": "title_pr_events_route_to_agent", "assistant.main_supervises_own_tasks": "title_main_supervises_own_tasks", "assistant.supervision_batch_minutes": "title_supervision_batch_minutes", "assistant.question_timeout_minutes": "title_question_timeout_minutes", modelProfileBindingsKey: "title_model_bindings", "model_profiles.tiers": "title_model_tiers",
 	supervisionTriageSettingKey:               "title_supervision_triage",
 	"assistant.load_all_tools":                "title_load_all_tools",
 	"assistant.meeting_transcription_default": "title_meeting_transcription_default",
@@ -1707,7 +1758,7 @@ func (s *Service) setRecordingRetention(ctx context.Context, v json.RawMessage, 
 				return "", err
 			}
 			s.settingsChanged(ctx)
-			s.kbWake() // a shorter retention prunes now
+			s.knowledge.Wake() // a shorter retention prunes now
 			if days == 0 {
 				return key + " is forever: nothing is deleted for its age.", nil
 			}
@@ -1756,7 +1807,7 @@ func (s *Service) setMinutesDays(ctx context.Context, v json.RawMessage) (*ownCh
 				return "", err
 			}
 			s.settingsChanged(ctx)
-			s.kbWake() // a shorter retention prunes now
+			s.knowledge.Wake() // a shorter retention prunes now
 			return i18n.T(s.lang(ctx), "assistant-settings_tool.minutes_applied", args(s.lang(ctx))), nil
 		}}, nil
 }
@@ -1928,11 +1979,48 @@ func (s *Service) setCloseEndedTerminals(ctx context.Context, v json.RawMessage)
 		"assistant.close_ended_terminals is %v for Agents that end from now on (terminals already left open stay).")
 }
 
+// setAgentCardsToOwner is the older on/off form: true is scope off, false is main_only (the default).
+// A value already in effect is a no-op, so false leaves supervised or all as it is.
 func (s *Service) setAgentCardsToOwner(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	return s.setBoolSetting(ctx, v, s.agentCardsToOwner, "assistant.agent_cards_to_owner is unchanged", func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_agent_cards_to_owner", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.AgentCardsToOwner },
-		"assistant.agent_cards_to_owner is %v from the next card on (cards a supervisor held are handed to the user now when it is on).")
+	}, func(v *Settings) **bool {
+		v.AgentCardSupervision = "" // the saved switch decides again (agentCardSupervisionOf): true is off, false is main_only
+		return &v.AgentCardsToOwner
+	}, "assistant.agent_cards_to_owner is %v from the next card on (cards a supervisor held outside this scope are handed to the user now).")
+}
+
+// setAgentCardSupervision changes which ordinary Agents' cards go to a supervising conversation first (ask_owner.go).
+// The older switch is kept in step (scope == off) for older readers and downgrades.
+func (s *Service) setAgentCardSupervision(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	var scope string
+	if err := json.Unmarshal(v, &scope); err != nil || !slices.Contains(agentCardSupervisionScopes, scope) {
+		return nil, errors.New("value must be off, main_only, supervised or all")
+	}
+	before := s.agentCardSupervision(ctx)
+	if scope == before {
+		return &ownChange{summary: "assistant.agent_card_supervision is unchanged"}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	name := func(l i18n.Lang, m string) string {
+		return i18n.T(l, "assistant-settings_tool.agent_card_supervision_"+m)
+	}
+	return &ownChange{cardText: func(l i18n.Lang) string {
+		return i18n.T(l, "assistant-settings_tool.change_agent_card_supervision", i18n.Args{"before": name(l, before), "after": name(l, scope)})
+	},
+		apply: func(ctx context.Context) (string, error) {
+			toOwner := scope == agentCardSupervisionOff
+			if _, err := s.updateSettings(ctx, func(v *Settings) error {
+				v.AgentCardSupervision, v.AgentCardsToOwner = scope, &toOwner
+				return nil
+			}); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			return fmt.Sprintf("assistant.agent_card_supervision is %s now (from the next card on; held cards outside this scope are handed to the user now).", scope), nil
+		}}, nil
 }
 
 func (s *Service) setInboxSignals(ctx context.Context, v json.RawMessage) (*ownChange, error) {

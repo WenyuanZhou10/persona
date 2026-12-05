@@ -38,6 +38,7 @@ var defaultApprovalMirrorReadTools = map[string]bool{
 // Built-in read families that are not connector declarations or Inbox-policy entries.
 var approvalMirrorAssistantReadTools = map[string]bool{
 	"a2a_get": true, "a2a_read": true, "a2a_sessions": true,
+	expandEventTool: true,
 	"mail_accounts": true, "mail_read": true, "mail_search": true,
 	"resource_get": true, "resource_status": true, "todo_decisions": true,
 }

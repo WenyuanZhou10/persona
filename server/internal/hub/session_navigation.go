@@ -104,6 +104,7 @@ func navigationNumber(s string) int {
 }
 
 func (h *Hub) sessionInputPreviews(ctx context.Context, w http.ResponseWriter, r *http.Request, m *Machine, p proto.InputPreviewRequest) {
+	defer h.enterForegroundRead(m)()
 	var out proto.InputPreviews
 	if err := m.call(ctx, proto.MethodSessionInputPreviews, p, &out); err != nil {
 		h.sessionNavigationError(w, r, err)
@@ -121,6 +122,7 @@ func (h *Hub) sessionInputPreviews(ctx context.Context, w http.ResponseWriter, r
 }
 
 func (h *Hub) sessionItemsWindow(ctx context.Context, w http.ResponseWriter, r *http.Request, m *Machine, p proto.ItemsWindowRequest, target int) {
+	defer h.enterForegroundRead(m)()
 	var out proto.ItemsWindow
 	if err := m.call(ctx, proto.MethodSessionItemsWindow, p, &out); err != nil {
 		h.sessionNavigationError(w, r, err)

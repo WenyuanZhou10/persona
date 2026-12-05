@@ -98,10 +98,8 @@ func TestCardPushLevelHonoursGradingSwitch(t *testing.T) {
 	for _, gradingOn := range []bool{false, true} {
 		t.Run(map[bool]string{false: "off", true: "on"}[gradingOn], func(t *testing.T) {
 			h, _ := gradingHub(t)
-			if gradingOn {
-				if err := h.push.setPushGrading(context.Background(), true); err != nil {
-					t.Fatal(err)
-				}
+			if err := h.push.setPushGrading(context.Background(), gradingOn); err != nil {
+				t.Fatal(err)
 			}
 			attempts := gradingAttempts(h)
 			card := func(id string) proto.Interaction {

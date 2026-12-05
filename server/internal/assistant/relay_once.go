@@ -151,6 +151,10 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 				continue
 			}
 		}
+		if strings.Contains(it.Text, `"expand_event":{"id":"`+eventIDPrefix) &&
+			prompts.RelayMessageID(it.Text) == relayMsgID(to, msg) {
+			return true, nil // An event summary carries the original delivery identity.
+		}
 		if want == "" {
 			if id := prompts.RelayMessageID(it.Text); id != "" {
 				if id == onceID && it.ClientMsgID == "" {
@@ -240,7 +244,7 @@ func relayDeliveryQueuedGap(elapsed time.Duration) time.Duration {
 func (s *Service) lookForRelay(machine, to string, msg *relayMsg) (bool, time.Duration) {
 	landed, err := s.relayArrived(machine, to, *msg)
 	if landed && s.confirmTodoRelay(context.Background(), *msg) {
-		s.logf("relay to %s: a try in doubt is in the conversation, taken as delivered", short(to))
+		s.logf("relay to %s: transcript confirmed a try in doubt; queue retirement pending", short(to))
 		s.relayDelivered(context.Background(), to, *msg)
 		return true, 0
 	}
@@ -298,7 +302,7 @@ func (s *Service) confirmSupervisionRelay(ctx context.Context, machine, to strin
 	}
 	if landed && s.confirmTodoRelay(ctx, *msg) {
 		if inDoubt {
-			s.logf("relay to %s: a try in doubt is in the conversation, taken as delivered", short(to))
+			s.logf("relay to %s: transcript confirmed a try in doubt; queue retirement pending", short(to))
 		}
 		if !inDoubt && round {
 			s.superviseRoundAnswered(to, res)
@@ -404,7 +408,7 @@ func (s *Service) tryDirectRelay(ctx context.Context, machine, to string, msg *r
 	}
 	msg.DoubtedAt = tried
 	s.noteDoubt(to, *msg, tried)
-	s.deferSupervisionHold(machine, to, relayMsgID(to, *msg), res.holdAt)
+	s.deferSupervisionHold(to, res.holdAt)
 	if err != nil {
 		return err
 	}
@@ -439,7 +443,7 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	b := &s.relays
 	b.mu.Lock()
 	q := b.st.Queue[to]
-	if !b.loaded || len(q) == 0 || q[0] != queued {
+	if !b.loaded || len(q) == 0 || !sameRelayValue(q[0], queued) {
 		// A reload can invalidate the selection before the attempt is saved. Let the next drain pick again.
 		b.mu.Unlock()
 		return queued, relayRetryGap, nil
@@ -480,11 +484,11 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 		msg.ConfirmFails++
 	}
 	if !msg.DeliveryQueued && msg.ConfirmFails >= supervisionConfirmRetryLimit {
-		s.releasePushes(context.Background(), to)
+		s.discardSupervisionHold(context.Background(), to)
 		return msg, 0, errSupervisionConfirmExhausted
 	}
 	s.recordQueuedDoubt(to, &msg)
-	s.deferSupervisionHold(machine, to, relayMsgID(to, msg), res.holdAt)
+	s.deferSupervisionHold(to, res.holdAt)
 	return msg, wait, nil
 }
 
@@ -512,7 +516,7 @@ func (s *Service) relayLanded(machine, to string, msg relayMsg) bool {
 	if err != nil || !landed || !s.confirmTodoRelay(context.Background(), msg) {
 		return false
 	}
-	s.logf("relay to %s: an earlier try in doubt is in the conversation, taken as delivered", short(to))
+	s.logf("relay to %s: transcript confirmed an earlier try in doubt; queue retirement pending", short(to))
 	s.relayDelivered(context.Background(), to, msg)
 	s.forgetDoubt(to, msg)
 	return true

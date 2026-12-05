@@ -6,9 +6,12 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 func TestClaudeDesktopOpenSlashCommands(t *testing.T) {
+	testkit.Slow(t, "waits out the desktop open and peer confirm waits in nine cases")
 	for _, tc := range []struct {
 		name, text, mode       string
 		owner, inbox, accepted bool

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -18,20 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-func agentHub(t *testing.T) *inboxHub {
-	h := newInboxHub(t)
-	if err := h.inboxReady(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	waitNeedsYouIdle(t, h.Service)
-	return h
-}
-
-func actionItem(id string, at time.Time) *InboxItem {
-	return &InboxItem{ID: id, Kind: KindDM, Tier: TierAction, Last: "12", TriagedAt: "12", Context: "张三：1013 合了吗？",
-		UpdatedAt: at, Lark: &InboxLark{FeedID: "f1"}}
-}
 
 // Every newly triaged Needs you item is escalated to the manager (no judge filters it): queued, In progress; new content goes
 // to the same conversation; old, untriaged, not Needs you, done ones are not.
@@ -194,6 +182,7 @@ func TestInboxAgentDoneWithoutADraft(t *testing.T) {
 
 func TestInboxAgentNoMachineFails(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	h.f.mu.Lock()
 	h.f.hello.Assistant.MachineID = ""
 	delete(h.f.sessions, "server")
@@ -244,6 +233,7 @@ func TestInboxDefiniteStartError(t *testing.T) {
 // no error text for the wait.
 func TestInboxAgentStartUnknownResultRetries(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	h.f.failAssistant = context.DeadlineExceeded
 	it := actionItem("x", time.Now())
 	it.Agent = &InboxAgent{State: AgentQueued, Task: "t"}
@@ -263,6 +253,7 @@ func TestInboxAgentStartUnknownResultRetries(t *testing.T) {
 // the backoff.
 func TestInboxAgentRetryWaitsForBackoff(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	it := actionItem("x", time.Now())
 	future := time.Now().Add(time.Hour)
 	it.Agent = &InboxAgent{State: AgentQueued, Task: "t", Attempts: 1, RetryAfter: &future}
@@ -283,6 +274,7 @@ func TestInboxAgentRetryWaitsForBackoff(t *testing.T) {
 // transport error's words.
 func TestInboxAgentStartGivesUpAfterThreeAttempts(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	h.f.failAssistant = rpc.ErrDropped
 	it := actionItem("x", time.Now())
 	it.Agent = &InboxAgent{State: AgentQueued, Task: "t"}
@@ -314,6 +306,7 @@ func TestInboxAgentStartGivesUpAfterThreeAttempts(t *testing.T) {
 // A coded setup refusal (the launcher is missing) fails immediately instead of burning retries, in plain words.
 func TestInboxAgentStartRefusalFails(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	h.f.failAssistant = &rpc.Error{Code: proto.CodeLauncherMissing, Message: "launcher foo not found in zshrc"}
 	it := actionItem("x", time.Now())
 	it.Agent = &InboxAgent{State: AgentQueued, Task: "t"}
@@ -332,6 +325,7 @@ func TestInboxAgentStartRefusalFails(t *testing.T) {
 func TestInboxAgentStartLauncherIncompatibleFailsFastWithoutRetry(t *testing.T) {
 	t.Run("manager fail-fast on inherited incompatible launcher", func(t *testing.T) {
 		h := agentHub(t)
+		h.enableTwin()
 		h.f.mu.Lock()
 		h.f.zshrc = map[string][]proto.Launcher{
 			"server": {
@@ -356,6 +350,7 @@ func TestInboxAgentStartLauncherIncompatibleFailsFastWithoutRetry(t *testing.T) 
 
 	t.Run("node CodeLauncherIncompatible refusal fails without retry", func(t *testing.T) {
 		h := agentHub(t)
+		h.enableTwin()
 		h.f.failAssistant = &rpc.Error{Code: proto.CodeLauncherIncompatible, Message: "inbox handling requires compatible launcher"}
 		it := actionItem("x-incompat-node", time.Now())
 		it.Agent = &InboxAgent{State: AgentQueued, Task: "t"}
@@ -408,6 +403,7 @@ func TestInboxAgentRetryFieldsPersist(t *testing.T) {
 // assistant's machine; the hub learns it is the AI twin's from the next snapshot.
 func TestInboxAgentStarts(t *testing.T) {
 	h := agentHub(t)
+	h.enableTwin()
 	it := actionItem("x", time.Now())
 	it.Agent = &InboxAgent{State: AgentQueued, Task: "查 1013 是否合入"}
 	h.inbox.items[it.ID] = it
@@ -544,12 +540,13 @@ func TestInboxItemAboutATask(t *testing.T) {
 func TestInboxAgentPromptNamesTheKnowledgeDir(t *testing.T) {
 	ctx := context.Background()
 	h, e := newInboxHubKB(t)
+	h.enableTwin()
 	if err := h.inboxReady(ctx); err != nil {
 		t.Fatal(err)
 	}
 	waitNeedsYouIdle(t, h.Service)
 	goldenKB(t, e)
-	dir := h.kb.dir
+	dir := h.knowledge.Dir()
 	if dir == "" || strings.Contains(dir, ".persona") {
 		t.Fatalf("the test needs a custom knowledge directory: %q", dir)
 	}

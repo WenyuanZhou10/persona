@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // The manager asks for lanes when node.info announces them, and only then; a node that announces them and refuses
@@ -290,6 +291,7 @@ func TestNoteStallWatchesOnAfterAResume(t *testing.T) {
 // A computer whose framed connections keep ending on malformed frames (something between the ends changes the bytes)
 // is not asked for lanes for a while, and stays connected with lines.
 func TestLanesOffAfterConnectionsBreakOnFrames(t *testing.T) {
+	testkit.Slow(t, "waits out the 2 s and 4 s path back-offs after each broken connection")
 	old := lanesFailLimit
 	lanesFailLimit = 2
 	t.Cleanup(func() { lanesFailLimit = old })

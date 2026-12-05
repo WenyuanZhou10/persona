@@ -88,12 +88,20 @@ func (n *Node) conversationAgent(id string) string {
 	}
 	if n.state != nil {
 		st, _ := n.state.get(id)
-		if st.Launcher == traexAgent || path == "" && st.Launcher != "" && n.launcherKind(context.Background(), st.Launcher) == traexAgent {
+		if st.Launcher == traexAgent {
 			return traexAgent
+		}
+		if path == "" && st.Launcher != "" {
+			if kind := n.launcherKind(context.Background(), st.Launcher); kind == "codex" || kind == traexAgent {
+				return kind
+			}
 		}
 	}
 	switch {
 	case path == "":
+		if _, known := n.codexSource(id); known || strings.HasPrefix(id, "c0de-") {
+			return "codex"
+		}
 		return ""
 	case rollout:
 		return "codex"

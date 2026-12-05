@@ -37,7 +37,43 @@ const (
 	egoName                 = "ego lite"
 	egoMinMacOS             = "13.0"
 	egoUnsupportedOSMessage = "当前 macOS %s 低于 ego lite 要求的 %s，无法运行" // i18n-ignore: canonical node text localized by hub-browser.rpc_unsupported_os
+	// egoBootstrapFailure is ego-browser's line when it could not reach ego lite's browser service. The note it adds
+	// speaks of an agent sandbox and Full Access, which the node never runs it in: the node says what it found instead
+	// (egoUnreachable).
+	egoBootstrapFailure    = "Failed to connect to ego_cli bootstrap"
+	egoTouchIDMessage      = "ego lite 起不来：这台 Mac 的触控 ID 系统服务（biometrickitd）没有响应，ego lite 启动时要等它。重启这台 Mac（或在终端运行 sudo killall biometrickitd）后再试" // i18n-ignore: canonical node text localized by hub-browser.rpc_ego_touch_id
+	egoNotAnsweringMessage = "ego lite 没有响应：它在运行，但它的浏览器服务一直没起来。在这台 Mac 上退出 ego lite（不响应就强制退出）再试；还不行就重启这台 Mac"                                    // i18n-ignore: canonical node text localized by hub-browser.rpc_ego_not_answering
+	// touchIDWait is how long bioutil may take to read the Touch ID settings before the service counts as stuck.
+	touchIDWait = 5 * time.Second
 )
+
+// egoUnreachable is what the node says instead of ego-browser's out when ego-browser could not reach ego lite (its
+// line egoBootstrapFailure, or, timedOut, nothing at all before the caller's deadline); "" for any other failure.
+// While it starts, ego lite asks macOS on its main thread whether passkeys are set up, and that waits on the Touch ID
+// service: one that stopped answering leaves ego lite running with no browser service, which only a restart of that
+// service or of the Mac brings back. Otherwise ego lite itself is stuck, and quitting it is the first thing to try.
+func egoUnreachable(ctx context.Context, out string, timedOut bool) string {
+	if !timedOut && !strings.Contains(out, egoBootstrapFailure) {
+		return ""
+	}
+	if touchIDStuck(ctx) {
+		return egoTouchIDMessage
+	}
+	return egoNotAnsweringMessage
+}
+
+// touchIDStuck says whether macOS's Touch ID service does not answer: bioutil, which reads this user's Touch ID
+// settings from it, has not finished after touchIDWait. No bioutil, or one that answers (even with an error): false.
+var touchIDStuck = func(ctx context.Context) bool {
+	const bioutil = "/usr/bin/bioutil"
+	if _, err := os.Stat(bioutil); err != nil {
+		return false
+	}
+	tctx, cancel := context.WithTimeout(ctx, touchIDWait)
+	defer cancel()
+	_ = exec.CommandContext(tctx, bioutil, "-r").Run() // its output is the user's settings: not kept
+	return errors.Is(tctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+}
 
 var macOSProductVersion = func(ctx context.Context) string {
 	out, err := exec.CommandContext(ctx, "/usr/bin/sw_vers", "-productVersion").Output()
@@ -324,6 +360,10 @@ func probeEgo(ctx context.Context) (bool, string) {
 	egoProbe.at, egoProbe.ok, egoProbe.note = time.Now(), err == nil && bytes.Contains(out, []byte("ready ")), ""
 	if !egoProbe.ok {
 		egoProbe.note = "ego-browser 没跑通：" + oneLine(string(out), 2)
+		timedOut := errors.Is(pctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil && strings.TrimSpace(string(out)) == ""
+		if why := egoUnreachable(ctx, string(out), timedOut); why != "" {
+			egoProbe.note = why
+		}
 	}
 	return egoProbe.ok, egoProbe.note
 }
@@ -642,6 +682,9 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 			return nil, fmt.Errorf("超时（%s）", timeout)
 		}
 		if runErr != nil {
+			if why := egoUnreachable(ctx, text, false); why != "" {
+				return nil, errors.New(why)
+			}
 			return nil, fmt.Errorf("ego-browser：%s", oneLine(text, 4))
 		}
 		return nil, errors.New("ego-browser 没有给出结果")

@@ -45,8 +45,7 @@ func (s *Service) admitChannelMessage(ctx context.Context, id string, m channel.
 	if !ok {
 		return nil, errChannelsUnread
 	}
-	v2, err := s.integrationsV2On(ctx)
-	if err != nil {
+	if err := s.ensureSettingsReadable(ctx); err != nil {
 		return nil, err
 	}
 	v, _, err := s.pluginChannelNow(ctx, id)
@@ -71,7 +70,7 @@ func (s *Service) admitChannelMessage(ctx context.Context, id string, m channel.
 		return nil, err
 	}
 	var prefs map[string]*channelPrefs
-	binding, err := s.resolveThreadBindingLocked(ctx, id, m, v, v2, func(id string, next channelPrefs) error {
+	binding, err := s.resolveThreadBindingLocked(ctx, id, m, v, func(id string, next channelPrefs) error {
 		prefs = c.prefsWith(id, next)
 		return nil
 	})

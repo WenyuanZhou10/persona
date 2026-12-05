@@ -31,9 +31,9 @@ class AgentSortSourceTest {
     @Test fun statusFirstRanksAndRecentlyUpdatedGoesByTimeOnly() {
         val rows = listOf(row("old-needs", "needs_you", 1), row("new-idle", "unread", 3), row("mid", "working", 2))
         val byState = buildAgentList(rows, machines, settings = AgentListSettings(grouping = AgentGrouping.State))
-        // By State keeps the fixed five-phase section order (Needs you -> Working -> Done -> Idle); rank bands order
+        // By State keeps the fixed five-phase section order (Error -> Needs you -> Done -> Working -> Idle); rank bands order
         // rows inside a section and every non-State grouping.
-        assertEquals(listOf("m/old-needs", "m/mid", "m/new-idle"), byState.groups.flatMap { it.rows }.map { it.id })
+        assertEquals(listOf("m/old-needs", "m/new-idle", "m/mid"), byState.groups.flatMap { it.rows }.map { it.id })
         val bySpace = AgentListSettings(grouping = AgentGrouping.MachineSpace)
         // MachineSpace sorts globally by the #19635 rank bands: Needs you (11 uncounted) -> Done unread (20) -> Working (30).
         assertEquals(listOf("m/old-needs", "m/new-idle", "m/mid"), buildAgentList(rows, machines, settings = bySpace).groups.single().rows.map { it.id })

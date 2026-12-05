@@ -6,6 +6,7 @@ import { ownRow } from "../lib/folded-rows";
 import { resumeCommand, sessionCanRename, sessionMenuActions } from "../lib/format";
 import { appArchiveDeps, archiveAgent, archiveOffers, closeOffer, offerSessionDelete } from "../lib/agent-archives";
 import { closeAgentAction } from "../lib/close-agent";
+import { canFileSessionToDirection } from "../lib/direction-sessions-gate";
 import { machineWithHub } from "../lib/mesh";
 import { isPinned } from "../lib/pins";
 import { isMuted } from "../lib/session-actions";
@@ -56,11 +57,13 @@ export interface AgentRowMenuActions extends ArchiveCloseActions {
 }
 export interface AgentRowMenuItemsOptions extends AgentRowMenuActions {
   pinned: boolean; muted: boolean; onRename: (s: Session) => void; onDelete: (s: Session) => void;
-  onLinkTodo?: (s: Session) => void; features?: readonly string[]; machineName?: string;
+  onLinkTodo?: (s: Session) => void; onMoveToDirection?: (s: Session) => void; canMoveToDirection?: boolean;
+  features?: readonly string[]; machineName?: string;
 }
 export interface AgentRowMenuProps extends AgentRowMenuActions {
   s: Session; anchor: HTMLElement; at?: MenuAt; onClose: () => void; onRename: (s: Session) => void; onDelete: (s: Session) => void;
-  onLinkTodo?: (s: Session) => void; pinned?: boolean; muted?: boolean; features?: readonly string[]; online?: boolean;
+  onLinkTodo?: (s: Session) => void; onMoveToDirection?: (s: Session) => void; canMoveToDirection?: boolean;
+  pinned?: boolean; muted?: boolean; features?: readonly string[]; online?: boolean;
   machineName?: string; nodeDeps?: NodeActionDeps; nodeItems?: MenuItem[]; preloadDialogs?: boolean;
 }
 export interface MarkSeenDialogProps {
@@ -86,13 +89,14 @@ function runControlled(fn: () => void | Promise<void>, onNotice?: (message: stri
  *  "Unlink" when it does). Everything a row offers is here, so a touch screen (no right click; iOS Safari sends no contextmenu on a
  *  long press) reaches it from the ⋯ (#1996). */
 export function agentRowMenuItems(s: Session, o: AgentRowMenuItemsOptions): MenuItem[] {
-  const { onRename, onDelete, onLinkTodo } = o;
+  const { onRename, onDelete, onLinkTodo, onMoveToDirection } = o;
   // "Live link" shows when the chat's ⋯ shows it (sessionMenuActions), and does the same (#3405); so do Archive and Close…
   // A child can make its parent row look busy or unread. These actions target the Agent itself.
   const own = ownRow(s);
   const allowed = sessionMenuActions(own);
   const features = o.features ?? getState().features;
   const copy = (text: string) => (o.onCopy ? runControlled(() => o.onCopy!(text), o.onNotice) : void copyText(text));
+  const showMoveToDirection = Boolean(onMoveToDirection && (o.canMoveToDirection ?? canFileSessionToDirection(s, { features })));
   return [
     ...(allowed.includes("stop") ? [{
       key: "stop", label: t("chat-chatview.interrupt"), icon: "stop" as const,
@@ -127,6 +131,7 @@ export function agentRowMenuItems(s: Session, o: AgentRowMenuItemsOptions): Menu
     // on a todo, the same dialog moves it to another (the hub releases the old link), so it says so (#2348)
     ...(onLinkTodo ? [{ key: "link-todo", label: s.todo ? t("agentmenus.move_to_other_todo") : t("agentmenus.link_to_todo"), icon: "todo" as const, divider: true, onSelect: () => onLinkTodo(s) }] : []),
     ...(onLinkTodo && s.todo ? [{ key: "unlink-todo", label: t("agentmenus.unlink"), icon: "x" as const, onSelect: () => (o.onUnlinkTodo ? runControlled(() => o.onUnlinkTodo!(s, s.todo!.id), o.onNotice) : void unlinkTodo(s, s.todo!.id, o.onNotice)) }] : []),
+    ...(showMoveToDirection ? [{ key: "move-to-direction", label: t("agentmenus.move_to_direction"), icon: "folder" as const, ...(!onLinkTodo ? { divider: true } : {}), onSelect: () => onMoveToDirection!(s) }] : []),
     ...(s.cwd ? [{ key: "cwd", label: t("agentmenus.copy_folder"), icon: "folder" as const, accel: "c", onSelect: () => copy(s.cwd) }] : []),
     ...(allowed.includes("resume") ? [{ key: "resume", label: t("agentmenus.copy_resume"), icon: "terminal" as const, onSelect: () => copy(resumeCommand(s)) }] : []),
     ...archiveCloseItems(s, features, o),

@@ -130,14 +130,27 @@ internal fun NotificationPreferences(
     available: Boolean,
     desktops: List<persona.core.contracts.HubDesktop> = emptyList(),
     onDesktops: (() -> Unit)? = null,
+    pushGrading: PushGradingApi? = null,
+    assistantManagement: AssistantManagement? = null,
+    assistant: CurrentAssistant = currentAssistant(),
+    assistantRepository: AssistantRepository? = null,
+    onNavigate: ((androidx.navigation3.runtime.NavKey) -> Unit)? = null,
 ): LazyListScope.() -> Unit {
     val state by controller.state.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val pushGradingHost = rememberPushGradingHost(
+        available = available,
+        pushGradingApi = pushGrading,
+        fallbackDeviceSettings = controller.api,
+        assistantManagement = assistantManagement,
+        assistant = assistant,
+        assistantRepository = assistantRepository,
+        onNavigate = onNavigate,
+    )
     LaunchedEffect(controller) {
         if (available) {
             controller.loadPreferences()
-            controller.loadLowDistraction()
         }
     }
     // The system's switch for the whole app (iOS: "Notifications are off" first): read again whenever the page comes back.
@@ -201,17 +214,9 @@ internal fun NotificationPreferences(
             // Older hubs still expose signed-in computers even when phone muting preferences are unavailable.
             DesktopPresenceRow(desktops, muted = false, selected = false, position = GroupPosition.Single, onClick = onDesktops)
         }
-        // The hub's switch, for every device (#8157): after this phone's own rows.
-        val lowDistraction = state.lowDistraction?.takeIf { available }
-        if (lowDistraction != null) item("low-distraction") {
-            Column(Modifier.padding(top = Tokens.Space.m)) {
-                JGroupItem(GroupPosition.Single) {
-                    JSwitchRow(stringResource(R.string.settings_notify_low_distraction), lowDistraction, { scope.launch { controller.saveLowDistraction(it) } },
-                        subtitle = stringResource(R.string.settings_notify_low_distraction_subtitle), enabled = enabled)
-                }
-                SettingsCaption(stringResource(R.string.settings_notify_low_distraction_footer), Modifier.padding(horizontal = Tokens.Space.xs, vertical = Tokens.Space.s))
-            }
-        }
+        urgentCallRingItems(pushGradingHost, available)
+        // The hub's push grading switch, held pushes browser, and attention mode: after this phone's own rows.
+        pushGradingItems(pushGradingHost, available)
         if (available && state.preferences == null) item {
             Action(stringResource(if (state.busy) R.string.settings_reading else R.string.settings_retry_read), enabled = !state.busy) { scope.launch { controller.loadPreferences() } }
         }

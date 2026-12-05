@@ -6,9 +6,13 @@ import persona.core.contracts.GroupKeys
 import persona.core.contracts.InboxEvent
 import persona.core.contracts.LarkEvent
 import persona.core.contracts.ManagersEvent
+import persona.core.contracts.JsonCodec
+import persona.core.contracts.MessagingOutboundRequest
+import persona.core.contracts.OutboundSendersResponse
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.*
 import persona.core.contracts.generated.InboxStoredSources
+import persona.core.domain.answer.OutboundSenderRules
 import persona.core.domain.inbox.InboxInteraction
 import persona.core.domain.inbox.InboxItem
 import persona.core.domain.sort.AgentPreferences
@@ -37,6 +41,8 @@ private const val WINDOW_SNAPSHOT_ENVELOPE_BYTES = 4L * 1024
 
 /** With a hub, polling only backs up its invalidation events. */
 private const val HUB_INBOX_POLL_MILLIS = 300_000L
+private const val SENDERS_TTL_MS = 30_000L
+private const val MAX_SENDERS_CACHE_ENTRIES = 100
 
 /** The whole response's source-presence fact; absent, null, or malformed is unknown, never an empty archive (#17399). */
 private fun storedSourcesOf(body: JsonObject): InboxStoredSources? {
@@ -118,6 +124,12 @@ class RealInboxRepository(
     private val sendLock = Mutex()
     private val personaLock = Mutex()
     private val personaRequests = mutableMapOf<String, String>()
+    private val sendersLock = Any()
+    private data class SendersCacheEntry(val atMs: Long, val data: OutboundSendersSnapshot)
+    private val inboxSendersCache = LinkedHashMap<String, SendersCacheEntry>()
+    private val inboxSendersInFlight = mutableMapOf<String, Deferred<OutboundSendersSnapshot?>>()
+    private val messagingSendersCache = LinkedHashMap<String, SendersCacheEntry>()
+    private val messagingSendersInFlight = mutableMapOf<String, Deferred<OutboundSendersSnapshot?>>()
     private val agentHandOffLock = Mutex()
     /** A synchronous read-through cache of the journal; the real outbox commits new delivery evidence before publishing. */
     private val agentHandOffs = mutableMapOf<String, InboxAgentHandOff>()
@@ -724,14 +736,215 @@ class RealInboxRepository(
         return text
     }
 
+    private fun inboxSendersKey(scope: String, manager: String, hubId: String, version: Long?): String =
+        "$scope\u0000$manager\u0000$hubId\u0000${version ?: ""}"
+
+    private fun messagingSendersKey(
+        scope: String,
+        manager: String,
+        source: String,
+        conversationId: String,
+        account: String?,
+        replyTo: String?,
+        thread: Boolean,
+    ): String {
+        val trimmedAccount = account?.trim().orEmpty()
+        val trimmedReplyTo = replyTo?.trim().orEmpty()
+        val effectiveThread = trimmedReplyTo.isNotEmpty() && thread
+        return "$scope\u0000$manager\u0000$source\u0000$conversationId\u0000$trimmedAccount\u0000$trimmedReplyTo\u0000$effectiveThread"
+    }
+
+    override fun peekInboxSenders(itemId: String, version: Long?, manager: String?): OutboundSendersSnapshot? {
+        val transport = connection.current.value ?: return null
+        val old = recordOf(itemId)
+        val hubId = old?.hubItemId ?: InboxItemKey.hubId(itemId)
+        val effectiveManager = old?.manager ?: manager.orEmpty()
+        val key = inboxSendersKey(transport.scope, effectiveManager, hubId, version)
+        return peekCachedSenders(inboxSendersCache, key)
+    }
+
+    override suspend fun inboxSenders(itemId: String, version: Long?, force: Boolean): OutboundSendersSnapshot? {
+        val transport = connection.current.value ?: return null
+        val old = recordOf(itemId)
+        val hubId = old?.hubItemId ?: InboxItemKey.hubId(itemId)
+        val caller = currentCoroutineContext()
+        val effectiveManager = old?.manager
+            ?: caller[RequestManager]?.id
+            ?: caller[ManagerPins]?.manager(listOf("inbox", hubId, "senders"))
+            ?: ""
+        val key = inboxSendersKey(transport.scope, effectiveManager, hubId, version)
+        return cachedSenders(inboxSendersCache, inboxSendersInFlight, key, force) {
+            asItem(old) { transport.inboxSenders(hubId, version) }
+        }
+    }
+
+    override fun invalidateInboxSenders(itemId: String) {
+        val hubId = recordOf(itemId)?.hubItemId ?: InboxItemKey.hubId(itemId)
+        val needle = "\u0000$hubId\u0000"
+        synchronized(sendersLock) {
+            inboxSendersCache.keys.removeAll { needle in it }
+            inboxSendersInFlight.keys.removeAll { needle in it }
+        }
+    }
+
+    override fun peekMessagingSenders(
+        source: String,
+        conversationId: String,
+        account: String?,
+        replyTo: String?,
+        thread: Boolean,
+        manager: String?,
+    ): OutboundSendersSnapshot? {
+        val transport = connection.current.value ?: return null
+        val effectiveManager = manager
+            ?: openedManager(conversationId)
+            ?: current.value.records.filter { it.feedId == conversationId }.singleOrNull()?.manager
+            ?: ""
+        val key = messagingSendersKey(transport.scope, effectiveManager, source, conversationId, account, replyTo, thread)
+        return peekCachedSenders(messagingSendersCache, key)
+    }
+
+    override suspend fun messagingSenders(
+        source: String,
+        conversationId: String,
+        account: String?,
+        replyTo: String?,
+        thread: Boolean,
+        force: Boolean,
+    ): OutboundSendersSnapshot? {
+        val transport = connection.current.value ?: return null
+        val trimmedAccount = account?.trim()?.takeIf { it.isNotEmpty() }
+        val trimmedReplyTo = replyTo?.trim()?.takeIf { it.isNotEmpty() }
+        val effectiveThread = trimmedReplyTo != null && thread
+        val caller = currentCoroutineContext()
+        val path = listOf("messaging", source, "conversations", conversationId, "senders")
+        val callerPinned = caller[RequestManager]?.id ?: caller[ManagerPins]?.manager(path)
+        val fallbackManager = if (callerPinned == null) {
+            openedManager(conversationId)
+                ?: current.value.records.filter { it.feedId == conversationId }.singleOrNull()?.manager
+        } else null
+        val effectiveManager = callerPinned ?: fallbackManager ?: ""
+        val key = messagingSendersKey(transport.scope, effectiveManager, source, conversationId, trimmedAccount, trimmedReplyTo, effectiveThread)
+        return cachedSenders(messagingSendersCache, messagingSendersInFlight, key, force) {
+            if (callerPinned == null && !fallbackManager.isNullOrBlank()) {
+                asManager(fallbackManager) {
+                    transport.messagingSenders(source, conversationId, trimmedAccount, trimmedReplyTo, effectiveThread)
+                }
+            } else {
+                transport.messagingSenders(source, conversationId, trimmedAccount, trimmedReplyTo, effectiveThread)
+            }
+        }
+    }
+
+    override fun invalidateMessagingSenders(source: String, conversationId: String) {
+        val needle = "\u0000$source\u0000$conversationId\u0000"
+        synchronized(sendersLock) {
+            messagingSendersCache.keys.removeAll { needle in it }
+            messagingSendersInFlight.keys.removeAll { needle in it }
+        }
+    }
+
+    private fun peekCachedSenders(
+        cache: LinkedHashMap<String, SendersCacheEntry>,
+        key: String,
+    ): OutboundSendersSnapshot? = synchronized(sendersLock) {
+        val entry = cache[key] ?: return@synchronized null
+        if (System.currentTimeMillis() - entry.atMs < SENDERS_TTL_MS) entry.data
+        else {
+            cache.remove(key)
+            null
+        }
+    }
+
+    private suspend fun cachedSenders(
+        cache: LinkedHashMap<String, SendersCacheEntry>,
+        inFlight: MutableMap<String, Deferred<OutboundSendersSnapshot?>>,
+        key: String,
+        force: Boolean,
+        fetch: suspend () -> JsonObject,
+    ): OutboundSendersSnapshot? {
+        val now = System.currentTimeMillis()
+        val caller = currentCoroutineContext()
+        val managerContext = (caller[ManagerPins] ?: kotlin.coroutines.EmptyCoroutineContext) +
+            (caller[RequestManager] ?: kotlin.coroutines.EmptyCoroutineContext)
+        val existing: Deferred<OutboundSendersSnapshot?> = synchronized(sendersLock) {
+            if (!force) {
+                cache[key]?.let { entry ->
+                    if (now - entry.atMs < SENDERS_TTL_MS) return entry.data
+                    cache.remove(key)
+                }
+                inFlight[key]?.let { return@synchronized it }
+            } else {
+                cache.remove(key)
+                inFlight.remove(key)
+            }
+            val started = CompletableDeferred<OutboundSendersSnapshot?>()
+            inFlight[key] = started
+            scope.launch(managerContext) {
+                try {
+                    val raw = fetch()
+                    val parsed = JsonCodec.decodeFromJsonElement(OutboundSendersResponse.serializer(), raw)
+                    val snapshot = OutboundSendersSnapshot(parsed.options, parsed.defaultSender)
+                    synchronized(sendersLock) {
+                        if (inFlight[key] === started) inFlight.remove(key)
+                        cache.remove(key)
+                        while (cache.size >= MAX_SENDERS_CACHE_ENTRIES) {
+                            val oldest = cache.keys.firstOrNull() ?: break
+                            cache.remove(oldest)
+                        }
+                        cache[key] = SendersCacheEntry(System.currentTimeMillis(), snapshot)
+                    }
+                    started.complete(snapshot)
+                } catch (cancelled: CancellationException) {
+                    synchronized(sendersLock) {
+                        if (inFlight[key] === started) inFlight.remove(key)
+                    }
+                    started.cancel(cancelled)
+                    throw cancelled
+                } catch (error: Exception) {
+                    synchronized(sendersLock) {
+                        if (inFlight[key] === started) inFlight.remove(key)
+                    }
+                    val unsupported = error is UnsupportedOperationException || hubCodedFailure(error)?.status in setOf(404, 405)
+                    if (unsupported) {
+                        started.complete(null)
+                    } else {
+                        started.completeExceptionally(error)
+                    }
+                }
+            }
+            started
+        }
+        return existing.await()
+    }
+
     override suspend fun actOnSuggestion(request: SuggestionRequest): SuggestionOutcome {
         val transport = requireTransport()
         val old = recordOf(request.itemId)
+        val effectiveSender = if (request.action == SuggestionAction.Confirm) request.selectedSender else null
         val (item, outcome) = try {
-            asItem(old) { transport.suggestion(old?.hubItemId ?: request.itemId, request.version, request.action.wire, request.text, request.clientId) } to
-                SuggestionOutcome.Done
+            asItem(old) {
+                val id = old?.hubItemId ?: request.itemId
+                if (effectiveSender.isNullOrBlank()) {
+                    transport.suggestion(id, request.version, request.action.wire, request.text, request.clientId)
+                } else {
+                    transport.suggestion(id, request.version, request.action.wire, request.text, request.clientId, effectiveSender)
+                }
+            } to SuggestionOutcome.Done
         } catch (e: InboxSuggestionStale) {
             e.item to SuggestionOutcome.Stale
+        } catch (e: Exception) {
+            val coded = hubCodedFailure(e)
+            if (OutboundSenderRules.shouldInvalidateInboxSenders(
+                    code = coded?.code,
+                    delivered = coded?.delivered,
+                    status = coded?.status,
+                    hadSenderSelection = !effectiveSender.isNullOrBlank(),
+                )
+            ) {
+                invalidateInboxSenders(request.itemId)
+            }
+            throw e
         }
         if (!owns(transport)) throw CancellationException("Pairing changed")
         // The hub answers with the item as it now is (a new suggestion, Waiting for reply, or filed): the page redraws from it.
@@ -1017,12 +1230,43 @@ class RealInboxRepository(
             val paged = (actualTarget as? ReplyTarget.Lark)?.let { currentCoroutineContext()[ManagerPins]?.manager(sendPath(it.feedId)) } != null
             val opened = (actualTarget as? ReplyTarget.Lark)?.takeIf { replied == null && !paged }?.let { openedManager(it.feedId) }
             suspend fun <T> named(block: suspend () -> T): T = if (opened != null) asManager(opened, block) else asItem(replied, block)
-            val response = if (actualTarget is ReplyTarget.Lark && actualTarget.feedId.startsWith("thread:"))
+            val selectedSender = request.selectedSender?.takeIf { it.isNotBlank() }
+            val response = if (actualTarget is ReplyTarget.Lark && selectedSender != null) {
+                val outboundSource = request.outboundSource?.takeIf { it.isNotBlank() } ?: "lark"
+                val conversationId = request.outboundConversationId?.takeIf { it.isNotBlank() }
+                    ?: actualTarget.feedId.takeUnless { it.startsWith("thread:") }
+                    ?: error("Missing conversation id for outbound sender dispatch")
+                val replyTo = request.replyTo?.takeIf { it.isNotBlank() }
+                    ?: actualTarget.feedId.takeIf { it.startsWith("thread:") }?.removePrefix("thread:")
+                val isThread = request.thread ?: actualTarget.feedId.startsWith("thread:")
+                val mentions = OutboundSenderRules.toOutboundMentions(request.mentions).takeIf { it.isNotEmpty() }
+                named {
+                    transport.sendMessagingOutbound(
+                        outboundSource,
+                        conversationId,
+                        MessagingOutboundRequest(
+                            selectedSender = selectedSender,
+                            text = request.text,
+                            clientId = request.clientId,
+                            replyTo = replyTo,
+                            thread = if (replyTo != null && isThread) true else null,
+                            mentions = mentions,
+                        ),
+                    )
+                }
+            } else if (actualTarget is ReplyTarget.Lark && actualTarget.feedId.startsWith("thread:"))
                 named { checkNotNull(sendThread)(actualTarget.feedId.removePrefix("thread:"), request) }
             else if (mailTarget != null && actualTarget is ReplyTarget.Inbox)
                 asItem(replied) { transport.replyMail(InboxItemKey.hubId(actualTarget.itemId), request.text, request.clientId, mailTarget) }
-            else named { transport.reply((actualTarget as? ReplyTarget.Inbox)?.itemId?.let(InboxItemKey::hubId),
-                (actualTarget as? ReplyTarget.Lark)?.feedId, request.text, request.clientId, request.mentions) }
+            else named {
+                val itemId = (actualTarget as? ReplyTarget.Inbox)?.itemId?.let(InboxItemKey::hubId)
+                val feedId = (actualTarget as? ReplyTarget.Lark)?.feedId
+                if (selectedSender.isNullOrBlank()) {
+                    transport.reply(itemId, feedId, request.text, request.clientId, request.mentions)
+                } else {
+                    transport.reply(itemId, feedId, request.text, request.clientId, request.mentions, selectedSender)
+                }
+            }
             val result = response.obj("message") ?: response
             if (response.string("state") in setOf("pending", "unknown") || result.string("state") in setOf("pending", "unknown")) {
                 val uncertain = journal.update(transport.scope) { it.transition(request.clientId, "unknown") }
@@ -1030,8 +1274,8 @@ class RealInboxRepository(
                 throw ReplyUnconfirmed()
             }
             val accepted = journal.update(transport.scope) { it.confirm(request.clientId,
-                // A Feishu send answers {"ok":true,"message_id":…} (hub lark.go); older replies said "id".
-                if (feed != null) result.optional("message_id") ?: result.optional("id") else null) }
+                // A Feishu send answers {"ok":true,"message_id":…} (hub lark.go); /outbound may answer "message_ref"; older replies said "id".
+                if (feed != null) result.optional("message_id") ?: result.optional("message_ref") ?: result.optional("id") else null) }
             if (owns(transport)) {
                 publishLocal(accepted)
                 if (actualTarget is ReplyTarget.Inbox) {
@@ -1043,11 +1287,29 @@ class RealInboxRepository(
                 }
             }
         } catch (e: Exception) {
+            val coded = hubCodedFailure(e)
+            val hadSender = !request.selectedSender.isNullOrBlank()
+            val isSenderRefusal = when (actualTarget) {
+                is ReplyTarget.Inbox -> OutboundSenderRules.shouldInvalidateInboxSenders(coded?.code, coded?.delivered, coded?.status, hadSender)
+                is ReplyTarget.Lark -> OutboundSenderRules.shouldInvalidateMessagingSenders(coded?.code, coded?.delivered, coded?.status, hadSender)
+            }
+            if (isSenderRefusal) {
+                when (actualTarget) {
+                    is ReplyTarget.Inbox -> invalidateInboxSenders(actualTarget.itemId)
+                    is ReplyTarget.Lark -> {
+                        val src = request.outboundSource?.takeIf { it.isNotBlank() } ?: "lark"
+                        val convId = request.outboundConversationId?.takeIf { it.isNotBlank() }
+                            ?: actualTarget.feedId.takeUnless { it.startsWith("thread:") }
+                        if (convId != null) invalidateMessagingSenders(src, convId)
+                    }
+                }
+            }
             withContext(NonCancellable) {
                 if (owns(transport)) {
-                    val state = when (e) {
-                        is MailReplyTargetChanged -> "target_changed"
-                        is CancellationException -> OutboxState.Unknown.wire
+                    val state = when {
+                        e is MailReplyTargetChanged -> "target_changed"
+                        e is CancellationException -> OutboxState.Unknown.wire
+                        isSenderRefusal -> OutboxState.Refused.wire
                         else -> classifyReplyFailure(e).wire
                     }
                     val failed = journal.update(transport.scope) { it.transition(request.clientId, state) }

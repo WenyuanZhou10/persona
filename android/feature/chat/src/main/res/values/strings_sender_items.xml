@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_permission_sender_label">Send as</string>
+    <string name="chat_permission_sender_unavailable">Unavailable</string>
+    <string name="chat_permission_sender_unavailable_choose">This sender isn\'t available right now. Choose another sender below.</string>
+    <string name="chat_permission_sender_unavailable_reason">%1$s — Choose another sender below.</string>
+    <string name="chat_permission_sender_none_available">No available sender right now.</string>
+    <string name="chat_permission_sender_pick_prompt">Choose a sender before allowing.</string>
+    <string name="chat_permission_sender_personal_hint">This will send a message or reply as you.</string>
+    <string name="chat_permission_sender_scope_owner_dm">1:1 DM as you</string>
+    <string name="chat_permission_sender_scope_bot_dm">Bot DM</string>
+    <string name="chat_permission_sender_scope_group">Group chat</string>
+
+    <string name="chat_permission_edit_text">Edit text</string>
+    <string name="chat_permission_edit_text_label">Message text</string>
+    <string name="chat_permission_edit_text_reset">Reset</string>
+    <string name="chat_permission_edit_text_changed">Edited text will be sent on Allow.</string>
+    <string name="chat_permission_edit_text_empty">Message text can\'t be empty.</string>
+
+    <string name="chat_answered_allowed_edited">Allowed (edited)</string>
+    <string name="chat_answered_allowed_with_sender">%1$s · %2$s</string>
+    <string name="chat_answered_denied_reason">Denied: %1$s</string>
+    <string name="chat_receipt_allowed_edited">Allowed (edited): %1$s</string>
+    <string name="chat_receipt_allowed_sender">%1$s · %2$s</string>
+
+    <string name="chat_interaction_error_sender_invalid">The selected sender is no longer available. Choose another sender and try again.</string>
+    <string name="chat_interaction_error_edited_text_invalid">The edited text couldn\'t be accepted. Check the text and allow again.</string>
+
+    <string name="chat_items_error_timeout">Message history timed out. Your chat isn\'t lost.</string>
+    <string name="chat_items_error_failed">Couldn\'t load message history. Your chat isn\'t lost.</string>
+    <string name="chat_items_error_unavailable">Message history is currently unavailable.</string>
+    <string name="chat_items_error_retrying_auto">Retrying automatically…</string>
+    <string name="chat_items_error_retry">Retry</string>
+</resources>

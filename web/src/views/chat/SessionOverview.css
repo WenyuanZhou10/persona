@@ -20,4 +20,16 @@
     border-block-end: 0;
     border-inline-start: 1px solid var(--line);
   }
+
+  /* over the chat while it opens or closes (ui/panel-motion.ts): the chat keeps its layout until it rests */
+  .session-workspace:has(> .session-overview) {
+    position: relative;
+  }
+
+  .session-overview[data-floating] {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-end: 0;
+    z-index: 10;
+  }
 }

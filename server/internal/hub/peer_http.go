@@ -92,7 +92,13 @@ func (h *Hub) startPeerServer(ctx context.Context) {
 	}
 	ps := &peerServer{ln: &chanListener{ch: make(chan net.Conn), done: make(chan struct{})}}
 	ps.srv = &http.Server{Handler: http.HandlerFunc(h.servePeerHTTP), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
-		BaseContext: func(net.Listener) context.Context { return context.WithoutCancel(ctx) }}
+		BaseContext: func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if pc, ok := c.(*peerConn); ok {
+				return context.WithValue(ctx, peerHubKey{}, pc.hubID)
+			}
+			return ctx
+		}}
 	ms.server = ps
 	ms.mu.Unlock()
 	go func() { _ = ps.srv.Serve(ps.ln) }()
@@ -117,7 +123,7 @@ func (h *Hub) acceptPeerStream(l *peerLink, id string) error {
 	mine, theirs := net.Pipe()
 	l.mux.Start(id, theirs)
 	select {
-	case ps.ln.ch <- mine:
+	case ps.ln.ch <- &peerConn{Conn: mine, hubID: l.hubID}:
 		return nil
 	case <-ps.ln.done:
 	case <-time.After(5 * time.Second):
@@ -215,6 +221,8 @@ func (h *Hub) servePeerHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.isCenter() {
+		compat.DelHeader(r.Header, hdrPeerLocal)
+		compat.DelHeader(r.Header, hdrPeerAuth)
 		h.forwardToCenter(w, r) // on the way to the center
 		return
 	}
@@ -223,14 +231,25 @@ func (h *Hub) servePeerHTTP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("not serving yet"))
 		return
 	}
+	localHub := compat.Header(r.Header, hdrPeerLocal)
 	compat.DelHeader(r.Header, hdrPeerSource)
 	compat.DelHeader(r.Header, hdrPeerTTL)
+	compat.DelHeader(r.Header, hdrPeerLocal)
+	compat.DelHeader(r.Header, hdrPeerAuth)
 	r.RemoteAddr = net.JoinHostPort(fs.ip.String(), "0")
 	if fs.tls {
 		r.TLS = &tls.ConnectionState{HandshakeComplete: true} // it reached the member over TLS
 	}
 	r = r.WithContext(context.WithValue(r.Context(), forwardedKey{}, fs))
-	api.ServeHTTP(w, r)
+	peerHub := peerHubOf(r.Context())
+	if localHub != "" && fs.src == sourceLAN && peerHub != "" && localHub == peerHub && r.Header.Get("Authorization") == "" {
+		if rec := h.recordOf(localHub); rec != nil && rec.Center == h.hubID() {
+			r = r.WithContext(context.WithValue(r.Context(), forwardedLocalKey{}, true))
+		}
+	}
+	verdict := &peerAuthVerdict{}
+	r = r.WithContext(context.WithValue(r.Context(), peerAuthVerdictKey{}, verdict))
+	api.ServeHTTP(&peerAuthWriter{ResponseWriter: w, verdict: verdict}, r)
 }
 
 func parseForwardedSource(v string) (forwardedSource, bool) {
@@ -320,14 +339,35 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 			tlsWord = "tls"
 		}
 		r2 := r.Clone(r.Context())
-		// A hub's word, never a client's: with these the center would open a node stream without asking for a credential.
+		// A hub's word, never a client's: with these the center would open a node stream or trust a member-local
+		// caller without asking for a credential.
 		compat.DelHeader(r2.Header, hdrPeerNode)
 		compat.DelHeader(r2.Header, hdrPeerFrom)
+		compat.DelHeader(r2.Header, hdrPeerLocal)
+		compat.DelHeader(r2.Header, hdrPeerAuth)
 		compat.SetHeader(r2.Header, hdrPeerSource, kind+" "+ip.Unmap().String()+" "+tlsWord)
-		cw := &codeWriter{ResponseWriter: w}
+		if h.fromThisMachine(r) {
+			// Member's own loopback processes (such as local fallback voice) authenticate with the member's master
+			// token, which the primary does not hold; mark the forwarded request over the pinned mesh link instead.
+			compat.SetHeader(r2.Header, hdrPeerLocal, h.hubID())
+			r2.Header.Del("Authorization")
+		}
+		tok := requestToken(r)
+		cw := &codeWriter{
+			ResponseWriter: w,
+			onPeerAuth: func(p principal) {
+				h.cachePeerAuth(tok, p)
+			},
+		}
 		done := h.trackProxied(r2)
 		defer done()
-		h.forwardToCenter(cw, r2)
+		if extID, leaf, ok := isVoiceExtensionPath(r.URL.Path); ok {
+			h.serveMemberVoiceRoute(cw, r, r2, next, extID, leaf)
+		} else if key, ok := isExtensionListRequest(r); ok {
+			h.serveMemberExtensionList(cw, r, r2, key)
+		} else {
+			h.forwardToCenter(cw, r2)
+		}
 		if public && cw.code == http.StatusUnauthorized {
 			h.devtok.failures.fail(authSourceKey(r), time.Now(), h.cfg.Security)
 		}
@@ -348,13 +388,23 @@ func (h *Hub) forwardToCenter(w http.ResponseWriter, r *http.Request) {
 		map[string]any{"center": map[string]any{"hub_id": c, "name": name}})
 }
 
-// codeWriter remembers the status written (and lets WebSocket upgrades through).
+// codeWriter remembers the status written (and lets WebSocket upgrades through), stripping the peer-only auth
+// verdict header before any response reaches a client.
 type codeWriter struct {
 	http.ResponseWriter
-	code int
+	code       int
+	onPeerAuth func(principal)
 }
 
 func (c *codeWriter) WriteHeader(code int) {
+	if raw := c.Header().Get(hdrPeerAuth); raw != "" {
+		c.Header().Del(hdrPeerAuth)
+		if c.onPeerAuth != nil {
+			if p, ok := decodePeerAuth(raw); ok {
+				c.onPeerAuth(p)
+			}
+		}
+	}
 	if c.code == 0 {
 		c.code = code
 	}
@@ -363,7 +413,7 @@ func (c *codeWriter) WriteHeader(code int) {
 
 func (c *codeWriter) Write(b []byte) (int, error) {
 	if c.code == 0 {
-		c.code = http.StatusOK
+		c.WriteHeader(http.StatusOK)
 	}
 	return c.ResponseWriter.Write(b)
 }

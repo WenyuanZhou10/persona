@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -5,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -20,84 +21,7 @@ import (
 
 // Decisions the owner can answer (#3804, decision.go). All names, ids and texts are placeholders.
 
-// rolloutDecision is a complete needs_user review: a call on priority, which can be undone.
-func rolloutDecision() map[string]any {
-	return map[string]any{"verdict": "needs_user", "why_owner": "priority", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%",
-		"options": []map[string]string{
-			{"label": "先灰度 10%", "leads_to": "今天放 10%，明天看数据再全量"},
-			{"label": "直接全量", "leads_to": "今天全部用户都用上，出问题要整体回滚"},
-		},
-		"cost_of_waiting": "新版本每天晚一天上线"}
-}
-
-// dropTableDecision is a complete needs_user review of a step that cannot be undone.
-func dropTableDecision() map[string]any {
-	return map[string]any{"verdict": "needs_user", "why_owner": "irreversible", "reason": "删不删旧表", "recommend": "删掉旧表",
-		"options": []map[string]string{
-			{"label": "删掉旧表", "leads_to": "旧数据不能恢复，释放 40 GB"},
-			{"label": "先留着", "leads_to": "继续占空间，迁移算没收尾"},
-			{"label": "先导出再删", "leads_to": "多花半天，数据留一份备份"},
-		},
-		"cost_of_waiting": "磁盘两周后写满"}
-}
-
 func en() i18n.Lang { return i18n.Lang("en") }
-
-// reviewErr is task_review with args as given (nothing filled in), and its error.
-func reviewErr(s *Service, todo string, args map[string]any) (string, error) {
-	args["todo_id"] = todo
-	raw, _ := json.Marshal(args)
-	return s.runTool(context.Background(), "server", "conv1", "task_review", raw)
-}
-
-// answerAsk posts body to the accept route of to-do id for the round that waits now.
-func answerAsk(s *Service, id string, body map[string]string) *httptest.ResponseRecorder {
-	if a := askOf(s, id); a != nil {
-		body["asked_at"] = a.AskedAt.Format(timeKeyLayout)
-	}
-	raw, _ := json.Marshal(body)
-	rec := httptest.NewRecorder()
-	s.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/todos/"+id+"/accept", strings.NewReader(string(raw))))
-	return rec
-}
-
-// signalled says the supervisor was or is about to be told signal kind of task id: it waits to go out, or a
-// supervision message with text went.
-func signalled(s *Service, f *fakeHub, id, kind, text string) bool {
-	b := &s.supervise
-	b.mu.Lock()
-	_, waiting := b.pending[id+"|"+kind]
-	b.mu.Unlock()
-	return waiting || slices.ContainsFunc(f.notices(), func(n string) bool { return strings.Contains(n, text) })
-}
-
-// forgetSignals has the supervision book forget what waits and what it told, as a restart of the assistant does, once
-// what waited went out: what is told "once" must not come again from the state that is kept.
-func forgetSignals(t *testing.T, s *Service) {
-	t.Helper()
-	b := &s.supervise
-	waitFor(t, "the supervision message", func() bool {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return len(b.pending) == 0
-	})
-	b.mu.Lock()
-	b.sent = map[string]string{}
-	b.mu.Unlock()
-}
-
-func pendingKinds(s *Service, id string) (out []string) {
-	b := &s.supervise
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for k := range b.pending {
-		if strings.HasPrefix(k, id+"|") {
-			out = append(out, strings.TrimPrefix(k, id+"|"))
-		}
-	}
-	slices.Sort(out)
-	return out
-}
 
 // needs_user is refused without each part of a decision: the refusal names what is missing and what to do when nothing
 // needs the owner, and the task is left as it was.
@@ -128,10 +52,9 @@ func TestNeedsUserIsRefusedWithoutEachPartOfADecision(t *testing.T) {
 	} {
 		args := rolloutDecision()
 		tc.edit(args)
+		// The refusal names the missing part; its whole text is in testdata/prompts/tool_results/task_review.golden.
 		_, err := reviewErr(s, todo.ID, args)
-		if err == nil || !strings.Contains(err.Error(), "needs_user is refused") || !strings.Contains(err.Error(), tc.want) ||
-			!strings.Contains(err.Error(), "decide it yourself") || !strings.Contains(err.Error(), "send the work back") ||
-			!strings.Contains(err.Error(), "close it") {
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
@@ -411,8 +334,7 @@ func TestSessionListFailureRecordsDecisionForSupervisor(t *testing.T) {
 func TestPriorityDecisionIsTakenAtItsDefaultTime(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	res, err := reviewErr(s, todo.ID, rolloutDecision())
-	if err != nil || !strings.Contains(res, "takes the recommendation by default") {
+	if res, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
 		t.Fatalf("task_review: %q %v", res, err)
 	}
 	a := askOf(s, todo.ID)
@@ -491,8 +413,7 @@ func TestIrreversibleDecisionWaitsForFreshReviewAfterRecheck(t *testing.T) {
 		waitsForReview(t, s, f, todo.ID, "要删掉旧的生产库表吗？")
 		args := dropTableDecision()
 		args["why_owner"] = why
-		res, err := reviewErr(s, todo.ID, args)
-		if err != nil || !strings.Contains(res, "never taken by default") {
+		if res, err := reviewErr(s, todo.ID, args); err != nil {
 			t.Fatalf("%s: task_review: %q %v", why, res, err)
 		}
 		a := askOf(s, todo.ID)
@@ -861,8 +782,8 @@ func TestYouDecideHandsADecisionBackToTheSupervisor(t *testing.T) {
 	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigUndecidable) || slices.Contains(got, sigOwnerCannot) {
 		t.Fatalf("told again: %v", got)
 	}
-	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err == nil || !strings.Contains(err.Error(), "don't ask them the same thing again") {
-		t.Fatalf("the same decision again: %v", err)
+	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err == nil || askOf(s, todo.ID).Response != "decide_yourself" {
+		t.Fatalf("the same decision again: %v, ask %+v", err, askOf(s, todo.ID))
 	}
 	// Counted: a work event, summed by the conversation that asked.
 	s.work.mu.Lock()

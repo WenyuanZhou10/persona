@@ -249,7 +249,7 @@ func TestExtensionEventRefusesBadParams(t *testing.T) {
 		}
 	}
 	for name, params := range map[string]string{
-		"longest key":   `{"key":"` + long(128) + `","title":"` + long(200) + `","body":"` + long(4000) + `","action_hint":"` + long(500) + `","state":"` + long(64) + `"}`,
+		"longest key":   `{"key":"` + long(128) + `","severity":"critical","title":"` + long(200) + `","body":"` + long(4000) + `","action_hint":"` + long(500) + `","state":"` + long(64) + `"}`,
 		"replace false": `{"key":"k","title":"t","replace":false}`,
 	} {
 		if _, err := event(s, "example-monitor", params); err != nil {

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // logSink collects what a guard logs.
@@ -171,6 +173,7 @@ func holdTheOnlyConnection(t *testing.T, d *DB, release <-chan struct{}) <-chan 
 // An acquire without a deadline behind a pool that never frees a connection returns ErrPoolSaturated within the 10s
 // budget, logging every holder's age and call site after 1s, instead of waiting for ever.
 func TestGuardedPoolBoundedAcquireWithoutDeadline(t *testing.T) {
+	testkit.Slow(t, "waits out the pool's 10 s acquire budget")
 	if defaultAcquireWait != 10*time.Second || holderReportAfter != time.Second {
 		t.Fatalf("budget %s, report after %s: want 10s and 1s", defaultAcquireWait, holderReportAfter)
 	}

@@ -42,7 +42,9 @@ internal class RequestDraftJournal(private val read: (String) -> String?, privat
                 selected = storedSelected ?: defaults.selected,
                 picks = (value["picks"] as? JsonObject).orEmpty().mapValues { (_, v) -> v.jsonArray.map { it.jsonPrimitive.content }.toSet() },
                 other = (value["other"] as? JsonObject).orEmpty().mapValues { it.value.jsonPrimitive.content },
-                fields = value["fields"] as? JsonObject ?: defaults.fields)
+                fields = value["fields"] as? JsonObject ?: defaults.fields,
+                selectedSender = (value["selectedSender"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
+                editedText = (value["editedText"] as? JsonPrimitive)?.takeIf { it.isString }?.content)
         }.getOrDefault(defaults)
     }
     fun save(scope: String, request: Interaction, draft: AnswerDraft) {
@@ -59,6 +61,8 @@ internal class RequestDraftJournal(private val read: (String) -> String?, privat
                 put("picks", JsonObject(safe.picks.mapValues { JsonArray(it.value.map(::JsonPrimitive)) }))
                 put("other", JsonObject(safe.other.mapValues { JsonPrimitive(it.value) }))
                 put("fields", safe.fields)
+                safe.selectedSender?.let { put("selectedSender", it) }
+                safe.editedText?.let { put("editedText", it) }
             })
         }.toString())
     }

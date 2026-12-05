@@ -20,7 +20,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/promptcontent"
@@ -40,8 +39,9 @@ import (
 // Claude Code compacts on its own once the context nears the auto-compact window, also under -p (tested on 2.1.314), by
 // default the model's own window. Every conversation follows what the launcher declares (#3066:
 // CLAUDE_CODE_AUTO_COMPACT_WINDOW, CLAUDE_CODE_MAX_CONTEXT_TOKENS, a managed launcher's CompactWindow / MaxContext /
-// model window), else the model; only the main conversation and the leader conversations on a managed launcher are held
-// to the manager's assistant.main_compact_window when the launcher declares no smaller one (#7314, #15318).
+// model window), else the model; only the main conversation and the leader conversations on a managed launcher or a
+// native Claude Code launcher are held to the manager's assistant.main_compact_window when the launcher declares no
+// smaller one (#7314, #15318).
 // Codex alike with model_auto_compact_token_limit. Claude Code's own idle compaction only runs in interactive sessions,
 // so a process about to be let go with more than 75% of its window in context (the declared one, else the one Claude
 // Code reports; assistantIdleCompact until either is known) is sent /compact first, while its cache is still warm: the
@@ -144,16 +144,22 @@ type assistantProc struct {
 	turnInterrupted    bool // user-initiated Codex turn/interrupt for the active turn; cleared on turn start/completion
 	// finalMessage: message_delta reported end_turn. The process may still be busy until result, but a message
 	// arriving in that gap is after the answer, not an interjection.
-	finalMessage  bool
-	lastActive    time.Time
-	partial       strings.Builder // text of the assistant message being generated
-	lastDelta     time.Time
-	deltaSent     string   // the partial text last sent (partialGrewLocked, flushPartial)
-	deltaArmed    bool     // a trailing send of the partial text is on its way (flushPartial)
-	tasks         []string // running background tasks and monitors (descriptions), from background_tasks_changed
-	tasksObserved bool     // an explicit background list was received; nil alone is not empty evidence
-	tasksRevision uint64   // changes to background evidence, including invalidation
-	context       int      // tokens in the conversation's context at its last request (claude), or after a compaction
+	finalMessage bool
+	lastActive   time.Time
+	partial      strings.Builder // text of the assistant message being generated
+	lastDelta    time.Time
+	deltaSent    string // the partial text last sent (partialGrewLocked, flushPartial)
+	deltaArmed   bool   // a trailing send of the partial text is on its way (flushPartial)
+
+	tasks           []string // running background tasks and monitors (descriptions), from background_tasks_changed
+	tasksObserved   bool     // an explicit background list was received; nil alone is not empty evidence
+	tasksRevision   uint64   // changes to background evidence, including invalidation
+	tasksCleaning   int      // outstanding Codex clean requests
+	tasksSyncDone   chan struct{}
+	tasksSyncAgain  bool
+	taskStopPending bool
+
+	context       int // tokens in the conversation's context at its last request (claude), or after a compaction
 	compactIdleAt int
 	compacting    bool // an idle compaction is running (compactIdle)
 	compacted     bool // compactIdle ran in this process: it is let go when idle again
@@ -312,6 +318,11 @@ func (n *Node) detachReaped(p *assistantProc, id, key string, ownsRecovery func(
 		owner.spare = nil
 	}
 	if id != "" && owner.procs[id] == p {
+		if owner.recoveryClosed && owner.keeper != nil {
+			owner.keeper.mu.Lock()
+			owner.keeper.rememberPendingTaskStopLocked(p)
+			owner.keeper.mu.Unlock()
+		}
 		delete(owner.procs, id)
 		if ownsRecovery == nil || ownsRecovery() {
 			recovery = owner.recoveries[id]
@@ -326,32 +337,51 @@ func (n *Node) isAssistantSession(id string) bool { return n.isAssistantSessionI
 // isAssistantSessionIn is isAssistantSession with the assistant's project name and a Codex rollout's stat taken once
 // per list pass (codexListPass).
 func (n *Node) isAssistantSessionIn(id string, pass *codexListPass) bool {
+	assistant, _ := n.assistantSessionRoute(id, pass)
+	return assistant
+}
+
+func (n *Node) assistantSessionRoute(id string, pass *codexListPass) (bool, string) {
 	n.mu.Lock()
 	_, ok := n.procs[id]
 	a := n.agents[id]
 	n.mu.Unlock()
 	if ok || n.externalStarts.has(id) || n.isRoundFork(id) {
-		return true
+		return true, ""
 	}
 	// A real host pane is stronger evidence than a working directory: users may resume a terminal session there.
 	// Keep owned headless processes above this check, even if a stale host snapshot still mentions the session.
 	if a.PaneID != "" {
-		return false
+		return false, ""
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && ((st.RuntimeAssistant && st.Pane == "") || identity.IsAssistantDir(st.Cwd) || n.roomState(st)) {
-			return true
+		if st, ok := n.state.get(id); ok {
+			if (st.RuntimeAssistant && st.Pane == "") || n.roomState(st) {
+				return true, ""
+			}
+			if cwd := n.resolvedCodexAssistantDir(id, st, pass); cwd != "" {
+				if st.Cwd == "" {
+					return true, cwd
+				}
+				return true, ""
+			}
+			if canRestoreCodexAssistant(st) && (st.OriginKnown || identity.IsAssistantDir(st.Cwd)) {
+				if _, known := n.codexSource(id); known || st.Launcher == "codex" || strings.HasPrefix(id, "c0de-") {
+					return true, ""
+				}
+			}
 		}
 	}
-	if p := n.transcriptPathIn(id, pass); p != "" && (compat.IsAssistantTranscript(filepath.Base(filepath.Dir(p))) ||
-		isAssistantProject(filepath.Base(filepath.Dir(p)), pass.assistantProject(n))) {
-		return true
+	// Only this node's own assistant directories, under any spelling of its data directory: another Persona's on this
+	// computer have the same shape (#22961).
+	if p := n.transcriptPathIn(id, pass); p != "" && pass.ownPersona(n).assistantProject(filepath.Base(filepath.Dir(p))) {
+		return true, ""
 	}
 	// A conversation an agent runtime runs (assistant_runtime.go), listed before this node kept its state.
 	if s, _, ok := n.runtimes.rowOf(id); ok && identity.IsAssistantDir(s.Cwd) {
-		return true
+		return true, ""
 	}
-	return false
+	return false, ""
 }
 
 // assistantResumable: conversation id can be continued, its process is running or its transcript is still on disk.
@@ -563,6 +593,9 @@ func assistantInputOrigin(st sessionState, requested modelExecution, resume bool
 // assistantSend delivers a user message, starting or restarting the headless claude when needed.
 // id == "" starts a new conversation and returns its id.
 func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string, images []proto.Image, mode, effort string, options ...modelExecution) (_ string, sendErr error) {
+	if webBundleSessionReserved(id, newIDFrom(ctx)) {
+		return "", errWebBundleReviewSession
+	}
 	if text != "" || len(images) != 0 {
 		n.inputCacheWarm(id)
 	}
@@ -606,6 +639,12 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		return "", externalAdapterError(ctx, ctx.Err())
 	}
 	timing.mark("typing_locked", true)
+	n.mu.Lock()
+	runningProc := n.procs[id]
+	n.mu.Unlock()
+	if err := n.checkLiveAssistantDir(runningProc); err != nil {
+		return "", err
+	}
 	if err := n.answerAgainCurrent(ctx, id); err != nil {
 		return "", err
 	}
@@ -620,6 +659,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	recovery, restart := assistantRecoveryOf(ctx)
 	recoverySwitched := false
+	var recoveryProc *assistantProc
+	var recoveryTasksRevision uint64
 	if recovery != nil {
 		n.mu.Lock()
 		valid := n.recoveries[id] == recovery
@@ -636,12 +677,15 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 			// A successful explicit empty list is the only proof that a restart kills no background work.
 			if p.cx != nil {
-				p.cx.syncTasks(ctx)
+				if !p.cx.syncTasks(ctx) {
+					return "", errAssistantRecoveryTasks
+				}
 			} else if p.agent == "claude" {
 				p.syncClaudeTasks(ctx)
 			}
 			p.mu.Lock()
-			safe := p.tasksObserved && len(p.tasks) == 0
+			safe := p.tasksEmptyLocked()
+			recoveryProc, recoveryTasksRevision = p, p.tasksRevision
 			p.mu.Unlock()
 			if !safe {
 				return "", errAssistantRecoveryTasks
@@ -654,6 +698,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	restartForRecovery := recovery != nil && restart
 	resume := id != ""
 	st, _ := n.state.get(id)
+	if resume && cwd == "" && st.Cwd == "" {
+		cwd = n.resolvedCodexAssistantDir(id, st, nil)
+	}
 	if executionOption(options).Strict {
 		if err := n.checkTaskDirectory(id, cwd, launcher); err != nil {
 			return "", err
@@ -711,7 +758,10 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		}
 		if guestKind != guestMeeting {
 			guestKind, st.GuestKind = guestMeeting, guestMeeting
-			n.state.put(id, st)
+			n.state.update(id, func(v *sessionState) bool {
+				v.GuestKind = guestMeeting
+				return true
+			})
 		}
 	}
 	origin, originKnown := assistantInputOrigin(st, requested, resume)
@@ -927,6 +977,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			eff = execution.Effort
 		}
 		ctx = withRuntimeOrchestrator(ctx, execution.Orchestrator)
+		ctx = withRuntimeInterject(ctx, interject)
 		superviseRoundFrom(ctx).set(roundKept, roundWhyUnsupported) // a runtime keeps its own context (assistant_round.go)
 		return n.assistantSendRuntime(ctx, onRuntime, id, cwd, rl, text, images, mode, execution.Public, execution.Strict, callerModeExplicit, origin, originKnown, selected, previousStopAt, execution.Model, eff, policy)
 	}
@@ -960,6 +1011,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	if launcher == "" && id != "" {
 		launcher = st.Launcher
+	}
+	if launcher == "" && resume && n.conversationAgent(id) == "codex" {
+		launcher = "codex"
 	}
 	if launcher == "" {
 		launcher = "claude"
@@ -995,8 +1049,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	execution.IsMain = isMain && guest == nil
 	// The window the manager holds the main conversation and each leader conversation to (#7314, #15318), never a
-	// guest's. Only a managed launcher's start applies it (capWindow): on another one it would only change the
-	// fingerprint and restart the conversation for nothing.
+	// guest's. Managed launchers and unmanaged native Claude launchers apply it (capWindow); anywhere else it would
+	// only change the fingerprint and restart the conversation for nothing.
 	execution.MainCompactWindow = 0
 	if guest == nil {
 		execution.MainCompactWindow = n.mainWindowOn(launcher, mainWindow)
@@ -1036,6 +1090,13 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if guest != nil && agent != "claude" {
 		return "", errGuestAgent
 	}
+	if resume && agent == "codex" {
+		if runningProc != nil && runningProc.alive() {
+			cwd = runningProc.cwd
+		} else if cwd, err = n.codexAssistantResumeDir(id, st); err != nil {
+			return "", err
+		}
+	}
 	asked := ""
 	if agent == "claude" {
 		if _, err := n.resolveClaudeModelArg(ctx, launcher, execution.Model); err != nil {
@@ -1070,7 +1131,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		// Never the warm spare: it was started with the assistant's tools. Its process reads Guest from the state.
 		// Under the id the hub asked for when it gave one (a meeting's room: made once, also across a restart).
 		id = cmp.Or(newIDFrom(ctx), newUUID())
-		n.state.put(id, sessionState{Launcher: launcher, Cwd: cwd, Guest: guest, GuestKind: guestKind})
+		n.state.put(id, sessionState{Launcher: launcher, Cwd: fileCwd, Guest: guest, GuestKind: guestKind})
 	} else if id == "" && newIDFrom(ctx) != "" && agent == "claude" {
 		id = newIDFrom(ctx) // never the spare either: it has an id of its own
 	} else if id == "" {
@@ -1088,13 +1149,14 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		// A Claude process can discover MCP as soon as it starts. Persist the origin before spawning it so even that
 		// first request is classified as this conversation, not as an ordinary Agent with the same session id. An
 		// explicitly ordinary resumed decision must also clear a persisted Inbox origin before tool selection and spawn.
-		st.Origin, st.OriginKnown = origin, originKnown
-		if origin != "" {
-			st.Launcher = launcher
-			// Recovery sends an empty cwd to mean the persisted directory. Do not clear it before storedCwd below reads it.
-			st.Cwd = cmp.Or(cwd, st.Cwd)
-		}
-		n.state.put(id, st)
+		n.state.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: fileCwd}, func(v *sessionState) bool {
+			v.Origin, v.OriginKnown = origin, originKnown
+			if origin != "" {
+				v.Launcher = launcher
+				v.Cwd = cmp.Or(cwd, v.Cwd, fileCwd)
+			}
+			return true
+		})
 	}
 	// A reused warm process is already running: its profile needs no sign-in check (a spare is only adopted in the
 	// start's own profile). A cold start asks before anything is spawned.
@@ -1139,6 +1201,14 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	n.mu.Lock()
 	p = n.procs[id]
 	n.mu.Unlock()
+	if resume {
+		if err := n.checkLiveAssistantDir(p); err != nil {
+			return "", err
+		}
+	}
+	if restartForRecovery && p != recoveryProc {
+		return "", errAssistantRecoveryTasks
+	}
 	// A trailing refused turn stays in the transcript and, since Claude Code rebuilds the messages of a resume from the
 	// newest chain, would be merged into the next ordinary prompt. Stop the idle process that holds the refused turn in
 	// memory (and its sessions/<pid>.json lock file) first, then prune the refused tail so the next spawn resumes cold
@@ -1180,8 +1250,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		return "", errors.New("换到另一种 Agent 需要新建对话")
 	}
 	if p.cacheWarmTripped() {
-		if !n.recycleTrippedCacheWarm(p, restartForRecovery) {
-			return "", cacheWarmBusy(ctx)
+		if err := n.recycleSendCacheWarm(ctx, p, recoveryProc, recoveryTasksRevision); err != nil {
+			return "", err
 		}
 		p = nil
 	}
@@ -1251,13 +1321,18 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	executionChanged := p != nil && (p.launcher != launcher || p.fingerprint != n.executionFingerprint(launcher, execution) || n.tuiEffortStale(p, execution))
 	if p != nil && (!p.alive() || executionChanged || p.needsRestartFor(want) || p.instructionsStale() || otherTools || n.toolSearchStale(p) || categoriesStale) {
 		if !restartForRecovery {
-			p.refreshIdleCodexTasks(ctx)
+			p.refreshIdleCodexTasks(ctx, p.agent == "codex")
 		}
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		turnRunning := p.cx != nil && p.cx.turn() != ""
 		p.mu.Lock()
+		var turnRunning, pendingAsks bool
+		if p.cx != nil {
+			p.cx.mu.Lock()
+			turnRunning, pendingAsks = p.cx.turnID != "", len(p.cx.asks) > 0
+			p.cx.mu.Unlock()
+		}
 		originChanged := assistantOriginToolPolicy(p.origin) != assistantOriginToolPolicy(origin) ||
 			assistantOriginToolPolicy(p.model.Origin) != assistantOriginToolPolicy(origin)
 		roleChanged := p.model.SupervisionInstructions != execution.SupervisionInstructions
@@ -1287,16 +1362,18 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// may have gone quiet by now. A round kept for another reason (no anchor) needs every tool like any message.
 			active = p.workingLocked() || joins
 		}
-		if roleChanged && p.cx != nil && !p.busy && !p.compacting && !p.manual && !turnRunning && !slices.ContainsFunc(p.written, p.holdsLocked) && !(otherTools && joins) && len(p.tasks) > 0 {
+		if roleChanged && p.cx != nil && !p.busy && !p.compacting && !p.manual && !turnRunning && !pendingAsks && !slices.ContainsFunc(p.written, p.holdsLocked) && !(otherTools && joins) && len(p.tasks) > 0 {
 			// Codex background terminals never wake the conversation on completion, and the session is already reported
 			// idle once its turn ends. Refusing a supervision role change while a background terminal lingers leaves
 			// the conversation permanently deadlocked (HTTP 409) with no Stop action and no way to send a turn to end it.
 			active = false
 		}
+		active = active || roleChanged && (pendingAsks || turnRunning)
 		cleanCodexTasks := p.cx != nil && len(p.tasks) > 0
+		tasksRevision, tasksEmpty := p.tasksRevision, p.tasksEmptyLocked()
 		p.mu.Unlock()
 		alive := p.alive()
-		if otherTools && !active && alive && !restartForRecovery {
+		if otherTools && !active && alive && !restartForRecovery && p.agent != "codex" {
 			active = !n.stopSettled(ctx, p) // once it settled: one that began to work meanwhile is not cut
 		}
 		// #20009: a done resident Claude can retain a stale non-empty task inventory when the
@@ -1310,7 +1387,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			active = false
 			n.logf("assistant %s: idle resident with stale categories task inventory re-synced empty; recycling with updated categories (#20009)", short(id))
 		}
-		if active && p.alive() && !restartForRecovery { // a recovery's busy is its own hold on the failed turn
+		// Recovery owns the hold on its failed turn. A role change still waits for pending asks on that process.
+		if active && p.alive() && (!restartForRecovery || roleChanged && pendingAsks) {
 			if originChanged {
 				// Unlike a model switch, an origin change cannot queue onto the old process: its built-in tools are the
 				// security boundary. Keep the old work intact and let the manager retry once the process is idle.
@@ -1359,12 +1437,34 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			if otherTools && alive {
 				n.logf("assistant %s: started with a supervision round's tools: restarted with every tool for this message", short(id)) // settled, or a recovery's restart
 			}
-			if cleanCodexTasks && alive {
+			roleChangeCodex := roleChanged && p.cx != nil && alive
+			ordinaryCodex := p.agent == "codex" && p.cx != nil && alive && !restartForRecovery && !roleChangeCodex
+			cleanCodex := !restartForRecovery && cleanCodexTasks && alive
+			if cleanCodex {
 				n.logf("assistant %s: cleaning lingering Codex background terminals before restarting", short(id))
+			}
+			if restartForRecovery {
+				if p != recoveryProc || !n.detachAssistantForRestart(recoveryProc, &recoveryTasksRevision, true) {
+					return "", errAssistantRecoveryTasks
+				}
+			} else if roleChangeCodex && !n.detachAssistantForRestart(p, nil, false) {
+				return "", refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
+			} else if ordinaryCodex && (!tasksEmpty || !n.detachAssistantForRestart(p, &tasksRevision, false)) {
+				if categoriesStale {
+					return "", refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_categories_busy"), nil)
+				}
+				return "", cacheWarmBusy(ctx)
+			}
+			if cleanCodex {
 				p.cx.cleanBackgroundTerminals(context.WithoutCancel(ctx))
 			}
-			n.stopAssistantProcess(id) // model switch, dead process, bypassPermissions (start-only), new instructions or tools: resume in a fresh one
-			n.rememberTasks(id, nil)
+			if roleChangeCodex || restartForRecovery || ordinaryCodex {
+				p.forgetTaskInventory()
+				p.stop()
+				n.rememberTasks(id, nil)
+			} else {
+				n.stopAssistantProcessAndForgetTasks(id)
+			}
 			p = nil
 			if proto.IsExternalLauncher(launcher) {
 				execution = currentExecution
@@ -1381,11 +1481,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	fresh := p == nil
 	if p == nil {
-		wantResume := resume && !forceFreshRewind && (agent == traexAgent || n.transcriptPath(id) != "")
-		if resume && agent == "codex" && st.SegmentOperation != "" && st.AwaitingFirstMessage && !wantResume {
-			return "", missingSegmentGeneration(ctx)
-		}
+		wantResume := resume && !forceFreshRewind && (agent == "codex" || agent == traexAgent || n.transcriptPath(id) != "")
 		if p, err = n.spawnAssistantWith(id, cwd, launcher, wantResume, false, round, execution); err != nil {
+			if errors.Is(err, errCodexAssistantThreadUnresolved) && st.SegmentOperation != "" && st.AwaitingFirstMessage {
+				return "", missingSegmentGeneration(ctx)
+			}
 			if rewindBackupPath != "" {
 				n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)
 			}
@@ -1398,7 +1498,10 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	if title, preparing := ctx.Value(segmentTitleKey{}).(string); preparing && p.cx != nil {
 		// Codex writes the empty rollout when named. The receipt must remain resumable after idle release.
-		if err := p.cx.call(ctx, "thread/name/set", map[string]any{"threadId": id, "name": title}, nil); err != nil {
+		p.cx.mu.Lock()
+		rawID := p.cx.threadID
+		p.cx.mu.Unlock()
+		if err := p.cx.call(ctx, "thread/name/set", map[string]any{"threadId": rawID, "name": title}, nil); err != nil {
 			n.logf("assistant %s: could not persist prepared Codex thread: %v", short(id), err)
 			n.stopAssistantProcess(id)
 			return "", refusal("missing_generation", i18n.T(i18n.From(ctx), "assistant-conversation_segments.missing_generation"), nil)
@@ -1416,47 +1519,23 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		n.noteModes(id, mode, noteEffort)
 	}
 	fromRecovery := execution.FromRecovery || recoverySwitched
-	if st, known := n.state.get(id); !known || st.Launcher != launcher || st.Cwd != cwd || (!fromRecovery && (st.Model != execution.Model || st.ModelFingerprint != execution.Fingerprint || st.ModelEffort != execution.Effort || (st.ModelFromRecovery && !execution.PersistedModel))) || st.Origin != origin || st.OriginKnown != execution.OriginKnown || st.ModelSource != execution.Source || st.IsMain != execution.IsMain || st.MainCompactWindow != execution.MainCompactWindow || st.ConfigDir != execution.ConfigDir || st.FollowsSetting != execution.FollowsSetting || st.SupervisionInstructions != execution.SupervisionInstructions || hasInput && st.TaskExecution != execution.Strict || !resume && !hasInput {
-		started := st.StartedAt
-		if started.IsZero() {
-			started = time.Now().UTC()
-		}
-		launcherChanged := !known || st.Launcher != launcher
-		st.Launcher, st.Cwd, st.StartedAt = launcher, cwd, started
-		if !fromRecovery || launcherChanged {
-			st.Model, st.ModelFingerprint, st.ModelEffort = execution.Model, execution.Fingerprint, execution.Effort
-			if fromRecovery {
-				st.ModelFromRecovery = true
-			} else if !execution.PersistedModel {
-				st.ModelFromRecovery = false
-			}
-		}
-		st.Origin = origin
-		st.OriginKnown = execution.OriginKnown
-		st.ModelSource = execution.Source
-		st.IsMain, st.MainCompactWindow = execution.IsMain, execution.MainCompactWindow
-		st.SupervisionInstructions = execution.SupervisionInstructions
-		st.FollowsSetting = execution.FollowsSetting
-		st.ConfigDir = execution.ConfigDir
-		if hasInput {
-			st.TaskExecution = execution.Strict
-		}
-		if !resume && !hasInput {
-			st.AwaitingFirstMessage = true
-		}
-		n.state.put(id, st)
-	}
+	n.persistAssistantSendMetadata(id, launcher, cwd, execution, fromRecovery, resume, hasInput)
 
 	n.persistModes(id, mode, noteEffort, callerModeExplicit && origin != originInbox && guest == nil) // after saving state, including defaults filled on resume
+	if resume {
+		if err := n.checkLiveAssistantDir(p); err != nil {
+			return "", err
+		}
+	}
 	if err := n.idleCompactBeforeInput(ctx, p); err != nil {
 		return "", err
 	}
 	// Idle compaction can trip the proxy while this send is waiting for its result. Only /compact reached the old CLI.
 	if p.cacheWarmTripped() {
-		if !n.recycleTrippedCacheWarm(p, restartForRecovery) {
-			return "", cacheWarmBusy(ctx)
+		if err := n.recycleSendCacheWarm(ctx, p, recoveryProc, recoveryTasksRevision); err != nil {
+			return "", err
 		}
-		p, err = n.spawnAssistantWith(id, cwd, launcher, n.transcriptPath(id) != "", false, round, execution)
+		p, err = n.spawnAssistantWith(id, cwd, launcher, p.agent == "codex" || n.transcriptPath(id) != "", false, round, execution)
 		if err != nil {
 			return "", err
 		}
@@ -1514,6 +1593,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		live, commit = n.turnContext(id, answer)
 	}
 	if p.cx != nil {
+		if resume {
+			if err := n.checkLiveAssistantDir(p); err != nil {
+				return "", err
+			}
+		}
 		p.mu.Lock()
 		wasBusy := p.busy
 		p.busy = true
@@ -1681,7 +1765,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// An unconfirmed control rolled these back; the plain fallback
 			// must confirm the same request, just like an ordinary retry.
 			n.noteModes(id, retryMode, retryEffort)
-			n.persistModes(id, retryMode, retryEffort)
+			n.persistModesIn(id, cwd, retryMode, retryEffort)
 			if p, err = n.spawnAssistant(id, cwd, launcher, resume && n.transcriptPath(id) != "", false, execution); err != nil {
 				return "", err
 			}
@@ -1713,7 +1797,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		// No user input was delivered on this attempt. Restore the requested settings for the new process.
 		// Keep the original choices when retrying that transient startup failure.
 		n.noteModes(id, retryMode, retryEffort)
-		n.persistModes(id, retryMode, retryEffort)
+		n.persistModesIn(id, cwd, retryMode, retryEffort)
 		if p, err = n.spawnAssistantWith(id, cwd, launcher, resume && !forceFreshRewind && n.transcriptPath(id) != "", false, round, execution); err != nil {
 			if rewindBackupPath != "" {
 				n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)
@@ -2077,7 +2161,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 					go func() {
 						n := p.ownerOr(n)
 						defer n.assistantLife.lock(p.id)()
-						n.recycleTrippedCacheWarm(p, false)
+						n.recycleTrippedCacheWarm(p)
 					}()
 				}
 			}
@@ -2199,26 +2283,6 @@ func (p *assistantProc) effortNeedsRestartLocked(effort string) bool {
 	return p.agent == "claude" && p.tui && p.tuiNote == "" && effort != "" && effort != p.effort
 }
 
-// rememberTasks keeps a conversation's running background tasks in the session state (the hub's Postgres), so a
-// node restart — which kills them with their process — can tell the conversation what it lost (recoverAssistantTasks).
-func (n *Node) rememberTasks(id string, tasks []string) {
-	n.mu.Lock()
-	process := n.procs[id]
-	n.mu.Unlock()
-	n.state.update(id, func(st *sessionState) bool {
-		cwd, launcher := st.Cwd, st.Launcher
-		if process != nil {
-			st.Cwd = cmp.Or(st.Cwd, process.cwd)
-			st.Launcher = cmp.Or(st.Launcher, process.launcher)
-		}
-		if slices.Equal(st.Tasks, tasks) && st.Cwd == cwd && st.Launcher == launcher {
-			return false
-		}
-		st.Tasks = tasks
-		return true
-	})
-}
-
 // recoverAssistantTasks runs once the session state is loaded: conversations whose background tasks or monitors
 // were running when the node went down (its connection ended and it stopped its conversations, stopAtConnectionEnd,
 // or a service restart killed them with it) get a message saying so, which wakes them up to re-arm what still matters.
@@ -2227,27 +2291,41 @@ func (n *Node) rememberTasks(id string, tasks []string) {
 // deadline) keeps it, so the next connection tells the conversation instead of nobody ever doing so. A send that timed
 // out after all but was delivered tells it twice, which is harmless; never telling it is not (#6306).
 func (n *Node) recoverAssistantTasks(send func(id, text string) error) {
+	n.recoverAssistantTaskBatch(context.Background(), send, nil)
+}
+
+func (n *Node) recoverAssistantTaskBatch(ctx context.Context, send func(id, text string) error, attempted map[string]bool) {
 	n.state.mu.Lock()
-	lost := map[string][]string{}
+	lost := map[string]sessionState{}
 	for id, st := range n.state.Sessions {
-		if len(st.Tasks) > 0 && identity.IsAssistantDir(st.Cwd) {
-			lost[id] = st.Tasks
+		if len(st.Tasks) > 0 && !attempted[id] {
+			lost[id] = st
 		}
 	}
 	n.state.mu.Unlock()
-	for id, tasks := range lost {
+	for id, st := range lost {
+		if ctx.Err() != nil {
+			return
+		}
+		if n.resolvedCodexAssistantDir(id, st, nil) == "" {
+			continue
+		}
+		tasks := st.Tasks
 		n.mu.Lock()
 		_, running := n.procs[id]
 		n.mu.Unlock()
 		if running {
 			continue
 		}
+		if attempted != nil {
+			attempted[id] = true
+		}
 		if err := send(id, prompts.RenderLostTasks(tasks)); err != nil {
-			n.logger.Printf("assistant %s: tell it about lost background tasks (kept for the next connection): %v", id[:8], err)
+			n.logger.Printf("assistant %s: tell it about lost background tasks (kept for the next connection): %v", short(id), err)
 			continue
 		}
 		n.forgetLostTasks(id, tasks)
-		n.logger.Printf("assistant %s: %d background tasks lost in the restart, told the conversation", id[:8], len(tasks))
+		n.logger.Printf("assistant %s: %d background tasks lost in the restart, told the conversation", short(id), len(tasks))
 	}
 }
 
@@ -2259,6 +2337,46 @@ func (n *Node) forgetLostTasks(id string, told []string) {
 			return false
 		}
 		v.Tasks = nil
+		return true
+	})
+}
+
+func (n *Node) persistAssistantSendMetadata(id, launcher, cwd string, execution modelExecution, fromRecovery, resume, hasInput bool) {
+	n.state.updateOrCreate(id, sessionState{}, func(st *sessionState) bool {
+		cwd := cmp.Or(cwd, st.Cwd)
+		launcherChanged := st.Launcher != launcher
+		modelChanged := !fromRecovery && (st.Model != execution.Model || st.ModelFingerprint != execution.Fingerprint ||
+			st.ModelEffort != execution.Effort || st.ModelFromRecovery && !execution.PersistedModel)
+		awaitingInput := !resume && !hasInput && !st.AwaitingFirstMessage
+		if !launcherChanged && !modelChanged && !awaitingInput && st.Cwd == cwd &&
+			st.Origin == execution.Origin && st.OriginKnown == execution.OriginKnown && st.ModelSource == execution.Source &&
+			st.IsMain == execution.IsMain && st.MainCompactWindow == execution.MainCompactWindow &&
+			st.ConfigDir == execution.ConfigDir && st.FollowsSetting == execution.FollowsSetting &&
+			st.SupervisionInstructions == execution.SupervisionInstructions && (!hasInput || st.TaskExecution == execution.Strict) {
+			return false
+		}
+		if st.StartedAt.IsZero() {
+			st.StartedAt = time.Now().UTC()
+		}
+		st.Launcher, st.Cwd = launcher, cwd
+		if !fromRecovery || launcherChanged {
+			st.Model, st.ModelFingerprint, st.ModelEffort = execution.Model, execution.Fingerprint, execution.Effort
+			if fromRecovery || !execution.PersistedModel {
+				st.ModelFromRecovery = fromRecovery
+			}
+		}
+		st.Origin, st.OriginKnown = execution.Origin, execution.OriginKnown
+		st.ModelSource = execution.Source
+		st.IsMain, st.MainCompactWindow = execution.IsMain, execution.MainCompactWindow
+		st.SupervisionInstructions = execution.SupervisionInstructions
+		st.FollowsSetting = execution.FollowsSetting
+		st.ConfigDir = execution.ConfigDir
+		if hasInput {
+			st.TaskExecution = execution.Strict
+		}
+		if awaitingInput {
+			st.AwaitingFirstMessage = true
+		}
 		return true
 	})
 }
@@ -2310,11 +2428,11 @@ func (n *Node) assistantSessions() []proto.Session {
 			s.Agent = p.agent
 		}
 		var record turnFailure // the transcript's word on a failed turn
+		var m quickMeta
 		if path := n.transcriptPath(p.id); path != "" {
 			if st, err := os.Stat(path); err == nil {
-				m := n.meta(path, st)
+				m = n.meta(path, st)
 				s.Title, s.Model, s.LastText, s.Rev = m.title, m.model, snippet(assistantAnswer(m)), st.Size()
-				s.PermissionMode, s.Effort = n.currentModes(p.id, m)
 				n.setSessionContext(&s, m)
 				// Background shells outlive the turn, as in a pane's session: a channel run (Lark) waits for the turn
 				// they start, and a list shows them (channel.Background).
@@ -2328,6 +2446,9 @@ func (n *Node) assistantSessions() []proto.Session {
 				}
 			}
 		}
+		// Publish persisted/acknowledged modes even before the first turn writes a transcript file
+		// (for example, an empty conversation start awaiting its first message).
+		s.PermissionMode, s.Effort = n.currentModes(p.id, m)
 		if !busy { // a finished turn's failure: what Codex's app-server said, else the transcript's (Claude Code's, a rollout's)
 			if turnError != "" {
 				record = reported(turnError, turnErrorKind, record)
@@ -2441,9 +2562,11 @@ func awaitList(done <-chan struct{}) {
 // notifyList is notifySessions with the list built.
 func (n *Node) notifyList(list []proto.Session) {
 	if !n.canPublishSessionList() {
+		n.noteSessionGateDrop("notify")
 		return
 	}
 	list = n.visibleSessions(list)
+	n.rememberSessionProbeList(list)
 	n.mu.Lock()
 	n.lastList = listKey(list)
 	n.revsChanged(list)

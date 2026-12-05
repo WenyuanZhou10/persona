@@ -540,11 +540,15 @@ export class SavedPromptsStore {
     const normalized = normalizeSavedPromptText(text) || text;
     if (!normalized) return false;
     try {
-      pasteboard.getSystemPasteboard().setDataSync(
-        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, normalized)
-      );
-      Haptics.success();
-      toastCenter.success(tr('saved_prompts_copied_toast'));
+      const board = pasteboard.getSystemPasteboard();
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, normalized);
+      void board.setData(data).then(() => {
+        Haptics.success();
+        toastCenter.success(tr('saved_prompts_copied_toast'));
+      }, () => {
+        Haptics.error();
+        toastCenter.error(tr('failed'));
+      });
       return true;
     } catch (_) {
       Haptics.error();

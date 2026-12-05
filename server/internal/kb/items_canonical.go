@@ -157,11 +157,9 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 		decision = larksyncwire.DecideNewer
 	}
 	if decision != larksyncwire.DecideStale {
-		// Why it concerns the owner: as its owner says now, or every other source's added to the owner's.
-		signals := it.Signals
-		if owner != source {
-			signals = kbwire.CanonicalSignals(append(slices.Clone(old.Signals), it.Signals...))
-		}
+		// Canonical items combine partial sightings across bindings, incremental passes, and connectors: keep the union
+		// of signals so a narrower sighting (such as viewed) never drops a stronger one (authored or mentions).
+		signals := kbwire.CanonicalSignals(append(slices.Clone(old.Signals), it.Signals...))
 		if !slices.Equal(kbwire.CanonicalSignals(old.Signals), signals) {
 			next.Signals, changed = signals, true
 		}

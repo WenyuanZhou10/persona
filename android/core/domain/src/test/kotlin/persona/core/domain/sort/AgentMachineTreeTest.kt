@@ -89,7 +89,7 @@ class AgentMachineTreeTest {
         assertEquals(tree, buildAgentList(rows.reversed(), settings = MachineSpaceTree))
         val state = buildAgentList(rows, settings = AgentListSettings(grouping = AgentGrouping.State))
         assertTrue(state.machines.isEmpty())
-        assertEquals(listOf("state/needs", "state/working", "state/done"), (state.groups.map { it.id }).zhAny())
+        assertEquals(listOf("state/needs", "state/done", "state/working"), (state.groups.map { it.id }).zhAny())
     }
 
     @Test fun oldAndUnknownPreferenceValuesFallBackToTheTree() {

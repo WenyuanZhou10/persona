@@ -499,3 +499,24 @@ func TestWaitText(t *testing.T) {
 		}
 	}
 }
+
+func TestDeploySSHDisablesMultiplexingAndForwardings(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "ssh-args.txt")
+	script := "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\nexit " + strconv.Itoa(deployExitWrapper) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	bin := filepath.Join(dir, "personad")
+	if err := os.WriteFile(bin, []byte("binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := &Machine{cfg: MachineConfig{ID: "test-node", SSHHost: "test-node.example"}}
+	_ = m.deploy(context.Background(), bin, "test")
+	raw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSSHIsolationOptions(t, "Machine.deploy", strings.Split(strings.TrimSpace(string(raw)), "\n"))
+}

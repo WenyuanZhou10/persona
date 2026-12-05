@@ -143,6 +143,7 @@ func (h *Hub) groupChanged(oldCenter, newCenter string) {
 	}
 	h.mesh.mu.Lock()
 	h.mesh.handedTo = ""
+	h.mesh.peerAuth = nil
 	h.mesh.mu.Unlock()
 	h.meshPublish(true)
 	h.meshRebuild()

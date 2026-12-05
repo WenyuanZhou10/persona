@@ -3,15 +3,20 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // usageStore keeps the counted calls in memory, added up by purpose as db.DB does.
@@ -95,5 +100,104 @@ func TestModelUsageCountedAndListedByPurpose(t *testing.T) {
 		case p.Usage != nil:
 			t.Fatalf("%s has usage without calls: %+v", p.ID, p.Usage)
 		}
+	}
+}
+
+// Best-effort calls with a short timeout budget (< ai.MinNormalTimeoutBudget) that hit DeadlineExceeded
+// log result=timeout_fallback and are excluded from model_usage.failures and purpose_circuit trips,
+// while non-timeout errors and normal-budget timeouts still count as failures.
+func TestBestEffortShortBudgetTimeoutExemptFromFailuresAndCircuit(t *testing.T) {
+	f := newFakeHub().withMachine()
+	f.ownModels = true
+	st := &usageStore{downStore: &downStore{memStore: &memStore{}}}
+	s := newServiceOn(t, f, st)
+	setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
+	var logs logBuffer
+	s.logf = logs.logf
+
+	s.purposeHealth.windowSize = 6
+	s.purposeHealth.minSamples = 3
+	s.purposeHealth.cooldown = 15 * time.Minute
+
+	ctx := context.Background()
+	if err := s.saveModelRecord(ctx, "inbox.triage", 0, ModelBinding{Provider: "launcher.claude", Model: "m-best-effort"}); err != nil {
+		t.Fatal(err)
+	}
+	devs := &runDevs{viaDevs: viaDevs{err: &rpc.Error{Code: proto.CodeModelRunTimeout, Message: "timed out"}}}
+	s.devs = devs
+
+	// 5 consecutive short-budget (3s) timeouts must not record failures or trip purpose_circuit.
+	for range 5 {
+		shortCtx, cancel := context.WithTimeout(ctx, infoTagExitTimeout)
+		_, err := s.purposeModel(purposeInfoTag).Complete(shortCtx, "", "x", 16)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("short-budget timeout err = %v, want DeadlineExceeded", err)
+		}
+	}
+	s.waitWorkEvents()
+
+	if len(st.calls) != 0 {
+		t.Fatalf("short-budget timeouts wrote model_usage calls: %+v", st.calls)
+	}
+	if snaps := s.purposeHealth.snapshots(purposeInfoTag); len(snaps) != 0 {
+		t.Fatalf("short-budget timeouts recorded purpose_circuit entries: %+v", snaps)
+	}
+	if got := logs.String(); strings.Count(got, "result=timeout_fallback") != 5 {
+		t.Fatalf("expected 5 result=timeout_fallback log lines, got:\n%s", got)
+	}
+
+	// Half-open probe with a short-budget timeout releases the probe without leaking or re-tripping.
+	key := purposeHealthKey{Purpose: purposeInfoTag, Provider: "launcher.claude", Model: "m-best-effort"}
+	s.purposeHealth.mu.Lock()
+	if s.purposeHealth.entries == nil {
+		s.purposeHealth.entries = map[purposeHealthKey]*purposeHealthEntry{}
+	}
+	s.purposeHealth.entries[key] = &purposeHealthEntry{
+		state:     assistantwire.PurposeCircuitOpen,
+		openUntil: time.Now().Add(-time.Minute),
+		tripCount: 1,
+	}
+	s.purposeHealth.mu.Unlock()
+	shortProbeCtx, cancel := context.WithTimeout(ctx, infoTagExitTimeout)
+	_, err := s.purposeModel(purposeInfoTag).Complete(shortProbeCtx, "", "probe", 16)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("short-budget probe err = %v, want DeadlineExceeded", err)
+	}
+	s.purposeHealth.mu.Lock()
+	e := s.purposeHealth.entries[key]
+	probing, tripCount := e.probing, e.tripCount
+	s.purposeHealth.mu.Unlock()
+	if probing || tripCount != 1 {
+		t.Fatalf("short-budget probe state: probing=%v tripCount=%d, want false and 1", probing, tripCount)
+	}
+
+	// Reset circuit and verify a normal-budget (30s) timeout DOES count in model_usage and purpose_circuit.
+	s.purposeHealth.mu.Lock()
+	delete(s.purposeHealth.entries, key)
+	s.purposeHealth.mu.Unlock()
+	normalCtx, cancel := context.WithTimeout(ctx, infoTagTurnTimeout)
+	_, err = s.purposeModel(purposeInfoTag).Complete(normalCtx, "", "normal", 16)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("normal-budget timeout err = %v, want DeadlineExceeded", err)
+	}
+	// Short-budget non-timeout failure also counts as a real failure.
+	devs.err = errors.New("upstream 500")
+	shortErrCtx, cancel := context.WithTimeout(ctx, infoTagExitTimeout)
+	_, err = s.purposeModel(purposeInfoTag).Complete(shortErrCtx, "", "err", 16)
+	cancel()
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("short-budget non-timeout err = %v, want upstream error", err)
+	}
+	s.waitWorkEvents()
+
+	if len(st.calls) != 2 || !st.calls[0].Failed || !st.calls[1].Failed {
+		t.Fatalf("expected 2 failed model_usage calls, got: %+v", st.calls)
+	}
+	snap := s.purposeHealth.purposeSnapshot(key.Purpose, key.Provider, key.Model)
+	if snap == nil || snap.TotalFailures != 2 {
+		t.Fatalf("purposeHealth after normal timeout + upstream error = %+v, want TotalFailures=2", snap)
 	}
 }

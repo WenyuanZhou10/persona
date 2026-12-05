@@ -56,14 +56,17 @@ function canonicalModelKey(row: Pick<PanelRow, "model">): string {
 }
 
 function matchesRecommended(pick: ModelFirstRecommendation, row: PanelRow): boolean {
+  if (isSyntheticDefault(row) || /^opusplan(?:\[1m\])?$/i.test(row.model.id)) return false;
   if (pick.verdict.level === "blocked" || !pick.verdict.recommended || pick.verdict.tier === "bridged_experimental") {
     return false;
   }
   const launcherMatches = pick.launcher
     ? pick.launcher === row.provider.id
     : Boolean(pick.spec.runtime && pick.spec.runtime === row.provider.engine);
-  if (!launcherMatches || !pick.model || (row.provider.channel && pick.spec.channel !== row.provider.channel)) return false;
-  const target = pick.model.toLowerCase();
+  if (!launcherMatches || !pick.spec.model ||
+    (row.setup.runtime && pick.spec.runtime !== row.setup.runtime) ||
+    (row.setup.channel && pick.spec.channel !== row.setup.channel)) return false;
+  const target = pick.spec.model.toLowerCase();
   const candidates = [row.model.id, row.model.resolved, row.model.variants?.base, ...(row.model.aliases ?? [])];
   return candidates.some((c) => c?.toLowerCase() === target);
 }
@@ -136,7 +139,10 @@ export function modelFirstView({
       const routes = recommended.filter((rec) => matchesRecommended(rec, row));
       const recommendedRoute = routes.find((rec) => rec.effort === (row.setup.effort ?? "")) ?? routes[0];
       const isRec = Boolean(recommendedRoute);
-      if (recommendedRoute) row.setup = { ...row.setup, runtime: recommendedRoute.spec.runtime, channel: recommendedRoute.spec.channel };
+      const spec = recommendedRoute?.spec;
+      if (spec?.model) {
+        row.setup = { ...row.setup, runtime: spec.runtime, channel: spec.channel, model: spec.model, effort: spec.effort || undefined };
+      }
       const sameEngine = Boolean(currentEngine && p.engine === currentEngine);
       candidates.push({
         row,

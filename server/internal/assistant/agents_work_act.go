@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // ---- acting ----
@@ -65,7 +66,7 @@ func (s *Service) stopTransientRetry(ctx context.Context, machine string, c prot
 	case !accountExhaustionRetryAllowed(c, e.Retries, cfg.AccountExhaustionMaxRetries):
 		reason = fmt.Sprintf("account pool exhausted (budget %d, sent %d)", cfg.AccountExhaustionMaxRetries, e.Retries)
 	case !desyncRetryAllowed(c, e.Retries):
-		e.WakeAt, w.WakeAt, e.Retries = nil, nil, 0
+		e.WakeAt, w.WakeAt, e.Retries = nil, time.Time{}, 0
 		w.Line = desyncStoppedLine(s.lang(ctx), errText)
 		s.logf("work %s/%s: not continued: the runtime cancelled its own tool steps again", machine, short(c.SessionID))
 		return true, false
@@ -81,7 +82,7 @@ func (s *Service) stopTransientRetry(ctx context.Context, machine string, c prot
 	if reason == "" {
 		return false, false
 	}
-	e.WakeAt, w.WakeAt = nil, nil
+	e.WakeAt, w.WakeAt = nil, time.Time{}
 	w.Line = stoppedTransientLine(s.lang(ctx), c, errText)
 	s.logf("work %s/%s: not continued: %s", machine, short(c.SessionID), reason)
 	return true, c.Assistant && !modelretry.AccountExhausted(c.TurnError) && modelretry.GatewayOrUpstreamFailure(c.TurnError)
@@ -90,8 +91,8 @@ func (s *Service) stopTransientRetry(ctx context.Context, machine string, c prot
 // A policy stop keeps its retry budget in the work state. A sent or cancelled
 // continuation clears it, so neither is mistaken for a stop that needs recovery.
 func stoppedOnTransientRateLimit(c proto.Session, w proto.WorkState) bool {
-	return !c.Assistant && w.Phase == proto.WorkBlocked && w.On == proto.WaitTransient && w.ResetsAt == nil &&
-		w.WakeAt == nil && w.Max > 0 && w.RetiredAt == nil && !w.Deferred && transientRateLimited(c)
+	return !c.Assistant && w.Phase == proto.WorkBlocked && w.On == proto.WaitTransient && w.ResetsAt.IsZero() &&
+		w.WakeAt.IsZero() && w.Max > 0 && w.RetiredAt.IsZero() && !w.Deferred && transientRateLimited(c)
 }
 
 // Revisit task settlement after committing the stop. The original turn-end
@@ -134,7 +135,7 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 	l := s.lang(ctx)
 	w := &e.Work
 	if proto.UnrecoverableTurnErrorCode(c.TurnError) != "" || c.TurnErrorKind == proto.TurnErrorUnrecoverable {
-		e.WakeAt, w.WakeAt = nil, nil
+		e.WakeAt, w.WakeAt = nil, time.Time{}
 		return // An invalid conversation needs a replacement, not a retry card or a scheduled Continue.
 	}
 	now := time.Now()
@@ -155,12 +156,12 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 		}
 		after := modelretry.Delay(time.Duration(min(cmp0(cfg.RetryBaseSeconds, 15), 1800))*time.Second, e.Retries, rateLimitError(c.TurnError) || transientRateLimited(c))
 		at := now.Add(after).UTC()
-		e.WakeAt, w.WakeAt = &at, &at
+		e.WakeAt, w.WakeAt = &at, at
 		s.logf("work %s/%s: auto-continue: transient model error, attempt %d in %s: %s", e.MachineID, short(e.SessionID),
 			e.Retries+1, after, clip(w.Wait, 120))
 		return
 	case proto.WaitExternal, proto.WaitAgent:
-		if w.ResetsAt != nil {
+		if !w.ResetsAt.IsZero() {
 			autoContinue := sw.AutoContinue
 			if !sw.Enabled && s.protectedQuotaWait(ctx, machine, c) {
 				autoContinue = sw.transientOn() // mechanical quota recovery is independent of semantic triage
@@ -192,14 +193,14 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 			return
 		}
 		if e.Wakes >= maxWakes(cfg) {
-			*w = proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: w.TurnAt, At: w.At, By: w.By, Wait: w.Wait, Then: w.Then,
+			*w = proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: w.TurnAt, At: w.At, By: workByRule, Wait: w.Wait, Then: w.Then,
 				Line: clip(oneLine(workT(l, "wakes_line", i18n.Args{"wait": w.Wait, "n": e.Wakes})), 60),
 				Questions: []proto.Question{{Question: workT(l, "wakes_ask", i18n.Args{"wait": w.Wait, "n": e.Wakes}), Header: workT(l, "header_wakes"),
 					Options: []proto.QuestionOption{{Label: answerLabel(l, answerWait)}, {Label: answerLabel(l, answerStop)}}}}}
 			break
 		}
 		at := now.Add(wakeAfter(w.Every, e.Wakes)).UTC()
-		e.WakeAt, w.WakeAt, w.Attempts, w.Max = &at, &at, e.Wakes, maxWakes(cfg)
+		e.WakeAt, w.WakeAt, w.Attempts, w.Max = &at, at, e.Wakes, maxWakes(cfg)
 		return
 	}
 	// Missing evidence is not a user decision. Authorization links have their own relay and manual card path.
@@ -228,6 +229,14 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 			return // authorized with the user's account, and the agent told (agents_auth_relay.go)
 		}
 	}
+	if w.By == workByModel {
+		// The model read the link off the reply's prose: the relay may use it, a card may not (workByModel). The
+		// reply itself still shows the link to the user.
+		if w.Link != nil {
+			s.logf("work %s/%s: sign-in link not relayed, no card: %s", machine, short(c.SessionID), clip(oneLine(why), 120))
+		}
+		return
+	}
 	if w.Link != nil {
 		w.Questions = append([]proto.Question{{Question: linkQuestion(w, s.location(ctx), l) + why, Header: workT(l, "header_auth"),
 			Options: []proto.QuestionOption{{Label: answerLabel(l, answerAuthed)}, {Label: answerLabel(l, answerNotNow)}}}}, w.Questions...)
@@ -236,7 +245,7 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 		}
 	}
 	e.InteractionID = s.openCard(machine, c, *w)
-	w.InteractionID = e.InteractionID
+	w.InteractionID = wireids.InteractionID(e.InteractionID)
 	return false
 }
 
@@ -251,14 +260,14 @@ func actOnLimit(c proto.Session, e *db.SessionWork, autoContinue bool, l i18n.La
 		return false
 	}
 	if e.Retries >= maxLimitContinues {
-		*w = proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: w.TurnAt, At: w.At, By: w.By, ResetsAt: w.ResetsAt,
+		*w = proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: w.TurnAt, At: w.At, By: workByRule, ResetsAt: w.ResetsAt,
 			Line: clip(oneLine(workT(l, "limit_again_line", i18n.Args{"n": e.Retries})), 60),
 			Questions: []proto.Question{{Question: workT(l, "limit_again_ask", i18n.Args{"n": e.Retries, "error": clip(oneLine(c.TurnError), 300)}),
 				Header: workT(l, "header_limit"), Options: []proto.QuestionOption{{Label: answerLabel(l, answerRetry)}, {Label: answerLabel(l, answerSkip)}}}}}
 		return true
 	}
-	at := limitContinueAt(*w.ResetsAt, now)
-	e.WakeAt, w.WakeAt, w.Attempts, w.Max = &at, &at, e.Retries, maxLimitContinues
+	at := limitContinueAt(w.ResetsAt, now)
+	e.WakeAt, w.WakeAt, w.Attempts, w.Max = &at, at, e.Retries, maxLimitContinues
 	return false
 }
 
@@ -277,7 +286,7 @@ func wakeAfter(checkMinutes, wakes int) time.Duration {
 }
 
 func linkQuestion(w *proto.WorkState, loc *time.Location, l i18n.Lang) string {
-	if w.Link.ExpiresAt != nil {
+	if !w.Link.ExpiresAt.IsZero() {
 		return workT(l, "auth_link_until", i18n.Args{"url": w.Link.URL, "time": w.Link.ExpiresAt.In(loc).Format("15:04")})
 	}
 	return workT(l, "auth_link", i18n.Args{"url": w.Link.URL})
@@ -609,7 +618,7 @@ func (s *Service) workAnswerCommit(ctx context.Context, id string, r proto.Resol
 		done(func(e *db.SessionWork) {
 			at := time.Now().Add(wakeAfter(e.Work.Every, 0)).UTC()
 			e.Wakes, e.WakeAt = 0, &at
-			e.Work.On, e.Work.WakeAt, e.Work.Attempts, e.Work.Questions = proto.WaitExternal, &at, 0, nil
+			e.Work.On, e.Work.WakeAt, e.Work.Attempts, e.Work.Questions = proto.WaitExternal, at, 0, nil
 			e.Work.Line = clip(oneLine(workT(l, "waiting_on", i18n.Args{"wait": e.Work.Wait})), 60)
 		})
 		return true, nil

@@ -2,6 +2,7 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { i18n } from '@kit.LocalizationKit';
 import { Colors } from '../design/Colors';
+import { ButtonStyles } from '../design/Controls';
 import { Tokens } from '../design/Tokens';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { tr, trError } from '../design/Strings';
@@ -304,7 +305,7 @@ export struct PhoneChatForwardTray {
             .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.secondary).maxLines(refs.length>1?1:2).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
           Button({type:ButtonType.Circle}) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('14vp').fontColor([Colors.secondary]) }
-            .width(34).height(34).padding(0).backgroundColor(Color.Transparent).accessibilityText(tr('chat_forward_remove')).onClick(()=>this.model.removeForward(Wire.text(r,'msg'),Wire.text(r,'url'))).id('forward.draft.remove.'+group+'.'+i)
+            .width(34).height(34).padding(0).backgroundColor(Color.Transparent).responseRegion(ButtonStyles.touchRegion(34)).accessibilityText(tr('chat_forward_remove')).onClick(()=>this.model.removeForward(Wire.text(r,'msg'),Wire.text(r,'url'))).id('forward.draft.remove.'+group+'.'+i)
         }.width('100%')
       },(r:Record<string,Object>,i:number)=>Wire.text(r,'url')+':'+i)
       Text(forwardRoute(this.model,refs[0]))

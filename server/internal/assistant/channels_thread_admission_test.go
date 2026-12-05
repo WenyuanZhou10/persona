@@ -118,15 +118,14 @@ func TestChannelReceiveConcurrentFirstThreadMessages(t *testing.T) {
 	}
 }
 
-func TestChannelReceiveDualTopicKeepsOrderAcrossToggle(t *testing.T) {
+func TestChannelReceiveDualTopicKeepsOrderWhenAliasArrives(t *testing.T) {
 	s, f, h := admissionChannelService(t, true, nil)
-	setIntegrationsV2(t, s, false)
 	var release sync.Once
 	defer release.Do(func() { close(h.release) })
-	receive := func(id, thread string) {
+	receive := func(id, thread, topic string) {
 		t.Helper()
 		m := channel.Message{ID: id, Text: "topic request", Thread: thread,
-			ChatID: "oc_group", ChatKind: channel.ChatKindTopic, TopicID: "omt_topic"}
+			ChatID: "oc_group", ChatKind: channel.ChatKindTopic, TopicID: topic}
 		raw, err := json.Marshal(m)
 		if err != nil {
 			t.Fatal(err)
@@ -135,16 +134,15 @@ func TestChannelReceiveDualTopicKeepsOrderAcrossToggle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	receive("first", "oc_group:omt_topic")
+	receive("first", "oc_group:omt_topic", "")
 	select {
 	case <-h.entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("first request never started")
 	}
-	setIntegrationsV2ViaHTTP(t, s, true, false)
 	// The second message bridges the keys before a structured-only message follows it.
-	receive("second", "oc_group:omt_topic")
-	receive("third", "")
+	receive("second", "oc_group:omt_topic", "omt_topic")
+	receive("third", "", "omt_topic")
 	select {
 	case <-h.second:
 	case <-time.After(200 * time.Millisecond):
@@ -154,7 +152,7 @@ func TestChannelReceiveDualTopicKeepsOrderAcrossToggle(t *testing.T) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if h.starts.Load() != 1 || len(f.sentOnce) != 2 {
-		t.Fatalf("topic across toggle: starts=%d continuations=%d, want 1 and 2", h.starts.Load(), len(f.sentOnce))
+		t.Fatalf("topic across alias discovery: starts=%d continuations=%d, want 1 and 2", h.starts.Load(), len(f.sentOnce))
 	}
 	for _, send := range f.sentOnce {
 		if send["session_id"] != "s1" {
@@ -239,7 +237,7 @@ func TestChannelReceiveLegacyResetOrdersStructuredTopic(t *testing.T) {
 	dual.ID, dual.Text = "dual", "/new"
 	receive(dual)
 	waitAdmissionDrained(t, s)
-	before := s.storedThreadBindingForTest("examplechat", testTopicThreadKey, true)
+	before := s.storedThreadBindingForTest("examplechat", testTopicThreadKey)
 
 	structured := dual
 	structured.ID, structured.Text, structured.Thread = "structured", "first delivery", ""
@@ -265,7 +263,7 @@ func TestChannelReceiveLegacyResetOrdersStructuredTopic(t *testing.T) {
 	release.Do(func() { close(hub.release) })
 	waitAdmissionDrained(t, s)
 
-	after := s.storedThreadBindingForTest("examplechat", testLegacyThreadKey, true)
+	after := s.storedThreadBindingForTest("examplechat", testLegacyThreadKey)
 	if after.topic != before.topic || after.generation != before.generation+1 {
 		t.Fatalf("reset changed the topic identity or missed a generation: before=%+v after=%+v", before, after)
 	}

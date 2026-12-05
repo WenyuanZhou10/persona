@@ -44,7 +44,7 @@ const PAGE_COLORS = { ...BUILTIN_PAGE_COLORS, health: "pink" } as const;
 // the pages of the sidebar's list (and a phone's grid); the others are rows of the head's assistant menu
 const ALL_PAGES = { 总览: "home", 收件箱: "inbox", 健康: "health", 待办: "todos" } as const;
 const BUILT_IN: Partial<typeof ALL_PAGES> = HEALTH ? ALL_PAGES : Object.fromEntries(Object.entries(ALL_PAGES).filter(([, key]) => key !== "health"));
-const MENU_PAGES = { 定时任务: "routines", 知识库: "kb", 机器: "machines", 设置: "settings" } as const;
+const MENU_PAGES = { 定时任务: "routines", 知识库: "kb", 资源: "machines", 设置: "settings" } as const;
 const EXTENSIONS = ["Garden", "Notes", "Odd"];
 const hues = () => [...host.querySelectorAll<HTMLElement>("[style]")].map((el) => el.style.color).filter((c) => c.includes("--hue-"));
 function DrawerPages({ active = "home" }: { active?: string }) {

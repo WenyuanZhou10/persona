@@ -383,7 +383,7 @@ func (s *Service) recheckContinuationSnapshot(ctx context.Context, task *PlanTas
 	}
 	pred, ok := s.todoPredecessor(ctx, todo)
 	if !ok || pred.agent.MachineID != snapshot.SourceMachine || pred.agent.SessionID != snapshot.SourceSession {
-		return Todo{}, handoffBlockerError{"source_changed", i18n.Err("assistant-machine_handoff.agent_changed").Error()}
+		return Todo{}, handoffBlockerError{code: "source_changed", msg: i18n.Err("assistant-machine_handoff.agent_changed").Error()}
 	}
 	if err := s.checkContinuationScope(task); err != nil {
 		return Todo{}, err

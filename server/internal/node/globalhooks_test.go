@@ -333,8 +333,19 @@ func jsonString(t *testing.T, v any) string {
 	return string(b)
 }
 
+// claudeDirsNotTemporary has claudePluginDirs take a test's config directory, which t.TempDir() puts under a temporary
+// root (/tmp on Linux, /var/folders on macOS), as a user's profile: it leaves temporary ones out (#22142), and
+// TestClaudePluginAutoAndSafeDirs checks which those are.
+func claudeDirsNotTemporary(t *testing.T) {
+	t.Helper()
+	old := tempClaudeDir
+	tempClaudeDir = func(string) bool { return false }
+	t.Cleanup(func() { tempClaudeDir = old })
+}
+
 // node.configure is the only thing that starts an install, and only when the hub says claude_global_hooks.
 func TestConfigureInstallsOnlyWhenAsked(t *testing.T) {
+	claudeDirsNotTemporary(t)
 	n, home := testNode(t)
 	n.bin = "/opt/persona/personad"
 	dir := filepath.Join(home, ".claude")
@@ -371,6 +382,7 @@ func TestConfigureInstallsOnlyWhenAsked(t *testing.T) {
 }
 
 func TestConfigureDoesNotCreateAConfigDirectory(t *testing.T) {
+	claudeDirsNotTemporary(t) // or the directory is left out as temporary, and nothing is tried
 	n, home := testNode(t)
 	n.bin = "/opt/persona/personad"
 	t.Setenv("HOME", home)

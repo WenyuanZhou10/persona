@@ -73,12 +73,18 @@ func (s *Service) modelRun(ctx context.Context, c ai.Config, r ai.Request) (ai.R
 	if err := json.Unmarshal(out, &a); err != nil {
 		return ai.Reply{}, fmt.Errorf("model.run: bad answer: %w", err)
 	}
+	if a.Refused {
+		return ai.Reply{Model: a.Model, Usage: a.Usage}, &ai.RefusalError{StopReason: "refusal"}
+	}
 	if kind, words := proto.CLIErrorKind(a.Text); kind != "" {
 		// The CLI ended its run normally with its own error where the answer would be (#18444). Judged here, in the
 		// manager, so every computer's answer is read the same way, an un-updated node's included.
 		return ai.Reply{Model: a.Model, Usage: a.Usage}, s.modelRunAnswerErr(ctx, c, kind, words, a.Text)
 	}
-	return ai.Reply{Text: a.Text, Model: a.Model, Usage: a.Usage}, nil
+	if strings.TrimSpace(a.Text) == "" && !a.Truncated {
+		return ai.Reply{Model: a.Model, Usage: a.Usage}, errors.New("model.run: empty answer")
+	}
+	return ai.Reply{Text: a.Text, Truncated: a.Truncated, Model: a.Model, Usage: a.Usage}, nil
 }
 
 // modelQuotaError: the launcher's CLI said its account has no quota left. Its text is in the user's language, as

@@ -24,7 +24,6 @@ func TestChannelUpdateSaveFailurePreservesPreferences(t *testing.T) {
 	})
 	s := newTestService(t, f)
 	st := s.store().(*memStore)
-	setIntegrationsV2(t, s, true)
 	put := func(body string) (int, string) {
 		t.Helper()
 		res := channelAPIRequest(t, s, http.MethodPut, "/api/v1/channels/examplechat", "full", body)

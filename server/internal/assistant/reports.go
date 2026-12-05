@@ -542,7 +542,7 @@ func (s *Service) forgetReportedPRLinks(ctx context.Context, id string, stage to
 				continue
 			}
 			in := repository.LinkInput{URL: link.CanonicalURL, Title: link.Title, Role: link.Role}
-			if repository.IsExtensionProvider(row.SourceSnapshot.Identity.Provider) {
+			if repository.IsCustomProvider(row.SourceSnapshot.Identity.Provider) {
 				in.Resolved = &repository.ResolvedLink{Source: row.SourceSnapshot, Link: link}
 			}
 			kept = append(kept, in)

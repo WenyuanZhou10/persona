@@ -531,8 +531,9 @@ func (b *runtimeRegistry) agyTurnActive(h *runtimeConn, id string) bool {
 }
 
 // agyDrives: the calls that make the companion run agy on a conversation (or change it), as opposed to reading it.
+// session.seen is neither: the node answers it itself (node.go), and the app sends it on opening the chat (#22517).
 func agyDrives(method string) bool {
-	return !awayReads[method] && method != "session.unwatch"
+	return !awayReads[method] && method != "session.unwatch" && method != "session.seen"
 }
 
 // codeAgyInTerminal refuses a call that would drive a conversation an agy in a terminal has open.
@@ -546,13 +547,14 @@ func (n *Node) agyOpenCall(method, id string) (pane string, a host.Agent, held b
 	return n.agyOpenIn(id)
 }
 
-// agyOpenIn is where the companion's session agy-<conversation> is open, for a call that would drive it: the live pane
-// running it (its session id and agent), else held when an agy outside any pane the node knows holds its presence lock.
-func (n *Node) agyOpenIn(id string) (pane string, a host.Agent, held bool) {
-	conversation, ok := agyConversationID(id)
-	if !ok {
-		return "", host.Agent{}, false
-	}
+// agyLivePane is a live pane running agy: its session id and agent.
+type agyLivePane struct {
+	id    string
+	agent host.Agent
+}
+
+// agyLivePanes are the live panes running agy, by the conversation each has open.
+func (n *Node) agyLivePanes() map[string]agyLivePane {
 	live := map[string]host.Agent{}
 	n.mu.Lock()
 	for candidate, ag := range n.agents {
@@ -561,14 +563,24 @@ func (n *Node) agyOpenIn(id string) (pane string, a host.Agent, held bool) {
 		}
 	}
 	n.mu.Unlock()
+	out := map[string]agyLivePane{}
 	for candidate, ag := range live { // agyConversation takes n.mu itself and may read the transcript
-		if n.agyConversation(candidate, ag.PaneID) == conversation {
-			pane, a = candidate, ag
-			break
+		if conversation := n.agyConversation(candidate, ag.PaneID); conversation != "" {
+			out[conversation] = agyLivePane{id: candidate, agent: ag}
 		}
 	}
-	if pane != "" {
-		return pane, a, true
+	return out
+}
+
+// agyOpenIn is where the companion's session agy-<conversation> is open, for a call that would drive it: the live pane
+// running it (its session id and agent), else held when an agy outside any pane the node knows holds its presence lock.
+func (n *Node) agyOpenIn(id string) (pane string, a host.Agent, held bool) {
+	conversation, ok := agyConversationID(id)
+	if !ok {
+		return "", host.Agent{}, false
+	}
+	if p, ok := n.agyLivePanes()[conversation]; ok {
+		return p.id, p.agent, true
 	}
 	return "", host.Agent{}, agyPresenceHeldWith(n.agyRootFor(conversation), conversation, func(writtenAt, now time.Time) bool {
 		return n.runtimes.agyCompanionOwnsWrite(conversation, writtenAt, now)

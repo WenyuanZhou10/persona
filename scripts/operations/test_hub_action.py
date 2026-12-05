@@ -1,17 +1,23 @@
 """Serving evidence uses VCS settings and exact installed web artifact receipts."""
 import http.client
 import importlib.util
+import io
 from pathlib import Path
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
+ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).with_name("hub_action.py")
+WEB_SWAP = ROOT / "scripts/deploy/web-swap.sh"
+BASH = shutil.which("bash") or "/bin/bash"
 spec = importlib.util.spec_from_file_location("hub_action", SCRIPT)
 action = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(action)
@@ -248,6 +254,176 @@ class ServingReceiptTests(unittest.TestCase):
                     self.assertEqual(fsync_modes, [0o600], f"{label} must fsync a 0600 temp file before replacing")
                     self.assertEqual(stat.S_IMODE(evidence.stat().st_mode), 0o600)
                     self.assertEqual([p.name for p in evidence_dir.iterdir()], ["evidence.json"])
+
+    @staticmethod
+    def _write_web_tree(root, files):
+        if root.exists():
+            shutil.rmtree(root)
+        root.mkdir(parents=True)
+        for rel, content in files.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+
+    @staticmethod
+    def _run_web_swap(built, state_home):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for path in sorted(built.rglob("*")):
+                if path.is_file():
+                    tar.add(path, arcname="./" + path.relative_to(built).as_posix())
+        subprocess.run(
+            [BASH, str(WEB_SWAP)],
+            input=buf.getvalue(),
+            env={**os.environ, "PERSONA_HOME": str(state_home)},
+            check=True,
+        )
+
+    def test_web_swap_v1_to_v2_matches_installed_web_and_receipt(self):
+        v1 = {
+            "index.html": "<html>v1</html>",
+            "assets/main-v1.js": "main v1",
+            "assets/chunks/lazy-v1.js": "lazy v1",
+            "assets/shared-AAAA.js": "shared v1",
+        }
+        v2 = {
+            "index.html": "<html>v2</html>",
+            "assets/main-v2.js": "main v2",
+            "assets/chunks/lazy-v2.js": "lazy v2",
+            "assets/shared-AAAA.js": "shared v2",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "state"
+            state.mkdir()
+            built_v1, built_v2 = root / "dist-v1", root / "dist-v2"
+            self._write_web_tree(built_v1, v1)
+            self._write_web_tree(built_v2, v2)
+
+            self._run_web_swap(built_v1, state)
+            installed = state / "web"
+            self.assertTrue(action.installed_web_matches(built_v1, installed))
+
+            # Swap v2 over v1: web-swap.sh writes .assets-own and preserves v1's assets/* files.
+            self._run_web_swap(built_v2, state)
+            self.assertTrue((installed / ".assets-own").is_file())
+            self.assertTrue((installed / "assets/main-v1.js").is_file())
+            self.assertTrue((installed / "assets/chunks/lazy-v1.js").is_file())
+            self.assertNotEqual(action.tree_digest(built_v2), action.tree_digest(installed))
+            self.assertTrue(action.installed_web_matches(built_v2, installed))
+
+            receipt = {"commit": COMMIT, "web_sha256": action.tree_digest(built_v2)}
+            self.assertTrue(action.bundled_web_matches(receipt, COMMIT, built_v2, installed))
+            self.assertFalse(action.bundled_web_matches(receipt, COMMIT, built_v1, installed))
+
+            # Also verify deploy and web CLI actions end-to-end with real web-swap.sh output.
+            worktree = root / "worktree"
+            self._write_web_tree(worktree / "web/dist", v2)
+            evidence = root / "evidence.json"
+
+            def fake_deploy_call(cmd, cwd=None):
+                self._run_web_swap(Path(cwd) / "web/dist", state)
+                return 0
+
+            with patch.dict(os.environ, {"PERSONA_OPERATION_DEPLOY_LOCKED": "1"}, clear=False), \
+                    patch.object(action, "state_root", return_value=state), \
+                    patch.object(action.subprocess, "call", side_effect=fake_deploy_call), \
+                    patch.object(action, "verify", return_value={"commit": COMMIT, "confirmed": True}), \
+                    patch.object(sys, "argv", ["hub_action.py", "deploy", "--commit", COMMIT,
+                                               "--worktree", str(worktree), "--machine", "hub",
+                                               "--evidence", str(evidence)]):
+                self.assertEqual(action.main(), 0)
+            saved = json.loads(evidence.read_text(encoding="utf-8"))
+            self.assertEqual(saved["web_sha256"], action.tree_digest(built_v2))
+
+            # Subsequent `web` action with the saved receipt skips deploy.sh because web-swap matches.
+            with patch.dict(os.environ, {"PERSONA_OPERATION_DEPLOY_LOCKED": "1"}, clear=False), \
+                    patch.object(action, "state_root", return_value=state), \
+                    patch.object(action.subprocess, "call", side_effect=AssertionError("must reuse bundled web")), \
+                    patch.object(sys, "argv", ["hub_action.py", "web", "--commit", COMMIT,
+                                               "--worktree", str(worktree), "--receipt", str(evidence)]):
+                self.assertEqual(action.main(), 0)
+
+            # `web` action without receipt runs deploy.sh web (web-swap.sh) and verifies installed_web.
+            with patch.dict(os.environ, {"PERSONA_OPERATION_DEPLOY_LOCKED": "1"}, clear=False), \
+                    patch.object(action, "state_root", return_value=state), \
+                    patch.object(action.subprocess, "call", side_effect=fake_deploy_call), \
+                    patch.object(sys, "argv", ["hub_action.py", "web", "--commit", COMMIT,
+                                               "--worktree", str(worktree)]):
+                self.assertEqual(action.main(), 0)
+
+    def test_web_swap_rejects_stale_non_assets_tampered_bytes_and_bad_manifest(self):
+        v1 = {"index.html": "v1", "assets/main-v1.js": "m1"}
+        v2 = {"index.html": "v2", "assets/main-v2.js": "m2", "assets/shared.js": "s2"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            built_v1, built_v2 = root / "v1", root / "v2"
+            self._write_web_tree(built_v1, v1)
+            self._write_web_tree(built_v2, v2)
+
+            def fresh_swapped():
+                state = root / f"state-{len(list(root.glob('state-*')))}"
+                state.mkdir()
+                self._run_web_swap(built_v1, state)
+                self._run_web_swap(built_v2, state)
+                return state / "web"
+
+            # (a) Tampered built file bytes or missing built file.
+            inst = fresh_swapped()
+            (inst / "assets/shared.js").write_text("stale v1 bytes", encoding="utf-8")
+            self.assertFalse(action.installed_web_matches(built_v2, inst))
+
+            inst = fresh_swapped()
+            (inst / "index.html").write_text("stale index", encoding="utf-8")
+            self.assertFalse(action.installed_web_matches(built_v2, inst))
+
+            inst = fresh_swapped()
+            (inst / "assets/main-v2.js").unlink()
+            self.assertFalse(action.installed_web_matches(built_v2, inst))
+
+            # (b) .assets-own mismatches built_web's assets/* list (extra, missing, duplicate, blank, invalid UTF-8).
+            for bad_own in (
+                b"assets/main-v1.js\nassets/main-v2.js\nassets/shared.js\n",
+                b"assets/main-v2.js\n",
+                b"assets/main-v2.js\nassets/main-v2.js\n",
+                b"assets/main-v2.js\nassets/shared.js\n\n",
+                b"\xff\xfe",
+            ):
+                inst = fresh_swapped()
+                (inst / ".assets-own").write_bytes(bad_own)
+                self.assertFalse(action.installed_web_matches(built_v2, inst), bad_own)
+
+            # (c) Extra non-assets/ stale files are rejected.
+            for stale_rel in ("stale.html", ".assets-previous", "assets-other/old.js"):
+                inst = fresh_swapped()
+                stale = inst / stale_rel
+                stale.parent.mkdir(parents=True, exist_ok=True)
+                stale.write_text("stale", encoding="utf-8")
+                self.assertFalse(action.installed_web_matches(built_v2, inst), stale_rel)
+
+            # Symlinks inside preserved assets/ are still rejected.
+            inst = fresh_swapped()
+            (inst / "assets/evil.js").symlink_to(inst / "index.html")
+            with self.assertRaises(RuntimeError):
+                action.installed_web_matches(built_v2, inst)
+            receipt = {"commit": COMMIT, "web_sha256": action.tree_digest(built_v2)}
+            self.assertFalse(action.bundled_web_matches(receipt, COMMIT, built_v2, inst))
+
+            # Without .assets-own, extra assets/* files are not allowed.
+            inst = fresh_swapped()
+            (inst / ".assets-own").unlink()
+            self.assertFalse(action.installed_web_matches(built_v2, inst))
+
+            # A build with no assets/ directory swapped over v1 produces empty .assets-own and still verifies.
+            built_no_assets = root / "v3"
+            self._write_web_tree(built_no_assets, {"index.html": "v3"})
+            state = root / "state-no-assets"
+            state.mkdir()
+            self._run_web_swap(built_v1, state)
+            self._run_web_swap(built_no_assets, state)
+            self.assertEqual((state / "web/.assets-own").read_text(encoding="utf-8"), "")
+            self.assertTrue((state / "web/assets/main-v1.js").is_file())
+            self.assertTrue(action.installed_web_matches(built_no_assets, state / "web"))
 
 
 if __name__ == "__main__":

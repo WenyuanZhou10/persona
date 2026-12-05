@@ -146,7 +146,7 @@ func TestNotifyUserFeishuCopyFollowsPushGradingOverTheBus(t *testing.T) {
 	}{
 		{true, "side-2", "side ordinary", "", "", false, "ln_p1_held"},
 		{true, "side-2", "side P0", "P0", "pr-1", true, ""},
-		{true, "main-1", "main ordinary", "", "", true, ""},
+		{true, "main-1", "main ordinary", "", "", false, "ln_p1_held"}, // held like any unrequested notice since #22529
 		{true, "side-2", "side repeat of pr-1", "", "pr-1", false, "ln_dedup_12h"},
 		{true, "main-1", "main P1 repeat of pr-1", "P1", "pr-1", false, "ln_dedup_12h"},
 		{false, "side-2", "side ordinary, switch off", "", "", false, ""},

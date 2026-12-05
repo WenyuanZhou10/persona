@@ -48,6 +48,7 @@ func (s *Service) addExpiredQuestionAsks(ctx context.Context, ids map[string]boo
 	b.mu.Lock()
 	if !s.loadAskTodosLocked(ctx) {
 		b.mu.Unlock()
+		rejectTodoListCache(ctx)
 		return
 	}
 	var records []askTodo
@@ -235,6 +236,7 @@ func (s *Service) commitExpiredQuestionAnswer(ctx context.Context, st todoStore,
 		row, added, err := st.CommitTodoAnswer(ctx, a.TodoID, decisions,
 			map[string]any{askTodosKey: records, relayKey: relay}, now)
 		if err != nil {
+			s.observeStoreWriteErr(err)
 			// A commit whose reply was lost may already be durable. Force subsequent readers to reload;
 			// the deferred claim release also rereads before writing anything.
 			s.relays.loaded = false
@@ -244,6 +246,8 @@ func (s *Service) commitExpiredQuestionAnswer(ctx context.Context, st todoStore,
 			return errors.Join(errAcceptStore, err)
 		}
 		s.askTodos.list, s.relays.st = records, relay
+		s.relays.persisted = cloneRelayState(relay)
+		s.relays.rev++
 		inserted = added
 		if row != nil {
 			_, doneKeys, _ = s.setTodoRow(a.TodoID, *row, nil)
