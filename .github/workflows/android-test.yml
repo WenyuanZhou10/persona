@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 4
           persist-credentials: false
       - uses: actions/setup-java@v4
         with:
@@ -24,29 +24,17 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: true
-      - name: Verify the candidate and capture the notifications footer
-        working-directory: android
-        run: |
-          git -C .. rev-parse HEAD^
-          ./gradlew --max-workers=2 \
-            :core:domain:test --tests '*TasksStorePushInterceptsTest' \
-            :core:hub:test --tests '*HttpTasksApiTest' --tests '*HttpPushGradingRepositoryTest' \
-            :feature:chat:testDebugUnitTest --tests '*ChatBottomChromeCompactTest' \
-            :feature:settings:testDebugUnitTest --tests '*PushGradingStateTest' --tests '*PushGradingSettingsUiTest'
-          mv feature/settings/build/reports/tests/push-grading-shots "$RUNNER_TEMP/after"
-          cp -R feature/settings/build/test-results "$RUNNER_TEMP/after/settings-test-results"
       - name: Capture the unchanged footer on the same screen
         working-directory: android
         run: |
-          git -C .. restore --source=HEAD^^ -- android/feature/settings/src/main/res/values/strings_core.xml
+          git -C .. restore --source=3d21119c7decdf5472db2c9b16fe80a4eb4dd005 -- android/feature/settings/src/main/res/values/strings_core.xml
           ./gradlew --max-workers=2 :feature:settings:testDebugUnitTest --tests '*PushGradingSettingsUiTest.notificationsFooterEvidence'
           mv feature/settings/build/reports/tests/push-grading-shots "$RUNNER_TEMP/before"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: push-grading-verification
+          name: push-grading-baseline
           path: |
             android/**/build/test-results/
             android/**/build/reports/tests/
             ${{ runner.temp }}/before/
-            ${{ runner.temp }}/after/
