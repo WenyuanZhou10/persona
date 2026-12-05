@@ -118,6 +118,8 @@ export function useWorkspaceHistoryFeed({
     setState((prev) => {
       const sameFilter = prev.filterKey === filterKey;
       // Clear stale items immediately when switching direction/repo/search so previous direction rows never flash.
+      // Keep `fallback404` sticky within the same (owner, manager) scope until a 200 response clears it so
+      // fallback title hydration is not aborted and re-fetched across filter changes on older hubs.
       return {
         filterKey,
         items: sameFilter ? prev.items : [],
@@ -126,7 +128,7 @@ export function useWorkspaceHistoryFeed({
         loading: true,
         loadingMore: false,
         error: null,
-        fallback404: false,
+        fallback404: prev.fallback404,
       };
     });
 

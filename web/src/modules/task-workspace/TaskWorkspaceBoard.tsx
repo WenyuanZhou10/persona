@@ -472,27 +472,6 @@ export function TaskWorkspaceBoard({
     return map;
   }, [tasks]);
 
-  const visibleHydrateIds = useMemo(() => {
-    if (!board) return [];
-    const ids: string[] = [];
-    for (const group of board.status_groups) {
-      // Closed folds load full titles/metadata directly from `/modules/task-workspace/history` (zero N+1 detail fetches).
-      if (CLOSED_BUCKETS.has(group.key)) continue;
-      for (const entry of group.entries) {
-        ids.push(entry.todo_id);
-      }
-    }
-    return ids;
-  }, [board]);
-
-  const { hydratedById: hydratedTitles, resolveTaskTitle } = useTaskTitleHydration({
-    taskIds: visibleHydrateIds,
-    manager,
-    owner,
-    knownTasks: taskById,
-    maxBatch: MAX_COLD_HYDRATE,
-  });
-
   const directionLabelById = useMemo(() => {
     const map = new Map<string, string>();
     for (const d of directions) {
@@ -517,6 +496,74 @@ export function TaskWorkspaceBoard({
     }
     return map;
   }, [board, directionLabelById]);
+
+  const historyRefreshKey = refreshTick + localRefresh;
+
+  const doneFeed = useWorkspaceHistoryFeed({
+    enabled: doneOpen,
+    status: "done",
+    direction: doneDirectionFilter ?? undefined,
+    repositories: repositoryFilters,
+    q: debouncedHistoryQuery,
+    manager,
+    owner,
+    refreshKey: historyRefreshKey,
+  });
+
+  const cancelledFeed = useWorkspaceHistoryFeed({
+    enabled: cancelledOpen,
+    status: "cancelled",
+    repositories: repositoryFilters,
+    q: debouncedHistoryQuery,
+    manager,
+    owner,
+    refreshKey: historyRefreshKey,
+  });
+
+  const visibleHydrateIds = useMemo(() => {
+    if (!board) return [];
+    const ids: string[] = [];
+    for (const group of board.status_groups) {
+      if (CLOSED_BUCKETS.has(group.key)) {
+        // New hubs return full titles/metadata via `/modules/task-workspace/history` (zero N+1 detail fetches).
+        // Only hydrate visible closed entries when an older hub returns 404 and the fold is expanded.
+        if (group.key === "done" && doneOpen && doneFeed.fallback404) {
+          for (const entry of group.entries) {
+            if (doneDirectionFilter) {
+              const entryDirId = directionByTask.get(entry.todo_id)?.id?.trim() || UNCATEGORIZED_DIRECTION_KEY;
+              if (entryDirId !== doneDirectionFilter) continue;
+            }
+            ids.push(entry.todo_id);
+          }
+        } else if (group.key === "cancelled" && cancelledOpen && cancelledFeed.fallback404) {
+          for (const entry of group.entries) {
+            ids.push(entry.todo_id);
+          }
+        }
+        continue;
+      }
+      for (const entry of group.entries) {
+        ids.push(entry.todo_id);
+      }
+    }
+    return ids;
+  }, [
+    board,
+    doneOpen,
+    doneFeed.fallback404,
+    doneDirectionFilter,
+    cancelledOpen,
+    cancelledFeed.fallback404,
+    directionByTask,
+  ]);
+
+  const { hydratedById: hydratedTitles, resolveTaskTitle } = useTaskTitleHydration({
+    taskIds: visibleHydrateIds,
+    manager,
+    owner,
+    knownTasks: taskById,
+    maxBatch: MAX_COLD_HYDRATE,
+  });
 
   const reposByTask = useMemo(() => {
     const map = new Map<string, { id: string; label: string }[]>();
@@ -648,29 +695,6 @@ export function TaskWorkspaceBoard({
       }),
     [board, filteredDoneTasks, directionLabelById, uncategorizedLabel, normalizedQuery],
   );
-
-  const historyRefreshKey = refreshTick + localRefresh;
-
-  const doneFeed = useWorkspaceHistoryFeed({
-    enabled: doneOpen,
-    status: "done",
-    direction: doneDirectionFilter ?? undefined,
-    repositories: repositoryFilters,
-    q: debouncedHistoryQuery,
-    manager,
-    owner,
-    refreshKey: historyRefreshKey,
-  });
-
-  const cancelledFeed = useWorkspaceHistoryFeed({
-    enabled: cancelledOpen,
-    status: "cancelled",
-    repositories: repositoryFilters,
-    q: debouncedHistoryQuery,
-    manager,
-    owner,
-    refreshKey: historyRefreshKey,
-  });
 
   const boardDoneTotal = Math.max(board?.counts.done ?? 0, doneTasks.length);
   const boardCancelledTotal = Math.max(board?.counts.cancelled ?? 0, cancelledTasks.length);

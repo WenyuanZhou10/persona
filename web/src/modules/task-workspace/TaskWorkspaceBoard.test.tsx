@@ -4330,4 +4330,256 @@ describe("TaskWorkspaceDetailContext", () => {
     expect(host.querySelector('[data-testid="tw-cancelled-error"]')).toBeNull();
     expect(host.querySelector('[data-tw-task="f_cancel"]')).not.toBeNull();
   });
+
+  it("hydrates uncached closed entry titles only on 404 fallback and skips N+1 hydration when /history succeeds (P4-21b)", async () => {
+    const ACTIVE_ONLY_TASKS: TaskSummary[] = [
+      {
+        id: taskID("h_open"),
+        manager: taskManagerID("team-mgr"),
+        title: "Active work item" as never,
+        phase: "working",
+        updated_at: "2026-12-05T03:00:00Z",
+      },
+    ];
+
+    const CLOSED_UNCACHED_BOARD = {
+      status_groups: [
+        { key: "in_progress", total_count: 1, visible_count: 1, entries: [{ todo_id: "h_open" }] },
+        {
+          key: "done",
+          total_count: 2,
+          visible_count: 2,
+          entries: [{ todo_id: "h_done_rel" }, { todo_id: "h_done_infra" }],
+        },
+        {
+          key: "cancelled",
+          total_count: 1,
+          visible_count: 1,
+          entries: [{ todo_id: "h_cancel_uncached" }],
+        },
+      ],
+      direction_groups: [
+        {
+          direction_id: "dir_rel",
+          label: "Release",
+          counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 1, total: 2 },
+          todo_ids: ["h_open", "h_done_rel"],
+        },
+        {
+          direction_id: "dir_infra",
+          label: "Infra",
+          counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, done: 1, total: 1 },
+          todo_ids: ["h_done_infra"],
+        },
+      ],
+      project_groups: [],
+      pending_decisions: [],
+      sidebar_tree: [],
+      counts: {
+        needs_you: 0,
+        can_wait: 0,
+        in_progress: 1,
+        pending_review: 0,
+        waiting: 0,
+        todo: 0,
+        someday: 0,
+        done: 2,
+        cancelled: 1,
+        open_total: 1,
+      },
+    };
+
+    const hydratedDetailCalls: string[] = [];
+    const detailPayloads: Record<string, { title: string; updated_at: string; phase: "done" | "cancelled" }> = {
+      h_done_rel: {
+        title: "Shipped release notes",
+        updated_at: "2026-12-04T15:00:00Z",
+        phase: "done",
+      },
+      h_done_infra: {
+        title: "Upgraded Postgres image",
+        updated_at: "2026-12-04T12:00:00Z",
+        phase: "done",
+      },
+      h_cancel_uncached: {
+        title: "Dropped legacy cron job",
+        updated_at: "2026-12-03T18:00:00Z",
+        phase: "cancelled",
+      },
+    };
+
+    // Part 1: New hub returns /history 200 -> ZERO single-task detail hydration requests even when board has uncached closed entries.
+    let historyMode: "ok" | "404" = "ok";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/board") return json(CLOSED_UNCACHED_BOARD);
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({
+            directions: [
+              { id: "dir_rel", name: "Release" },
+              { id: "dir_infra", name: "Infra" },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") return json({ repositories: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/write-conflicts") return json({ conflicts: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/history") {
+          if (historyMode === "404") return json({ error: "not found" }, 404);
+          const status = url.searchParams.get("status") ?? "done";
+          if (status === "cancelled") {
+            return json({
+              items: [
+                {
+                  id: "h_cancel_uncached",
+                  title: "Dropped legacy cron job",
+                  phase: "cancelled",
+                  updated_at: "2026-12-03T18:00:00Z",
+                  direction_id: "",
+                  direction_label: "",
+                  part_of: "",
+                  parent_title: "",
+                },
+              ],
+              total_count: 1,
+            });
+          }
+          return json({
+            items: [
+              {
+                id: "h_done_rel",
+                title: "Shipped release notes",
+                phase: "done",
+                updated_at: "2026-12-04T15:00:00Z",
+                direction_id: "dir_rel",
+                direction_label: "Release",
+                part_of: "",
+                parent_title: "",
+              },
+              {
+                id: "h_done_infra",
+                title: "Upgraded Postgres image",
+                phase: "done",
+                updated_at: "2026-12-04T12:00:00Z",
+                direction_id: "dir_infra",
+                direction_label: "Infra",
+                part_of: "",
+                parent_title: "",
+              },
+            ],
+            total_count: 2,
+          });
+        }
+        const detailMatch = /^\/api\/v1\/tasks\/([^/]+)$/.exec(url.pathname);
+        if (detailMatch) {
+          const id = detailMatch[1]!;
+          hydratedDetailCalls.push(id);
+          const spec = detailPayloads[id];
+          if (spec) {
+            return json({
+              task: {
+                id,
+                manager: "team-mgr",
+                title: spec.title,
+                notes: "",
+                phase: spec.phase,
+                created_at: "2026-12-01T08:00:00Z",
+                updated_at: spec.updated_at,
+                done_at: spec.phase === "done" ? spec.updated_at : null,
+                quiet: false,
+                agents: [],
+              },
+              criteria: [],
+              rounds: [],
+              decisions: [],
+              links: [],
+            });
+          }
+        }
+        return json({});
+      }),
+    );
+
+    act(() =>
+      root.render(
+        <TaskWorkspaceBoard
+          manager="team-mgr"
+          detailManager="team-mgr"
+          tasks={ACTIVE_ONLY_TASKS}
+          canWrite
+          narrow={false}
+          refreshTick={0}
+          onSelectTask={vi.fn()}
+          onSwitchToBasic={vi.fn()}
+          onRefresh={vi.fn()}
+          detailPane={<div data-testid="detail-slot" />}
+        />,
+      ),
+    );
+    await flush();
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-done-fold"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-tw-task="h_done_rel"]')?.textContent).toContain("Shipped release notes");
+    expect(hydratedDetailCalls).toEqual([]);
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-cancelled-fold"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-tw-task="h_cancel_uncached"]')?.textContent).toContain("Dropped legacy cron job");
+    expect(hydratedDetailCalls).toEqual([]);
+
+    // Part 2: Old hub returns /history 404 on a fresh board mount -> expanding folds hydrates uncached titles instead of showing generic "Task".
+    act(() => root.unmount());
+    root = createRoot(host);
+    historyMode = "404";
+
+    act(() =>
+      root.render(
+        <TaskWorkspaceBoard
+          manager="team-mgr"
+          detailManager="team-mgr"
+          tasks={ACTIVE_ONLY_TASKS}
+          canWrite
+          narrow={false}
+          refreshTick={0}
+          onSelectTask={vi.fn()}
+          onSwitchToBasic={vi.fn()}
+          onRefresh={vi.fn()}
+          detailPane={<div data-testid="detail-slot" />}
+        />,
+      ),
+    );
+    await flush();
+    expect(hydratedDetailCalls).toEqual([]);
+
+    // Clicking dir_rel's ✓ Done 1 shortcut expands Completed scoped to Release: only h_done_rel is hydrated first.
+    const relDoneBtn = host.querySelector<HTMLButtonElement>(
+      '[data-testid="tw-direction-done-count"][data-direction-id="dir_rel"]',
+    )!;
+    act(() => relDoneBtn.click());
+    await flush();
+    expect(hydratedDetailCalls).toEqual(["h_done_rel"]);
+    const doneRelRow = host.querySelector<HTMLElement>('[data-tw-task="h_done_rel"]')!;
+    expect(doneRelRow.querySelector('[data-testid="tw-task-title"]')?.textContent).toBe("Shipped release notes");
+    expect(doneRelRow.querySelector('[data-testid="tw-history-time"]')?.textContent).toBeTruthy();
+
+    // Switching dropdown to All directions hydrates the remaining visible done entry (h_done_infra) without abort/retry.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-done-direction-trigger"]')!.click());
+    await flush();
+    act(() => document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')[0]!.click());
+    await flush();
+    expect(hydratedDetailCalls).toEqual(["h_done_rel", "h_done_infra"]);
+    const doneInfraRow = host.querySelector<HTMLElement>('[data-tw-task="h_done_infra"]')!;
+    expect(doneInfraRow.querySelector('[data-testid="tw-task-title"]')?.textContent).toBe("Upgraded Postgres image");
+    expect(doneInfraRow.querySelector('[data-testid="tw-history-time"]')?.textContent).toBeTruthy();
+
+    // Expanding Cancelled on old hub hydrates h_cancel_uncached and renders its real title and timestamp.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-cancelled-fold"]')!.click());
+    await flush();
+    expect(hydratedDetailCalls).toEqual(["h_done_rel", "h_done_infra", "h_cancel_uncached"]);
+    const cancelledRow = host.querySelector<HTMLElement>('[data-tw-task="h_cancel_uncached"]')!;
+    expect(cancelledRow.querySelector('[data-testid="tw-task-title"]')?.textContent).toBe("Dropped legacy cron job");
+    expect(cancelledRow.querySelector('[data-testid="tw-history-time"]')?.textContent).toBeTruthy();
+  });
 });
