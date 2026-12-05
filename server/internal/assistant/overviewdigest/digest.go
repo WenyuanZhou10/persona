@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -99,18 +100,16 @@ func NormalizeAxis(axis string) string {
 	}
 }
 
-// ParseLimit parses the Top-N query limit; an empty/invalid value yields 0 (Build applies the default).
+// ParseLimit parses the Top-N query limit; an empty/invalid/negative/overflow value yields 0 (Build applies the
+// default). strconv.Atoi rejects oversized numbers instead of wrapping a manual digit loop.
 func ParseLimit(raw string) int {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return 0
 	}
-	n := 0
-	for _, r := range raw {
-		if r < '0' || r > '9' {
-			return 0
-		}
-		n = n*10 + int(r-'0')
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0
 	}
 	return n
 }
@@ -134,7 +133,7 @@ func Build(in assistantwire.OverviewDigestInput) assistantwire.OverviewDigest {
 		limit = MaxTopN
 	}
 
-	d := assistantwire.OverviewDigest{Axis: axis}
+	d := assistantwire.OverviewDigest{Axis: axis, GeneratedAt: now}
 
 	// Blocked-child counts from part_of edges among open rows (the same edge the board folding uses).
 	childCounts := make(map[string]int, len(in.Items))
@@ -186,12 +185,16 @@ func Build(in assistantwire.OverviewDigestInput) assistantwire.OverviewDigest {
 	}
 
 	slices.SortFunc(candidates, comparePriority)
-	if len(candidates) > limit {
-		candidates = candidates[:limit]
+	// Keep the full sorted list for cluster TopItemIDs: truncating before clustering would leave clusters whose
+	// items rank past the Top-N limit without their top ids. Only the wire TopN slice is truncated.
+	allCandidates := candidates
+	topN := allCandidates
+	if len(topN) > limit {
+		topN = topN[:limit]
 	}
-	d.TopN = candidates
+	d.TopN = topN
 
-	d.Clusters = buildClusters(in.Items, axis, now, in.CategoryNames, in.DirectionNames, clusterScore, candidates)
+	d.Clusters = buildClusters(in.Items, axis, now, in.CategoryNames, in.DirectionNames, clusterScore, allCandidates)
 
 	d.Totals = &assistantwire.OverviewDigestTotals{
 		Items:          len(in.Items),
@@ -453,11 +456,17 @@ func buildClusters(items []assistantwire.OverviewDigestItem, axis string, now ti
 		if it.BoardBucket == string(assistantwire.TodoBoardSectionKeyNeedsYou) {
 			g.cluster.NeedsYou++
 		}
+		// Board buckets keep the full population (done/cancelled are useful state distribution); the age and
+		// lifecycle charts describe the active workload, so closed historical rows are excluded (B3c).
 		bucket := strings.TrimSpace(it.BoardBucket)
 		if bucket == "" {
 			bucket = LifecycleUnset
 		}
 		g.buckets[bucket]++
+		if !it.Open {
+			continue
+		}
+		g.cluster.Open++
 		state := strings.TrimSpace(string(it.LifecycleState))
 		if state == "" {
 			state = LifecycleUnset

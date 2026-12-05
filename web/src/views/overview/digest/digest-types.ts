@@ -41,6 +41,7 @@ export interface DigestCluster {
   label?: string;
   axis?: string;
   total: number;
+  open?: number;
   score?: number;
   needs_you?: number;
   buckets?: Record<string, number>;

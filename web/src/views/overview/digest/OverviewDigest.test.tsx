@@ -41,11 +41,12 @@ const fixture: DigestData = {
       key: "cat_eng",
       label: "Engineering",
       total: 2,
+      open: 1,
       needs_you: 1,
       buckets: { needs_you: 1, done: 1 },
       age_buckets: { d1_7: 2 },
     },
-    { key: "ungrouped", total: 1 },
+    { key: "ungrouped", total: 1, open: 1 },
   ],
   totals: { waiting_on_owner: 1, top_n: 1, clusters: 2 },
 };
@@ -83,6 +84,7 @@ describe("OverviewDigest", () => {
     expect(host.textContent).toContain("决策卡");
     expect(host.textContent).toContain("1 天");
     expect(host.textContent).toContain("Engineering");
+    expect(host.textContent).toContain("1 活跃");
     expect(host.textContent).toContain("2 项");
     expect(host.querySelector('[data-testid="digest-charts"]')).not.toBeNull();
     expect(host.querySelector('a[data-digest-item="todo_ask_1"]')?.getAttribute("href")).toBe("/todos?id=todo_ask_1");

@@ -8,6 +8,7 @@
   "axis_project": "Project",
   "cluster_ungrouped": "Ungrouped",
   "cluster_total": "{count} items",
+  "cluster_open": "{count} open",
   "cluster_needs_you": "{count} needs you",
   "blocked_badge": "blocks {count} children",
   "loading": "Building the overview digest…",

@@ -8,6 +8,7 @@
   "axis_project": "项目",
   "cluster_ungrouped": "未分组",
   "cluster_total": "{count} 项",
+  "cluster_open": "{count} 活跃",
   "cluster_needs_you": "{count} 待你",
   "blocked_badge": "阻塞 {count} 子项",
   "loading": "正在汇总总览摘要…",

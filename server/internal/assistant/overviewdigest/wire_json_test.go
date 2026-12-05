@@ -53,6 +53,7 @@ func TestWireJSONShape(t *testing.T) {
 	}
 	text := string(raw)
 	for _, want := range []string{
+		`"generated_at":"2026-12-05T12:00:00Z"`,
 		`"id":"todo_ask_wire"`,
 		`"kind":"ask"`,
 		`"lifecycle_state":"needs_recheck"`,
@@ -69,6 +70,10 @@ func TestWireJSONShape(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("wire JSON missing %s\n%s", want, text)
 		}
+	}
+	// GeneratedAt is always the supplied clock (B3a); zero time must never leak.
+	if strings.Contains(text, `"generated_at":"0001-01-01`) {
+		t.Errorf("zero generated_at leaked: %s", text)
 	}
 	// The ask item has no due clock: no zero-time serialization.
 	if strings.Contains(text, `"due_at":"0001-01-01`) {

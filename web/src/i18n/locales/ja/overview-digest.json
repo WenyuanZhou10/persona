@@ -8,6 +8,7 @@
   "axis_project": "プロジェクト",
   "cluster_ungrouped": "未分類",
   "cluster_total": "{count} 件",
+  "cluster_open": "{count} 件進行中",
   "cluster_needs_you": "{count} 件があなた待ち",
   "blocked_badge": "子項目 {count} 件をブロック",
   "loading": "概要ダイジェストを集計中…",

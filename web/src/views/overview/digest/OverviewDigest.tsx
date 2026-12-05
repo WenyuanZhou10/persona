@@ -95,7 +95,7 @@ export function OverviewDigest() {
     <section data-overview-digest className="mt-10" aria-labelledby="overview-digest-title">
       <Rule
         title={t("overview-digest.title")}
-        count={digest?.totals?.waiting_on_owner ?? topN.length}
+        count={digest?.totals?.top_n ?? topN.length}
         tone="text-status-needs-ink"
       />
       <h2 id="overview-digest-title" className="sr-only">
@@ -163,8 +163,11 @@ export function OverviewDigest() {
                           </span>
                         ) : null}
                       </div>
-                      <div className="mt-1 text-meta text-ink-3">
-                        {t("overview-digest.cluster_total", { count: c.total })}
+                      <div className="mt-1 flex flex-wrap items-baseline gap-x-2 text-meta text-ink-3">
+                        <span className="font-medium text-ink-2">
+                          {t("overview-digest.cluster_open", { count: c.open ?? c.total })}
+                        </span>
+                        <span>{t("overview-digest.cluster_total", { count: c.total })}</span>
                       </div>
                     </button>
                   );

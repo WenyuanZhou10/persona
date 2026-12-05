@@ -445,11 +445,15 @@ func TestClusterAxes(t *testing.T) {
 		if eng.Buckets["needs_you"] != 1 || eng.Buckets["in_progress"] != 1 || eng.Buckets["done"] != 1 {
 			t.Fatalf("eng buckets = %+v", eng.Buckets)
 		}
-		if eng.Lifecycle["expired"] != 1 || eng.Lifecycle["active"] != 2 {
+		if eng.Open != 2 {
+			t.Fatalf("eng open = %d, want 2 (t1/t2 open; t4 closed)", eng.Open)
+		}
+		// B3c: lifecycle counts open rows only: t1 expired + t2 active; the closed t4 (active) is excluded.
+		if eng.Lifecycle["expired"] != 1 || eng.Lifecycle["active"] != 1 {
 			t.Fatalf("eng lifecycle = %+v", eng.Lifecycle)
 		}
-		// ages: t1 2h -> lt_1d; t2 10d -> d7_30; t4 100d -> gt_30d
-		if eng.AgeBuckets["lt_1d"] != 1 || eng.AgeBuckets["d7_30"] != 1 || eng.AgeBuckets["gt_30d"] != 1 {
+		// ages open-only: t1 2h -> lt_1d; t2 10d -> d7_30; the closed t4 (100d) must not add gt_30d.
+		if eng.AgeBuckets["lt_1d"] != 1 || eng.AgeBuckets["d7_30"] != 1 || eng.AgeBuckets["gt_30d"] != 0 {
 			t.Fatalf("eng ages = %+v", eng.AgeBuckets)
 		}
 		life := byKey["cat_life"]

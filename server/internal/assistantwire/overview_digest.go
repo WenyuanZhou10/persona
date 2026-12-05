@@ -44,8 +44,8 @@ const (
 // OverviewDigest is the whole answer of GET /api/v1/assistant/overview-digest. Every field is omitempty so an
 // older client or a newer manager rolling back keeps parsing the parts it knows.
 type OverviewDigest struct {
-	// GeneratedAt is the deterministic as-of instant the scoring used (the request clock, UTC).
-	GeneratedAt time.Time `json:"generated_at,omitempty"`
+	// GeneratedAt is the deterministic as-of instant the scoring used (the request clock, UTC); always set.
+	GeneratedAt time.Time `json:"generated_at,omitzero"`
 	// Axis is the grouping axis Clusters was built with: category, direction or project.
 	Axis string `json:"axis,omitempty"`
 	// TopN is the ranked priority list, highest score first; only items carrying a hard signal qualify.
@@ -156,6 +156,8 @@ type OverviewCluster struct {
 	Axis string `json:"axis,omitempty"`
 	// Total is every wired item in the group (open and closed).
 	Total int `json:"total"`
+	// Open is the number of still-open items in the group (the card's primary active count).
+	Open int `json:"open,omitempty"`
 	// Score is the sum of the open items' priority scores, for deterministic urgency ordering.
 	Score int `json:"score,omitempty"`
 	// NeedsYou is the count in the needs_you board bucket.
