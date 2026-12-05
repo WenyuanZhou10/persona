@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
@@ -28,9 +29,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
+	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -336,10 +339,8 @@ type Service struct {
 	stopping atomic.Bool
 	// shutdownDrain overrides defaultShutdownDrainTimeout in tests (0 uses the default).
 	shutdownDrain time.Duration
-	// onWriterLeaseLost is invoked at most once when a state write's fence rejection confirms lease loss.
-	onWriterLeaseLost     atomic.Pointer[func()]
-	writerLeaseLostOnce   sync.Once
-	writerLeaseReclaiming atomic.Bool
+	// writerLease: the handler a state write's confirmed lease loss calls, at most once, and its reclaim guard.
+	writerLease writerlease.Watch
 
 	// interrupts: the interrupted receipts re-sent when their tasks change (interruptions.go).
 	interrupts interruptBook
@@ -372,7 +373,6 @@ type Service struct {
 	handovers        handoverBook           // relay_handover.go: the owner's words handed to and from a direction's lead
 	avail            availBook              // availability.go
 	quiet            quietBook              // quiet.go
-	taskFileBook     taskFileBook           // task_files.go: the files tasks handed over, by todo id
 	supervise        superviseBook          // supervise_signals.go
 	progress         progressBook           // supervise_progress.go
 	stuck            stuckBook              // stuck_watch.go
@@ -526,7 +526,7 @@ type Service struct {
 	quietRuns            quietRunBook              // scheduled runs with nothing to report (schedule_quiet.go)
 	nextSug              nextSuggestBook           // suggest_next.go: the hub-made next-message suggestions
 	askUp                escalationBook            // cards that reached the user through an escalation (ask_route.go), under fleet.mu
-	qTimeout             questionTimeoutBook       // due questions left waiting for the owner (ask_timeout.go)
+	qTimeout             asktimeout.Book           // due questions left waiting for the owner (ask_timeout.go)
 	// delegateHook stands in for Delegate in tests (fleet_delegate.go).
 	delegateHook func(context.Context, DelegateParams) (DelegateResult, error)
 	// fleetEnded, when set, sees every card's end the channels are told (tests).
@@ -702,7 +702,7 @@ func New(o Options) *Service {
 	reg.Register(externalSourceRoutes{service: s})
 	reg.Register(externalWatchRoutes{service: s})
 	reg.Register(integrationRoutes{s: s})
-	reg.Register(ownerWordsModule{s: s}) // owner_messages, a component of its own (owner_agent_words.go)
+	reg.Register(source.NewModule(ownerWordsHost{s})) // owner_messages (ownerwords/source; its host: owner_agent_words.go)
 	s.resourceRoutes()
 	s.repositoryRoutes()
 	s.repoMirrorRoutes()

@@ -33,6 +33,7 @@ func (m Module) Register(h modapi.Host) error {
 		handle  http.HandlerFunc
 	}{
 		{"GET " + modapi.TaskWorkspacePath + "/board", boardHandler(todos, h.Logf)},
+		{"GET " + modapi.TaskWorkspacePath + "/history", historyHandler(todos, h.Logf)},
 		{"GET " + modapi.TaskWorkspacePath + "/health", func(w http.ResponseWriter, _ *http.Request) {
 			if tasks == nil || todos == nil || !tasks.FleetReady() || !todos.InventoryLoaded() {
 				http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
@@ -84,8 +85,19 @@ func (m Module) Register(h modapi.Host) error {
 			return err
 		}
 	}
+	// The triage of the owner's words into the workspace's tasks runs only while this module is loaded: its loop is
+	// this job, and with no module running it the core's triage answers unavailable (docs/assistant/owner-utterances.md
+	// "Triage").
+	if words := h.OwnerUtterances(); words != nil {
+		if err := h.AddBackgroundJob(ownerWordsTriageJob, words.RunOwnerUtteranceTriage); err != nil {
+			return err
+		}
+	}
 	return nil
 }
+
+// ownerWordsTriageJob is the background job that runs the triage of the owner's words.
+const ownerWordsTriageJob = "owner-words-triage"
 
 func ownerRoute(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

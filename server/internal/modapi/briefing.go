@@ -25,7 +25,7 @@ type Ports struct {
 	Prompts  PromptPort
 	// WeeklyReview is the weekly-review module's (weekly_review.go).
 	WeeklyReview WeeklyReviewPort
-	// OwnerUtterances is the queue of the owner's own words (owner_utterances.go); no module reads it yet.
+	// OwnerUtterances is the queue of the owner's own words and its triage (owner_utterances.go).
 	OwnerUtterances OwnerUtterancePort
 }
 
@@ -56,6 +56,8 @@ type TodoPort interface {
 	InventoryLoaded() bool
 	Personal() PersonalTodoPort
 	WorkspaceBoard(ctx context.Context, query WorkspaceBoardQuery) (*WorkspaceBoard, error)
+	// WorkspaceHistory reports whether the module can issue a cursor from the last row of the page.
+	WorkspaceHistory(ctx context.Context, query WorkspaceHistoryQuery) (page WorkspaceHistoryPage, more bool, err error)
 	WorkspaceConfig() WorkspaceConfigPort
 	WorkspaceOrchestration() WorkspaceOrchestrationPort
 	WorkspaceGovernance() WorkspaceGovernancePort

@@ -8,6 +8,7 @@
   "feature": "module.task-workspace",
   "hub_routes": [
     "GET /api/v1/modules/task-workspace/board",
+    "GET /api/v1/modules/task-workspace/history",
     "GET /api/v1/modules/task-workspace/health",
     "GET /api/v1/modules/task-workspace/capabilities",
     "GET /api/v1/modules/task-workspace/directions",
@@ -41,6 +42,7 @@
     "POST /api/v1/modules/task-workspace/retitle",
     "GET /api/v1/modules/task-workspace/tasks/{id}/trace"
   ],
+  "background_jobs": ["owner-words-triage"],
   "mcp_tools": [
     "workspace_directions",
     "workspace_repositories",
