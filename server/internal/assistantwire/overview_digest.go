@@ -157,7 +157,7 @@ type OverviewCluster struct {
 	// Total is every wired item in the group (open and closed).
 	Total int `json:"total"`
 	// Open is the number of still-open items in the group (the card's primary active count).
-	Open int `json:"open,omitempty"`
+	Open int `json:"open"`
 	// Score is the sum of the open items' priority scores, for deterministic urgency ordering.
 	Score int `json:"score,omitempty"`
 	// NeedsYou is the count in the needs_you board bucket.
