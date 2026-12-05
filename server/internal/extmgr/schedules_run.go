@@ -7,12 +7,17 @@
 // retry with the same run id and the next attempt, a missed cron skip, or a crashed lease recorded interrupted.
 //
 // A claimed dispatch runs in its own goroutine (at most scheduleMostRunning across all extensions, at most one per
-// job): it stamps the start, calls `schedule.run` on the extension's own program through the host process (which
-// wakes an on_call program exactly like any other call), classifies the outcome into a stored record that keeps only
-// an error code, asks planFinish for the durable retry delay, and finishes the run fenced by the lease token. A
-// finish whose token no longer owns the row (a replaced manager, or a lease the next claim already took) writes
-// nothing and the log marks the line `(lease lost)`. When the run's context is done (a planned stop), the finish uses
-// a fresh two-second context so the lease is released at once instead of waiting out the three-minute lease.
+// job): it stamps the start and only calls `schedule.run` after StartExtensionScheduleRun confirms the lease token
+// still fences the row. On a lost fence (the row deleted by an uninstall/rename, or the lease reclaimed) or a Start
+// error, the program is never called and the attempt is finalized interrupted through the token-fenced Finish, which
+// writes only while the token still matches. A confirmed call goes to the extension's own program through the host
+// process (which wakes an on_call program exactly like any other call), classifies the outcome into a stored record
+// that keeps only an error code, asks planFinish for the durable retry delay, and finishes the run fenced by the
+// lease token. A finish whose token no longer owns the row (a replaced manager, or a lease the next claim already
+// took) writes nothing and the log marks the line `(lease lost)`. When the run's context is done (a planned stop),
+// the finish uses a fresh two-second context so the lease is released at once instead of waiting out the
+// three-minute lease. The loop and every dispatch are tracked by the scheduler's WaitGroup; Manager.Run stops
+// admitting claims on shutdown and joins them through their fenced finishes before returning.
 //
 // Mesh members never claim: the same isMember gate the assistant's schedule loop uses.
 package extmgr
@@ -27,6 +32,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 // scheduleRunMethod is the hub -> program method of the schedules point (schema/extension/schedule.schema.json). It
@@ -97,6 +103,11 @@ func (s *scheduler) runDue(ctx context.Context) {
 	if h.isMember() {
 		return
 	}
+	// A planned shutdown has begun: admit no new claims. Dispatches already launched are joined
+	// by Manager.Run through waitRuns.
+	if s.isStopping() {
+		return
+	}
 	ss := s.storeFor(h)
 	if ss == nil {
 		return
@@ -109,6 +120,9 @@ func (s *scheduler) runDue(ctx context.Context) {
 	}
 	loc := h.userLocation()
 	for _, row := range rows {
+		if s.isStopping() {
+			return
+		}
 		key := row.ExtensionScheduleKey
 		if !row.PausedAt.IsZero() {
 			continue
@@ -159,6 +173,10 @@ func (s *scheduler) runDue(ctx context.Context) {
 			s.endRunSlot(key)
 			continue
 		}
+		// Count the dispatch before launching so Manager.Run's shutdown Wait joins it. The Add
+		// happens while the loop's own runWG item is still outstanding (or the test driver is
+		// the caller), so Wait can never observe a zero counter that later gains an Add.
+		s.runWG.Add(1)
 		go s.dispatch(ctx, job, row2, token)
 	}
 }
@@ -189,18 +207,28 @@ func (s *scheduler) endRunSlot(key db.ExtensionScheduleKey) {
 
 // dispatch runs one claimed occurrence to its fenced finish. It is the only place a schedule.run call is made.
 func (s *scheduler) dispatch(ctx context.Context, job scheduleJob, row db.ExtensionScheduleRow, token string) {
+	// runWG.Done runs after endRunSlot (defers are LIFO): the per-key slot is released first,
+	// then the lifecycle counter, so a shutdown Wait joins the fully finished dispatch.
+	defer s.runWG.Done()
 	key := row.ExtensionScheduleKey
 	defer s.endRunSlot(key)
 	h := s.h
 	ss := s.storeFor(h)
 
 	started := s.now()
-	if ok, err := ss.StartExtensionScheduleRun(ctx, key, token, started); err != nil {
-		h.logf("extension schedules: start %s/%s run %s: %v", key.Extension, key.Contribution, row.RunID, err)
-	} else if !ok {
-		// The fence token is no longer the row's lease (a replaced manager or a lost race). The call still runs
-		// only if this goroutine owns the claim; the finish below is fenced and will report lease lost.
-		h.logf("extension schedules: start %s/%s run %s has no live fence", key.Extension, key.Contribution, row.RunID)
+	startOK, startErr := ss.StartExtensionScheduleRun(ctx, key, token, started)
+	if startErr != nil {
+		h.logf("extension schedules: start %s/%s run %s: %v", key.Extension, key.Contribution, row.RunID, startErr)
+	}
+	if startErr != nil || !startOK {
+		// The lease fence was not confirmed. Never invoke the program: a stale scheduler that
+		// lost its lease — the old row deleted during a rename while the id canonicalizes to the
+		// successor, or an expired lease reclaimed by a replacement — must not make an
+		// unleased, unrecorded call. Finalize the attempt as interrupted only while our token
+		// still fences the row; the fenced Finish is a no-op when the row was deleted or the
+		// token was replaced, and the competing transition owns the row.
+		s.finishFenceNotConfirmed(ctx, job, row, token, started)
+		return
 	}
 
 	params := wire.ScheduleRunParams{
@@ -222,31 +250,75 @@ func (s *scheduler) dispatch(ctx context.Context, job scheduleJob, row db.Extens
 	s.mu.Lock()
 	_, runnable := s.jobs[key]
 	s.mu.Unlock()
+	if !runnable && status == extwire.ExtensionScheduleRunStatusOk {
+		// The job was disabled, switched off, removed or renamed while the call was in flight:
+		// the latest reconcile removed it from the runnable map and the disable/delete
+		// transition owns the row. The in-flight attempt is accounted interrupted (the slice's
+		// "a run in flight finishes interrupted" acceptance) rather than a clean completion.
+		status = extwire.ExtensionScheduleRunStatusInterrupted
+	}
 	retryAt := planFinish(job.trigger, status, skip, row.Attempt, runnable, finished)
 	record := scheduleRecord(row.RunID, row.RunDue, started, finished, status, row.Attempt, code, skip)
 
-	// A planned stop or a canceled test context ends the call with ctx done. Write the finish on a detached context
-	// with a short budget so the lease is released (and a durable retry can start at once) instead of waiting out
-	// the three-minute lease. A still-live ctx keeps the loop's background pool role and deadline behavior.
+	ok, finishErr := s.finishRun(ctx, ss, key, token, record, retryAt)
+	if finishErr != nil {
+		h.logf("extension schedules: finish %s/%s run %s: %v", key.Extension, key.Contribution, row.RunID, finishErr)
+	}
+	logScheduleVerdict(h, job, row, status, row.Attempt, started, finished, ok)
+}
+
+// finishFenceNotConfirmed closes a claimed occurrence whose StartExtensionScheduleRun did not
+// confirm the lease token. It writes an interrupted record through the same token-fenced
+// Finish: when the fence is still ours (for example Start hit a transient store error) the
+// record lands and the lease is released, with a durable retry planned per planFinish; when
+// the row was deleted or the lease reclaimed, Finish returns false and writes nothing.
+func (s *scheduler) finishFenceNotConfirmed(ctx context.Context, job scheduleJob, row db.ExtensionScheduleRow,
+	token string, started time.Time) {
+	key := row.ExtensionScheduleKey
+	h := s.h
+	ss := s.storeFor(h)
+	finished := s.now()
+	status := extwire.ExtensionScheduleRunStatusInterrupted
+	// The call never reached the program; the record keeps the claim's run identity and the
+	// short span from the dispatch start to this safe finalize.
+	record := scheduleRecord(row.RunID, row.RunDue, started, finished, status, row.Attempt, "", "")
+	s.mu.Lock()
+	_, runnable := s.jobs[key]
+	s.mu.Unlock()
+	retryAt := planFinish(job.trigger, status, "", row.Attempt, runnable, finished)
+	ok, finishErr := s.finishRun(ctx, ss, key, token, record, retryAt)
+	if finishErr != nil {
+		h.logf("extension schedules: finish %s/%s run %s: %v", key.Extension, key.Contribution, row.RunID, finishErr)
+	}
+	logScheduleVerdict(h, job, row, status, row.Attempt, started, finished, ok)
+}
+
+// finishRun writes the run record fenced by token. When the run's own context has ended (a
+// planned stop or a canceled test context), the write runs on a detached context with a short
+// budget so the lease is released at once instead of waiting out the three-minute lease; the
+// caller's WaitGroup join in Manager.Run waits for this write to complete.
+func (s *scheduler) finishRun(ctx context.Context, ss scheduleStore, key db.ExtensionScheduleKey, token string,
+	record json.RawMessage, retryAt time.Time) (bool, error) {
 	finishCtx := ctx
 	if ctx.Err() != nil {
 		var cancel context.CancelFunc
 		finishCtx, cancel = context.WithTimeout(context.Background(), scheduleFinishWriteBudget)
 		defer cancel()
 	}
-	ok, finishErr := ss.FinishExtensionScheduleRun(finishCtx, key, token, record, retryAt)
-	if finishErr != nil {
-		h.logf("extension schedules: finish %s/%s run %s: %v", key.Extension, key.Contribution, row.RunID, finishErr)
-	}
+	return ss.FinishExtensionScheduleRun(finishCtx, key, token, record, retryAt)
+}
 
-	// One verdict line per run with ids, state and the two latency numbers only. The call error's message is never
-	// logged: it may contain private extension text (design 7.5/13).
+// logScheduleVerdict writes the one verdict line per run with ids, state and the two latency
+// numbers only. The call error's message is never logged: it may contain private extension
+// text (design 7.5/13). finishOK is false when the token no longer owns the row.
+func logScheduleVerdict(h *Manager, job scheduleJob, row db.ExtensionScheduleRow,
+	status extwire.ExtensionScheduleRunStatus, attempt int, started, finished time.Time, finishOK bool) {
 	startDelayMS := started.Sub(row.RunDue).Milliseconds()
 	ranMS := finished.Sub(started).Milliseconds()
 	leaseLost := ""
-	if !ok {
+	if !finishOK {
 		leaseLost = " (lease lost)"
 	}
 	h.logf("extension %s: schedule %s run %s %s attempt %d (start delay %d ms, ran %d ms)%s",
-		job.ext, job.item.ID, row.RunID, status, row.Attempt, startDelayMS, ranMS, leaseLost)
+		job.ext, job.item.ID, row.RunID, status, attempt, startDelayMS, ranMS, leaseLost)
 }

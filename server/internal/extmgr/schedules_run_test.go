@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -842,4 +843,485 @@ func mustRawRecords(t *testing.T, runs json.RawMessage) []json.RawMessage {
 		t.Fatalf("decode raw records %s: %v", string(runs), err)
 	}
 	return records
+}
+
+// scheduleStartHookStore wraps a scheduleStore and runs beforeStart inside StartExtensionScheduleRun,
+// letting a test deterministically create the fence-loss race (the row deleted by an uninstall or
+// rename, or the lease expired and reclaimed by a replacement) in the gap between the claim and the
+// start stamp.
+type scheduleStartHookStore struct {
+	scheduleStore
+	beforeStart func(key db.ExtensionScheduleKey, token string)
+	startCalls  atomic.Int32
+}
+
+func (w *scheduleStartHookStore) StartExtensionScheduleRun(ctx context.Context, key db.ExtensionScheduleKey,
+	token string, at time.Time) (bool, error) {
+	w.startCalls.Add(1)
+	if w.beforeStart != nil {
+		w.beforeStart(key, token)
+	}
+	return w.scheduleStore.StartExtensionScheduleRun(ctx, key, token, at)
+}
+
+// scheduleStartErrorStore makes StartExtensionScheduleRun fail without touching the wrapped store,
+// simulating a transient store error after the claim took the fence.
+type scheduleStartErrorStore struct {
+	scheduleStore
+	startErr error
+}
+
+func (w *scheduleStartErrorStore) StartExtensionScheduleRun(context.Context, db.ExtensionScheduleKey,
+	string, time.Time) (bool, error) {
+	return false, w.startErr
+}
+
+// waitScheduleDispatchIdle waits until the scheduler has no dispatch slot and the start hook ran at
+// least once; the fence-lost dispatch finishes without the record-wait helper because its fenced
+// finish may deliberately write nothing (the row is gone or the token replaced).
+func waitScheduleDispatchIdle(t *testing.T, s *scheduler, hook *scheduleStartHookStore) {
+	t.Helper()
+	waitLong(t, "the fence-gated dispatch to finish", func() bool {
+		return s.scheduleInflight() == 0 && hook.startCalls.Load() >= 1
+	})
+}
+
+// A Start that reports the fence is gone because the row was deleted (an uninstall or a rename's
+// old-id delete, while the id canonicalizes to the successor) must block the schedule.run call and
+// must not resurrect or write the deleted row: the fenced finalize is a no-op.
+func TestScheduleRunStartFenceLostAfterDeleteMakesNoCall(t *testing.T) {
+	h := newTestManager(t)
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	key := scheduleKey("fence-delete", "job")
+	trig := scheduleTrigger{every: 5}
+	seedSchedulerJob(s, key, trig, wire.ScheduleItem{ID: "job", EveryMinutes: 5})
+	base := clk.now()
+	if err := mem.ArmExtensionSchedule(context.Background(), db.ExtensionScheduleRow{
+		ExtensionScheduleKey: key, InstalledAt: base, Trigger: trig.canonical(), NextDue: base,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	race := &scheduleStartHookStore{
+		scheduleStore: mem,
+		beforeStart: func(k db.ExtensionScheduleKey, _ string) {
+			// The rename/uninstall transition deletes the old id's rows before the stale dispatch starts.
+			if err := mem.DeleteExtensionSchedules(context.Background(), k.Extension); err != nil {
+				t.Errorf("delete race row: %v", err)
+			}
+		},
+	}
+	s.setStore(race)
+	var calls atomic.Int32
+	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+		calls.Add(1)
+		return nil, false
+	}
+
+	s.runDue(context.Background())
+	waitScheduleDispatchIdle(t, s, race)
+
+	if calls.Load() != 0 {
+		t.Fatalf("the program was called %d times after the start fence was lost to a delete", calls.Load())
+	}
+	rows, err := mem.ExtensionSchedules(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("the deleted row must not be resurrected by the stale dispatch: %+v", rows)
+	}
+}
+
+// A Start whose token no longer owns the row because the lease expired and a replacement claimed the
+// occurrence must block the stale call; the stale fenced finalize writes nothing, so the
+// replacement's crash/retry history is not duplicated.
+func TestScheduleRunStartFenceReclaimedMakesNoCall(t *testing.T) {
+	h := newTestManager(t)
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	key := scheduleKey("fence-reclaim", "job")
+	trig := scheduleTrigger{every: 5, durable: true}
+	seedSchedulerJob(s, key, trig, wire.ScheduleItem{ID: "job", EveryMinutes: 5, Durable: true})
+	base := clk.now()
+	if err := mem.ArmExtensionSchedule(context.Background(), db.ExtensionScheduleRow{
+		ExtensionScheduleKey: key, InstalledAt: base, Trigger: trig.canonical(), NextDue: base,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	race := &scheduleStartHookStore{
+		scheduleStore: mem,
+		beforeStart: func(k db.ExtensionScheduleKey, tokenA string) {
+			// The old lease runs out on the clock and the replacement manager claims the same
+			// durable occurrence as attempt 2 under a fresh token.
+			clk.advance(scheduleLease + time.Second)
+			claimed, dispatch, err := mem.ClaimExtensionSchedule(context.Background(), k, "replacement-token",
+				scheduleLease, planClaim(trig, time.UTC, newScheduleRunID))
+			if err != nil || !dispatch {
+				t.Fatalf("replacement reclaim claim: dispatch=%v err=%v row=%+v", dispatch, err, claimed)
+			}
+			if claimed.LeaseToken != "replacement-token" || claimed.Attempt != 2 || claimed.RunID == "" {
+				t.Fatalf("replacement reclaim row wrong: %+v", claimed)
+			}
+		},
+	}
+	s.setStore(race)
+	var calls atomic.Int32
+	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+		calls.Add(1)
+		return nil, false
+	}
+
+	s.runDue(context.Background())
+	waitScheduleDispatchIdle(t, s, race)
+
+	if calls.Load() != 0 {
+		t.Fatalf("the stale scheduler called schedule.run %d times after losing the lease", calls.Load())
+	}
+	row := memScheduleRow(t, mem, key)
+	if row.LeaseToken != "replacement-token" || row.Attempt != 2 {
+		t.Fatalf("the replacement's fence must stand untouched: %+v", row)
+	}
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 1 || recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted || recs[0].Attempt != 1 {
+		t.Fatalf("only the reclaim's crash record may exist, got %s", row.Runs)
+	}
+}
+
+// A Start that returns a transient error while the token still fences the row must skip the call
+// and safely finalize the attempt interrupted through the fenced Finish, releasing the lease.
+func TestScheduleRunStartErrorFinalizesInterruptedWhileFenced(t *testing.T) {
+	h := newTestManager(t)
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	key := scheduleKey("fence-starterr", "job")
+	trig := scheduleTrigger{every: 5}
+	seedSchedulerJob(s, key, trig, wire.ScheduleItem{ID: "job", EveryMinutes: 5})
+	base := clk.now()
+	if err := mem.ArmExtensionSchedule(context.Background(), db.ExtensionScheduleRow{
+		ExtensionScheduleKey: key, InstalledAt: base, Trigger: trig.canonical(), NextDue: base,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	bad := &scheduleStartErrorStore{scheduleStore: mem, startErr: errors.New("schedule store unavailable")}
+	s.setStore(bad)
+	var calls atomic.Int32
+	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+		calls.Add(1)
+		return nil, false
+	}
+
+	s.runDue(context.Background())
+	waitLong(t, "the start-error dispatch to finish", func() bool { return s.scheduleInflight() == 0 })
+
+	if calls.Load() != 0 {
+		t.Fatalf("the program must not be called when Start fails: %d calls", calls.Load())
+	}
+	row := memScheduleRow(t, mem, key)
+	if row.LeaseToken != "" || row.RunID != "" || row.Attempt != 0 {
+		t.Fatalf("the fenced interrupted finalize must close the non-durable occurrence: %+v", row)
+	}
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 1 || recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted || recs[0].Attempt != 1 {
+		t.Fatalf("start-error record = %s", row.Runs)
+	}
+}
+
+// TestScheduleRunDisabledDuringFlightRecordsInterrupted is the spec-required in-flight disable
+// regression (the Round-1 blocking finding 3): a deterministically gated schedule.run is entered,
+// the extension is disabled and reconciled while the call is still in flight, then the call fails
+// with a message carrying a private marker. The stored result must be interrupted, the marker must
+// reach neither the record nor the log, and the occurrence must not be retried.
+func TestScheduleRunDisabledDuringFlightRecordsInterrupted(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+
+	var logMu sync.Mutex
+	var logs []string
+	h.opts.Logf = func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+
+	logPath := filepath.Join(t.TempDir(), "run-log")
+	const id = "sched-run-disable-flight"
+	dir := scheduleRunPackageDir(t, id, `[{"id":"water","title":"Water","every_minutes":5}]`,
+		scheduleRunFixtureOpts{Log: logPath})
+	installForTest(t, h, dir)
+	ctx := context.Background()
+	key := scheduleKey(id, "water")
+
+	s.reconcile(ctx)
+	clk.advance(5 * time.Minute)
+
+	const privateMarker = "PRIVATE-INFLIGHT-DETAIL-9f3a2c"
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	var calls atomic.Int32
+	s.call = func(callCtx context.Context, _ scheduleJob, _ wire.ScheduleRunParams) (error, bool) {
+		calls.Add(1)
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		// The in-flight call fails as the disabled extension's program is stopped; its message is private.
+		return errors.New(privateMarker), false
+	}
+
+	s.runDue(ctx)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the gated in-flight schedule.run never entered")
+	}
+
+	// Disable the extension for real and reconcile while the call is blocked.
+	if err := h.extensions.reg.SetEnabled(ctx, id, false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	s.reconcile(ctx)
+	if row := memScheduleRow(t, mem, key); row.LeaseToken == "" {
+		t.Fatal("precondition failed: the in-flight run still holds its lease after disable/reconcile")
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	row := waitScheduleRowRecords(t, s, mem, key, 1)
+	rawRecords := mustRawRecords(t, row.Runs)
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 1 || recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted || recs[0].Attempt != 1 {
+		t.Fatalf("in-flight disable record = %+v (raw %s)", recs, row.Runs)
+	}
+	if bytes.Contains(rawRecords[0], []byte(privateMarker)) {
+		t.Fatalf("the private call error text reached the stored record: %s", rawRecords[0])
+	}
+	logMu.Lock()
+	logText := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if strings.Contains(logText, privateMarker) {
+		t.Fatalf("the private call error text reached the logs:\n%s", logText)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("the in-flight call count = %d, want exactly 1", calls.Load())
+	}
+
+	// The job is paused and removed from the runnable map: another pass must not retry the occurrence.
+	s.runDue(ctx)
+	if calls.Load() != 1 {
+		t.Fatalf("the interrupted in-flight occurrence was retried: %d calls", calls.Load())
+	}
+	if got := memScheduleRecordCount(t, memScheduleRow(t, mem, key)); got != 1 {
+		t.Fatalf("history grew to %d records after the disabled in-flight run", got)
+	}
+	if params := readScheduleRunLog(t, logPath); len(params) != 0 {
+		// The injected call replaces the program transport; the fixture log must stay empty.
+		t.Fatalf("the real fixture program was called despite the injected gate: %+v", params)
+	}
+}
+
+// A call that returns success just as the extension is disabled mid-flight is still accounted
+// interrupted: the reconcile removed the job from the runnable map and the disable transition owns
+// the row. This pins the spec's "a run in flight finishes interrupted" for the successful-return
+// race, not only the error path.
+func TestScheduleRunDisabledDuringSuccessfulCallMarksInterrupted(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+
+	const id = "sched-run-disable-ok-flight"
+	dir := scheduleRunPackageDir(t, id, `[{"id":"water","title":"Water","every_minutes":5}]`,
+		scheduleRunFixtureOpts{})
+	installForTest(t, h, dir)
+	ctx := context.Background()
+	key := scheduleKey(id, "water")
+	s.reconcile(ctx)
+	clk.advance(5 * time.Minute)
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	var calls atomic.Int32
+	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+		calls.Add(1)
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return nil, false // the call completed around the disable
+	}
+
+	s.runDue(ctx)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the gated in-flight schedule.run never entered")
+	}
+	if err := h.extensions.reg.SetEnabled(ctx, id, false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	s.reconcile(ctx)
+	releaseOnce.Do(func() { close(release) })
+
+	row := waitScheduleRowRecords(t, s, mem, key, 1)
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 1 || recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted || recs[0].Attempt != 1 {
+		t.Fatalf("successful call racing disable record = %+v (raw %s)", recs, row.Runs)
+	}
+	if row.LeaseToken != "" || row.RunID != "" {
+		t.Fatalf("the interrupted occurrence must close with no lease: %+v", row)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("call count = %d, want 1", calls.Load())
+	}
+}
+
+// TestScheduleRunManagerShutdownJoinsInFlightDispatch is the production-lifecycle regression for
+// the shutdown fencing finding: the real Manager.Run launches the schedule loop tracked and every
+// dispatch tracked. After Run's context ends, Run must not return while a dispatch still holds the
+// row's lease (the gated call stands in for a schedule.run that does not unwind at once). Releasing
+// the gate lets the fenced interrupted finish land; only then does Run return, with the lease
+// released and the record stored. Before the fix the loop and dispatches were untracked and Run
+// returned after stopping programs, leaving the lease live for up to the three-minute lease.
+func TestScheduleRunManagerShutdownJoinsInFlightDispatch(t *testing.T) {
+	h := newRunOrderTestManager(t)
+	h.store = newExtensionStore() // lets Run's attachExtensions wire the registry store for the installed fixture
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+
+	mem := newMemScheduleStore(time.Now)
+	s := h.schedules
+	s.setStore(mem)
+
+	const id = "sched-life-shutdown"
+	key := scheduleKey(id, "life")
+	dir := scheduleRunPackageDir(t, id, `[{"id":"life","title":"Life","every_minutes":5}]`,
+		scheduleRunFixtureOpts{})
+
+	const privateMarker = "PRIVATE-SHUTDOWN-DETAIL-2c71e0"
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	var calls atomic.Int32
+	s.call = func(callCtx context.Context, _ scheduleJob, _ wire.ScheduleRunParams) (error, bool) {
+		calls.Add(1)
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return errors.New(privateMarker), false
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runErr := make(chan error, 1)
+	go func() { runErr <- h.Run(ctx) }()
+	select {
+	case <-h.Started():
+	case <-time.After(30 * time.Second):
+		t.Fatal("Manager.Run did not reach Started within 30s")
+	}
+
+	installForTest(t, h, dir)
+
+	// The real loop's reconcile arms the installed job into the injected mem store; wait for the
+	// job map and row, then force the occurrence due and kick the loop so its own runDue dispatches
+	// with Run's lifecycle context.
+	waitLong(t, "the loop arms the installed schedule job", func() bool {
+		rows, err := mem.ExtensionSchedules(context.Background(), id)
+		if err != nil {
+			return false
+		}
+		for _, r := range rows {
+			if r.Contribution == "life" {
+				return true
+			}
+		}
+		return false
+	})
+	waitLong(t, "the scheduler job map knows the key", func() bool {
+		s.mu.Lock()
+		_, ok := s.jobs[key]
+		s.mu.Unlock()
+		return ok
+	})
+	forceMemScheduleNextDue(mem, key, time.Now().Add(-time.Second))
+	h.schedulesChanged()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the real schedule loop never entered the gated schedule.run")
+	}
+	waitLong(t, "the claimed row holds its lease", func() bool {
+		rows, err := mem.ExtensionSchedules(context.Background(), id)
+		if err != nil {
+			return false
+		}
+		for _, r := range rows {
+			if r.Contribution == "life" {
+				return r.LeaseToken != ""
+			}
+		}
+		return false
+	})
+
+	cancel()
+	// The gate is still closed: Run's shutdown must be blocked joining the dispatch and the row
+	// must still carry the lease. The pre-fix untracked path returned at once.
+	select {
+	case err := <-runErr:
+		t.Fatalf("Manager.Run returned while the in-flight dispatch still held the lease: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	rows, err := mem.ExtensionSchedules(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var leased bool
+	for _, r := range rows {
+		if r.Contribution == "life" {
+			leased = r.LeaseToken != ""
+		}
+	}
+	if !leased {
+		t.Fatal("the lease was released before the gated dispatch finished")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("gated call count = %d, want 1", calls.Load())
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("Manager.Run returned error after the dispatch finished: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Manager.Run did not return within 30s after releasing the in-flight call")
+	}
+
+	row := memScheduleRow(t, mem, key)
+	if row.LeaseToken != "" || row.RunID != "" || row.Attempt != 0 {
+		t.Fatalf("after Run joined the dispatch the occurrence must be closed with no lease: %+v", row)
+	}
+	rawRecords := mustRawRecords(t, row.Runs)
+	recs := scheduleDecodeRecords(t, row.Runs)
+	if len(recs) != 1 || recs[0].Status != extwire.ExtensionScheduleRunStatusInterrupted || recs[0].Attempt != 1 {
+		t.Fatalf("shutdown run record = %s", row.Runs)
+	}
+	if bytes.Contains(rawRecords[0], []byte(privateMarker)) {
+		t.Fatalf("the private call error text reached the stored record: %s", rawRecords[0])
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("the shutdown occurrence was dispatched %d times, want 1", calls.Load())
+	}
 }

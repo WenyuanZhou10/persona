@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -258,5 +259,60 @@ func TestSchedulePGCrashExpiredLeaseRetriesSameRun(t *testing.T) {
 	}
 	if gotCalls[0].Run != runID || gotCalls[0].Attempt != 2 {
 		t.Fatalf("redispatch params = %+v, want run %s attempt 2", gotCalls[0], runID)
+	}
+}
+
+// TestSchedulePGStartFenceLostAfterDeleteMakesNoCall is the database counterpart of
+// TestScheduleRunStartFenceLostAfterDeleteMakesNoCall: the claim takes the lease on the real
+// extension_schedules row, then a rename/uninstall deletes the row before Start stamps the fence.
+// The dispatch must not call schedule.run and its token-fenced finalize writes nothing.
+func TestSchedulePGStartFenceLostAfterDeleteMakesNoCall(t *testing.T) {
+	d := openSchedulePG(t)
+	ctx := context.Background()
+	key := db.ExtensionScheduleKey{Extension: "pg-fence-delete", Contribution: "job"}
+	base := time.Now().Add(-time.Minute).UTC()
+	if err := d.ArmExtensionSchedule(ctx, db.ExtensionScheduleRow{
+		ExtensionScheduleKey: key, InstalledAt: base, Trigger: "every:5", NextDue: base,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newTestManager(t)
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.Timezone = func() string { return "UTC" }
+	s := newScheduler(h)
+	s.now = time.Now
+	trig := scheduleTrigger{every: 5}
+	seedSchedulerJob(s, key, trig, wire.ScheduleItem{ID: "job", EveryMinutes: 5})
+
+	race := &scheduleStartHookStore{
+		scheduleStore: d,
+		beforeStart: func(k db.ExtensionScheduleKey, _ string) {
+			if err := d.DeleteExtensionSchedules(ctx, k.Extension); err != nil {
+				t.Errorf("delete race row in PG: %v", err)
+			}
+		},
+	}
+	s.setStore(race)
+	var calls atomic.Int32
+	s.call = func(context.Context, scheduleJob, wire.ScheduleRunParams) (error, bool) {
+		calls.Add(1)
+		return nil, false
+	}
+
+	s.runDue(ctx)
+	waitScheduleDispatchIdle(t, s, race)
+
+	if calls.Load() != 0 {
+		t.Fatalf("the stale PG dispatch called schedule.run %d times after the row was deleted", calls.Load())
+	}
+	rows, err := d.ExtensionSchedules(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.Extension == key.Extension && row.Contribution == key.Contribution {
+			t.Fatalf("the deleted PG row was resurrected by the stale dispatch: %+v", row)
+		}
 	}
 }

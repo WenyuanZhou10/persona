@@ -72,11 +72,42 @@ type scheduler struct {
 	// scheduleMostRunning dispatches across all extensions and at most one run per job key. Slots are
 	// reserved in runDue before the claim and released by dispatch after the fenced finish.
 	inflight map[db.ExtensionScheduleKey]struct{}
+	// stopping is set once Manager.Run's context ends (beginShutdown); runDue then admits no
+	// new claims so a planned stop cannot start a dispatch after the drain begins. Existing
+	// claims and dispatches are still joined through runWG. Guarded by mu.
+	stopping bool
+
+	// runWG tracks the scheduleLoop goroutine (counted by Manager.Run before it starts) and
+	// every dispatch goroutine (counted at its launch in runDue). Manager.Run calls waitRuns
+	// during shutdown before returning, so the loop and every fenced Finish have completed
+	// before the outer manager releases its writer lease and closes the database (#23098
+	// review finding 2). The loop's own count stays outstanding until scheduleLoop returns,
+	// which is after its final runDue has issued every Add for the dispatches it launched.
+	runWG sync.WaitGroup
 
 	// call is the schedule.run transport (schedules_run.go). Nil in production and in the loop path, where
 	// dispatch defaults to callProgram; tests inject a fake to classify outcomes without a real program.
 	call scheduleCallFunc
 }
+
+// beginShutdown marks the scheduler as stopping: runDue stops admitting claims. It is called
+// from Manager.Run as soon as its context ends, before the program teardown and the drain wait.
+func (s *scheduler) beginShutdown() {
+	s.mu.Lock()
+	s.stopping = true
+	s.mu.Unlock()
+}
+
+// isStopping reports whether shutdown has begun.
+func (s *scheduler) isStopping() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopping
+}
+
+// waitRuns joins the schedule loop and every dispatched run through its fenced finish. It
+// returns only after all tracked goroutines have exited; Manager.Run calls it on shutdown.
+func (s *scheduler) waitRuns() { s.runWG.Wait() }
 
 // scheduleJob is one runnable declared job as of the last reconcile, kept for the runner.
 type scheduleJob struct {
