@@ -28,10 +28,12 @@ type TodoLifecycleClaim struct {
 	PreviousReviewAt *time.Time
 }
 
-// ClaimDueLifecycleTodos atomically leases up to limit open rows with a due review or a not-yet-observed expiry. The
-// claim stamps last_reviewed_at so an expiry-only row does not remain selectable while its review is running; a crash
-// retries through the review_at lease after five minutes. FOR UPDATE SKIP LOCKED and the review_at CAS in
-// UpdateTodoLifecycle keep concurrent managers and repeated sweeps from processing the same round twice.
+// ClaimDueLifecycleTodos atomically leases up to limit open rows with a due review, a not-yet-observed expiry, or
+// no review clock at all (to-dos inserted through a path that bypassed the creation defaults, e.g. the personal-to-do
+// delegate's CreateTodoTx). The claim stamps last_reviewed_at so an expiry-only row does not remain selectable while
+// its review is running; a crash retries through the review_at lease after five minutes. FOR UPDATE SKIP LOCKED
+// and the review_at CAS in UpdateTodoLifecycle keep concurrent managers and repeated sweeps from processing the
+// same round twice.
 func (d *DB) ClaimDueLifecycleTodos(ctx context.Context, now time.Time, limit int) ([]TodoLifecycleClaim, error) {
 	if limit <= 0 || limit > ItemLifecycleBatchMax {
 		limit = ItemLifecycleBatchMax
@@ -40,7 +42,7 @@ func (d *DB) ClaimDueLifecycleTodos(ctx context.Context, now time.Time, limit in
 	rows, err := d.pool.Query(ctx, `WITH due AS (
 		SELECT id, review_at FROM todos
 		WHERE done_at IS NULL AND (
-			review_at <= $1 OR (
+			review_at IS NULL OR review_at <= $1 OR (
 				expires_at <= $1 AND (last_reviewed_at IS NULL OR last_reviewed_at < expires_at)
 			)
 		)

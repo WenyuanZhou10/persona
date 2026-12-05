@@ -58,8 +58,9 @@ func (f *fakeLifecycleStore) ClaimDueLifecycleTodos(_ context.Context, now time.
 		if row.DoneAt != nil {
 			continue
 		}
-		if row.ReviewAt != nil && !row.ReviewAt.After(now) || row.ExpiresAt != nil && !row.ExpiresAt.After(now) &&
-			(row.LastReviewedAt == nil || row.LastReviewedAt.Before(*row.ExpiresAt)) {
+		if row.ReviewAt == nil || !row.ReviewAt.After(now) ||
+			row.ExpiresAt != nil && !row.ExpiresAt.After(now) &&
+				(row.LastReviewedAt == nil || row.LastReviewedAt.Before(*row.ExpiresAt)) {
 			due = append(due, row)
 		}
 	}
@@ -239,6 +240,37 @@ func TestSweepRenewsAskAndDoesNotCloseExpired(t *testing.T) {
 	}
 	if second.claimed != 0 || second.completed != 0 {
 		t.Fatalf("same-round duplicate: %+v", second)
+	}
+}
+
+func TestSweepRepairsUnclockedTodo(t *testing.T) {
+	// A to-do inserted through a path that bypassed CreationDefaults (direct db.CreateTodoTx): no review clock.
+	unclocked := &db.TodoRow{ID: "todo_personal_delegate_x", Title: "delegated task",
+		CreatedAt: testNow.Add(-2 * time.Hour), UpdatedAt: testNow.Add(-2 * time.Hour)}
+	store := newFakeStore(unclocked)
+	runner := newTestRunner(store)
+
+	result, err := runner.Sweep(context.Background(), testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.claimed != 1 || result.completed != 1 {
+		t.Fatalf("result = %+v", result)
+	}
+	row := store.row(unclocked.ID)
+	if row.ReviewAt == nil || !row.ReviewAt.Equal(testNow.Add(24*time.Hour)) {
+		t.Fatalf("unclocked row next review = %v, want %v", row.ReviewAt, testNow.Add(24*time.Hour))
+	}
+	if row.LifecycleState != db.ItemLifecycleActive || row.ReviewCount != 1 || row.LastReviewedAt == nil {
+		t.Fatalf("repaired row metadata = %+v", row)
+	}
+	// The repaired clock is in the future, so the same sweep round does not reclaim it.
+	second, err := runner.Sweep(context.Background(), testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.claimed != 0 || second.completed != 0 {
+		t.Fatalf("repaired row reclaimed: %+v", second)
 	}
 }
 

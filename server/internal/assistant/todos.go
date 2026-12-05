@@ -849,6 +849,7 @@ func (s *Service) putNewTodo(ctx context.Context, row db.TodoRow, bindings ...*r
 	if err := db.ValidateTodoItemType(row.ItemType); err != nil {
 		return Todo{}, err
 	}
+	row = lifecycle.CreationDefaults(ctx, s.store(), row, row.LifecycleProtected) // shared insert chokepoint; no-op when review_at already set
 	s.setCreatedDirection(ctx, &row)
 	if len(bindings) > 0 && bindings[0] != nil {
 		st, ok := s.store().(todoRepositoryStore)

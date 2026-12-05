@@ -164,6 +164,8 @@ func TestClaimDueLifecycleTodosCasAndBatch(t *testing.T) {
 		{ID: "todo_lc_future", Title: "future", CreatedAt: now, UpdatedAt: now, ReviewAt: &future},
 		{ID: "todo_lc_observed", Title: "expiry already observed", CreatedAt: now, UpdatedAt: now, ReviewAt: &future, ExpiresAt: &expired, LastReviewedAt: &lastAfterExpiry},
 		{ID: "todo_lc_done", Title: "done", CreatedAt: now, UpdatedAt: now, ReviewAt: &reviewDue, DoneAt: &now},
+		// A row inserted through a path that bypassed creation defaults (e.g. CreateTodoTx): no clocks at all.
+		{ID: "todo_lc_unclocked", Title: "never clocked", CreatedAt: now, UpdatedAt: now},
 	}
 	for _, row := range rows {
 		if err := d.CreateTodo(ctx, row); err != nil {
@@ -175,8 +177,8 @@ func TestClaimDueLifecycleTodosCasAndBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(claims) != 2 {
-		t.Fatalf("claimed %d rows, want review and unobserved expiry: %+v", len(claims), claims)
+	if len(claims) != 3 {
+		t.Fatalf("claimed %d rows, want review, unobserved expiry and unclocked: %+v", len(claims), claims)
 	}
 	seen := map[string]bool{}
 	for _, claim := range claims {
@@ -185,8 +187,13 @@ func TestClaimDueLifecycleTodosCasAndBatch(t *testing.T) {
 			t.Fatalf("%s has no lease: %v", claim.ID, claim.ReviewAt)
 		}
 	}
-	if !seen["todo_lc_review"] || !seen["todo_ask_lc_expiry"] {
+	if !seen["todo_lc_review"] || !seen["todo_ask_lc_expiry"] || !seen["todo_lc_unclocked"] {
 		t.Fatalf("claimed ids = %v", seen)
+	}
+	for _, claim := range claims {
+		if claim.ID == "todo_lc_unclocked" && claim.PreviousReviewAt != nil {
+			t.Fatalf("unclocked row should report nil previous review_at, got %v", *claim.PreviousReviewAt)
+		}
 	}
 	again, err := d.ClaimDueLifecycleTodos(ctx, now, 20)
 	if err != nil {
