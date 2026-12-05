@@ -335,8 +335,12 @@ func buildTaskResultCard(in taskResultInput, levels []string, errs int, ageText,
 				md = clip(md, panelCap)
 				clippedAny = true
 			}
-			panelTitle := botcard.InlineTag(cardStatusLabel(l, levels[i]), cardStatusColor(levels[i])) +
-				" " + botcard.EscapeMarkdown(clipCardTitle(e.title))
+			// Stable plain-Markdown panel title: bold localized status + the escaped row title.
+			// A <text_tag> inside collapsible_panel.header.title is not guaranteed to render on
+			// every Feishu client; the row's colored options tag in the root table already carries
+			// the status color authoritatively.
+			panelTitle := "**" + botcard.EscapeMarkdown(cardStatusLabel(l, levels[i])) + "** · " +
+				botcard.EscapeMarkdown(clipCardTitle(e.title))
 			card.PanelElements(panelTitle, false, botcard.MarkdownBlock(botcard.CardMarkdown(md)))
 		}
 		if clippedAny {

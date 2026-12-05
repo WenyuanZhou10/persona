@@ -315,29 +315,28 @@ func renderTableCell(col TableColumn, v any) any {
 	case TableCell:
 		return renderRichTableCell(col, cell)
 	case string:
-		text := EscapeMarkdownSafe(clipRunes(oneLine(cell), answerMaxCell))
 		if optionsCol {
-			return optionsTagCell(text, "grey")
+			// Options tag labels are plain text, not Markdown: no HTML-entity escaping.
+			return optionsTagCell(plainTagText(cell, answerMaxCell), "grey")
 		}
-		return text
+		return EscapeMarkdownSafe(clipRunes(oneLine(cell), answerMaxCell))
 	case nil:
 		if optionsCol {
 			return optionsTagCell("—", "grey")
 		}
 		return ""
 	default:
-		text := EscapeMarkdownSafe(clipRunes(oneLine(fmt.Sprint(v)), answerMaxCell))
 		if optionsCol {
-			return optionsTagCell(text, "grey")
+			return optionsTagCell(plainTagText(fmt.Sprint(v), answerMaxCell), "grey")
 		}
-		return text
+		return EscapeMarkdownSafe(clipRunes(oneLine(fmt.Sprint(v)), answerMaxCell))
 	}
 }
 
 // renderRichTableCell renders a TableCell according to the column type.
 func renderRichTableCell(col TableColumn, cell TableCell) any {
 	if normalizeTableColumnDataType(col.dataType) == "options" {
-		text := EscapeMarkdownSafe(cell.text)
+		text := plainTagText(cell.text, answerMaxCell)
 		if strings.TrimSpace(text) == "" {
 			text = "—"
 		}
@@ -358,9 +357,29 @@ func renderRichTableCell(col TableColumn, cell TableCell) any {
 	return EscapeMarkdownSafe(clipRunes(oneLine(cell.text), answerMaxCell))
 }
 
-// optionsTagCell is the Feishu table options cell value: a colored {text,color} tag.
-func optionsTagCell(text, color string) map[string]any {
-	return map[string]any{"text": text, "color": SafeTableOptionColor(color)}
+// plainTagText flattens untrusted options-tag label text to a single control-char-free line and
+// rune-clips it, WITHOUT Markdown/HTML entity replacement. A table options cell's text is a
+// plain tag label (Feishu renders it verbatim), so EscapeMarkdownSafe's entities (&#95; &#40; …)
+// would show up as literal text inside the tag.
+func plainTagText(s string, n int) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	return clipRunes(oneLine(s), n)
+}
+
+// optionsTagCell is the Feishu table data_type:"options" cell value: an array of colored tag
+// objects [{"text":...,"color":...}] per the official table spec (a bare object is schema-
+// rejected and would degrade the whole card). The label is plain text and the color is
+// whitelisted.
+func optionsTagCell(text, color string) []map[string]any {
+	return []map[string]any{{"text": text, "color": SafeTableOptionColor(color)}}
 }
 
 // MetricColumnsRow builds a compact weighted column_set row legal inside Feishu Card JSON 2.0

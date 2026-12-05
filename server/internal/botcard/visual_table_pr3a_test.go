@@ -56,6 +56,24 @@ func tableColumns(t *testing.T, got map[string]any) []map[string]any {
 	return out
 }
 
+// optionTag unwraps a data_type:"options" cell, which per the Feishu table spec is an array of
+// colored tag objects [{"text":...,"color":...}], and returns its single tag object.
+func optionTag(t *testing.T, row map[string]any, key string) map[string]any {
+	t.Helper()
+	raw, ok := row[key].([]any)
+	if !ok {
+		t.Fatalf("options cell %q is %T, want []any of tag objects", key, row[key])
+	}
+	if len(raw) != 1 {
+		t.Fatalf("options cell %q has %d tags, want 1: %#v", key, len(raw), raw)
+	}
+	tag, ok := raw[0].(map[string]any)
+	if !ok {
+		t.Fatalf("options tag is %T", raw[0])
+	}
+	return tag
+}
+
 func TestTableBlockOptionsColumnsAndSafeLinks(t *testing.T) {
 	cols := []TableColumn{
 		NewTableColumnWith("status", "Status", WithTableColumnDataType("options")),
@@ -96,16 +114,16 @@ func TestTableBlockOptionsColumnsAndSafeLinks(t *testing.T) {
 	}
 
 	rs := tableRows(t, got)
-	st0 := rs[0]["status"].(map[string]any)
+	st0 := optionTag(t, rs[0], "status")
 	if st0["text"] != "Done" || st0["color"] != "green" {
 		t.Fatalf("option cell 0 = %v, want {Done green}", st0)
 	}
-	st1 := rs[1]["status"].(map[string]any)
+	st1 := optionTag(t, rs[1], "status")
 	if st1["color"] != "red" || st1["text"] != "Failed" {
 		t.Fatalf("option cell 1 = %v, want {Failed red}", st1)
 	}
 	// Header-palette alias wathet normalizes to a legal table option color (blue).
-	st2 := rs[2]["status"].(map[string]any)
+	st2 := optionTag(t, rs[2], "status")
 	if st2["color"] != "blue" {
 		t.Fatalf("wathet option color = %v, want blue", st2["color"])
 	}
@@ -197,15 +215,57 @@ func TestTableBlockOptionsColumnAcceptsPlainStrings(t *testing.T) {
 	cols := []TableColumn{NewTableColumnWith("s", "S", WithTableColumnDataType("options"))}
 	tbl := TableBlock(cols, []map[string]any{{"s": "OK"}})
 	rs := tableRows(t, decodeTableBlock(t, tbl))
-	cell := rs[0]["s"].(map[string]any)
+	cell := optionTag(t, rs[0], "s")
 	if cell["text"] != "OK" || cell["color"] != "grey" {
 		t.Fatalf("plain string in options column = %v, want {OK grey}", cell)
 	}
 	// A missing cell in an options column renders a non-empty dash tag.
 	tbl = TableBlock(cols, []map[string]any{{}})
 	rs = tableRows(t, decodeTableBlock(t, tbl))
-	cell = rs[0]["s"].(map[string]any)
+	cell = optionTag(t, rs[0], "s")
 	if cell["text"] == "" || cell["color"] != "grey" {
 		t.Fatalf("missing options cell = %v, want dash grey tag", cell)
+	}
+}
+
+// TestTableBlockOptionsCellIsArrayAndPlainText pins the B1 protocol fix: an options cell is an
+// array of tag objects (not a bare object), and its label is plain text — Markdown delimiters
+// such as underscores/parentheses survive verbatim instead of becoming &#95;/&#40; entities.
+func TestTableBlockOptionsCellIsArrayAndPlainText(t *testing.T) {
+	cols := []TableColumn{NewTableColumnWith("status", "Status", WithTableColumnDataType("options"))}
+	rows := []map[string]any{
+		{"status": NewTableOptionCell("a_b (x) [y]", "red")},
+		{"status": "plain_tag (1)"},
+	}
+	tbl := TableBlock(cols, rows)
+	got := decodeTableBlock(t, tbl)
+	rs := tableRows(t, got)
+
+	tag0 := optionTag(t, rs[0], "status")
+	if tag0["text"] != "a_b (x) [y]" {
+		t.Fatalf("rich option label = %q, want verbatim plain text", tag0["text"])
+	}
+	if tag0["color"] != "red" {
+		t.Fatalf("rich option color = %v, want red", tag0["color"])
+	}
+	tagJSON, err := json.Marshal(rs[0]["status"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(tagJSON), "&#") {
+		t.Fatalf("options label JSON contains HTML entities:\n%s", tagJSON)
+	}
+	// The cell serializes as an array of tag objects (key order is sorted by encoding/json).
+	if !strings.HasPrefix(string(tagJSON), `[{`) || !strings.Contains(string(tagJSON), `"text":"a_b (x) [y]"`) {
+		t.Fatalf("options cell must be an object array with the plain label, got %s", tagJSON)
+	}
+
+	tag1 := optionTag(t, rs[1], "status")
+	if tag1["text"] != "plain_tag (1)" {
+		t.Fatalf("plain-string option label = %q, want verbatim", tag1["text"])
+	}
+	tag1JSON, _ := json.Marshal(rs[1]["status"])
+	if strings.Contains(string(tag1JSON), "&#") {
+		t.Fatalf("plain-string options label contains entities:\n%s", tag1JSON)
 	}
 }

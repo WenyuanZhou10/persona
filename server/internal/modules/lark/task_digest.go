@@ -482,7 +482,9 @@ func taskDigestCard(l i18n.Lang, s core, ctx context.Context, entries []taskDige
 		primary = botcard.Btn(i18n.T(l, "assistant-feishu_cards.task_result_continue"), botcard.Primary, map[string]any{
 			"a": "switch", "k": targetPersona,
 			"m": first.to.MachineID, "s": first.to.SessionID,
-			"t": clip(oneLine(first.label), 30),
+			// The callback value is part of the card JSON audited by Feishu: mask any email in
+			// the task label so an address in the name cannot trigger 230028 EMAIL_ADDRESS.
+			"t": clip(oneLine(maskEmails(first.label)), 30),
 		})
 	}
 

@@ -12,6 +12,24 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
+// optionTag unwraps a table data_type:"options" cell (an array of tag objects) and returns its
+// single tag map.
+func optionTag(t *testing.T, row map[string]any, key string) map[string]any {
+	t.Helper()
+	raw, ok := row[key].([]any)
+	if !ok {
+		t.Fatalf("options cell %q is %T, want []any", key, row[key])
+	}
+	if len(raw) != 1 {
+		t.Fatalf("options cell %q has %d tags, want 1", key, len(raw))
+	}
+	tag, ok := raw[0].(map[string]any)
+	if !ok {
+		t.Fatalf("options tag is %T", raw[0])
+	}
+	return tag
+}
+
 func TestMaskEmails(t *testing.T) {
 	cases := []struct {
 		in, want string
@@ -193,23 +211,25 @@ func TestTaskResultCardStructureAndBudgets(t *testing.T) {
 	if len(rows) != 3 {
 		t.Fatalf("table rows = %d, want 3", len(rows))
 	}
-	status0 := rows[0].(map[string]any)["status"].(map[string]any)
+	row0 := rows[0].(map[string]any)
+	status0 := optionTag(t, row0, "status")
 	if status0["text"] != "Done" || status0["color"] != "green" {
 		t.Fatalf("row0 status = %v, want Done/green", status0)
 	}
-	status2 := rows[2].(map[string]any)["status"].(map[string]any)
+	row2 := rows[2].(map[string]any)
+	status2 := optionTag(t, row2, "status")
 	if status2["color"] != "red" {
 		t.Fatalf("row2 status color = %v, want red", status2)
 	}
-	title0 := rows[0].(map[string]any)["title"].(string)
+	title0 := row0["title"].(string)
 	if !strings.Contains(title0, "[日历检查：今天无新会议](https://hub.example/persona/task1)") {
 		t.Fatalf("row0 title link not preserved: %q", title0)
 	}
-	when0 := rows[0].(map[string]any)["when"].(string)
+	when0 := row0["when"].(string)
 	if !strings.Contains(when0, "mac · 11:58") {
 		t.Fatalf("row0 machine·time cell = %q", when0)
 	}
-	when2 := rows[2].(map[string]any)["when"].(string)
+	when2 := row2["when"].(string)
 	if !strings.Contains(when2, "win-pc · 10:00") {
 		t.Fatalf("row2 machine·time cell = %q", when2)
 	}
@@ -217,6 +237,14 @@ func TestTaskResultCardStructureAndBudgets(t *testing.T) {
 	// One folded panel per row carrying the FULL answer (the 260+ marker style content is present).
 	if panels != 3 {
 		t.Fatalf("panels = %d, want 3", panels)
+	}
+	// B2: panel header titles are stable bold Markdown (no <text_tag> in the panel header); the
+	// status color is carried by the root table's options tags.
+	if strings.Contains(raw, "<text_tag") {
+		t.Fatalf("taskResultCard must not embed <text_tag> in panel titles:\n%s", raw)
+	}
+	if want := "**Done** · 日历检查：今天无新会议"; !strings.Contains(raw, want) {
+		t.Fatalf("panel title missing stable bold form %q:\n%s", want, raw)
 	}
 	for _, want := range []string{"今天没有新会议", "要点甲", "API Error: upstream timeout", "Traceback"} {
 		if !strings.Contains(raw, want) {
@@ -389,5 +417,30 @@ func TestTaskDigest230028Fallback(t *testing.T) {
 	}
 	if err := botcard.ValidateCardNesting(safeCard); err != nil {
 		t.Fatalf("fallback card nesting invalid: %v\n%s", err, safeCard)
+	}
+}
+
+// TestTaskDigestSummaryMasksEmailInCallbackLabel pins B3③: the switch callback's "t" value is
+// part of the audited card JSON, so an email in the task label must be masked in the summary card.
+func TestTaskDigestSummaryMasksEmailInCallbackLabel(t *testing.T) {
+	now := time.Unix(96_000, 0)
+	s, f := digestTestService(t, &now)
+	layer := s.layer
+	to := taskMirrorRef("mac", "pii-label-task", "任务联系 alice@example.com")
+
+	layer.TaskDigestMirror(context.Background(), to, taskTurn("第一次", "结果一", "turn-label-1"))
+	now = now.Add(time.Minute)
+	layer.TaskDigestMirror(context.Background(), to, taskTurn("第二次", "结果二", "turn-label-2"))
+
+	updates := f.appParams(AppFeishu, FeishuUpdateCard)
+	if len(updates) != 1 {
+		t.Fatalf("expected 1 summary update, got %d", len(updates))
+	}
+	summaryCard, _ := updates[0]["card"].(string)
+	if strings.Contains(summaryCard, "alice@example.com") {
+		t.Fatalf("summary callback label leaked the raw email:\n%s", summaryCard)
+	}
+	if !strings.Contains(summaryCard, `"t":"任务联系 [email]"`) {
+		t.Fatalf("callback t should carry the masked label:\n%s", summaryCard)
 	}
 }
