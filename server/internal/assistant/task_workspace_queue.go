@@ -203,7 +203,7 @@ func (s *Service) setWorkspaceDispatching(todoID string, active bool) {
 func (s *Service) preclaimWorkspace(ctx context.Context, machine, cwd, todoID string) bool {
 	s.tasks.workspaceMu.Lock()
 	defer s.tasks.workspaceMu.Unlock()
-	if owner := s.taskWorkspaceOwner(ctx, machine, cwd, todoID, false); owner != nil {
+	if owner := s.taskWorkspaceOwner(ctx, machine, cwd, todoID); owner != nil {
 		return false
 	}
 	claim := s.effectiveBoardMachine(machine) + "\x00" + s.taskDirKey(ctx, machine)(cwd)
@@ -240,7 +240,7 @@ func (s *Service) queueWorkspaceBusy(planID string, i int, t PlanTask, busy *wor
 	}
 	s.logf("task %s: queued for workspace %s on %s behind %s (%s)", t.TodoID, busy.path, busy.machine, busy.ownerID, busy.ownerTitle)
 	// Re-check after persisting in case the occupying task finished between admission and persistence.
-	if s.taskWorkspaceOwner(ctx, busy.machine, busy.path, "", false) == nil {
+	if s.taskWorkspaceOwner(ctx, busy.machine, busy.path, "") == nil {
 		s.drainWorkspaceQueue(ctx, busy.machine, busy.path)
 	}
 }
@@ -319,7 +319,7 @@ func (s *Service) drainWorkspaceQueue(ctx context.Context, machine, cwd string) 
 		return
 	}
 
-	if owner := s.taskWorkspaceOwner(dctx, effMachine, cwd, "", false); owner != nil {
+	if owner := s.taskWorkspaceOwner(dctx, effMachine, cwd, ""); owner != nil {
 		// Refresh waiters whose displayed owner is stale (e.g. a predecessor handed off to owner).
 		for _, w := range waiters {
 			if w.task.Queue.Workspace.OwnerID != owner.ID || len(w.task.Queue.Blockers) > 0 {

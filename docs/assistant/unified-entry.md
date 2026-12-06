@@ -94,6 +94,13 @@ task directories with the two spellings folded (`taskDirKey` in `server/internal
 occupied under one spelling is occupied under the other. The leftover a refusal names for `{"existing": "<path>"}` gets portable
 git links before the refusal, and any linked worktree `workspace.resolve` hands to a terminal gets them too, so git works
 there in a terminal that sees only the home's spelling.
+Occupancy is a folder overlap, not a string match (#22426, `taskWorkspaceOwner`): a writer in a folder occupies that folder,
+every folder inside it and every folder it is inside, while siblings stay free. The filesystem root, the home and the folders
+above the home are containers, not workspaces: an Agent there does not occupy the projects below, and a project does not
+occupy the home. The hold follows the run, not the stored row: an Agent occupies its folder while its to-do is open and not
+cancelled, its link is neither released nor dismissed, it has no start error, and its session is not confirmed ended
+(listed stopped or archived, or its computer gone from the hub). An Agent waiting on its owner keeps the folder, and one
+whose state is unknown stays fail-closed as occupying it.
 Inference uses the node's `worktree.status`; if the node cannot answer, the plan reports the error and asks for an explicit choice.
 The same preference is available through `persona_settings` as `assistant.task_workspace_preference`.
 

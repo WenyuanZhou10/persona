@@ -113,18 +113,18 @@ func TestTaskWorkspaceOwnershipIsMachineLocalAndOnlyActiveLinks(t *testing.T) {
 	if err := s.linkTodoAgent(ctx, owner.ID, "box", "writer", "", "/code/app", ""); err != nil {
 		t.Fatal(err)
 	}
-	if s.taskWorkspaceOwner(ctx, "another-machine", "/code/app", "", false) != nil ||
-		s.taskWorkspaceOwner(ctx, "box", "/code/other", "", false) != nil ||
-		s.taskWorkspaceOwner(ctx, "box", "/code/app", owner.ID, false) != nil {
+	if s.taskWorkspaceOwner(ctx, "another-machine", "/code/app", "") != nil ||
+		s.taskWorkspaceOwner(ctx, "box", "/code/other", "") != nil ||
+		s.taskWorkspaceOwner(ctx, "box", "/code/app", owner.ID) != nil {
 		t.Fatal("ownership leaked across machine, path, or the same task")
 	}
-	if s.taskWorkspaceOwner(ctx, "box", "/code/app/", "", false) == nil {
+	if s.taskWorkspaceOwner(ctx, "box", "/code/app/", "") == nil {
 		t.Fatal("active canonical path was not occupied")
 	}
 	s.todos.mu.Lock()
 	s.todos.todos[owner.ID].Agents[0].ReleasedAt = &owner.CreatedAt
 	s.todos.mu.Unlock()
-	if s.taskWorkspaceOwner(ctx, "box", "/code/app", "", false) != nil {
+	if s.taskWorkspaceOwner(ctx, "box", "/code/app", "") != nil {
 		t.Fatal("released task still occupies the checkout")
 	}
 }
@@ -1021,10 +1021,10 @@ func TestTaskCheckoutOwnershipIncludesOnlyDescendants(t *testing.T) {
 				"box\x00" + proto.NodeKey(tc.root): self.ID,
 				"box\x00" + proto.NodeKey(tc.dir):  owner.ID,
 			}
-			if got := s.taskWorkspaceOwner(ctx, "box", tc.root, self.ID, true); (got != nil) != tc.owned {
+			if got := s.taskWorkspaceOwner(ctx, "box", tc.root, self.ID); (got != nil) != tc.owned {
 				t.Fatalf("checkout ownership at %s for %s = %+v; want owned=%v", tc.root, tc.dir, got, tc.owned)
 			}
-			if s.taskWorkspaceOwner(ctx, "box", tc.root, self.ID, false) != nil {
+			if s.taskWorkspaceOwner(ctx, "box", tc.root, self.ID) != nil {
 				t.Fatal("ordinary existing-workspace ownership must retain exact-directory semantics")
 			}
 		})
