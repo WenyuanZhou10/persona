@@ -221,3 +221,57 @@ func TestTaskWorkspaceExistingAdmissionFollowsOverlapAndLifecycle(t *testing.T) 
 		})
 	})
 }
+
+// Review of #24180: with occupancy as folder overlap, a waiter queued on a folder inside or around the holder's is
+// woken as soon as the holder lets go (not by the minute sweep), including when only the holder's session ends.
+func TestTaskWorkspaceQueueDrainsOverlappingWaiters(t *testing.T) {
+	type release func(t *testing.T, s *Service, f *fakeHub, owner Todo)
+	cancelOwner := func(t *testing.T, s *Service, _ *fakeHub, owner Todo) {
+		if ok, err := s.reviewDoneTodo(context.Background(), owner.ID, "Owner cancelled", false); err != nil || !ok {
+			t.Fatalf("cancel owner: ok=%v err=%v", ok, err)
+		}
+	}
+	sessionEnds := func(t *testing.T, s *Service, f *fakeHub, _ Todo) {
+		ended := proto.Session{SessionID: "holder", MachineID: "box", Archived: true}
+		f.sessions["box"] = []proto.Session{ended}
+		s.SessionsChanged(context.Background(), DeviceSessions{MachineID: "box", Sessions: []proto.Session{ended}})
+	}
+	for _, tc := range []struct {
+		name, holder, waiter string
+		release              release
+	}{
+		{"child waiter, owner cancelled", "/code/app", "/code/app/reports", cancelOwner},
+		{"parent waiter, owner cancelled", "/code/app/reports", "/code/app", cancelOwner},
+		{"child waiter, holder session ended", "/code/app", "/code/app/reports", sessionEnds},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, f := workspaceQueueService(t, nil)
+				ctx := context.Background()
+				owner, err := s.createTodo(ctx, "Holder", "", "conv1", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.linkTodoAgent(ctx, owner.ID, "box", "holder", owner.Title, tc.holder, ""); err != nil {
+					t.Fatal(err)
+				}
+				_, p := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
+					"title":     "Waiter",
+					"prompt":    "Write the report",
+					"workspace": map[string]any{"existing": tc.waiter, "queue": true},
+				})
+				synctest.Wait()
+				saved, _ := s.loadPlan(ctx, p.ID)
+				if len(f.starts) != 0 || saved.Tasks[0].Queue == nil || saved.Tasks[0].Queue.Workspace.OwnerID != owner.ID {
+					t.Fatalf("waiter on %s was not queued behind %s on %s: starts=%v queue=%+v",
+						tc.waiter, owner.ID, tc.holder, f.starts, saved.Tasks[0].Queue)
+				}
+				tc.release(t, s, f, owner)
+				synctest.Wait()
+				if len(f.starts) != 1 || len(todoNow(s, p.Tasks[0].TodoID).Agents) != 1 {
+					t.Fatalf("waiter on %s did not start when %s was let go: starts=%v", tc.waiter, tc.holder, f.starts)
+				}
+			})
+		})
+	}
+}

@@ -996,7 +996,9 @@ func TestTaskWorkspaceExplicitBranchOlderNodeStillCreates(t *testing.T) {
 	})
 }
 
-func TestTaskCheckoutOwnershipIncludesOnlyDescendants(t *testing.T) {
+// Occupancy is folder overlap (#22426): a claim inside a folder occupies it, and a claim on a folder occupies the
+// folders inside it; a prefix look-alike sibling does neither.
+func TestTaskCheckoutOwnershipOverlapsNestedClaims(t *testing.T) {
 	for _, tc := range []struct {
 		root, dir string
 		owned     bool
@@ -1024,8 +1026,8 @@ func TestTaskCheckoutOwnershipIncludesOnlyDescendants(t *testing.T) {
 			if got := s.taskWorkspaceOwner(ctx, "box", tc.root, self.ID); (got != nil) != tc.owned {
 				t.Fatalf("checkout ownership at %s for %s = %+v; want owned=%v", tc.root, tc.dir, got, tc.owned)
 			}
-			if s.taskWorkspaceOwner(ctx, "box", tc.root, self.ID) != nil {
-				t.Fatal("ordinary existing-workspace ownership must retain exact-directory semantics")
+			if got := s.taskWorkspaceOwner(ctx, "box", tc.dir, owner.ID); (got != nil && got.ID == self.ID) != tc.owned {
+				t.Fatalf("ownership of %s from the claim on %s = %+v; want owned=%v", tc.dir, tc.root, got, tc.owned)
 			}
 		})
 	}
